@@ -9,9 +9,10 @@
 use crate::model::Database;
 use serde::{Deserialize, Serialize};
 
-/// The refusal every core before the card ends its run on, whatever its version (2.5.3's knows no `device_limit`).
+/// The refusal every core before the card takes for a final one, whatever its version (2.5.3's knows no `device_limit`): it writes
+/// `FATAL_AUTH`, on which the app ends the run. The core alone tries again, 5 s to 5 min apart.
 pub const DENIED_DEACTIVATED: &str = "DENIED:deactivated";
-/// 2.6.0 stops on it.
+/// Final for 2.6.0's core in the same way.
 pub const DENIED_DEVICE_LIMIT: &str = "DENIED:device_limit";
 /// Only for a client that said `o1`: an older core takes a refusal it does not know for one that may pass, and tries again.
 pub const DENIED_DEVICE_BOUND: &str = "DENIED:device_bound";

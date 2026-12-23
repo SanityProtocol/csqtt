@@ -622,10 +622,12 @@ fn bound_info(db: &model::Database, entry: &PasswordEntry) -> Option<Vec<BoundIn
 /// Card p3-controls-server: the body of «unbind»: none — the old call, which only ends the key's sessions; one exact binding — that
 /// device is unbound, cut and refused for a while. `Ok(Some(done))`: false when the key has no such binding (any more).
 async fn unbind_asked(state: &WebState, password: &str, body: &[u8]) -> Result<Option<bool>, &'static str> {
-    if body.iter().all(u8::is_ascii_whitespace) {
+    // a body that names neither (`{}`, say) was answered as none before the card, and still is
+    let value = serde_json::from_slice::<serde_json::Value>(body).unwrap_or_default();
+    if value.get("device").is_none() && value.get("bound_at").is_none() {
         return Ok(None);
     }
-    let asked = serde_json::from_slice::<BoundInfo>(body).map_err(|_| "device and bound_at are required")?;
+    let asked = serde_json::from_value::<BoundInfo>(value).map_err(|_| "device and bound_at are required")?;
     let device = device_from_hex(&asked.device).ok_or("device must be 32 hex digits")?;
     Ok(Some(crate::protocol::unbind_device(&state.app, password, device, asked.bound_at).await))
 }
@@ -9826,6 +9828,7 @@ const PANEL_HTML: &str = concat!(
   "template_domains": true,          // готовый список RU доменов (только для "blacklist")
   "ip_mode": "blacklist",            // адреса (или "ip_is_whitelist")
   "ips": ["1.2.3.4/32", "1.2.3.4-1.2.3.255"],
+  "forced": false,                   // задано сервером: действует, что бы ни выбрал пользователь; пустым быть не может
   "assigned_groups": ["group_id"],   // или "target_group_ids"
   "assigned_clients": ["password"]   // или "target_client_passwords"
 }</code></pre>
@@ -9841,7 +9844,7 @@ const PANEL_HTML: &str = concat!(
                 </div>
                 <div class="api-card-body">
                     <p style="font-size: 12px; color: var(--text-muted);">
-                        <code>PUT</code> заменяет правило целиком (те же поля, что у <code>POST</code>; группы и клиенты, не названные в запросе, от правила отвязываются), <code>DELETE</code> удаляет правило.
+                        <code>PUT</code> заменяет правило целиком (те же поля, что у <code>POST</code>; группы и клиенты, не названные в запросе, от правила отвязываются; <code>forced</code>, не названное в запросе, остаётся прежним), <code>DELETE</code> удаляет правило.
                     </p>
                 </div>
             </div>
@@ -15519,11 +15522,32 @@ pub(crate) mod tests {
         assert_eq!(settings(serde_json::json!({"client_set": {"streams": 2}})).await.status(), bad);
         assert_eq!(settings(serde_json::json!({"client_set": {"streams": 101}})).await.status(), bad);
         let set = serde_json::json!({"prov": true, "streams": 3, "lan": false});
+        // three phones on: one came without the word, one with it, and the owner's own
+        let phone = |id: u64, password: &str, device: u128, follows: bool| {
+            use std::sync::atomic::{AtomicBool, Ordering};
+            let (address, device) = (std::net::SocketAddr::from(([198, 51, 100, 1], 10_000 + id as u16)), crate::protocol::DeviceKey::Id(device));
+            let session = crate::protocol::Session::new(id, address, password, device, 1, "salt", false, std::sync::Arc::new(AtomicBool::new(false)), 0);
+            session.follows.store(follows, Ordering::Release);
+            *crate::lock_unpoison(&session.tunnel_ip) = Some([10, 66, 67, 3]);
+            app.sessions.insert(id, session);
+        };
+        let on = || {
+            let mut ids: Vec<u64> = app.sessions.iter().map(|session| session.id).collect();
+            ids.sort();
+            ids
+        };
+        phone(1, "bob-password-001", 0xb, false);
+        phone(2, "alice-password-1", 0xa, true);
+        phone(3, "owner-main-password", 0xc, false);
         assert_eq!(settings(serde_json::json!({"client_set": set, "strict_apps": true, "bind_devices": true})).await.status(), ok);
+        assert_eq!(on(), [2, 3], "the switch ends what came without the word, but not the owner's own");
         // a save of something else keeps all three
         assert_eq!(settings(serde_json::json!({"device_limit": 2})).await.status(), ok);
-        let on = shown().await;
-        assert_eq!((&on["strict_apps"]["on"], &on["bind_devices"]["on"], &on["client_set"]), (&true.into(), &true.into(), &set));
+        let now_shown = shown().await;
+        assert_eq!(
+            (&now_shown["strict_apps"]["on"], &now_shown["bind_devices"]["on"], &now_shown["client_set"]),
+            (&true.into(), &true.into(), &set)
+        );
         assert!(key().await.link_plain.is_none(), "no link is offered for an app that would be refused");
 
         app.db.write().await.bind_device("alice-password-1", 0xa, true, 1_000);
@@ -15538,15 +15562,22 @@ pub(crate) mod tests {
         };
         // the old call, with no body, ends the key's sessions and unbinds nothing
         assert_eq!(unbind(None).await.status(), ok);
+        assert_eq!(on(), [3]);
+        phone(4, "alice-password-1", 0xa, true);
+        phone(5, "alice-password-1", 0xd, true);
         assert_eq!(app.db.read().await.passwords["alice-password-1"].bound.len(), 1);
-        for wrong in [serde_json::json!({}), serde_json::json!({"device": "a", "bound_at": 1_000}), serde_json::json!({"device": named})] {
+        for wrong in [serde_json::json!({"bound_at": 1_000}), serde_json::json!({"device": "a", "bound_at": 1_000}), serde_json::json!({"device": named})] {
             assert_eq!(unbind(Some(wrong)).await.status(), bad);
         }
         let exact = || Some(serde_json::json!({"device": named, "bound_at": 1_000}));
         assert_eq!(body(unbind(Some(serde_json::json!({"device": named, "bound_at": 999}))).await).await["unbound"], false);
+        assert_eq!(on(), [3, 4, 5]);
         assert_eq!(body(unbind(exact()).await).await["unbound"], true);
+        assert_eq!(on(), [3, 5], "that device is cut, no other of the key");
         assert_eq!(body(unbind(exact()).await).await["unbound"], false, "a second time it does nothing");
         assert!(app.db.read().await.passwords["alice-password-1"].bound.is_empty());
+        assert_eq!(unbind(Some(serde_json::json!({"anything": 1}))).await.status(), ok, "a body that names nothing: the old call");
+        assert_eq!(on(), [3]);
 
         // the group's admin: their own group's keys only
         app.db.write().await.bind_device("bob-password-001", 0xb, true, 2_000);

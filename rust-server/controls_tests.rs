@@ -114,8 +114,8 @@ async fn a_forced_rule_and_the_client_settings_reach_only_an_app_that_said_the_w
     assert_eq!(message(&owner, "HASHES").unwrap()["set"], serde_json::json!({}));
 }
 
-/// Which refusal each kind of client gets: every word here is one its own core ends the run on (the stop itself is proven with
-/// the released clients on the card's rig).
+/// Which refusal each kind of client gets: every word here is one its own core calls `FATAL_AUTH`, on which its app ends the run
+/// (shown with the released cores on the card's rig).
 #[tokio::test]
 async fn each_kind_of_client_gets_a_refusal_it_stops_on() {
     for (strict, bind, says, device, refusal) in [
@@ -300,7 +300,7 @@ async fn a_deleted_keys_bindings_go_with_it_and_a_restart_keeps_the_rest() {
         assert_eq!(db.passwords["alice"].bound, was.passwords["alice"].bound);
         assert_eq!(db.passwords["bob"].bound[0].device, 0xb);
     }
-    // 2.6.0, run on the store in between, deletes a key and knows no bindings; the key made again has none of the old one's
+    // 2.6.0, run on the store in between, deletes a key and leaves its bindings: at load they are dropped, as is a row of junk
     db.passwords.remove("alice");
     crate::model::save_database(&dir, &db).unwrap();
     let store = rusqlite::Connection::open(dir.join("csqtt.db")).unwrap();
@@ -312,6 +312,29 @@ async fn a_deleted_keys_bindings_go_with_it_and_a_restart_keeps_the_rest() {
     crate::model::save_database(&dir, &db).unwrap();
     let store = rusqlite::Connection::open(dir.join("csqtt.db")).unwrap();
     assert_eq!(store.query_row("SELECT count(*) FROM bound_devices", [], |row| row.get::<_, i64>(0)).unwrap(), 1);
+}
+
+/// A place is in the store as soon as it is taken, not when something else happens to be written.
+#[tokio::test]
+async fn a_binding_reaches_the_store_by_itself() {
+    let mut server = Server::new(&[("alice", "10.66.67.3", Some(1))], true);
+    {
+        let mut db = server.app.db.write().await;
+        db.bind_devices = true;
+        // noted a moment ago: this connect writes no stamp of its own
+        db.passwords.get_mut("alice").unwrap().no_word_at = Some(now());
+        crate::model::save_database(&server.app.config_dir, &db).unwrap();
+    }
+    server.connect("alice", A, 1).await;
+    let mut stored = Vec::new();
+    for _ in 0..100 {
+        stored = crate::model::load_database(&server.app.config_dir).unwrap().passwords["alice"].bound.clone();
+        if !stored.is_empty() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert_eq!(stored.iter().map(|bound| bound.device).collect::<Vec<_>>(), [0xa]);
 }
 
 #[tokio::test]
