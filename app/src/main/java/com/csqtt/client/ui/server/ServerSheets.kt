@@ -507,10 +507,11 @@ private fun PanelReadRows(failure: String?, retry: () -> Unit) {
 }
 
 /**
- * How a server's panel is opened, as a profile holds it or its server gave it: the link — whole —, «Открыть» and «Копировать», the login and
- * the password behind «Показать». In «Подробнее», and under a result that wrote the profile. [local] (card p3-phone-2, D11;
- * the operator, 2026-12-15 point 6): the panel listens on the server alone (`--web-bind 127.0.0.1`, «Панель только для своего
- * прокси»), so no outside link opens it — said, with the address on the server to copy for the user's proxy or SSH tunnel.
+ * How a server's panel is opened, as a profile holds it or its server gave it: the link — whole —, «Открыть» and
+ * «Копировать», the login and the password behind «Показать». In «Подробнее», and under a result that wrote the profile.
+ * [local] (card p3-phone-2, D11; the operator, 2026-12-15 point 6): the panel listens on the server alone (`--web-bind
+ * 127.0.0.1`, «Панель только для своего прокси»), so no outside link opens it — said, with the address on the server to
+ * copy for the user's proxy or SSH tunnel.
  */
 @OptIn(ExperimentalLayoutApi::class)
 @Composable

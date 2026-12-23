@@ -549,13 +549,13 @@ pub fn downlink_evicted() -> u64 {
 }
 
 /// What the log says at the run's `total`-th packet evicted from the inbound queue (item 24 of 2.6.1). A burst that comes
-/// faster than the phone takes it is no fault: the sender sends such a packet again. So it is said once a run, in plain
-/// words, and the count at every power of ten from 10 on, for «Подробные». The app reads both by how they begin
+/// faster than the phone takes it is no fault: a download's sender sends such a packet again. So it is said once a run, in
+/// plain words, and the count at every power of ten from 10 on, for «Подробные». The app reads both by how they begin
 /// (TunnelManager.downlinkRecordKey) and takes any line with «ошибка» in it for a fault: neither has it.
 fn eviction_line(total: u64, capacity: usize) -> Option<String> {
     match total {
         0 => None,
-        1 => Some("[ПРИЁМ] Данные пришли быстрее, чем телефон успел их принять: часть пакетов придёт повторно. При быстрой загрузке это нормально".into()),
+        1 => Some("[ПРИЁМ] Данные пришли быстрее, чем телефон успел их принять: часть пакетов пропущена, при загрузке они придут повторно".into()),
         _ if total == 10u64.pow(total.ilog10()) => {
             Some(format!("[ПРИЁМ] Вытеснено пакетов из очереди за подключение: {total} (очередь {capacity})"))
         }

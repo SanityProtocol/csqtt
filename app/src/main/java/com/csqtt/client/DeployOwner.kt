@@ -49,6 +49,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -2089,7 +2090,8 @@ internal class DeployOwner(
 
     /**
      * How the panel of server [id] on VPS [index] is opened, read back over SSH as «Подключиться» reads it, with no profile
-     * made (item 21 of 2.6.1). It goes to the caller alone: nothing of it is kept here or said in «Логи».
+     * made (item 21 of 2.6.1). It goes to the caller alone: nothing of it is kept here or said in «Логи». A read whose sheet
+     * was closed meanwhile says nothing either, whatever it ends in.
      */
     suspend fun readPanel(index: Int, name: String, id: String): PanelRead = kotlinx.coroutines.withContext(Dispatchers.IO) {
         var access: VpsAccess? = null
@@ -2102,8 +2104,10 @@ internal class DeployOwner(
         } catch (closed: kotlinx.coroutines.CancellationException) {
             throw closed
         } catch (failed: ReadBackFailed) {
+            ensureActive()
             PanelRead.Failed(logged(Words(RunCauses.readBack(failed.reason, id).text, failed.reason), what))
         } catch (error: Exception) {
+            ensureActive()
             PanelRead.Failed(logged(words(error, access, RunCauses.IN_LOGS), what))
         }
     }
