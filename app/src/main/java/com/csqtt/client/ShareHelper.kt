@@ -105,6 +105,7 @@ object ShareHelper {
         private var sent = false
         private var devices = 0
         private var way: Network? = null
+        /** The hotspot's settings before we set 2.4 GHz. */
         private var bandBefore: SoftApConfiguration? = null
 
         fun begin() {
@@ -168,7 +169,13 @@ object ShareHelper {
         }
 
         private fun bandBack() {
-            bandBefore?.let { before -> attempt("band back") { setBand(before) } }
+            // a name, a password or a band the user saved meanwhile stands
+            bandBefore?.let { before ->
+                attempt("band back") {
+                    val now = softAp()
+                    if (named(now) == named(before) && now.hidden("getBand").invoke(now) == BAND_2GHZ) setBand(before)
+                }
+            }
             bandBefore = null
         }
 
@@ -260,7 +267,12 @@ object ShareHelper {
                 main.postDelayed({ synchronized(this) { if (orphaned && !on) wentOff() } }, if (sent) 15_000L else 0L)
             }
             // csqtt removed from the phone: nothing is left to serve
-            main.postDelayed({ if (appUid() < 0) Runtime.getRuntime().halt(0) }, 60_000L)
+            main.postDelayed({
+                if (appUid() < 0) {
+                    attempt("expiry back") { run("settings", "delete", "global", EXPIRY) }
+                    Runtime.getRuntime().halt(0)
+                }
+            }, 60_000L)
         }
 
         // ---- the calls ----
@@ -387,6 +399,8 @@ object ShareHelper {
 
         override fun stop() = asked("stop") { tetheringOff() }
 
+        override fun accessPoint(): Int = asked("access point") { runCatching { wifi.hidden("getWifiApState").invoke(wifi) as Int }.getOrDefault(-1) }
+
         private fun tetheringOff() {
             tethering.hidden("stopTethering", Int::class.java).invoke(tethering, TETHERING_WIFI)
         }
@@ -403,10 +417,10 @@ object ShareHelper {
             return builder.hidden("build").invoke(builder) as SoftApConfiguration
         }
 
-        override fun name(): Array<String>? = asked("name") {
-            @Suppress("DEPRECATION")
-            softAp().let { config -> config.ssid?.let { arrayOf(it, config.passphrase.orEmpty()) } }
-        }
+        override fun name(): Array<String>? = asked("name") { named(softAp())?.toTypedArray() }
+
+        @Suppress("DEPRECATION")
+        private fun named(config: SoftApConfiguration): List<String>? = config.ssid?.let { listOf(it, config.passphrase.orEmpty()) }
 
         // ---- the phone's debugging ----
 
@@ -455,7 +469,8 @@ object ShareHelper {
         override fun quit() = asked("quit") { end() }
 
         private fun end() {
-            attempt("preference off") { prefer(false) }
+            // the preference is one for the whole phone: another helper may have set it, and a hotspot that is on needs it
+            synchronized(this) { if (shared != null && !on) attempt("preference off") { prefer(false) } }
             // after this call's answer is on its way
             main.postDelayed({ Runtime.getRuntime().halt(0) }, 200L)
         }

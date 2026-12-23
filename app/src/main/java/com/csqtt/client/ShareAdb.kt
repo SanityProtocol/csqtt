@@ -171,6 +171,8 @@ internal interface ShareStartWorld {
     fun onWifi(): Boolean
     /** Switches Wireless debugging on, where csqtt was given the right to; otherwise nothing. */
     fun wirelessOn()
+    /** No helper came of it: off again, if [wirelessOn] switched it on. */
+    fun wirelessBack()
     suspend fun connectPort(): Int?
     suspend fun start(port: Int, key: String): AdbAnswer
     /** The helper started just now handed itself over. */
@@ -182,6 +184,15 @@ internal interface ShareStartWorld {
 
 /** The helper's start: null when it lives, else what stands in the way. */
 internal suspend fun startShareHelper(world: ShareStartWorld): ShareEnd? {
+    var lives = false
+    try {
+        return tryShareHelper(world).also { lives = it == null }
+    } finally {
+        if (!lives) world.wirelessBack()
+    }
+}
+
+private suspend fun tryShareHelper(world: ShareStartWorld): ShareEnd? {
     val key = world.key() ?: return ShareEnd.NotSetUp
     if (!world.onWifi()) return ShareEnd.NeedsWifi
     var failure = ShareEnd.HelperFailed

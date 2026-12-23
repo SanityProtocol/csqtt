@@ -76,6 +76,7 @@ class ShareEngineTest {
         var way = ShareWay.Ours
         var stops = true
         val bands = mutableListOf<Boolean>()
+        private var changing = false
 
         override suspend fun start(band24: Boolean): Int {
             if (!alive.value) return -1
@@ -84,7 +85,13 @@ class ShareEngineTest {
             val code = codes.first()
             if (codes.size > 1) codes = codes.drop(1)
             bands += band24
-            if (code == 0) phone.later(300) { if (alive.value) hotspot.value = HotspotView(true, 0, way) }
+            if (code == 0) {
+                changing = true
+                phone.later(300) {
+                    changing = false
+                    if (alive.value) hotspot.value = HotspotView(true, 0, way)
+                }
+            }
             return code
         }
 
@@ -93,6 +100,7 @@ class ShareEngineTest {
             if (stops && alive.value) phone.later(300) { hotspot.value = HotspotView() }
         }
 
+        override suspend fun idle() = alive.value && !changing && !hotspot.value.on
         override suspend fun name() = "сеть" to "пароль"
         fun guests(count: Int) { hotspot.value = hotspot.value.copy(devices = count) }
         fun die() { alive.value = false }
@@ -228,7 +236,7 @@ class ShareEngineTest {
     fun theHotspotSwitchedOffOnThePhone() = rules { engine, phone ->
         sharing(engine, phone)
         phone.next.hotspot.value = HotspotView()
-        ends(engine, ShareEnd.HotspotOff)
+        ends(engine, ShareEnd.HotspotOff, 11_000)
         assertEquals("network off", phone.done.last())
     }
 
@@ -244,7 +252,9 @@ class ShareEngineTest {
         advanceTimeBy(1_000)
         assertTrue(phone.network.value)
         phone.hotspotOn.value = false
-        advanceTimeBy(1_000)
+        advanceTimeBy(9_000)
+        assertTrue(phone.network.value)
+        advanceTimeBy(2_000)
         assertEquals(ShareState.Off(ShareEnd.HelperGone), engine.state.value)
         assertFalse(phone.network.value)
     }
@@ -269,7 +279,7 @@ class ShareEngineTest {
             advanceTimeBy(1_000)
             assertTrue(phone.kept)
             phone.hotspotOn.value = false
-            advanceTimeBy(1_000)
+            advanceTimeBy(11_000)
             assertFalse(phone.kept)
         }
     }
@@ -282,7 +292,7 @@ class ShareEngineTest {
             advanceTimeBy(60_000)
             assertEquals(ShareState.Lost(past = true), engine.state.value)
             phone.hotspotOn.value = false
-            ends(engine, ShareEnd.HelperGone)
+            ends(engine, ShareEnd.HelperGone, 11_000)
             assertFalse(phone.kept)
             assertEquals("nothing is done by itself", emptyList<String>(), phone.done)
         }

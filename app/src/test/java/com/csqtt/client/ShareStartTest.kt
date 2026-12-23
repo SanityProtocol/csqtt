@@ -2,6 +2,7 @@ package com.csqtt.client
 
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -36,7 +37,9 @@ class ShareStartTest {
         override suspend fun dropKey() { key = null }
         override fun justPaired() = pairedNow
         override fun onWifi() = wifi
-        override fun wirelessOn() {}
+        var wireless = false
+        override fun wirelessOn() { wireless = true }
+        override fun wirelessBack() { wireless = false }
         override suspend fun connectPort() = if (debugging && wifi) ports.next() else null
         override suspend fun start(port: Int, key: String): AdbAnswer {
             asked += port
@@ -52,6 +55,12 @@ class ShareStartTest {
         val phone = Phone(AdbAnswer.Result.Done)
         assertNull(startShareHelper(phone))
         assertEquals(1, phone.asked.size)
+        assertTrue(phone.wireless)
+        // no helper came of it: Wireless debugging is not left on
+        for (failed in listOf(Phone(AdbAnswer.Result.Failed), Phone(AdbAnswer.Result.Done).apply { debugging = false })) {
+            startShareHelper(failed)
+            assertFalse(failed.wireless)
+        }
     }
 
     @Test

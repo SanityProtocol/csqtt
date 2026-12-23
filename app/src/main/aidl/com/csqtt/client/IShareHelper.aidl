@@ -25,6 +25,9 @@ interface IShareHelper {
 
     void stop();
 
+    /** The access point's state by Android's WIFI_AP_STATE_ numbers; -1, this phone does not say. */
+    int accessPoint();
+
     /** The hotspot's name and password; null where the phone does not give them. */
     @nullable String[] name();
 

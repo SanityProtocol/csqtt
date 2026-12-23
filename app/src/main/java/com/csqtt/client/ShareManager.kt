@@ -87,10 +87,7 @@ internal object ShareManager {
     fun off() = engine.off()
 
     /** The set-up's last step: the network, the hotspot, its way out, and off again. Needs no VPN. */
-    fun trial() {
-        trying = true
-        engine.trial()
-    }
+    fun trial() { if (engine.trial()) trying = true }
 
     /** What of the set-up is missing; null: all done, as far as the phone tells. */
     suspend fun missing(): ShareStep? = when {
@@ -108,9 +105,11 @@ internal object ShareManager {
         store.saveShareEnabled(enabled)
         ShareBoot.enable(app, enabled && store.shareKey() != null)
         if (enabled) return
+        SharePairing.end(app)
         engine.off()
         engine.state.first { it is ShareState.Off || it is ShareState.Lost }
-        helper.value?.forget()
+        // a start on its way ends first; a helper that comes later is sent away as it arrives
+        starts.withLock { helper.value?.forget() }
     }
 
     /** The six digits for the window at [port]; the key a done pairing brings is kept, encrypted. */
@@ -119,14 +118,23 @@ internal object ShareManager {
         if (answer.result != AdbAnswer.Result.Done) return answer
         val key = answer.key ?: return AdbAnswer(AdbAnswer.Result.Failed, why = "нет ключа")
         store.saveShareKey(key)
-        ShareBoot.enable(app, true)
+        ShareBoot.enable(app, store.shareEnabled.first())
         pairedAt = SystemClock.elapsedRealtime()
         return AdbAnswer(AdbAnswer.Result.Done)
     }
 
     /** The helper lives, or is started; else what stands in the way. */
     suspend fun wakeHelper(): ShareEnd? = starts.withLock {
-        if (helper.value?.alive?.value == true) null else startShareHelper(Start())
+        when {
+            !store.shareEnabled.first() -> ShareEnd.NotSetUp
+            helper.value?.alive?.value == true -> null
+            else -> startShareHelper(Start())
+        }
+    }
+
+    /** After a restart of the phone ([ShareBoot]). */
+    suspend fun wakeAfterBoot() {
+        wakeHelper()?.let { say("boot", "После перезапуска телефона помощник не запущен: ${it.log}") }
     }
 
     // ---- the process, the helper, the tunnel ----
@@ -166,6 +174,7 @@ internal object ShareManager {
     }
 
     private suspend fun take(ipc: IShareHelper) {
+        if (!store.shareEnabled.first()) return ipc.forget()
         // one from before an update of csqtt starts one from the new APK, and is kept only if none comes
         if (ipc.version() != BuildConfig.VERSION_CODE && runCatching { ipc.succeed() }.isSuccess) {
             val next = withTimeoutOrNull(ARRIVAL_MS) { helper.first { it?.alive?.value == true } }
@@ -243,6 +252,12 @@ internal object ShareManager {
         }
 
         override suspend fun stop() { ask { it.stop() } }
+        override suspend fun idle(): Boolean? = when (ask { it.accessPoint() }) {
+            AP_DISABLED, AP_FAILED -> true
+            -1 -> null
+            // on, changing, or the helper is gone and its hotspot may be coming on
+            else -> false
+        }
         override suspend fun name(): Pair<String, String>? = ask { it.name() }?.let { it[0] to it[1] }
         suspend fun share() = ask { it.share(CsqttConstants.Vpn.MTU_NO_SPLIT) }
         suspend fun unshare() { ask { it.unshare() } }
@@ -306,7 +321,10 @@ internal object ShareManager {
             ShareManager.network.value = null
         }
 
-        override suspend fun keepMayBeOn(may: Boolean) = store.saveShareHotspotOn(may)
+        override suspend fun keepMayBeOn(may: Boolean) {
+            // a full disk: the sharing goes on without the mark
+            runCatching { store.saveShareHotspotOn(may) }
+        }
 
         override suspend fun leftOn(): Boolean {
             if (!store.shareHotspotOn()) return false
@@ -386,8 +404,15 @@ internal object ShareManager {
             } == true }
         }
 
+        private var switchedOn = false
+
         override fun wirelessOn() {
-            if (granted(Manifest.permission.WRITE_SECURE_SETTINGS)) runCatching { Settings.Global.putInt(app.contentResolver, "adb_wifi_enabled", 1) }
+            if (!granted(Manifest.permission.WRITE_SECURE_SETTINGS) || Settings.Global.getInt(app.contentResolver, WIRELESS, 0) == 1) return
+            if (runCatching { Settings.Global.putInt(app.contentResolver, WIRELESS, 1) }.getOrDefault(false)) switchedOn = true
+        }
+
+        override fun wirelessBack() {
+            if (switchedOn) runCatching { Settings.Global.putInt(app.contentResolver, WIRELESS, 0) }
         }
 
         override suspend fun connectPort(): Int? = withTimeoutOrNull(PORT_MS) { ShareAdb.ports(app, ShareAdb.CONNECT).firstOrNull() }
@@ -412,6 +437,9 @@ internal object ShareManager {
     }
 
     private const val TRANSPORT_TEST = 7
+    private const val WIRELESS = "adb_wifi_enabled"
+    private const val AP_DISABLED = 11
+    private const val AP_FAILED = 14
     private const val LOCAL_NETWORK_SDK = 37
     const val LOCAL_NETWORK = "android.permission.ACCESS_LOCAL_NETWORK"
     private const val ACTION_IDLE = "com.csqtt.client.SHARE_IDLE"

@@ -1,5 +1,6 @@
 package com.csqtt.client
 
+import android.app.PendingIntent
 import android.app.job.JobInfo
 import android.app.job.JobParameters
 import android.app.job.JobScheduler
@@ -9,6 +10,7 @@ import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
 import android.net.NetworkRequest
 import kotlinx.coroutines.CoroutineScope
@@ -23,16 +25,26 @@ import kotlinx.coroutines.launch
  */
 class ShareBoot : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
-        if (intent.action != Intent.ACTION_BOOT_COMPLETED || !ShareManager.supported) return
-        // under a VPN the network csqtt sees is the VPN: a request that keeps NOT_VPN waits until the VPN is off
-        val wifi = NetworkRequest.Builder().addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
-            .removeCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN).build()
-        val job = JobInfo.Builder(JOB_ID, ComponentName(context, ShareBootJob::class.java)).setRequiredNetwork(wifi).build()
-        context.getSystemService(JobScheduler::class.java)?.schedule(job)
+        if (!ShareManager.supported) return
+        when (intent.action) {
+            // not the job's own network condition: under csqtt's VPN a job sees that VPN alone, and waits until it is off
+            Intent.ACTION_BOOT_COMPLETED -> runCatching {
+                val wifi = NetworkRequest.Builder().addTransportType(NetworkCapabilities.TRANSPORT_WIFI).build()
+                context.getSystemService(ConnectivityManager::class.java)?.registerNetworkCallback(wifi, onWifi(context))
+            }
+            // Android says it once and forgets the request
+            ACTION_WIFI -> context.getSystemService(JobScheduler::class.java)
+                ?.schedule(JobInfo.Builder(JOB_ID, ComponentName(context, ShareBootJob::class.java)).build())
+        }
     }
 
     companion object {
         private const val JOB_ID = 261
+        private const val ACTION_WIFI = "com.csqtt.client.SHARE_WIFI"
+
+        private fun onWifi(context: Context): PendingIntent = PendingIntent.getBroadcast(
+            context, 0, Intent(context, ShareBoot::class.java).setAction(ACTION_WIFI), PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+        )
 
         fun enable(context: Context, enabled: Boolean) {
             context.packageManager.setComponentEnabledSetting(
@@ -40,8 +52,10 @@ class ShareBoot : BroadcastReceiver() {
                 if (enabled) PackageManager.COMPONENT_ENABLED_STATE_ENABLED else PackageManager.COMPONENT_ENABLED_STATE_DEFAULT,
                 PackageManager.DONT_KILL_APP,
             )
-            // one of an earlier restart may still wait for its network, and would start the helper after the feature is off
-            if (!enabled) context.getSystemService(JobScheduler::class.java)?.cancel(JOB_ID)
+            if (enabled) return
+            // what the last restart left waiting
+            runCatching { context.getSystemService(ConnectivityManager::class.java)?.unregisterNetworkCallback(onWifi(context)) }
+            context.getSystemService(JobScheduler::class.java)?.cancel(JOB_ID)
         }
     }
 }
@@ -51,8 +65,7 @@ class ShareBootJob : JobService() {
 
     override fun onStartJob(params: JobParameters): Boolean {
         work = CoroutineScope(Dispatchers.Default).launch {
-            // what stands in the way is said when the user shares; at a boot nobody is told
-            runCatching { ShareManager.wakeHelper() }
+            runCatching { ShareManager.wakeAfterBoot() }
             jobFinished(params, false)
         }
         return true

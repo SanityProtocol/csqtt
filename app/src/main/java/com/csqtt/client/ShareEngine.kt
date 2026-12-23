@@ -5,12 +5,14 @@ import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.transformLatest
 import kotlinx.coroutines.selects.select
 import kotlinx.coroutines.withContext
@@ -73,6 +75,8 @@ internal interface ShareHands {
     /** 0: the hotspot is started; else why not. */
     suspend fun start(band24: Boolean): Int
     suspend fun stop()
+    /** The access point is all the way off, or failed; else Android refuses a start. Null: this phone does not say. */
+    suspend fun idle(): Boolean?
     /** The hotspot's name and password. */
     suspend fun name(): Pair<String, String>?
 }
@@ -95,7 +99,7 @@ internal interface ShareWorld {
     suspend fun closeNetwork()
     /** Kept past csqtt's own death: a hotspot of ours may be on. */
     suspend fun keepMayBeOn(may: Boolean)
-    /** As csqtt starts: a hotspot of ours was left on, by [keepMayBeOn]'s word and the phone's. Never one of the user's own. */
+    /** As csqtt starts: a hotspot of ours was left on, by [keepMayBeOn]'s word and the phone's. */
     suspend fun leftOn(): Boolean
     /** Returns [ms] later, behind a dark screen too. */
     suspend fun sleepThrough(ms: Long)
@@ -118,7 +122,8 @@ internal class ShareEngine(private val world: ShareWorld) {
 
     fun on() { wish.value = Wish.Share }
     fun off() { wish.value = Wish.Off }
-    fun trial() { wish.compareAndSet(Wish.Off, Wish.Trial) }
+    /** False: there is a wish already, and it stands. */
+    fun trial(): Boolean = wish.compareAndSet(Wish.Off, Wish.Trial)
 
     /** Sharing is asked for, whatever it has come to: the Wi-Fi pause leaves the VPN on meanwhile. */
     val wanted: Flow<Boolean> = wish.combine(mutableState) { wish, _ -> wish == Wish.Share }.distinctUntilChanged()
@@ -138,8 +143,8 @@ internal class ShareEngine(private val world: ShareWorld) {
             val wished = nextWish() ?: continue
             show(ShareState.Starting)
             val why = firstOf({ share(trial = wished == Wish.Trial) }, { wish.first { it == Wish.Off }; null })
-            // from here on a tap asks for a new sharing
-            wish.value = Wish.Off
+            // from here on a tap asks for a new sharing; one made during the trial is still to be done
+            wish.compareAndSet(wished, Wish.Off)
             withContext(NonCancellable) { takeDown(why) }
         }
     }
@@ -147,13 +152,26 @@ internal class ShareEngine(private val world: ShareWorld) {
     /** Null: nothing new is wished, but a hotspot csqtt had lost hold of is off by the phone's own word. */
     private suspend fun nextWish(): Wish? {
         if (mutableState.value !is ShareState.Lost) return wish.first { it != Wish.Off }
-        val wished = firstOf({ wish.first { it != Wish.Off } }, { world.hotspotOn.first { it == false }; null })
+        val wished = firstOf({ wish.first { it != Wish.Off } }, { offForGood(world.hotspotOn); null })
         if (wished == null) {
             isOff()
             world.closeNetwork()
             show(ShareState.Off(ShareEnd.HelperGone))
         }
         return wished
+    }
+
+    /**
+     * Android says «off» for a moment as a hotspot's interface appears, and the phone's settings switch a hotspot off and on
+     * again when its name, password or band is saved: an «off» counts once it has lasted.
+     */
+    private suspend fun offForGood(on: Flow<Boolean?>) {
+        on.distinctUntilChanged().transformLatest {
+            if (it == false) {
+                delay(OFF_LASTS_MS)
+                emit(Unit)
+            }
+        }.first()
     }
 
     private suspend fun isOff() {
@@ -192,21 +210,31 @@ internal class ShareEngine(private val world: ShareWorld) {
 
     private suspend fun through(hands: ShareHands, trial: Boolean): ShareEnd {
         // a hotspot keeps the way out it began with: one that is on is switched off first
-        if (hands.hotspot.value.on && !switchOff(hands)) return ShareEnd.StillOn
+        if ((hands.hotspot.value.on || hands.idle() == false) && !switchOff(hands)) return ShareEnd.StillOn
         world.closeNetwork()
         if (!world.openNetwork()) return ShareEnd.NoNetwork
         // before the hotspot: the first packet of a guest finds the core
         if (!trial && !world.giveCore()) return ShareEnd.NoCore
         switchOn(hands, trial)?.let { return it }
         if (trial) return ShareEnd.Worked
-        val named = hands.name()
         return firstOf(
-            { hands.hotspot.first { !it.on }; ShareEnd.HotspotOff },
+            { offForGood(hands.hotspot.map { it.on }); ShareEnd.HotspotOff },
             { hands.hotspot.first { it.on && it.way == ShareWay.Other }; ShareEnd.NotOurs },
             { world.network.first { !it }; ShareEnd.NetworkLost },
             { idle(hands); ShareEnd.Idle },
-            { hands.hotspot.collect { show(ShareState.On(it.devices, named?.first, named?.second)) } },
+            { showOn(hands) },
         )
+    }
+
+    private suspend fun showOn(hands: ShareHands): Nothing {
+        var on = false
+        var named: Pair<String, String>? = null
+        hands.hotspot.collect {
+            // one that came back may have another name
+            if (it.on && !on) named = hands.name()
+            on = it.on
+            show(ShareState.On(it.devices, named?.first, named?.second))
+        }
     }
 
     /** Null: the hotspot is on and goes out through our network. */
@@ -215,27 +243,37 @@ internal class ShareEngine(private val world: ShareWorld) {
             mayBeOn = true
             world.keepMayBeOn(true)
             // a phone that refuses on 5 GHz may start on 2.4
-            if (hands.start(band24 = false) != 0 && hands.start(band24 = true) != 0) {
-                return if (trial) ShareEnd.Refused else byHand(hands)
-            }
-            if (goesOurWay(hands)) return null
+            val way = start(hands, band24 = false) ?: start(hands, band24 = true) ?: return if (trial) ShareEnd.Refused else byHand(hands)
+            if (way == ShareWay.Ours) return null
             if (!switchOff(hands)) return ShareEnd.StillOn
         }
         return ShareEnd.NotOurs
     }
+
+    /** The hotspot's way out; null: the phone did not start it. */
+    private suspend fun start(hands: ShareHands, band24: Boolean): ShareWay? = if (hands.start(band24) == 0) wayOut(hands) else null
 
     private suspend fun byHand(hands: ShareHands): ShareEnd? {
         show(ShareState.ByHand)
         val on = firstOf({ hands.hotspot.first { it.on }; true }, { world.sleepThrough(IDLE_MS); false })
         if (!on) return ShareEnd.Refused
         show(ShareState.Starting)
-        return if (goesOurWay(hands)) null else ShareEnd.NotOurs
+        return if (wayOut(hands) == ShareWay.Ours) null else ShareEnd.NotOurs
     }
 
-    private suspend fun goesOurWay(hands: ShareHands): Boolean {
-        val view = withTimeoutOrNull(WAY_WAIT_MS) { hands.hotspot.first { it.on && it.way != ShareWay.None } }
-        return view?.way == ShareWay.Ours && world.network.value
-    }
+    private suspend fun wayOut(hands: ShareHands): ShareWay? = firstOf(
+        {
+            val view = withTimeoutOrNull(WAY_WAIT_MS) { hands.hotspot.first { it.on && it.way != ShareWay.None } }
+            if (view?.way == ShareWay.Ours && world.network.value) ShareWay.Ours else ShareWay.Other
+        },
+        {
+            // before Android 16 a start is answered before the access point is on, and that it failed is not said: it is at
+            // rest again. It leaves its rest only once its interface is there, which a cold radio takes its time for
+            withTimeoutOrNull(START_LATEST_MS) { while (hands.idle() == true) delay(LOOK_MS) }
+            while (hands.idle() != true) delay(LOOK_MS)
+            null
+        },
+    )
 
     /** Returns once nobody has been connected for [IDLE_MS], while the user wants that to end a sharing. */
     private suspend fun idle(hands: ShareHands) {
@@ -250,12 +288,12 @@ internal class ShareEngine(private val world: ShareWorld) {
             .first()
     }
 
-    /** True once the helper says the hotspot is off. */
+    /** True once the hotspot is off by the helper's word, and the access point is all the way down. */
     private suspend fun switchOff(hands: ShareHands): Boolean {
         repeat(OFF_TRIES) {
             hands.stop()
             val off = firstOf(
-                { withTimeoutOrNull(OFF_WAIT_MS) { hands.hotspot.first { !it.on } } != null },
+                { withTimeoutOrNull(OFF_WAIT_MS) { do delay(LOOK_MS) while (hands.hotspot.value.on || hands.idle() == false) } != null },
                 { hands.alive.first { !it }; false },
             )
             if (off) {
@@ -291,5 +329,8 @@ internal class ShareEngine(private val world: ShareWorld) {
         private const val WAY_TRIES = 2
         private const val OFF_WAIT_MS = 10_000L
         private const val OFF_TRIES = 2
+        private const val OFF_LASTS_MS = 10_000L
+        private const val START_LATEST_MS = 5_000L
+        private const val LOOK_MS = 250L
     }
 }
