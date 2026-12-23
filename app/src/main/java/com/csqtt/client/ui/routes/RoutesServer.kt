@@ -251,7 +251,8 @@ internal fun CopyRulesSheet(profileArg: String, close: () -> Unit) {
                 return@launch
             }
             val over = done.overCap.takeIf { it > 0 }?.let { " " + russianPlural(context, R.plurals.routes_imported_over_cap, it) }.orEmpty()
-            messages.show(said(done) + over, context.getString(R.string.action_restore)) {
+            val waits = targets.any { SettingsStore(context, ProfileScope.Fixed(it)).routesView.first().forced }
+            messages.show(said(done) + over + (if (waits) ". " + context.getString(R.string.routes_copied_waits) else ""), context.getString(R.string.action_restore)) {
                 TunnelManager.scope.launch(Dispatchers.Main) {
                     if (!reloadingRun(context, targets) { shell.restoreRemoved(done.removed) }) messages.show(context.getString(R.string.routes_copy_restore_failed))
                 }

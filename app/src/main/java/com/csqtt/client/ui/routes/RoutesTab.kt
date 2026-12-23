@@ -62,10 +62,12 @@ import com.csqtt.client.TunnelAuthSnapshot
 import com.csqtt.client.TunnelManager
 import com.csqtt.client.VpnPlan
 import com.csqtt.client.dnsRefusal
+import com.csqtt.client.domainsOnlyListed
 import com.csqtt.client.draftLeft
 import com.csqtt.client.draftStands
 import com.csqtt.client.ui.components.Card
 import com.csqtt.client.ui.components.Field
+import com.csqtt.client.ui.components.LockedLine
 import com.csqtt.client.ui.components.Seg
 import com.csqtt.client.ui.components.Select
 import com.csqtt.client.ui.components.SwitchRow
@@ -161,13 +163,27 @@ internal fun RoutesTab(auth: TunnelAuthSnapshot, epoch: Int, left: MutableMap<St
                 Text(stringResource(R.string.routes_lead), style = Type.sub, color = Csq.colors.muted)
             }
             if (entry != null) ShownProfile(entry, connection, onTunnel = false)
-            if (rule != null) {
+            if (view.forced) {
+                ForcedNote()
+            } else if (rule != null) {
                 Seg(
                     listOf(stringResource(R.string.routes_server_rules), stringResource(R.string.routes_own_rules)),
                     if (view.own) 1 else 0, { picked -> write { store.saveRoutingOwn(picked == 1) } },
                 )
             }
-            if (rule != null && view.onServer) {
+            if (rule != null && view.forced) {
+                // the same rows, each opening the list to add to
+                Card(flush = true) {
+                    RuleRow(Icons.phone, stringResource(R.string.routes_apps), forcedSub(ServerList.APPS, rule, view.added)) { nav.open(Routes.routesApps(profile)) }
+                    RuleRow(Icons.globe, stringResource(R.string.routes_domains), forcedSub(ServerList.DOMAINS, rule, view.added), divided = true) {
+                        nav.open(Routes.routesList(profile, ips = false))
+                    }
+                    RuleRow(null, stringResource(R.string.routes_ips), forcedSub(ServerList.IPS, rule, view.added), divided = true, mark = "IP") {
+                        nav.open(Routes.routesList(profile, ips = true))
+                    }
+                    if (rule.templateDomains) RuListRow(on = true, whitelist = rule.domainsOnlyListed, count = ruCount, locked = true, onChange = {})
+                }
+            } else if (rule != null && view.onServer) {
                 ServerRules(rule, ruCount) { kind -> nav.open(Routes.serverList(profile, kind)) }
             } else {
                 OwnRules(
@@ -185,8 +201,9 @@ internal fun RoutesTab(auth: TunnelAuthSnapshot, epoch: Int, left: MutableMap<St
             Card(gap = 4.dp) {
                 SwitchRow(
                     stringResource(R.string.routes_lan), view.lanBypass, { on -> write { store.saveLanBypass(on) } },
-                    sub = stringResource(R.string.routes_lan_sub),
+                    sub = stringResource(R.string.routes_lan_sub), enabled = view.fixed.lan == null,
                 )
+                if (view.fixed.lan != null) LockedLine()
                 Text(stringResource(R.string.routes_lan_server), style = Type.sub, color = Csq.colors.muted)
             }
             Card(flush = true) {
@@ -392,7 +409,9 @@ private fun DnsCard(
         if (draft == null && noted != null) left.remove(note)
     }
     val shownDraft = draft?.takeUnless { draftLeft(it, noted) }
-    val manual = choice == DnsChoice.Manual || manualPicked || shownDraft != null
+    // the owner set the server's DNS (card p3-controls-app): nothing to pick, and nothing half-typed to show
+    val locked = view.fixed.dns
+    val manual = !locked && (choice == DnsChoice.Manual || manualPicked || shownDraft != null)
     val server = stringResource(R.string.routes_dns_server)
     val manualName = stringResource(R.string.routes_dns_manual)
     val sub = when {
@@ -417,7 +436,7 @@ private fun DnsCard(
     val commit = { leaving: Boolean ->
         val typed = draft
         when {
-            typed == null -> Unit
+            typed == null || locked -> Unit
             // a field emptied is refused with the reason like any value it cannot use, never put back unsaid (F6):
             // «С сервера» is the list's own choice
             draftLeft(typed, left[note]) || !draftStands(typed, base, stored) -> {
@@ -438,9 +457,10 @@ private fun DnsCard(
             Column(Modifier.weight(1f)) {
                 Text(stringResource(R.string.routes_dns), style = Type.body, color = Csq.colors.text)
                 Text(sub, style = Type.sub, color = Csq.colors.muted)
+                if (locked) LockedLine()
             }
             Select(
-                selected = shownChoice, options = options, description = stringResource(R.string.routes_dns),
+                selected = shownChoice, options = options, description = stringResource(R.string.routes_dns), enabled = !locked,
                 onSelect = { picked ->
                     draft = null
                     base = null

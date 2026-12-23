@@ -56,7 +56,7 @@ internal data class RunUses(
                 transport = settings.turnTransport,
                 dpi = RunPending.dpiInUse(settings.turnTransport, settings.dpiSplit),
                 // a «По ссылкам» run as a guest in VK Teams links counts «Потоки» (D23)
-                streams = if (taken.access == VkAccess.Hashes && !taken.access.teamsRun(read.identity, read.source.held)) {
+                streams = taken.ownerStreams ?: if (taken.access == VkAccess.Hashes && !taken.access.teamsRun(read.identity, read.source.held)) {
                     settings.streamsPerHash
                 } else {
                     settings.workersPerHash

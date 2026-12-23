@@ -85,6 +85,8 @@ internal data class RunRead(
             settings = settings.copy(
                 workersPerHash = moved(settings.workersPerHash, before.settings.workersPerHash, now.settings.workersPerHash),
                 vkAuthMode = moved(settings.vkAuthMode, before.settings.vkAuthMode, now.settings.vkAuthMode),
+                // card p3-controls-app: the server's provider, and the owner's fixing of it
+                provider = moved(settings.provider, before.settings.provider, now.settings.provider),
             ),
             hashMode = moved(hashMode, before.hashMode, now.hashMode),
         )
@@ -98,6 +100,8 @@ internal data class RunTaken(
     val access: VkAccess,
     /** The key of the VK account the run is on NOW, "" for none: RunKeeps moves it when VK refuses one. */
     val account: String,
+    /** The owner's «Потоки» as this run's control counts them — on a link or in all ([OwnerStreams]); null — the user's. */
+    val ownerStreams: Int? = null,
 ) {
     companion object {
         fun of(read: RunRead, params: TunnelParams): RunTaken = RunTaken(
@@ -106,6 +110,13 @@ internal data class RunTaken(
             // the account only while the run enters as it: a guest run of «Авто» holds the selected key for its reserve,
             // and names it once the core says it moved (VK_IDENTITY, card p3-teams-guests)
             account = params.vkAccount.takeIf { VkIdentity.of(params.vkIdentity) == VkIdentity.Account }.orEmpty(),
+            ownerStreams = params.ownerStreams?.let { total ->
+                when {
+                    coreByLinks(params) -> corePerLink(params)
+                    WorkerCountPolicy.dynamic(total) -> total
+                    else -> coreStreams(params)
+                }
+            },
         )
     }
 }

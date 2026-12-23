@@ -637,6 +637,14 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
         private val SERVER_ROUTING_RULE = profileString("server_routing_rule")
         private val ROUTING_OWN = profileBoolean("routing_own")
 
+        // card p3-controls-app: the settings the server's owner fixed, as the server last sent them (ClientSet), the ones a
+        // pick of the failure screen stands over, and what the user added to a forced rule (ForcedAdditions)
+        private val CLIENT_SET = profileString("client_set")
+        private val CLIENT_SET_LEFT = profileString("client_set_left")
+        private const val FIXED_CALLS = "calls"
+        private const val FIXED_PROV = "prov"
+        private val FORCED_ADDITIONS = profileString("forced_additions")
+
         private val THEME_MODE = stringPreferencesKey("theme_mode")
         private val IS_DYNAMIC_COLOR = booleanPreferencesKey("is_dynamic_color")
         private val THEME_PALETTE = stringPreferencesKey("theme_palette")
@@ -1857,6 +1865,7 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
             val serverKey = getProfileKey(VK_CALLS_SERVER, profile)
             val pickedKey = getProfileKey(VK_CALLS_PICKED, profile)
             val first = prefs[serverKey] == null
+            if (prefs[serverKey] != server.calls) leaveFixed(prefs, profile, FIXED_CALLS, left = false)
             prefs[serverKey] = server.calls
             if (made) {
                 prefs.remove(pickedKey)
@@ -1873,12 +1882,16 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
 
         /** Card p3-dion: the provider [profile]'s server names ([Provider.of]: none is VK). */
         internal fun writeServerProv(prefs: MutablePreferences, profile: Int, prov: String?) {
-            prefs[getProfileKey(PROV_SERVER, profile)] = Provider.of(prov)
+            val key = getProfileKey(PROV_SERVER, profile)
+            if (prefs[key] != Provider.of(prov)) leaveFixed(prefs, profile, FIXED_PROV, left = false)
+            prefs[key] = Provider.of(prov)
         }
 
         /** Card p3-dion: the provider a run of [profile] takes — the user's pick, else the server's, else VK. */
         internal fun providerOf(prefs: Preferences, profile: Int): String =
-            Provider.of(prefs[getProfileKey(PROV_USER, profile)] ?: prefs[getProfileKey(PROV_SERVER, profile)])
+            Provider.of(
+                prefs[getProfileKey(PROV_USER, profile)].takeUnless { provFixed(prefs, profile) } ?: prefs[getProfileKey(PROV_SERVER, profile)],
+            )
 
         /** Card p3-dion: the server's provider of [profile] and whether the user picked one (the list's «Как на сервере»). */
         internal fun serverProvOf(prefs: Preferences, profile: Int): Pair<String, Boolean> =
@@ -1888,6 +1901,65 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
         internal fun pickWayKeys(prefs: MutablePreferences, profile: Int, access: VkAccess) {
             writeWayKeys(prefs, profile, access)
             prefs[getProfileKey(VK_CALLS_PICKED, profile)] = true
+            // a way the owner fixed is picked over by the failure screen alone (its row is disabled): the pick holds
+            if (clientSetOf(prefs, profile).calls) leaveFixed(prefs, profile, FIXED_CALLS, left = true)
+        }
+
+        /** The client settings [profile]'s server's owner fixed (card p3-controls-app). */
+        internal fun clientSetOf(prefs: Preferences, profile: Int): ClientSet = ClientSet.stored(prefs[getProfileKey(CLIENT_SET, profile)])
+
+        /** The settings of [clientSetOf] the user left from the failure screen, whose buttons work under a lock too. */
+        private fun leftOf(prefs: Preferences, profile: Int): Set<String> =
+            prefs[getProfileKey(CLIENT_SET_LEFT, profile)].orEmpty().split(',').filter(String::isNotEmpty).toSet()
+
+        private fun leaveFixed(prefs: MutablePreferences, profile: Int, name: String, left: Boolean) {
+            val key = getProfileKey(CLIENT_SET_LEFT, profile)
+            val now = leftOf(prefs, profile)
+            val then = if (left) now + name else now - name
+            if (then == now) return
+            if (then.isEmpty()) prefs.remove(key) else prefs[key] = then.sorted().joinToString(",")
+        }
+
+        /** «Звонки» run the server's way whatever the user picked. A server that never named its way fixes nothing: its way is not known. */
+        private fun callsFixed(prefs: Preferences, profile: Int): Boolean =
+            clientSetOf(prefs, profile).calls && prefs[getProfileKey(VK_CALLS_SERVER, profile)] != null && FIXED_CALLS !in leftOf(prefs, profile)
+
+        private fun provFixed(prefs: Preferences, profile: Int): Boolean =
+            clientSetOf(prefs, profile).prov && prefs[getProfileKey(PROV_SERVER, profile)] != null && FIXED_PROV !in leftOf(prefs, profile)
+
+        /** The way a run of [profile] takes: the server's where the owner fixed it, else the profile's own pair. */
+        internal fun wayOf(prefs: Preferences, profile: Int): VkAccess =
+            if (callsFixed(prefs, profile)) {
+                VkAccess.ofCalls(prefs[getProfileKey(VK_CALLS_SERVER, profile)])
+            } else {
+                VkAccess.of(prefs[getProfileKey(VK_HASH_MODE, profile)], prefs[getProfileKey(VK_AUTH_MODE, profile)])
+            }
+
+        /** What the screens lock of [profile], and which of it a pick of the failure screen stands over. */
+        internal fun fixedOf(prefs: Preferences, profile: Int): FixedSettings {
+            val set = clientSetOf(prefs, profile)
+            val left = leftOf(prefs, profile)
+            return FixedSettings(
+                set = set.copy(
+                    calls = set.calls && prefs[getProfileKey(VK_CALLS_SERVER, profile)] != null,
+                    prov = set.prov && prefs[getProfileKey(PROV_SERVER, profile)] != null,
+                ),
+                callsLeft = FIXED_CALLS in left,
+                provLeft = FIXED_PROV in left,
+            )
+        }
+
+        /**
+         * The set [profile]'s server sent now, null when it sends none (an older server): stored as it is, the user's own
+         * values untouched. Another set than the one held ends the picks made over it. [prov]: the server's «Провайдер» of
+         * the same message — an own server's profile has it from nowhere else.
+         */
+        internal fun noteClientSetKeys(prefs: MutablePreferences, profile: Int, set: ClientSet?, prov: String?) {
+            if (set?.prov == true && prov != null) writeServerProv(prefs, profile, prov)
+            if ((set ?: ClientSet.NONE) == clientSetOf(prefs, profile)) return
+            prefs.remove(getProfileKey(CLIENT_SET_LEFT, profile))
+            val key = getProfileKey(CLIENT_SET, profile)
+            if (set == null || set.isEmpty) prefs.remove(key) else prefs[key] = set.toJson()
         }
 
         /** D10, D18: «Как на сервере» — the pick goes, the profile runs the server's way («Свой звонок» if it named none). */
@@ -1996,7 +2068,11 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
             // S9: the messages are the server's and the password's: another server or key drops them (the new one's come
             // with its first connection); a link rewritten for its title, its calls or its provider keeps them, read marks
             // and all (B8's review, F5: a subscription refresh after such a change brought every read message back as new)
-            if (old != null && linkServer(old) != linkServer(link)) prefs.remove(getProfileKey(SERVER_NOTICES, profile))
+            if (old != null && linkServer(old) != linkServer(link)) {
+                prefs.remove(getProfileKey(SERVER_NOTICES, profile))
+                // card p3-controls-app: what another server's owner fixed is not this one's
+                noteClientSetKeys(prefs, profile, null, null)
+            }
             prefs[getProfileKey(CSQTT_LINK, profile)] = link
         }
 
@@ -2446,12 +2522,26 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
                 whiteApps = apps(WHITELIST_APPS),
                 allApps = prefs[getProfileKey(APP_ROUTING_ALL, profile)] ?: false,
                 routing = routingSnapshotOf(prefs, profile),
-                lanBypass = prefs[getProfileKey(LAN_BYPASS, profile)] ?: true,
-                dnsOverride = prefs[getProfileKey(DNS_OVERRIDE, profile)].orEmpty(),
+                lanBypass = lanBypassOf(prefs, profile),
+                dnsOverride = dnsOverrideOf(prefs, profile),
                 serverRule = storedServerRule(prefs, profile),
                 own = prefs[getProfileKey(ROUTING_OWN, profile)] == true,
+                added = forcedAdditionsOf(prefs, profile),
+                fixed = clientSetOf(prefs, profile),
             )
         }
+
+        /** «Локальная сеть напрямую» (M-64): ON when absent; the owner's where they fixed it. */
+        internal fun lanBypassOf(prefs: Preferences, profile: Int): Boolean =
+            clientSetOf(prefs, profile).lan ?: prefs[getProfileKey(LAN_BYPASS, profile)] ?: true
+
+        /** «DNS»'s override (M-67 / D26); none where the owner fixed the server's DNS. */
+        internal fun dnsOverrideOf(prefs: Preferences, profile: Int): String =
+            if (clientSetOf(prefs, profile).dns) "" else prefs[getProfileKey(DNS_OVERRIDE, profile)].orEmpty()
+
+        /** What the user added to the owner's forced rule on [profile]. */
+        internal fun forcedAdditionsOf(prefs: Preferences, profile: Int): ForcedAdditions =
+            ForcedAdditions.stored(prefs[getProfileKey(FORCED_ADDITIONS, profile)])
 
         /** B5b: the rule [profile]'s server last sent, as the parser reads it; none when absent or no longer read. */
         internal fun storedServerRule(prefs: Preferences, profile: Int): ServerRoutingRule? =
@@ -2496,6 +2586,11 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
         internal fun noteServerRuleKey(prefs: MutablePreferences, profile: Int, json: String?) {
             val key = getProfileKey(SERVER_ROUTING_RULE, profile)
             if (json == null) prefs.remove(key) else if (prefs[key] != json) prefs[key] = json
+            // the first forced rule over «Свои правила»: the user's own list goes on beside the owner's (once, then it is theirs to edit)
+            val added = getProfileKey(FORCED_ADDITIONS, profile)
+            if (json == null || prefs[added] != null || prefs[getProfileKey(ROUTING_OWN, profile)] != true) return
+            val rule = parseServerRoutingRule(json)?.takeIf { it.forced } ?: return
+            prefs[added] = ForcedAdditions.startingFrom(routesViewOf(prefs, profile), rule).toJson()
         }
 
         /**
@@ -2624,7 +2719,8 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
                     subscriptionUrl = subscription,
                     originalName = profileOriginalName(prefs, profile),
                     port = prefs[getProfileKey(SERVER_PEER_PORT, profile)] ?: CsqttConstants.Network.DEFAULT_SERVER_PEER_PORT,
-                    workers = WorkerCountPolicy.normalize(prefs[getProfileKey(WORKERS_PER_HASH, profile)] ?: CsqttConstants.Tunnel.DEFAULT_WORKERS),
+                    workers = clientSetOf(prefs, profile).streams
+                        ?: WorkerCountPolicy.normalize(prefs[getProfileKey(WORKERS_PER_HASH, profile)] ?: CsqttConstants.Tunnel.DEFAULT_WORKERS),
                     pinned = prefs[getProfileKey(PROFILE_PINNED, profile)] == true,
                     hidden = prefs[getProfileKey(PROFILE_HIDDEN, profile)] == true,
                     lastConnectedAt = prefs[getProfileKey(PROFILE_LAST_CONNECTED, profile)] ?: 0L,
@@ -2725,7 +2821,10 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
      */
     private fun workersMaximum(prefs: Preferences): Int {
         val profile = selectedProfile(prefs)
-        val maximum = WorkerCountPolicy.maximum(prefs[getProfileKey(VK_AUTH_MODE, profile)] == CsqttConstants.VkAuth.MODE_AUTO_JS)
+        val maximum = WorkerCountPolicy.maximum(
+            if (callsFixed(prefs, profile)) wayOf(prefs, profile) == VkAccess.Around
+            else prefs[getProfileKey(VK_AUTH_MODE, profile)] == CsqttConstants.VkAuth.MODE_AUTO_JS,
+        )
         return prefs[getProfileKey(SUBSCRIPTION_POWER, profile)]
             ?.takeIf { it in 10..100 }
             ?.coerceAtMost(maximum)
@@ -2796,7 +2895,7 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
     /** The creds mode of the selected profile's way ([VkAccess.of]): `auto_js` for «Свой звонок», `account` for «По хешам». */
     val vkAuthMode: Flow<String> = dataStore.data.map { prefs ->
         val profile = selectedProfile(prefs)
-        VkAccess.of(prefs[getProfileKey(VK_HASH_MODE, profile)], prefs[getProfileKey(VK_AUTH_MODE, profile)]).authMode
+        wayOf(prefs, profile).authMode
     }
     val obfsMode: Flow<String> = dataStore.data.map { prefs ->
         val profile = selectedProfile(prefs)
@@ -2876,7 +2975,7 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
 
     val vkHashMode: Flow<String> = dataStore.data.map { prefs ->
         val profile = selectedProfile(prefs)
-        val mode = prefs[getProfileKey(VK_HASH_MODE, profile)]
+        val mode = if (callsFixed(prefs, profile)) wayOf(prefs, profile).hashMode else prefs[getProfileKey(VK_HASH_MODE, profile)]
         when (mode) {
             CsqttConstants.VkAutoHash.MODE_AUTO_JS ->
                 CsqttConstants.VkAutoHash.MODE_AUTO_JS
@@ -2887,8 +2986,43 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
     /** «Звонки»: the way the selected profile's two keys are ([VkAccess.of]). */
     internal val vkAccess: Flow<VkAccess> = dataStore.data.map { prefs ->
         val profile = selectedProfile(prefs)
-        VkAccess.of(prefs[getProfileKey(VK_HASH_MODE, profile)], prefs[getProfileKey(VK_AUTH_MODE, profile)])
+        wayOf(prefs, profile)
     }.distinctUntilChanged()
+
+    /** The owner's «Потоки» for a run of the selected profile: a total within its subscription's power, 0 — «Динамически»; null — the user's. */
+    internal val ownerStreams: Flow<Int?> = dataStore.data.map { prefs ->
+        val profile = selectedProfile(prefs)
+        clientSetOf(prefs, profile).streams?.let { total ->
+            OwnerStreams.capped(total, prefs[getProfileKey(SUBSCRIPTION_POWER, profile)]?.takeIf { it in 10..100 } ?: CsqttConstants.Tunnel.MAX_WORKERS)
+        }
+    }.distinctUntilChanged()
+
+    /** What of the selected profile's settings the owner fixed, for the screens ([fixedOf]). */
+    internal val fixedSettings: Flow<FixedSettings> = dataStore.data.map { prefs -> fixedOf(prefs, selectedProfile(prefs)) }.distinctUntilChanged()
+
+    /** The user's additions to the owner's forced rule of the selected profile. */
+    internal val forcedAdditions: Flow<ForcedAdditions> = dataStore.data.map { prefs -> forcedAdditionsOf(prefs, selectedProfile(prefs)) }.distinctUntilChanged()
+
+    internal suspend fun saveForcedAdditions(change: (ForcedAdditions) -> ForcedAdditions) {
+        dataStore.edit { prefs ->
+            val profile = selectedProfile(prefs)
+            prefs[getProfileKey(FORCED_ADDITIONS, profile)] = change(forcedAdditionsOf(prefs, profile)).toJson()
+        }
+    }
+
+    /**
+     * [noteClientSetKeys] of a run's server on the selected profile, while the profile is still of that server: the run
+     * started from [sourceLink], null — from an own server's fields.
+     */
+    internal suspend fun saveClientSet(set: ClientSet?, prov: String?, sourceLink: String?) {
+        dataStore.edit { prefs ->
+            val profile = selectedProfile(prefs)
+            val link = prefs[getProfileKey(CSQTT_LINK, profile)].orEmpty().takeIf { prefs[getProfileKey(CSQTT_LINK_MODE, profile)] == true }
+            if ((link == null) != (sourceLink == null)) return@edit
+            if (link != null && sourceLink != null && linkServer(link) != linkServer(sourceLink)) return@edit
+            noteClientSetKeys(prefs, profile, set, prov)
+        }
+    }
 
     /** «Авторизация» of the selected profile; «Авто» when none is stored. */
     internal val vkIdentity: Flow<VkIdentity> = dataStore.data.map { prefs ->
@@ -2996,8 +3130,8 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
             whitelistApps = apps(WHITELIST_APPS),
             excludedApps = apps(EXCLUDED_APPS),
             allApps = prefs[getProfileKey(APP_ROUTING_ALL, profile)] ?: false,
-            lanBypass = prefs[getProfileKey(LAN_BYPASS, profile)] ?: true,
-            dnsOverride = prefs[getProfileKey(DNS_OVERRIDE, profile)].orEmpty(),
+            lanBypass = lanBypassOf(prefs, profile),
+            dnsOverride = dnsOverrideOf(prefs, profile),
             ipsWhitelist = ipsWhite,
             ips = prefs[getProfileKey(if (ipsWhite) DIRECT_IPS_WHITE else DIRECT_IPS_BLACK, profile)].orEmpty(),
             mtu = VpnMtu.effective(prefs[getProfileKey(VPN_MTU, profile)]),
@@ -3005,10 +3139,10 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
     }.distinctUntilChanged()
 
     /** «Локальная сеть напрямую» (M-64): ON when absent. */
-    val lanBypass: Flow<Boolean> = dataStore.data.map { prefs -> prefs[getProfileKey(LAN_BYPASS, selectedProfile(prefs))] ?: true }
+    val lanBypass: Flow<Boolean> = dataStore.data.map { prefs -> lanBypassOf(prefs, selectedProfile(prefs)) }
 
     /** «DNS» (M-67 / D26): 1–2 IPv4 addresses in place of the server's; empty = «С сервера». */
-    val dnsOverride: Flow<String> = dataStore.data.map { prefs -> prefs[getProfileKey(DNS_OVERRIDE, selectedProfile(prefs))].orEmpty() }
+    val dnsOverride: Flow<String> = dataStore.data.map { prefs -> dnsOverrideOf(prefs, selectedProfile(prefs)) }
 
     val appRoutingAll: Flow<Boolean> = dataStore.data.map { prefs ->
         prefs[getProfileKey(APP_ROUTING_ALL, selectedProfile(prefs))] ?: false
@@ -4452,7 +4586,12 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
 
     /** «Провайдер» (card p3-dion): the user picked [provider] for the selected profile — it holds until «Как на сервере». */
     internal suspend fun saveProvider(provider: String) {
-        dataStore.edit { prefs -> prefs[getProfileKey(PROV_USER, selectedProfile(prefs))] = Provider.of(provider) }
+        dataStore.edit { prefs ->
+            val profile = selectedProfile(prefs)
+            prefs[getProfileKey(PROV_USER, profile)] = Provider.of(provider)
+            // under the owner's lock only the failure screen picks: it holds until the owner sends another (card p3-controls-app)
+            if (clientSetOf(prefs, profile).prov) leaveFixed(prefs, profile, FIXED_PROV, left = true)
+        }
     }
 
     /** «Как на сервере» of «Провайдер» (card p3-dion): the pick goes, the profile follows its server's provider again. */

@@ -89,6 +89,8 @@ internal data class TunnelStartSettings(
     val workersPerHash: Int,
     /** «Потоки на хеш» of «По хешам» (plan VK-ACCOUNT-ENTRY §3.6). */
     val streamsPerHash: Int = CsqttConstants.Tunnel.STREAMS_PER_HASH_DEFAULT,
+    /** The owner's «Потоки» in place of both (card p3-controls-app): a total, 0 — «Динамически»; null — the user's. */
+    val ownerStreams: Int? = null,
     val sni: String,
     val protocol: String,
     val vkAuthMode: String,
@@ -111,6 +113,7 @@ internal suspend fun SettingsStore.tunnelStartSettings(): TunnelStartSettings = 
     secondaryVkHash = secondaryVkHash.first(),
     workersPerHash = workersPerHash.first(),
     streamsPerHash = streamsPerHash.first(),
+    ownerStreams = ownerStreams.first(),
     sni = sni.first(),
     protocol = protocol.first(),
     vkAuthMode = vkAuthMode.first(),
@@ -166,6 +169,7 @@ internal fun Intent.putTunnelSettings(settings: TunnelStartSettings): Intent = a
     putExtra("secondary_vk_hash", settings.secondaryVkHash)
     putExtra("workers_per_hash", settings.workersPerHash)
     putExtra("streams_per_hash", settings.streamsPerHash)
+    settings.ownerStreams?.let { putExtra("owner_streams", it) }
     putExtra("sni", settings.sni)
     putExtra("protocol", settings.protocol)
     putExtra("vk_auth_mode", settings.vkAuthMode)
@@ -187,6 +191,7 @@ internal fun Intent.tunnelSettings(): TunnelStartSettings = TunnelStartSettings(
     secondaryVkHash = getStringExtra("secondary_vk_hash").orEmpty(),
     workersPerHash = getIntExtra("workers_per_hash", CsqttConstants.Tunnel.DEFAULT_WORKERS),
     streamsPerHash = getIntExtra("streams_per_hash", CsqttConstants.Tunnel.STREAMS_PER_HASH_DEFAULT),
+    ownerStreams = if (hasExtra("owner_streams")) getIntExtra("owner_streams", 0) else null,
     sni = getStringExtra("sni").orEmpty(),
     protocol = getStringExtra("protocol") ?: "udp",
     vkAuthMode = getStringExtra("vk_auth_mode") ?: CsqttConstants.VkAuth.MODE_ACCOUNT,

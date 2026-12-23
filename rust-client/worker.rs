@@ -1796,7 +1796,7 @@ fn hand_over(links: &mut [Option<usize>], dead: usize) -> Vec<usize> {
     if last == group { vec![group] } else { vec![group, last] }
 }
 
-fn group_worker_ids(group_id: usize, total_workers: usize, group_size: usize) -> Range<usize> {
+pub(crate) fn group_worker_ids(group_id: usize, total_workers: usize, group_size: usize) -> Range<usize> {
     let group_size = group_size.max(1);
     let first = (group_id - 1) * group_size + 1;
     if first > total_workers {

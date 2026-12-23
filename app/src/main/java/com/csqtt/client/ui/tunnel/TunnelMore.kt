@@ -54,6 +54,7 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.csqtt.client.CallLinks
 import com.csqtt.client.CaptchaChoice
 import com.csqtt.client.CsqttConstants
 import com.csqtt.client.DpiSplitMode
@@ -66,6 +67,7 @@ import com.csqtt.client.StreamsSlider
 import com.csqtt.client.TunnelManager
 import com.csqtt.client.TurnSubnetRegistry
 import com.csqtt.client.Held
+import com.csqtt.client.OwnerStreams
 import com.csqtt.client.VkAccess
 import com.csqtt.client.VkIdentity
 import com.csqtt.client.VpnMtu
@@ -73,6 +75,7 @@ import com.csqtt.client.WorkerCountPolicy
 import com.csqtt.client.ui.components.Card
 import com.csqtt.client.ui.components.Field
 import com.csqtt.client.ui.components.IconBtn
+import com.csqtt.client.ui.components.LockedLine
 import com.csqtt.client.ui.components.NowLine
 import com.csqtt.client.ui.components.Seg
 import com.csqtt.client.ui.components.Select
@@ -198,7 +201,9 @@ private fun More(view: TunnelView) {
 
     // «Потоки на хеш» in «По хешам», the total in «Свой звонок» (plan VK-ACCOUNT-ENTRY §3.6)
     // card p3-teams-links (D23): a «По ссылкам» run as a guest in VK Teams links has «Потоки», the account's «Потоки на ссылку»
-    if (view.access == VkAccess.Hashes && !view.access.teamsRun(view.identity, view.held)) StreamsPerHash(view) else Streams(view)
+    val perLink = view.access == VkAccess.Hashes && !view.access.teamsRun(view.identity, view.held)
+    if (view.fixed.set.streams != null) OwnerStreamsRow(view, view.fixed.set.streams, perLink)
+    else if (perLink) StreamsPerHash(view) else Streams(view)
     Mtu(view)
 
     SettingRow(stringResource(R.string.tunnel_fingerprint)) {
@@ -319,6 +324,43 @@ private fun StreamZone.colors(): Pair<Color, Color> {
         StreamZone.Orange -> colors.warn to colors.warnSoft
         StreamZone.Red -> colors.danger to colors.dangerSoft
     }
+}
+
+/**
+ * «Потоки» the server's owner set (card p3-controls-app; planning, 2026-12-23): a total, with no slider — the pill holds what a
+ * run takes, and the line the owner's number where the way, the links or a subscription make it less.
+ */
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun OwnerStreamsRow(view: TunnelView, set: Int, perLink: Boolean) {
+    val colors = Csq.colors
+    val nav = LocalNav.current
+    val allowed by view.store.ownerStreams.collectAsStateWithLifecycle(initialValue = null)
+    val total = allowed ?: return
+    val runs = when {
+        WorkerCountPolicy.dynamic(total) -> total
+        perLink -> OwnerStreams.onLinks(total, view.startHashes.coerceIn(1, CallLinks.PER_KIND))
+        else -> OwnerStreams.capped(total, WorkerCountPolicy.maximum(true))
+    }
+    val name = stringResource(R.string.tunnel_streams)
+    FlowRow(
+        Modifier.fillMaxWidth().defaultMinSize(minHeight = 48.dp),
+        horizontalArrangement = Arrangement.SpaceBetween, verticalArrangement = Arrangement.Center,
+        itemVerticalAlignment = Alignment.CenterVertically,
+    ) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text(name, style = Type.body, color = colors.text)
+            IconBtn(
+                Icons.help, stringResource(R.string.setting_about, name),
+                { nav.open(Routes.info(InfoTopic.STREAMS)) }, small = true, tint = colors.faint,
+            )
+        }
+        Text(
+            streamsWord(runs), style = Type.figure, color = colors.muted, softWrap = false,
+            modifier = Modifier.background(colors.raised, Shape.pill).padding(horizontal = 10.dp, vertical = 5.dp),
+        )
+    }
+    LockedLine(text = if (runs == set) stringResource(R.string.locked_by_server) else stringResource(R.string.locked_by_server_now, set, runs))
 }
 
 /**

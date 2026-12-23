@@ -107,6 +107,15 @@ internal object StopCause {
     fun deviceLimit(coreLine: String): String? = DEVICE_LIMIT.takeIf { coreLine.contains("лимит устройств") }
 
     /**
+     * Card p3-controls-app: the key is bound to devices and has no place for this one, or the owner unbound this one less than
+     * ten minutes ago — the server says the same word for both, so the text is true of both.
+     */
+    const val DEVICE_BOUND = "Сервер не принимает это устройство. Если на ключе нет места, попросите владельца отвязать другое " +
+        "устройство. Если недавно отвязали это, подключитесь снова через 10 минут"
+
+    fun deviceBound(coreLine: String): String? = DEVICE_BOUND.takeIf { coreLine.contains("нет места для этого устройства") }
+
+    /**
      * P3 B4b-2: the server answered and refused the connection password (the core's «FATAL_AUTH: неверный пароль
      * подключения», or a worker's AUTH_RETRY copy of it) — the one refusal «Обновить с сервера» answers on «Главная» (the
      * canvas, F-HomeOneRefused). An expired or deactivated password, or the device limit, is another's to change.
@@ -325,7 +334,7 @@ internal object RunKeeps {
             ServerCallsWord.fallsBack(code) -> CoreFatal.ServerCalls(code, message)
             // the server's own refusals in the app's words: the event is the run's first cause, before any line of the log
             // (the review's F1 of p3-b4b2-pause: «Обновить с сервера» keys on PASSWORD_REFUSED)
-            refusal == null -> CoreFatal.Stop(StopCause.deviceLimit(message) ?: StopCause.passwordRefused(message) ?: message)
+            refusal == null -> CoreFatal.Stop(StopCause.deviceLimit(message) ?: StopCause.deviceBound(message) ?: StopCause.passwordRefused(message) ?: message)
             else -> CoreFatal.Hold(refusal)
         }
     }

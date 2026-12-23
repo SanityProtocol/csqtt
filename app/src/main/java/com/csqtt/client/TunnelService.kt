@@ -329,6 +329,7 @@ class TunnelService : Service() {
                             vkIdentity = access.coreIdentity(identity, held),
                             provider = own?.providers?.main ?: read.settings.provider,
                             streamsPerHash = read.settings.streamsPerHash,
+                            ownerStreams = read.settings.ownerStreams,
                             serverLogins = if (access == VkAccess.Server) {
                                 store.serverLogins(
                                     intent.getStringExtra("peer") ?: "", intent.getStringExtra("connection_password") ?: "",

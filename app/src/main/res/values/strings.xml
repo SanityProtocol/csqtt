@@ -1060,6 +1060,60 @@
     </plurals>
     <string name="routes_copy_restore_failed">Не удалось вернуть: правила изменились после копирования</string>
     <string name="routes_copy_nothing">Правила не скопированы: этих профилей или правил сервера уже нет</string>
+    <string name="locked_by_server">Задано сервером</string>
+    <string name="locked_by_server_as">Сервер задал: %1$s</string>
+    <string name="locked_by_server_now">Задано сервером: %1$d, сейчас %2$d</string>
+    <string name="routes_forced_title">Правила задал сервер</string>
+    <string name="routes_forced_text">Их нельзя отключить, но можно добавить свои приложения, домены и адреса.</string>
+    <string name="routes_forced_direct">Напрямую: %1$s</string>
+    <string name="routes_forced_tunnel">Через туннель: %1$s</string>
+    <string name="routes_forced_none">Сервер не задал, можно добавить</string>
+    <string name="routes_forced_server_count">%1$d от сервера</string>
+    <plurals name="routes_forced_yours_apps">
+        <item quantity="one">%1$d ваше</item>
+        <item quantity="few">%1$d ваших</item>
+        <item quantity="many">%1$d ваших</item>
+        <item quantity="other">%1$d ваших</item>
+    </plurals>
+    <plurals name="routes_forced_yours">
+        <item quantity="one">%1$d ваш</item>
+        <item quantity="few">%1$d ваших</item>
+        <item quantity="many">%1$d ваших</item>
+        <item quantity="other">%1$d ваших</item>
+    </plurals>
+    <string name="routes_forced_lead_direct">Идут напрямую, мимо туннеля</string>
+    <string name="routes_forced_lead_tunnel">Идут через туннель</string>
+    <string name="routes_forced_from_server">От сервера</string>
+    <plurals name="routes_forced_apps">
+        <item quantity="one">%1$d приложение, убрать нельзя</item>
+        <item quantity="few">%1$d приложения, убрать нельзя</item>
+        <item quantity="many">%1$d приложений, убрать нельзя</item>
+        <item quantity="other">%1$d приложения, убрать нельзя</item>
+    </plurals>
+    <plurals name="routes_forced_domains">
+        <item quantity="one">%1$d домен, убрать нельзя</item>
+        <item quantity="few">%1$d домена, убрать нельзя</item>
+        <item quantity="many">%1$d доменов, убрать нельзя</item>
+        <item quantity="other">%1$d домена, убрать нельзя</item>
+    </plurals>
+    <plurals name="routes_forced_ips">
+        <item quantity="one">%1$d адрес, убрать нельзя</item>
+        <item quantity="few">%1$d адреса, убрать нельзя</item>
+        <item quantity="many">%1$d адресов, убрать нельзя</item>
+        <item quantity="other">%1$d адреса, убрать нельзя</item>
+    </plurals>
+    <string name="routes_forced_added">Вы добавили</string>
+    <string name="routes_forced_add_domain">Добавить домен</string>
+    <string name="routes_forced_add_ip">Добавить адрес</string>
+    <string name="routes_forced_remove">Убрать %1$s</string>
+    <string name="routes_forced_bang">«!домен» здесь не действует: он убрал бы домен сервера.</string>
+    <string name="routes_forced_bang_only">«!домен» здесь не нужен: впишите домен без «!».</string>
+    <string name="routes_forced_listed">Уже в списке</string>
+    <string name="routes_forced_bad_domain">Это не похоже на домен</string>
+    <string name="routes_forced_bad_ip">Это не похоже на адрес</string>
+    <string name="routes_forced_full">Список полон</string>
+    <string name="routes_imported_waits">Начнут действовать, когда сервер снимет свои правила.</string>
+    <string name="routes_copied_waits">Где правила задал сервер, они начнут действовать, когда он их снимет</string>
     <string name="routes_ru_list">Список RU доменов</string>
     <plurals name="routes_ru_on">
         <item quantity="one">%1$d домен — идут напрямую</item>

@@ -63,7 +63,8 @@ object TunnelEventParser {
         data class Routing(val routing: String) : Event()
         /** S8: the owner's hashes the server sent, already checked (ReceivedHashes). */
         /** [prov]: the server's «Провайдер» the push names (card p3-dion). */
-        data class Hashes(val hashes: List<String>, val prov: String = com.csqtt.client.Provider.VK) : Event()
+        /** [set]: the client settings the owner fixed (card p3-controls-app), with no links too; null — a server that sends none. */
+        data class Hashes(val hashes: List<String>, val prov: String = com.csqtt.client.Provider.VK, val set: ClientSet? = null) : Event()
         /** S9 (card p3-b8-notices): the server's whole set of messages for the run's password, its JSON as sent. */
         data class Notices(val json: String) : Event()
         /** «С сервера»: TURN logins the server gave the run ([json], the server's own), [groups] of them; for the cache. */
@@ -122,7 +123,11 @@ object TunnelEventParser {
             "NETWORK_SUSPECT" -> Event.NetworkSuspect
             "CONFIG" -> Event.Config(payload.optString("config", ""))
             "ROUTING" -> Event.Routing(payload.optString("routing", ""))
-            "HASHES" -> payload.optString("hashes", "").let { json -> ReceivedHashes.parse(json)?.let { Event.Hashes(it, ReceivedHashes.provOf(json)) } }
+            "HASHES" -> payload.optString("hashes", "").let { json ->
+                val set = ClientSet.ofHashes(json)
+                val hashes = ReceivedHashes.parse(json)
+                if (hashes == null && set == null) null else Event.Hashes(hashes.orEmpty(), ReceivedHashes.provOf(json), set)
+            }
             "NOTICES" -> payload.optString("notices", "").takeIf { it.isNotEmpty() }?.let { Event.Notices(it) }
             "TURN_LOGINS" -> serverLoginsOf(payload)?.let { json ->
                 val groups = runCatching { JSONObject(json).optJSONArray("groups")?.length() ?: 0 }.getOrDefault(-1)

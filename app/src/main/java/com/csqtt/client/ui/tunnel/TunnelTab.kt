@@ -54,6 +54,7 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.csqtt.client.AddressIssue
 import com.csqtt.client.CsqttConstants
+import com.csqtt.client.FixedSettings
 import com.csqtt.client.FormRefusal
 import com.csqtt.client.LinkIssue
 import com.csqtt.client.LinkNote
@@ -111,6 +112,7 @@ import com.csqtt.client.ui.components.Chip
 import com.csqtt.client.ui.components.ChipKind
 import com.csqtt.client.ui.components.Field
 import com.csqtt.client.ui.components.IconBtn
+import com.csqtt.client.ui.components.LockedLine
 import com.csqtt.client.ui.components.NowLine
 import com.csqtt.client.ui.components.SecretField
 import com.csqtt.client.ui.components.Select
@@ -222,6 +224,8 @@ internal class TunnelView(
     val provider: String = Provider.VK,
     val serverProv: String = Provider.VK,
     val provPicked: Boolean = false,
+    /** Card p3-controls-app: what the server's owner set for everyone, and the picks of the failure screen over it. */
+    val fixed: FixedSettings = FixedSettings(),
     /** Card p3-dion: the profile holds a Dion room (SourceCalls.dionHeld): Dion can be the reserve. */
     val dionHeld: Boolean = false,
     /** Card p3-dion-account: the phone's Dion accounts, the selected one's key ("" for none), and whether it can serve an own call. */
@@ -296,6 +300,7 @@ internal fun TunnelTab(
     // card p3-dion: «Провайдер» as a run takes it, and the server's with whether the user picked
     val provider by store.provider.collectAsStateWithLifecycle(initialValue = Provider.VK)
     val serverProv by store.serverProv.collectAsStateWithLifecycle(initialValue = Provider.VK to false)
+    val fixed by store.fixedSettings.collectAsStateWithLifecycle(initialValue = FixedSettings())
     val storedToken by store.vkAccessToken.collectAsStateWithLifecycle(initialValue = null)
     val hashesRaw by store.vkHashes.collectAsStateWithLifecycle(initialValue = "")
     val resultsJson by store.vkHashCheckResults.collectAsStateWithLifecycle(initialValue = "{}")
@@ -394,6 +399,7 @@ internal fun TunnelTab(
         provider = provider,
         serverProv = serverProv.first,
         provPicked = serverProv.second,
+        fixed = fixed,
         dionHeld = calls.dionHeld,
         dionAccounts = dionAccounts,
         dionSelected = dionSelected,
@@ -916,7 +922,8 @@ private fun AccessControls(view: TunnelView) {
         Select<VkAccess?>(
             // the field says what runs: «Как на сервере» only while the way IS the server's and the user has not picked
             // (a profile from before the pair can hold another way, not yet marked as the user's)
-            selected = if (view.serverWay.picked || view.access != view.serverWay.way) view.access else null,
+            selected = if (view.fixed.set.calls || view.serverWay.picked || view.access != view.serverWay.way) view.access else null,
+            enabled = !view.fixed.set.calls,
             options = listOf<Pair<VkAccess?, String>>(null to stringResource(R.string.access_as_server)) +
                 VkAccess.entries.map { it to accessName(it) },
             onSelect = { requestAccess(view, it) },
@@ -925,6 +932,7 @@ private fun AccessControls(view: TunnelView) {
             subs = mapOf<VkAccess?, String>(null to serverName),
         )
     }
+    if (view.fixed.set.calls) FixedLine(view.fixed.callsLeft, serverName)
     // the way the run is on, where the profile's is another by now
     view.now(RunKey.ACCESS) { it.access }?.takeIf { it != view.access }?.let { NowLine(accessName(it), end = true) }
     // card p3-dion-account (D43): under «Свой звонок» too
@@ -974,6 +982,15 @@ private fun AccessControls(view: TunnelView) {
     if (view.access.guestCannotJoin(view.identity, view.held)) {
         Text(stringResource(R.string.tunnel_guest_no_links), style = Type.sub, color = Csq.colors.danger)
     }
+}
+
+/**
+ * Under a row the owner set (card p3-controls-app): «Задано сервером»; where the user left it from the failure screen — a
+ * way or a provider that does not answer from this network never strands them — what the owner set, by [name].
+ */
+@Composable
+private fun FixedLine(left: Boolean, name: String) {
+    LockedLine(text = if (left) stringResource(R.string.locked_by_server_as, name) else stringResource(R.string.locked_by_server))
 }
 
 /** [CallsNote]'s words (card p3-phone-2; the operator, 2026-12-16 «Shorter»: each one row). */
@@ -1027,7 +1044,8 @@ private fun ProviderControls(view: TunnelView) {
         ?: serverName
     SettingRow(name, onInfo = { nav.open(Routes.info(InfoTopic.PROVIDER)) }) {
         Select<String?>(
-            selected = if (view.provPicked) view.provider else null,
+            selected = if (view.fixed.set.prov || view.provPicked) view.provider else null,
+            enabled = !view.fixed.set.prov,
             options = listOf<Pair<String?, String>>(null to stringResource(R.string.access_as_server), Provider.VK to vk, Provider.DION to dion),
             onSelect = { picked ->
                 TunnelManager.scope.launch {
@@ -1046,6 +1064,7 @@ private fun ProviderControls(view: TunnelView) {
             warnSubs = if (ownWay) ownWarnChoices(view.identity, view.vkTokenActive, view.dionUsable) else linksWarnChoices(view.identity, view.held, view.vkTokenActive),
         )
     }
+    if (view.fixed.set.prov) FixedLine(view.fixed.provLeft, serverName)
 }
 
 /**

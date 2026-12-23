@@ -240,7 +240,7 @@ internal fun coreBaseCommand(
     if (effectiveAuthMode == CsqttConstants.VkAuth.MODE_ACCOUNT) {
         add("-streams-per-hash")
         // a Teams run's account, if VK refuses the guest, takes 3 a VK link (D23: «Динамически»'s, as a new profile's)
-        add((if (coreTeamsRun(params)) CsqttConstants.Tunnel.STREAMS_PER_HASH_DYNAMIC_TOP else PerHashStreams.perLink(params.streamsPerHash)).toString())
+        add(PerHashStreams.perLink(corePerLink(params)).toString())
     }
     if (params.generationId > 0) {
         add("-gen")
@@ -362,31 +362,59 @@ internal fun loginsOnDion(json: String): Boolean = runCatching {
 /** shared/turn_logins.rs `KIND_DION`. */
 private const val LOGIN_KIND_DION = "d"
 
+/** A «По ссылкам» run that enters as the account: the core counts its streams per VK link, every other way's in all. */
+internal fun coreByLinks(params: TunnelParams): Boolean = coreAuthMode(params) == CsqttConstants.VkAuth.MODE_ACCOUNT && !coreTeamsRun(params)
+
+private fun vkLinks(params: TunnelParams): Int = coreHashes(params).count(CallLinks::isVk).coerceAtLeast(1)
+
+/** The streams a VK link gets when the account joins it, 0 — «Динамически»: the owner's total over the links, or the user's own count. */
+internal fun corePerLink(params: TunnelParams): Int = when {
+    params.ownerStreams != null -> OwnerStreams.perLink(params.ownerStreams, vkLinks(params))
+    coreTeamsRun(params) -> CsqttConstants.Tunnel.STREAMS_PER_HASH_DYNAMIC_TOP
+    else -> params.streamsPerHash
+}
+
+/**
+ * The links the core is given: [coreHashes], less the VK links past the owner's total (card p3-controls-app) — each link
+ * takes one stream at the least, so five links would run more than an owner's three.
+ */
+internal fun runLinks(params: TunnelParams): List<String> {
+    val all = coreHashes(params)
+    val total = params.ownerStreams?.takeIf { coreAuthMode(params) == CsqttConstants.VkAuth.MODE_ACCOUNT } ?: return all
+    val vk = all.filter(CallLinks::isVk)
+    val left = vk.drop(OwnerStreams.links(total, vk.size)).toSet()
+    return all.filterNot { it in left }
+}
+
 /**
  * The streams a run's core is asked for (`-n`): what its command line carries and what «Логи» say the run started with.
  * «По хешам» by account: «Потоки на хеш» on every hash the core takes (it makes the total itself, rust-client run_streams).
  */
-internal fun coreStreams(params: TunnelParams, hashes: List<String> = coreHashes(params)): Int =
-    if (coreAuthMode(params) == CsqttConstants.VkAuth.MODE_ACCOUNT && !coreTeamsRun(params)) {
-        PerHashStreams.perLink(params.streamsPerHash) * hashes.size.coerceIn(1, CsqttConstants.Tunnel.CORE_VK_HASHES)
-    } else if (WorkerCountPolicy.dynamic(params.workersPerHash)) {
+internal fun coreStreams(params: TunnelParams, hashes: List<String> = runLinks(params)): Int {
+    val owner = params.ownerStreams?.takeUnless(WorkerCountPolicy::dynamic)
+    return when {
+        // exactly the owner's: the tens are the user's slider's (rust-client `run_streams` takes any count of 3–100)
+        owner != null -> if (coreByLinks(params)) OwnerStreams.onLinks(owner, vkLinks(params)) else OwnerStreams.capped(owner, WorkerCountPolicy.maximum(true))
+        coreByLinks(params) -> PerHashStreams.perLink(corePerLink(params)) * hashes.size.coerceIn(1, CsqttConstants.Tunnel.CORE_VK_HASHES)
         // review F8: a subscription node's power below the top is its top
-        minOf(params.dynamicTop, CsqttConstants.Tunnel.DYNAMIC_TOP)
-    } else {
-        WorkerCountPolicy.normalizeForHashValues(
+        coreDynamic(params) -> minOf(params.dynamicTop, CsqttConstants.Tunnel.DYNAMIC_TOP)
+        else -> WorkerCountPolicy.normalizeForHashValues(
             params.workersPerHash,
             hashes,
             params.allowHashRedistribution || params.vkHashMode == CsqttConstants.VkAutoHash.MODE_AUTO_JS ||
                 params.vkHashMode == CsqttConstants.VkAutoHash.MODE_SERVER,
         )
     }
+}
 
 /**
  * Whether the run's core is started «Динамически» (card p3-dynamic-streams): the slider of its way holds 0 — «Потоки на
  * ссылку» under «По ссылкам», «Потоки» under every other way.
  */
 internal fun coreDynamic(params: TunnelParams): Boolean =
-    if (coreAuthMode(params) == CsqttConstants.VkAuth.MODE_ACCOUNT && !coreTeamsRun(params)) {
+    if (params.ownerStreams != null) {
+        params.ownerStreams == CsqttConstants.Tunnel.DYNAMIC_STREAMS
+    } else if (coreByLinks(params)) {
         params.streamsPerHash == PerHashStreams.DYNAMIC
     } else {
         WorkerCountPolicy.dynamic(params.workersPerHash)
@@ -1323,9 +1351,10 @@ object TunnelManager {
                 }
             }
             is TunnelEventParser.Event.Hashes -> {
-                // an owner's run gets its own hashes back (the main password's set): neither masked nor stored (review F3)
                 val link = sourceLink
-                if (link != null) {
+                noteClientSet(identity, event.set, event.prov)
+                // an owner's run gets its own hashes back (the main password's set): neither masked nor stored (review F3)
+                if (link != null && event.hashes.isNotEmpty()) {
                     // masked in every later line, like the link's; stored for the next connect, a recovery restart included
                     ownerHashes = (ownerHashes + event.hashes).distinct()
                     // the push is the server's whole current set (card p3-teams-links, A2): «Логи» number by it from here
@@ -1856,6 +1885,9 @@ object TunnelManager {
             SettingsStore(appContext, ProfileScope.Run).routingOwn.collect { own -> withContext(Dispatchers.Main) { chooseOwnRules(own) } }
         }
         scope.launch {
+            SettingsStore(appContext, ProfileScope.Run).forcedAdditions.collect { added -> withContext(Dispatchers.Main) { useForcedAdditions(added) } }
+        }
+        scope.launch {
             connectionState.map { it.label }.distinctUntilChanged().collect {
                 try {
                     VpnWidgetProvider.updateAllWidgets(appContext)
@@ -2119,7 +2151,7 @@ object TunnelManager {
             processIdentity = null
             nativeProcessPid = null
         }
-        val hashList = coreHashes(params)
+        val hashList = runLinks(params)
 
         val jsHashMode = params.vkHashMode == CsqttConstants.VkAutoHash.MODE_AUTO_JS
         // «С сервера»: no hashes and no account — the server's logins, kept or asked for by the core
@@ -2424,7 +2456,7 @@ object TunnelManager {
                             else -> "Ошибка авторизации"
                         }
                         handleCriticalError(
-                            StopCause.deviceLimit(lineTrim) ?: StopCause.passwordRefused(lineTrim) ?: "\uD83D\uDD12 $reason. Воркеры остановлены.",
+                            StopCause.deviceLimit(lineTrim) ?: StopCause.deviceBound(lineTrim) ?: StopCause.passwordRefused(lineTrim) ?: "\uD83D\uDD12 $reason. Воркеры остановлены.",
                             identity,
                         )
                         return@forEachLine
@@ -3331,6 +3363,13 @@ object TunnelManager {
     private var sentRule: ServerRoutingRule? = null
     private var ownChosen = false
 
+    /** What the user added to a forced rule on the run's profile, from the one observer of it; under [routingPushLock]. */
+    private var forcedAdditions = ForcedAdditions.NONE
+
+    /** Card p3-controls-app: the core process whose server said its client settings, none fixed included ([noteClientSet]). */
+    @Volatile
+    private var setProcess: Any? = null
+
     /** B5b: the core process whose rule is awaited or came ([routingSeen]); under [routingPushLock]. */
     private var routingProcess: Any? = null
     private var routingSeen = false
@@ -3378,6 +3417,8 @@ object TunnelManager {
             delay(ruleWaitMs)
             val none = synchronized(routingPushLock) { routingProcess === process && !routingSeen }
             if (none) noteServerRule(null, null, newProcess = false, clientIp, dns)
+            // the same wait for the client settings: a server that said none has none (an older one, one moved back)
+            if (setProcess !== process && synchronized(routingPushLock) { routingProcess === process }) noteClientSet(process, null, null)
         }
     }
 
@@ -3412,6 +3453,38 @@ object TunnelManager {
         settleServerRule(newProcess, clientIp, dns)
     }
 
+    /**
+     * Card p3-controls-app: the client settings the server of core process [process] says its owner fixed — [set]; null: it
+     * says none. Kept on the run's profile for the next connection. The write is the server's, no change of the user's: the
+     * run's record follows it, so it raises no «Переподключить» ([RunRead.following]).
+     */
+    private fun noteClientSet(process: Any, set: ClientSet?, prov: String?) {
+        setProcess = process
+        val profile = sourceProfile
+        val link = sourceLink
+        val ctx = observersContext ?: activeContext()
+        if (profile < 0 || ctx == null) return
+        scope.launch(ruleWrites) {
+            runCatching {
+                val store = SettingsStore(ctx, ProfileScope.Fixed(profile))
+                val before = beforeSubscriptionWrite(listOf(profile)) { store.runRead() }
+                store.saveClientSet(set, prov, link)
+                subscriptionWrote(before) { store.runRead() }
+            }
+        }
+    }
+
+    /** The user's additions to a forced rule on the run's profile, from the one observer of them ([initObservers]). */
+    internal fun useForcedAdditions(added: ForcedAdditions) {
+        synchronized(routingPushLock) {
+            if (forcedAdditions == added) return
+            forcedAdditions = added
+        }
+        if (!running.value) return
+        val (clientIp, dns) = tunconfAddresses()
+        settleServerRule(newProcess = false, clientIp, dns)
+    }
+
     /** B5b: «Правила сервера | Свои правила» of the run's profile, from the one observer of it ([initObservers]). */
     internal fun chooseOwnRules(own: Boolean) {
         synchronized(routingPushLock) {
@@ -3430,7 +3503,7 @@ object TunnelManager {
     }
 
     /**
-     * What is in force — the server's rule unless «Свои правила» is chosen — computed here, under the lock, from both
+     * What is in force ([ruleInForce]: the server's rule unless «Свои правила» is chosen, a forced one always) — computed here, under the lock, from both
      * inputs, so a push and a choice that race end on the last of each. A connect line ([newProcess]) is a new core
      * process, which starts with the start's routing: it is always told — the server's line, or the own rules when no rule
      * is in force; otherwise an unchanged rule does nothing. Then, as before: the M-55 line, and the VPN made again when
@@ -3441,7 +3514,7 @@ object TunnelManager {
         val newServerRule: ServerRoutingRule?
         synchronized(routingPushLock) {
             previousRule = activeServerRoutingRule.value
-            newServerRule = sentRule.takeUnless { ownChosen }
+            newServerRule = ruleInForce(sentRule, ownChosen, forcedAdditions)
             if (newServerRule == previousRule && !newProcess) return
             activeServerRoutingRule.value = newServerRule
             serverRoutingActive.value = (newServerRule != null)
@@ -3659,6 +3732,8 @@ data class TunnelParams(
     val roomRemade: Boolean = false,
     // «Потоки на хеш» of «По хешам»: the core opens this many streams on every hash it is given
     val streamsPerHash: Int = CsqttConstants.Tunnel.STREAMS_PER_HASH_DEFAULT,
+    // the owner's «Потоки» in place of both counts (card p3-controls-app): the run's total, 0 — «Динамически»; null — the user's
+    val ownerStreams: Int? = null,
     // «Динамически»'s top (card p3-dynamic-streams, review F8): 20, or the profile's subscription power below it
     val dynamicTop: Int = CsqttConstants.Tunnel.DYNAMIC_TOP,
     val customTurnIps: String = "",

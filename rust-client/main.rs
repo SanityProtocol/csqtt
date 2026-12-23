@@ -1784,6 +1784,18 @@ mod worker_count_tests {
     }
 
     #[test]
+    fn an_exact_total_off_the_tens_starts_every_one_of_its_streams_and_no_more() {
+        // card p3-controls-app: a server's owner sets «Потоки» as a total of 3–100, and the app starts the core with it
+        for total in [3, 25, 47, 99] {
+            let (workers, group_size) = run_streams(false, 3, 1, true, total);
+            assert_eq!((workers, group_size), (total, WORKERS_PER_GROUP));
+            let started: Vec<usize> =
+                (1..=workers.div_ceil(group_size)).flat_map(|group| worker::group_worker_ids(group, workers, group_size)).collect();
+            assert_eq!(started, (1..=total).collect::<Vec<_>>(), "{total}");
+        }
+    }
+
+    #[test]
     fn the_streams_per_hash_flag_parses_with_one_dash() {
         let arguments = Arguments::parse_from(
             ["client", "-vk-auth-mode", "account", "-streams-per-hash", "7"]

@@ -267,7 +267,7 @@ internal fun SecretField(
 
 /** One of a few, all in sight: «Экспорт | Импорт». */
 @Composable
-internal fun Seg(options: List<String>, selected: Int, onSelect: (Int) -> Unit, modifier: Modifier = Modifier) {
+internal fun Seg(options: List<String>, selected: Int, onSelect: (Int) -> Unit, modifier: Modifier = Modifier, enabled: Boolean = true) {
     val colors = Csq.colors
     Row(
         modifier = modifier
@@ -286,11 +286,14 @@ internal fun Seg(options: List<String>, selected: Int, onSelect: (Int) -> Unit, 
                     .defaultMinSize(minHeight = 38.dp)
                     .then(if (on) Modifier.shadow(1.dp, Shape.segmentItem).background(colors.surface, Shape.segmentItem) else Modifier)
                     .clip(Shape.segmentItem)
-                    .selectable(selected = on, role = Role.RadioButton, onClick = { onSelect(index) })
+                    .selectable(selected = on, enabled = enabled, role = Role.RadioButton, onClick = { onSelect(index) })
                     .padding(horizontal = 6.dp, vertical = 4.dp),
                 contentAlignment = Alignment.Center,
             ) {
-                Text(option, style = Type.buttonSmall, color = if (on) colors.text else colors.muted, textAlign = TextAlign.Center)
+                Text(
+                    option, style = Type.buttonSmall, color = if (!enabled) colors.faint else if (on) colors.text else colors.muted,
+                    textAlign = TextAlign.Center,
+                )
             }
         }
     }
@@ -382,6 +385,16 @@ internal fun <T> Select(
                 )
             }
         }
+    }
+}
+
+/** Under a control the server's owner set for everyone (card p3-controls-app): the lock, and [text] — «Задано сервером». */
+@Composable
+internal fun LockedLine(modifier: Modifier = Modifier, text: String = stringResource(R.string.locked_by_server)) {
+    val colors = Csq.colors
+    Row(modifier, horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+        Icon(Icons.lock, contentDescription = null, modifier = Modifier.size(16.dp), tint = colors.muted)
+        Text(text, style = Type.sub, color = colors.muted)
     }
 }
 

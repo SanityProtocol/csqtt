@@ -74,6 +74,7 @@ internal suspend fun storedRunParams(
         vkIdentity = access.coreIdentity(identity, held),
         provider = own?.providers?.main ?: settings.provider,
         streamsPerHash = settings.streamsPerHash,
+        ownerStreams = settings.ownerStreams,
         serverLogins = if (access == VkAccess.Server) store.serverLogins(source.peer, source.password) else "",
         serverBinds = store.serverBinds(source.peer, source.password),
         domainRoutingEnabled = routing.hasDomainRules,
