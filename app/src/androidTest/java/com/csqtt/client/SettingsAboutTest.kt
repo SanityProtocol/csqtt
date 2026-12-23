@@ -3,6 +3,7 @@ package com.csqtt.client
 import android.app.Instrumentation
 import android.content.Intent
 import android.net.Uri
+import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.semantics.getOrNull
 import androidx.compose.ui.test.SemanticsMatcher
@@ -12,7 +13,8 @@ import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.v2.createEmptyComposeRule
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
-import androidx.compose.ui.test.performTextInput
+import androidx.compose.ui.test.performSemanticsAction
+import androidx.compose.ui.text.AnnotatedString
 import androidx.lifecycle.Lifecycle
 import androidx.test.core.app.ActivityScenario
 import androidx.test.espresso.Espresso
@@ -137,14 +139,18 @@ class SettingsAboutTest {
             compose.waitUntil(5_000) { open(scenario, Routes.LICENCES) && shown("лицензия CSQTT · © amurcanov") && shown("adler2 2.0.1") }
             row("лицензия CSQTT · © amurcanov").performClick()
             // the licence is one text: its line is a part of it
-            compose.waitUntil(5_000) { compose.onAllNodes(hasText("Required Notice: Copyright 2026 amurcanov.", substring = true)).fetchSemanticsNodes().isNotEmpty() }
+            val notice = hasText("Required Notice: Copyright 2026 amurcanov.", substring = true)
+            compose.waitUntil(5_000) { compose.onAllNodes(notice).fetchSemanticsNodes().isNotEmpty() }
             Espresso.pressBack()
-            compose.onNode(hasSetTextAction()).performTextInput("primp-h2")
+            compose.waitUntil(5_000) { compose.onAllNodes(notice).fetchSemanticsNodes().isEmpty() }
+            // set, not typed: typing raises the keyboard, which can come up late, over the next screen, and take the test's Back
+            compose.onNode(hasSetTextAction()).performSemanticsAction(SemanticsActions.SetText) { it(AnnotatedString("primp-h2")) }
             compose.waitUntil(5_000) { shown("primp-h2 0.4.15") && !shown("adler2 2.0.1") }
             row("primp-h2 0.4.15").performClick()
             compose.waitUntil(5_000) { shown("Copyright (c) 2017 h2 authors") && shown("Текст лицензии") }
             Espresso.pressBack()
-            compose.waitUntil(5_000) { shown("primp-h2 0.4.15") && open(scenario, Routes.LICENCES) }
+            // the component's name is on its own screen too: the next Back waits for that screen to go
+            compose.waitUntil(5_000) { !shown("Текст лицензии") && shown("primp-h2 0.4.15") && open(scenario, Routes.LICENCES) }
             Espresso.pressBack()
             compose.waitUntil(5_000) { !open(scenario, Routes.LICENCES) && open(scenario, Routes.ABOUT) }
             Espresso.pressBack()

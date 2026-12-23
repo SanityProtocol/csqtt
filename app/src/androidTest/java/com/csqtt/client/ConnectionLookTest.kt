@@ -196,6 +196,8 @@ class ConnectionLookTest {
             // the tab is on the connection again, with nothing to say of another
             compose.waitUntil(5_000) { onScreen() == SLOT }
             assertEquals(SLOT, connection())
+            // the question's window gone first, or it takes the Back meant for the sheet
+            compose.waitUntil(5_000) { !shown("Удалить профиль «Бета»?") }
             ShellTestKit.shell("input keyevent 4")
             compose.waitUntil(5_000) { !shown(SHEET) }
             compose.waitUntil(5_000) { shown("Альфа") && !shown("Подключение:") }
