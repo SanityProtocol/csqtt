@@ -50,6 +50,7 @@ class CsqttApplication : Application() {
         // The QS tile and the widgets follow the tunnel from process start, not from MainActivity:
         // a tile or widget tap starts the process too, and the tile is refreshed only on request.
         TunnelManager.initObservers(this)
+        TunnelDial.core = TunnelDial.Running
         ShareManager.begin(this)
 
         // B5h2 (verify N1): a captcha need lives in one process; a notice an earlier process left (an app update, a crash)

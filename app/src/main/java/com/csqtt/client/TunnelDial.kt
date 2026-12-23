@@ -42,6 +42,26 @@ internal object TunnelDial {
     private val ids = AtomicLong(System.currentTimeMillis())
     private val waiting = ConcurrentHashMap<Long, CompletableFuture<Dialled>>()
 
+    /** The app's own core and log. */
+    interface Core {
+        fun ask(command: String): Boolean
+        fun say(key: String, line: String, noVpn: Boolean)
+    }
+
+    object Running : Core {
+        override fun ask(command: String) = TunnelManager.askConnected(command)
+        override fun say(key: String, line: String, noVpn: Boolean) {
+            // with the VPN off there is one way, and nothing to say of it
+            if (!noVpn || TunnelManager.running.value) TunnelManager.updateLog(key, line, 30, level = LogLevel.NET)
+        }
+    }
+
+    /**
+     * [Running] from the app's start on (CsqttApplication); null in a JVM test, whose connections go directly: TunnelManager,
+     * once touched, reads Android's clock in the background, and that fails a later test.
+     */
+    @Volatile var core: Core? = null
+
     /** Tests answer in the core's place. */
     @Volatile internal var dialler: (host: String, port: Int) -> Dialled = ::askCore
 
@@ -51,7 +71,7 @@ internal object TunnelDial {
         waiting[id] = answer
         return try {
             if (host.any { it == '|' || it.isWhitespace() }) Dialled.Failed("invalid")
-            else if (!TunnelManager.askConnected("DIAL|$id|$host|$port")) Dialled.NoVpn
+            else if (core?.ask("DIAL|$id|$host|$port") != true) Dialled.NoVpn
             else runCatching { answer.get(ANSWER_MS, TimeUnit.MILLISECONDS) }.getOrDefault(Dialled.Failed("timeout"))
         } finally {
             waiting.remove(id)
@@ -76,8 +96,7 @@ internal object TunnelDial {
             Dialled.NoVpn -> "напрямую (VPN сейчас не подключён)"
             is Dialled.Failed -> "напрямую (${reason(answer.error)})"
         }
-        // with the VPN off there is one way, and nothing to say of it
-        if (answer != Dialled.NoVpn || TunnelManager.running.value) TunnelManager.updateLog("dial_$what", "[СЕТЬ] $what: $said", 30, level = LogLevel.NET)
+        core?.say("dial_$what", "[СЕТЬ] $what: $said", answer == Dialled.NoVpn)
         if (answer is Dialled.Failed) silent?.add(server)
         return answer as? Dialled.Open
     }

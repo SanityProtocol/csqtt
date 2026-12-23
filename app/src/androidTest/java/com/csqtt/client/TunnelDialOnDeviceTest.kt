@@ -19,11 +19,11 @@ import kotlin.concurrent.thread
  */
 @RunWith(AndroidJUnit4::class)
 class TunnelDialOnDeviceTest {
-    private val core = TunnelDial.dialler
+    private val dialler = TunnelDial.dialler
 
     @After
     fun back() {
-        TunnelDial.dialler = core
+        TunnelDial.dialler = dialler
     }
 
     @Test

@@ -22,12 +22,13 @@ import kotlin.concurrent.thread
 /** Card p3-ssh-via-vpn: which way the app's own connections go, with a test in the core's place (its port and its CONNECT). */
 class TunnelDialTest {
     private val asked = Collections.synchronizedList(mutableListOf<String>())
-    private val core = TunnelDial.dialler
+    private val dialler = TunnelDial.dialler
     private val servers = mutableListOf<HttpsServer>()
 
     @After
     fun back() {
-        TunnelDial.dialler = core
+        TunnelDial.dialler = dialler
+        TunnelDial.core = null
         servers.forEach { it.stop(0) }
     }
 
@@ -180,6 +181,31 @@ class TunnelDialTest {
         fun read(json: String) = TunnelEventParser.parse(CsqttConstants.General.CSQTT_EVENT_PREFIX + "DIAL|" + json)
         assertEquals(TunnelEventParser.Event.Dial(7, Dialled.Open("203.0.113.7", 40001)), read("""{"id":7,"ip":"203.0.113.7","port":40001}"""))
         assertEquals(TunnelEventParser.Event.Dial(7, Dialled.Failed("timeout")), read("""{"id":7,"error":"timeout"}"""))
-        assertEquals(Dialled.NoVpn, core("203.0.113.7", 22))
+        // the app's core: what it is asked, its answer, and what «Логи» says of the way
+        val said = mutableListOf<String>()
+        fun core(connected: Boolean, answer: Dialled) = object : TunnelDial.Core {
+            override fun ask(command: String): Boolean {
+                said += command.replace(Regex("\\d{6,}"), "id")
+                if (connected) TunnelDial.answered(TunnelEventParser.Event.Dial(command.split('|')[1].toLong(), answer))
+                return connected
+            }
+            override fun say(key: String, line: String, noVpn: Boolean) { said += line + if (noVpn) " (no VPN)" else "" }
+        }
+        for ((connected, answer, way) in listOf(
+            Triple(false, Dialled.NoVpn, "напрямую (VPN сейчас не подключён) (no VPN)"),
+            Triple(true, Dialled.Failed("timeout"), "напрямую (через VPN сервер не ответил)"),
+            Triple(true, Dialled.Failed("private"), "напрямую (сервер в локальной сети)"),
+        )) {
+            said.clear()
+            TunnelDial.core = core(connected, answer)
+            assertNull(TunnelDial.socket("203.0.113.7", 22))
+            assertEquals(listOf("DIAL|id|203.0.113.7|22", "[СЕТЬ] SSH: $way"), said)
+        }
+    }
+
+    @Test
+    fun `the app gives its core from its start`() {
+        val source = listOf(java.io.File("src/main/java/com/csqtt/client/CsqttApplication.kt"), java.io.File("app/src/main/java/com/csqtt/client/CsqttApplication.kt")).first { it.exists() }
+        assertTrue("without it every connection goes past the VPN", source.readText().contains("TunnelDial.core = TunnelDial.Running"))
     }
 }
