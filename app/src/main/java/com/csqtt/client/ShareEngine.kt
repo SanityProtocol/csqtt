@@ -268,7 +268,7 @@ internal class ShareEngine(private val world: ShareWorld) {
         },
         {
             // before Android 16 a start is answered before the access point is on, and that it failed is not said: it is at
-            // rest again. It leaves its rest only once its interface is there, which a cold radio takes its time for
+            // rest again. A maker's Android may take its time to leave the rest at all
             withTimeoutOrNull(START_LATEST_MS) { while (hands.idle() == true) delay(LOOK_MS) }
             while (hands.idle() != true) delay(LOOK_MS)
             null

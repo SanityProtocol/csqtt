@@ -31,7 +31,7 @@ class ShareBoot : BroadcastReceiver() {
             Intent.ACTION_BOOT_COMPLETED -> runCatching {
                 val wifi = NetworkRequest.Builder().addTransportType(NetworkCapabilities.TRANSPORT_WIFI).build()
                 context.getSystemService(ConnectivityManager::class.java)?.registerNetworkCallback(wifi, onWifi(context))
-            }
+            }.onFailure { ShareManager.notWoken(it.toString()) }
             // Android says it once and forgets the request
             ACTION_WIFI -> context.getSystemService(JobScheduler::class.java)
                 ?.schedule(JobInfo.Builder(JOB_ID, ComponentName(context, ShareBootJob::class.java)).build())

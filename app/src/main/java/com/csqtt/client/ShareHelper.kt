@@ -19,6 +19,7 @@ import android.os.Parcel
 import android.os.ParcelFileDescriptor
 import android.os.Process
 import android.util.Log
+import android.util.SparseIntArray
 import java.lang.reflect.InvocationHandler
 import java.lang.reflect.InvocationTargetException
 import java.lang.reflect.Method
@@ -163,17 +164,20 @@ object ShareHelper {
         private fun wentOff() {
             devices = 0
             sent = false
-            bandBack()
+            // the phone's settings switch it off and on again as they save its name: it needs our band until the sharing ends
+            if (shared == null || orphaned) bandBack()
             if (orphaned) release()
             if (shared == null) attempt("preference off") { prefer(false) }
         }
 
         private fun bandBack() {
-            // a name, a password or a band the user saved meanwhile stands
+            // the bands alone, and only while they are as we set them: what the user saved meanwhile stands
             bandBefore?.let { before ->
                 attempt("band back") {
                     val now = softAp()
-                    if (named(now) == named(before) && now.hidden("getBand").invoke(now) == BAND_2GHZ) setBand(before)
+                    if (bands(now).let { it.size() == 1 && it.keyAt(0) == BAND_2GHZ }) {
+                        save(changed(now) { it.hidden("setChannels", SparseIntArray::class.java).invoke(it, bands(before)) })
+                    }
                 }
             }
             bandBefore = null
@@ -380,7 +384,7 @@ object ShareHelper {
             val called = attempt("hotspot on") {
                 if (band24) synchronized(this) {
                     val now = softAp()
-                    if (setBand(withBand24(now)) && bandBefore == null) bandBefore = now
+                    if (save(changed(now) { it.hidden("setBand", Int::class.java).invoke(it, BAND_2GHZ) }) && bandBefore == null) bandBefore = now
                 }
                 val builder = Class.forName("android.net.TetheringManager\$TetheringRequest\$Builder").getConstructor(Int::class.java).newInstance(TETHERING_WIFI)
                 builder.hidden("setShouldShowEntitlementUi", Boolean::class.java).invoke(builder, false)
@@ -407,20 +411,23 @@ object ShareHelper {
 
         private fun softAp(): SoftApConfiguration = wifi.hidden("getSoftApConfiguration").invoke(wifi) as SoftApConfiguration
 
-        private fun setBand(config: SoftApConfiguration): Boolean =
+        private fun save(config: SoftApConfiguration): Boolean =
             wifi.hidden("setSoftApConfiguration", SoftApConfiguration::class.java).invoke(wifi, config) == true
 
-        private fun withBand24(config: SoftApConfiguration): SoftApConfiguration {
+        /** Each band with its channel, 0 where Android picks it. */
+        private fun bands(config: SoftApConfiguration): SparseIntArray = config.hidden("getChannels").invoke(config) as SparseIntArray
+
+        private fun changed(config: SoftApConfiguration, change: (Any) -> Unit): SoftApConfiguration {
             val type = Class.forName("android.net.wifi.SoftApConfiguration\$Builder")
             val builder = type.getConstructor(SoftApConfiguration::class.java).newInstance(config)
-            builder.hidden("setBand", Int::class.java).invoke(builder, BAND_2GHZ)
+            change(builder)
             return builder.hidden("build").invoke(builder) as SoftApConfiguration
         }
 
-        override fun name(): Array<String>? = asked("name") { named(softAp())?.toTypedArray() }
-
-        @Suppress("DEPRECATION")
-        private fun named(config: SoftApConfiguration): List<String>? = config.ssid?.let { listOf(it, config.passphrase.orEmpty()) }
+        override fun name(): Array<String>? = asked("name") {
+            @Suppress("DEPRECATION")
+            softAp().let { config -> config.ssid?.let { arrayOf(it, config.passphrase.orEmpty()) } }
+        }
 
         // ---- the phone's debugging ----
 
