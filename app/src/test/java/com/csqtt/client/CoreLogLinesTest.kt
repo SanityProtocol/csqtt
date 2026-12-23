@@ -1,5 +1,7 @@
 package com.csqtt.client
 
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.File
@@ -25,5 +27,15 @@ class CoreLogLinesTest {
         for (begins in listOf(CORE_STREAM_LOAD, CORE_STREAM_IDLE)) {
             assertTrue(begins, demand.contains("crate::log_error!(\"[ПОТОКИ] $begins"))
         }
+    }
+
+    /** Item 24 of 2.6.1: the core's two lines on a download burst, each under its own key, and no other line's. */
+    @Test
+    fun `the core prints the downlink burst and its count as the reader takes them`() {
+        val queue = listOf(File("rust-client/dispatcher.rs"), File("../rust-client/dispatcher.rs")).first(File::isFile).readText()
+        for (begins in listOf(CORE_DOWNLINK_BURST, CORE_DOWNLINK_COUNT)) assertTrue(begins, queue.contains("\"$begins"))
+        assertEquals("downlink_burst", downlinkRecordKey(CORE_DOWNLINK_BURST + ", чем телефон успел их принять"))
+        assertEquals("downlink_evicted", downlinkRecordKey(CORE_DOWNLINK_COUNT + " за подключение: 1000 (очередь 320)"))
+        assertNull(downlinkRecordKey("[ПОТОКИ] Отправлен ping"))
     }
 }

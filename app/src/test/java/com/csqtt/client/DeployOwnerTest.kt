@@ -86,7 +86,7 @@ class DeployOwnerTest {
         assertFalse(first.busy.value)
         assertEquals(
             Question(
-                "deploy:3", QuestionPlace.Server, "Проверка «Хельсинки» готова", "Нашёлся 1 сервер CSQTT. Что с ним сделать?", "Выбрать",
+                "deploy:3", QuestionPlace.Server, "Проверка «Хельсинки» готова", "Нашёлся 1 сервер CSQTT. Что с ним сделать?", "Перейти",
                 // the notice's rows: the VPS is its header (card p3-notices-look, the review's F2)
                 notice = "Проверка готова" to "Нашёлся 1 сервер CSQTT. Что с ним сделать?",
             ),

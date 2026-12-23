@@ -548,6 +548,21 @@ pub fn downlink_evicted() -> u64 {
     INBOUND_DOWNLINK_EVICTED.load(Ordering::Relaxed)
 }
 
+/// What the log says at the run's `total`-th packet evicted from the inbound queue (item 24 of 2.6.1). A burst that comes
+/// faster than the phone takes it is no fault: the sender sends such a packet again. So it is said once a run, in plain
+/// words, and the count at every power of ten from 10 on, for «Подробные». The app reads both by how they begin
+/// (TunnelManager.downlinkRecordKey) and takes any line with «ошибка» in it for a fault: neither has it.
+fn eviction_line(total: u64, capacity: usize) -> Option<String> {
+    match total {
+        0 => None,
+        1 => Some("[ПРИЁМ] Данные пришли быстрее, чем телефон успел их принять: часть пакетов придёт повторно. При быстрой загрузке это нормально".into()),
+        _ if total == 10u64.pow(total.ilog10()) => {
+            Some(format!("[ПРИЁМ] Вытеснено пакетов из очереди за подключение: {total} (очередь {capacity})"))
+        }
+        _ => None,
+    }
+}
+
 impl QueueProfile {
     pub fn for_worker_count(workers: usize) -> Self {
         Self {
@@ -2062,11 +2077,8 @@ fn push_evicting(inbound: &ArrayQueue<PacketBuf>, wake: &Notify, mut packet: Pac
         drop(evicted);
         let _ = inbound.push(packet);
         let total = INBOUND_DOWNLINK_EVICTED.fetch_add(1, Ordering::Relaxed) + 1;
-        if total <= 8 || total.is_multiple_of(1000) {
-            crate::log_error!(
-                "[ОШИБКА] Даунлинк: пакет #{total} вытеснен из приёмной очереди (лимит {})",
-                inbound.capacity()
-            );
+        if let Some(line) = eviction_line(total, inbound.capacity()) {
+            crate::log_info!("{line}");
         }
     }
     // After the push, every time: deciding from the length BEFORE it lost a wakeup — the writers could drain the
@@ -2741,6 +2753,21 @@ mod tests {
             let profile = QueueProfile::for_worker_count(workers);
             assert_eq!(profile.inbound_capacity, expected);
             assert_eq!(profile.outbound_capacity, 32);
+        }
+    }
+
+    #[test]
+    fn an_eviction_is_said_once_and_its_count_at_powers_of_ten() {
+        let said: Vec<(u64, String)> = (0..=100_000).filter_map(|n| eviction_line(n, 320).map(|line| (n, line))).collect();
+        assert_eq!(said.iter().map(|(n, _)| *n).collect::<Vec<_>>(), [1, 10, 100, 1_000, 10_000, 100_000]);
+        assert!(said[0].1.starts_with("[ПРИЁМ] Данные пришли быстрее"));
+        assert_eq!(said[3].1, "[ПРИЁМ] Вытеснено пакетов из очереди за подключение: 1000 (очередь 320)");
+        // the app takes a line with one of these for a fault, wherever it stands
+        for (_, line) in &said {
+            let line = line.to_lowercase();
+            for fault in ["ошибка", "error", "fail", "timeout", "refused"] {
+                assert!(!line.contains(fault), "{line}");
+            }
         }
     }
 

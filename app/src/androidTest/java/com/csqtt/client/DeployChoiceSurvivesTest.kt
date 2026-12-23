@@ -169,7 +169,7 @@ class DeployChoiceSurvivesTest {
             assertTrue(shown("Нашёлся 1 сервер CSQTT. Что с ним сделать?"))
             tab("Логи")
             compose.waitUntil(10_000) { shown(ASKED) }
-            assertTrue(shown("Выбрать"))
+            assertTrue(shown("Перейти"))
 
             // «Главная», one connection: a line and «Перейти», which leads to the choice — and the VPS is seen there
             runBlocking { store.saveHomeLayout(HomeLayout.One) }

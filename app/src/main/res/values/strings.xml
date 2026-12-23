@@ -1167,7 +1167,7 @@
     <string name="server_badge_failed">Проверка сервера не удалась</string>
     <string name="server_question_go">Перейти</string>
     <string name="server_questions_title">Ждут вашего выбора: %1$d</string>
-    <string name="server_questions_action">Выбрать</string>
+    <string name="server_questions_action">Перейти</string>
     <string name="server_empty_title">Серверов пока нет</string>
     <string name="server_empty_text">1. Добавьте VPS: адрес и доступ по SSH.\n2. Приложение проверит, что на нём есть, и предложит действия.\n3. Установите сервер или подключитесь к найденному — профиль появится сам.</string>
     <string name="server_add_vps">Добавить VPS</string>
@@ -1376,6 +1376,7 @@
     <string name="server_panel_local">Панель открыта только на самом сервере — для вашего прокси или SSH-туннеля.</string>
     <string name="server_panel_copy_local">Копировать адрес</string>
     <string name="server_panel_title">Доступ к панели</string>
+    <string name="server_panel_reading">Читаем доступ к панели с сервера</string>
     <string name="server_panel_open">Открыть панель</string>
     <string name="server_panel_copied">Ссылка скопирована</string>
     <string name="server_panel_login">Логин</string>

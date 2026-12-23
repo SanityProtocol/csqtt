@@ -28,9 +28,9 @@ class QuestionsInBothLayoutsTest {
     fun aQuestionOfServerIsToldOnHomeWhileItStands() {
         // K0 (P3 B4a): a checked VPS's choice is seen from «Главная», whatever the tunnel does; another tab's question
         // is not «Сервер»'s to tell
-        val choice = Question("deploy:3", QuestionPlace.Server, "Проверка «Хельсинки» готова", "Нашлось 2 сервера CSQTT. Что с ними сделать?", "Выбрать")
+        val choice = Question("deploy:3", QuestionPlace.Server, "Проверка «Хельсинки» готова", "Нашлось 2 сервера CSQTT. Что с ними сделать?", "Перейти")
         val asked = listOf(choice, Question("captcha", QuestionPlace.Home, "Нужна капча"))
-        val told = HomeNotice.ServerQuestion("Проверка «Хельсинки» готова", "Нашлось 2 сервера CSQTT. Что с ними сделать?", "Выбрать", vps = 3)
+        val told = HomeNotice.ServerQuestion("Проверка «Хельсинки» готова", "Нашлось 2 сервера CSQTT. Что с ними сделать?", "Перейти", vps = 3)
         assertEquals(listOf(told), notices(ConnectionState.Idle, questions = asked))
         assertEquals(listOf(told), notices(ConnectionState.Connected(10), questions = asked))
         assertEquals(emptyList<HomeNotice>(), notices(ConnectionState.Idle, questions = asked.drop(1)))

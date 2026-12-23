@@ -18,6 +18,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
@@ -37,6 +38,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.csqtt.client.DeployOwner
 import com.csqtt.client.InstanceViews
 import com.csqtt.client.PanelAccess
+import com.csqtt.client.PanelRead
 import com.csqtt.client.R
 import com.csqtt.client.TunnelManager
 import com.csqtt.client.VpsAccess
@@ -55,6 +57,7 @@ import com.csqtt.client.ui.components.FactKind
 import com.csqtt.client.ui.components.Facts
 import com.csqtt.client.ui.components.Field
 import com.csqtt.client.ui.components.IconBtn
+import com.csqtt.client.ui.components.Loader
 import com.csqtt.client.ui.components.SecretField
 import com.csqtt.client.ui.components.Sheet
 import com.csqtt.client.ui.components.TextBtn
@@ -425,9 +428,11 @@ internal fun SshKeysSheet(target: String, close: () -> Unit) {
 }
 
 /**
- * «Подробнее» (F-InstanceDetails): what the inspection read of one installation, and — for a server a profile of this
- * phone connects to — how its panel is opened: the link, the login and the password as that profile holds them (the
- * operator, 2026-12-01: «Показать доступ»). Nothing here changes the server.
+ * «Подробнее» (F-InstanceDetails): what the inspection read of one installation, and how its panel is opened: the link,
+ * the login and the password (the operator, 2026-12-01: «Показать доступ») — as a profile of this phone holds them, else,
+ * for a server of ours, read over SSH while the sheet is open, with no profile made and nothing kept (item 21 of 2.6.1;
+ * the operator, 2026-12-22: «open panel of any server they want without having to connect to it first»). Nothing here
+ * changes the server.
  */
 @Composable
 internal fun InstanceDetailsSheet(arg: String, close: () -> Unit) {
@@ -453,23 +458,56 @@ internal fun InstanceDetailsSheet(arg: String, close: () -> Unit) {
         InstanceViews.of(box, entry.index, entry.host, phone).firstOrNull { it.key == arg.substringAfter('|') }
     }
     // the list it was opened from is gone (a new check, the VPS deleted): so is what it showed
-    if (view == null) {
+    if (entry == null || view == null) {
         LaunchedEffect(Unit) { close() }
         return
     }
     val holder = view.panelHolder?.index
-    val panel by produceState<PanelAccess?>(null, holder) { value = holder?.let { store.panelAccess(it) } }
+    val readId = view.panelReadId
+    val name = view.name
+    val local = view.entry.installation.claims.panelLocal
+    var attempt by remember { mutableIntStateOf(0) }
+    val panel by produceState<PanelRead?>(null, holder, readId, attempt) {
+        val held = holder?.let { store.panelAccess(it) }
+        if (held != null || readId == null) {
+            value = held?.let { PanelRead.Read(it, local) }
+        } else {
+            value = PanelRead.Reading
+            value = deploy.readPanel(entry.index, name, readId)
+        }
+    }
     Sheet(onDismiss = close, title = view.title, subtitle = view.name, messages = messages) {
         ValueBox {
             instanceDetails(view.entry.installation, box?.checkedAt ?: 0L, ::clockText).forEachIndexed { at, (label, value) -> DetailRow(label, value, divided = at > 0) }
         }
-        panel?.let { access -> ValueBox { PanelAccessRows(access, local = view.entry.installation.claims.panelLocal) } }
+        when (val read = panel) {
+            null -> {}
+            is PanelRead.Read -> ValueBox { PanelAccessRows(read.access, local = read.local) }
+            else -> ValueBox { PanelReadRows((read as? PanelRead.Failed)?.reason) { attempt++ } }
+        }
         EndRow { Btn(stringResource(R.string.action_close), close, modifier = Modifier.widthIn(min = 140.dp)) }
     }
 }
 
+/** The panel's block while it is read from the server, and where it could not be ([failure]): why, and «Повторить». */
+@Composable
+private fun PanelReadRows(failure: String?, retry: () -> Unit) {
+    Column(Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        Text(stringResource(R.string.server_panel_title), style = Type.cardTitle, color = Csq.colors.text)
+        if (failure == null) {
+            Row(horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically) {
+                Loader(18.dp, Csq.colors.accentText)
+                Text(stringResource(R.string.server_panel_reading), style = Type.sub, color = Csq.colors.muted)
+            }
+        } else {
+            Text(failure, style = Type.sub, color = Csq.colors.danger)
+            Btn(stringResource(R.string.server_retry), retry, small = true)
+        }
+    }
+}
+
 /**
- * How a server's panel is opened, as a profile holds it: the link — whole —, «Открыть» and «Копировать», the login and
+ * How a server's panel is opened, as a profile holds it or its server gave it: the link — whole —, «Открыть» and «Копировать», the login and
  * the password behind «Показать». In «Подробнее», and under a result that wrote the profile. [local] (card p3-phone-2, D11;
  * the operator, 2026-12-15 point 6): the panel listens on the server alone (`--web-bind 127.0.0.1`, «Панель только для своего
  * прокси»), so no outside link opens it — said, with the address on the server to copy for the user's proxy or SSH tunnel.

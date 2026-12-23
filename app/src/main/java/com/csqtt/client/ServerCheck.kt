@@ -23,6 +23,7 @@ import com.csqtt.deploy.plan.Proposal
 import com.csqtt.deploy.plan.ProposalRefused
 import com.csqtt.deploy.plan.Proposer
 import com.csqtt.deploy.plan.Version
+import com.csqtt.deploy.run.UpdateRun
 import com.csqtt.deploy.ssh.PrivilegeFailure
 import com.csqtt.deploy.ssh.SshFailure
 import com.csqtt.deploy.wire.LineCodec
@@ -504,6 +505,13 @@ internal class InstanceView(
      * connects to it, else the one that holds its panel's sign-in; null: a new profile is added.
      */
     val recordProfile: ServerProfile? get() = stale ?: profiles.firstOrNull() ?: panelHolder
+
+    /**
+     * The id «Подробнее» reads this server's panel by, over SSH (item 21 of 2.6.1): a server of ours, running or not, that
+     * has a panel; null for a stock one, whose settings the app does not read, and for what is left of one.
+     */
+    val panelReadId: String?
+        get() = entry.installation.takeIf { it.state != InstallState.LEFTOVER && it.claims.webPort != null }?.let { UpdateRun.idOf(it) }
 }
 
 /**

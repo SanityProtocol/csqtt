@@ -2102,6 +2102,32 @@ class DeployOwnerRunTest {
         assertEquals("ok", over(owner).kind)
     }
 
+    /** Item 21 of 2.6.1: «Подробнее» reads a panel's sign-in with no profile, no run and no question made of it. */
+    @Test
+    fun `a panel is read for the details sheet alone, and a read that fails says why`() = kotlinx.coroutines.runBlocking<Unit> {
+        val owner = checked(Reports.report(more = Reports.ours("0a1b2c", 1)))
+        val before = owner.states.value[3]
+        val read = owner.readPanel(3, ours, "0a1b2c") as PanelRead.Read
+        assertEquals(PanelAccess("https://203.0.113.5:41222/abcdef123456/", "admin", "WebPass20characters0"), read.access)
+        assertFalse(read.local)
+        assertEquals(listOf("0a1b2c"), server.readBacks.toList())
+        assertTrue("no profile, no run", writes.records.isEmpty() && server.started.isEmpty())
+        assertEquals("the list stands as it was", before, owner.states.value[3])
+        // a panel that listens on its server alone is told apart, as «Подробнее» says it
+        server.connection = { Connection("203.0.113.5", 41111, 41222, "127.0.0.1", "MainPass16chars00", "admin", "WebPass20characters0", "abcdef123456", null) }
+        assertTrue((owner.readPanel(3, ours, "0a1b2c") as PanelRead.Read).local)
+        assertTrue("nothing of a panel is said in «Логи»", log.all.none { "WebPass" in it || "abcdef123456" in it || "MainPass" in it })
+        // why it could not be read, in the app's words; the engine's go to «Логи»
+        server.connection = { throw ReadBackFailed("the read-back has no web_pass") }
+        assertEquals("У панели сервера нет постоянного пароля — сервер задаёт новый при каждом запуске. Задайте пароль панели (CSQTT_WEB_PASS) " +
+            "в /var/lib/sanityprotocol/csqtt/0a1b2c/env и перезапустите сервер", (owner.readPanel(3, ours, "0a1b2c") as PanelRead.Failed).reason)
+        assertTrue(log.all.any { it.startsWith("ERR Доступ к панели $ours: ") && "the read-back has no web_pass" in it })
+        server.refuse = { SshError(SshFailure.TIMEOUT, "Read timed out") }
+        val words = ServerTexts.ssh(SshFailure.TIMEOUT, "").let { it.help }
+        assertTrue((owner.readPanel(3, ours, "0a1b2c") as PanelRead.Failed).reason.endsWith(words))
+        assertEquals("every session it opened is closed", server.opens.get() - 1, server.closes.get())
+    }
+
     /** The review's F4 and F5: a look refused at the sign-in is not repeated for its list, and a new list has its own. */
     @Test
     fun `a look at the panel is one for a list`() {

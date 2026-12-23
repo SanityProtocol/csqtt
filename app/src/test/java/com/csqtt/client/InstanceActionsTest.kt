@@ -180,6 +180,8 @@ class InstanceActionsTest {
         // a server that does not run: the same words, what the phone holds for it
         val stopped = views(Reports.report(more = Reports.ours("0a1b2c", 1, state = "inactive")), listOf(ServerProfile(0, "Хельсинки", host, 41111, vps))).single()
         assertEquals("остановлен" to Tone.Muted, stopped.state)
+        // item 21 of 2.6.1: a server of ours gives its panel's sign-in over SSH, running or not; a stock one and leftovers do not
+        assertEquals(listOf("0a1b2c", "0a1b2c", null, null), listOf(ours, stopped, stock, left).map { it.panelReadId })
         // its removal is the engine's second offer, and still not a button of the row: behind ⋮, with its question
         assertEquals(listOf("Запустить"), stopped.row())
         assertTrue("Удалить" in stopped.menu())

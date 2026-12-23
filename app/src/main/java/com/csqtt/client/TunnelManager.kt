@@ -132,6 +132,20 @@ internal fun serverWordKey(lineTrim: String): String? = when {
     else -> null
 }
 
+/** How the core's two lines on packets its downlink queue let go begin (item 24 of 2.6.1; dispatcher.rs, eviction_line). */
+internal const val CORE_DOWNLINK_BURST = "[ПРИЁМ] Данные пришли быстрее"
+internal const val CORE_DOWNLINK_COUNT = "[ПРИЁМ] Вытеснено пакетов из очереди"
+
+/**
+ * «Логи»'s key of the core's line on a downlink burst the phone did not take at once — said once a run, no fault — or of
+ * the count of such packets ([LogFilter]'s heartbeat, «Подробные» alone); null for any other line.
+ */
+internal fun downlinkRecordKey(lineTrim: String): String? = when {
+    lineTrim.startsWith(CORE_DOWNLINK_BURST) -> "downlink_burst"
+    lineTrim.startsWith(CORE_DOWNLINK_COUNT) -> "downlink_evicted"
+    else -> null
+}
+
 /**
  * Card p3-server-gone (plan §2.6): «Логи»'s record of the core's line on the run's wait for its server — its key and whether
  * it is a fault — or null: the wait's start (a roll call or a start nothing answered: a fault; the server's own notice: none),
@@ -2333,6 +2347,13 @@ object TunnelManager {
                     val serverWord = serverWordKey(lineTrim)
                     if (serverWord != null) {
                         updateProcessLog(identity, serverWord, lineTrim, 27, false, LogLevel.NET)
+                        return@forEachLine
+                    }
+
+                    // item 24 of 2.6.1: a download burst the phone did not take at once — never a fault
+                    val downlink = downlinkRecordKey(lineTrim)
+                    if (downlink != null) {
+                        updateProcessLog(identity, downlink, lineTrim, 27, false, LogLevel.NET)
                         return@forEachLine
                     }
 

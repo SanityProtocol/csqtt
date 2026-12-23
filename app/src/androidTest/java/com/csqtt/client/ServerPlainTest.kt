@@ -264,6 +264,37 @@ class ServerPlainTest {
         }
     }
 
+    /** Item 21 of 2.6.1: «Подробнее» of a server with no profile reads its panel's sign-in over SSH, and makes nothing of it. */
+    @Test
+    fun detailsReadThePanelOfAServerWithNoProfile() {
+        ActivityScenario.launch(MainActivity::class.java).use {
+            checkTheServer()
+            server.refuse = true
+            compose.onAllNodes(hasText("Подробнее")).onFirst().performScrollTo().performClick()
+            compose.waitUntil(10_000) { shown("Настройки подключения с сервера прочитать не удалось") }
+            server.refuse = false
+            server.gate = CountDownLatch(1)
+            compose.onNodeWithText("Повторить").performScrollTo().performClick()
+            compose.waitUntil(10_000) { shown("Читаем доступ к панели с сервера") }
+            checkNotNull(server.gate).countDown()
+            compose.waitUntil(10_000) { shown("https://$HOST:41222/abcdef123456/") }
+            assertTrue(shown("admin") && shown("Открыть панель"))
+            assertFalse("hidden until «Показать»", shown("WebPass20characters0"))
+            compose.onNodeWithText("Показать").performScrollTo().performClick()
+            compose.waitUntil(5_000) { shown("WebPass20characters0") }
+            assertTrue("no profile made", runBlocking { store.serverProfiles.first() }.none { it.vps == vps })
+            assertTrue(started.isEmpty())
+            // closed and opened again: read again, nothing was kept
+            val opens = server.opens.get()
+            compose.onNodeWithText("Закрыть").performScrollTo().performClick()
+            compose.waitUntil(5_000) { !shown("Доступ к панели") }
+            compose.onAllNodes(hasText("Подробнее")).onFirst().performScrollTo().performClick()
+            compose.waitUntil(10_000) { shown("https://$HOST:41222/abcdef123456/") }
+            assertFalse(shown("WebPass20characters0"))
+            assertEquals(opens + 1, server.opens.get())
+        }
+    }
+
     /**
      * The plan review's round 7: the start moved from «Главная» to the shell, so a new user's first start — from a server's
      * card, with no VPN consent yet — asks Android's question as the C's does; refused, the app says so and starts nothing.

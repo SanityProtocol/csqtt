@@ -51,7 +51,7 @@ class LogFilterTest {
         for (key in listOf("stats", "ready", "dtls_status", "sleep", "sleep_lock", "vk_probe", "vpn_mtu", "vpn_lan_bypass",
             "wrap_status", "turn_permission_status", "turn_channel_status", "turn_ready_status", "turn_refresh_status",
             "stream_probe_ping", "stream_probe_ack", "stream_probe_rebind", "stream_probe_all", "stream_load", "stream_idle", "captcha_wv_step_1",
-            "captcha_wv_auto_step", "tile_state")) {
+            "captcha_wv_auto_step", "tile_state", "downlink_evicted")) {
             assertTrue(key, LogFilter.heartbeat(line(key, "x")))
         }
         // every other «[ПОТОКИ]» line is news (the review's F2): it says why «Динамически» does not shrink
@@ -63,7 +63,7 @@ class LogFilterTest {
         assertFalse(LogFilter.heartbeat(line("captcha_wv_err", "[КАПЧА WBV] Таймаут WebView", isError = true)))
         assertFalse(LogFilter.heartbeat(line("turn_error_77", "[TURN] allocation failed", isError = true)))
         for (key in listOf("run_start", "probe", "network_pause", "vk_identity", "deploy_1_00001", "circuit_breaker",
-            "server_call", "server_ice", "tile_tap", "tile_added", "tile_removed")) {
+            "server_call", "server_ice", "tile_tap", "tile_added", "tile_removed", "downlink_burst")) {
             assertFalse(key, LogFilter.heartbeat(line(key, "x")))
         }
         assertFalse(LogFilter.heartbeat(heading("Подключение #1")))

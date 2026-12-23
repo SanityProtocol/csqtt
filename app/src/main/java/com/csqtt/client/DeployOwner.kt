@@ -298,6 +298,18 @@ internal data class JournalView(val vps: Int, val name: String, val lines: List<
  */
 internal data class KeyWork(val vps: Int, val on: Boolean, val busy: Boolean = true, val done: String? = null, val failure: String? = null)
 
+/**
+ * How a server's panel is opened, for «Подробнее» (item 21 of 2.6.1): being read over SSH, read, or why it could not be.
+ * [Read.local]: it listens on the server alone. Its sheet holds it, and nothing else does.
+ */
+internal sealed interface PanelRead {
+    data object Reading : PanelRead
+
+    data class Read(val access: PanelAccess, val local: Boolean) : PanelRead
+
+    data class Failed(val reason: String) : PanelRead
+}
+
 /** «На swgPanel»'s read for the sheet (card p3-create-swg): reading; the node and its proposal; a code wanted; why not. */
 internal sealed interface SwgRead {
     data object Reading : SwgRead
@@ -829,7 +841,7 @@ internal class DeployOwner(
             when (state) {
                 is VpsState.Checked -> if (!state.asked) questions.settle(questionId(index)) else questions.ask(
                     Question(
-                        questionId(index), QuestionPlace.Server, serverQuestionTitle(entry.name, entry.host), serverQuestionText(state.box), "Выбрать",
+                        questionId(index), QuestionPlace.Server, serverQuestionTitle(entry.name, entry.host), serverQuestionText(state.box), "Перейти",
                         notice = SERVER_CHECK_READY to serverQuestionText(state.box),
                     ),
                 )
@@ -2073,6 +2085,27 @@ internal class DeployOwner(
 
     fun closeJournal() {
         read.value = null
+    }
+
+    /**
+     * How the panel of server [id] on VPS [index] is opened, read back over SSH as «Подключиться» reads it, with no profile
+     * made (item 21 of 2.6.1). It goes to the caller alone: nothing of it is kept here or said in «Логи».
+     */
+    suspend fun readPanel(index: Int, name: String, id: String): PanelRead = kotlinx.coroutines.withContext(Dispatchers.IO) {
+        var access: VpsAccess? = null
+        val what = "Доступ к панели $name"
+        try {
+            val with = access(index) ?: error("доступ к этому VPS не найден")
+            access = with
+            val connection = opener.open(with, pins) { _, _ -> }.use { it.readBack(id, with.host.trim()) }
+            PanelRead.Read(PanelAccess(connection.panelUrl, connection.webUser, connection.webPass), connection.panelLocalOnly)
+        } catch (closed: kotlinx.coroutines.CancellationException) {
+            throw closed
+        } catch (failed: ReadBackFailed) {
+            PanelRead.Failed(logged(Words(RunCauses.readBack(failed.reason, id).text, failed.reason), what))
+        } catch (error: Exception) {
+            PanelRead.Failed(logged(words(error, access, RunCauses.IN_LOGS), what))
+        }
     }
 
     // ================================================================================================================
