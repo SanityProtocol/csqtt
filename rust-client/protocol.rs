@@ -32,6 +32,17 @@ pub const CLIENT_CAPS_SERVER_LOGINS: &str = "h1,t1,c1,r1,i1";
 /// reads (`CSQTT_EVENTS=1`, set by main), the one whose messages are stored and shown; a CLI run says nothing of it
 pub static READS_NOTICES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// The app's word that it keeps to what the server's owner fixed — a forced routing rule, the client settings, the streams
+/// limit (card p3-controls-app). An environment of its own and not `CSQTT_EVENTS`: csq-socks reads the events too and
+/// follows none of it yet.
+pub const OWNER_CONTROLS_ENV: &str = "CSQTT_OWNER_CONTROLS";
+pub static OWNER_CONTROLS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// `o1` promises a device id as well: the server does not count the word without one, so it is not said without one.
+fn owner_word(follows: bool, device_id: Option<&str>) -> &'static str {
+    if follows && device_id.is_some() { ",o1" } else { "" }
+}
+
 fn client_caps() -> &'static str {
     caps_for(crate::server_logins::reads_push(), READS_NOTICES.load(std::sync::atomic::Ordering::Relaxed))
 }
@@ -99,8 +110,9 @@ pub fn config_request(
     // `caps=h1`: this client reads HASHES: (S8); `dev=`: its device id (B6). A stock 2.5 server reads fields 0-5 only,
     // so it never sees either.
     format!(
-        "GETCONF:{local_port}|{password}|{generation_id}|{salt}|{worker_id}|{desired_count}|caps={}{device}",
-        client_caps()
+        "GETCONF:{local_port}|{password}|{generation_id}|{salt}|{worker_id}|{desired_count}|caps={}{}{device}",
+        client_caps(),
+        owner_word(OWNER_CONTROLS.load(std::sync::atomic::Ordering::Relaxed), device_id)
     )
 }
 
@@ -262,6 +274,14 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn o1_is_said_by_a_run_whose_app_follows_the_owner_and_only_with_a_device_id() {
+        // card p3-controls-app; config_request's own switch stays off here: the tests of a process share it
+        assert_eq!(owner_word(true, Some("3491150b7870d83656cfb30a122e662e")), ",o1");
+        assert_eq!(owner_word(true, None), "");
+        assert_eq!(owner_word(false, Some("3491150b7870d83656cfb30a122e662e")), "");
+    }
 
     #[test]
     fn request_matches_go_contract() {

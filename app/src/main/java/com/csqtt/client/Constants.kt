@@ -32,6 +32,8 @@ object CsqttConstants {
     object Tunnel {
         const val BINARY_NAME = "libclient.so"
         const val PROCESS_ENV_EVENTS = "CSQTT_EVENTS"
+        /** The run keeps to what the server's owner fixed (card p3-controls-app): the core then says `o1`. */
+        const val PROCESS_ENV_OWNER_CONTROLS = "CSQTT_OWNER_CONTROLS"
         // the VK hashes reach the core in its environment, never in argv (M-172)
         const val VK_HASHES_ENV = "CSQTT_VK_HASHES"
         // B6: this install's device key, the same way (the core sends an id derived from it, never the key)

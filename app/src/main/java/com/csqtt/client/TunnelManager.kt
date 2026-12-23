@@ -2223,6 +2223,7 @@ object TunnelManager {
         pb.redirectErrorStream(true)
         pb.environment()["LD_LIBRARY_PATH"] = context.applicationInfo.nativeLibraryDir
         pb.environment()[CsqttConstants.Tunnel.PROCESS_ENV_EVENTS] = "1"
+        pb.environment()[CsqttConstants.Tunnel.PROCESS_ENV_OWNER_CONTROLS] = "1"
         pb.environment()["RAYON_NUM_THREADS"] = "2"
         pb.environment().putAll(coreSecretEnv(params.connectionPassword, hashList, deviceKey))
         pb.environment().putAll(coreLocaleEnv(android.os.LocaleList.getDefault().toLanguageTags()))
