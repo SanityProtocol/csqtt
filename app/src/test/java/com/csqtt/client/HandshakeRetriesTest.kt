@@ -11,14 +11,16 @@ import java.io.File
 class HandshakeRetriesTest {
     private val silent = "рукопожатие не состоялось ($CORE_DTLS_SILENT)"
     private val unfinished = "рукопожатие не состоялось ($CORE_DTLS_UNFINISHED)"
+    private val success = "DTLS-хендшейк успешен (ECDSA P-256)"
     private fun worker(id: Int, attempt: Int = 1) = "[ВОРКЕР #$id] Ошибка (попытка $attempt): инициализация SRTP"
 
     /** What a failure says beside its technical record: null for none, «!» before an error. */
     private fun HandshakeRetries.said(worker: Int, message: String): String? {
-        val records = failed(worker, message)!!
+        val records = records(worker, message)
         assertEquals("dtls_try_$worker", records[0].key)
         assertEquals("[DTLS] Поток $worker: $message", records[0].message)
         assertFalse(records[0].isError)
+        for (record in records) assertEquals(if (record.isError) LogLevel.ERR else LogLevel.NET, record.level)
         assertTrue(records.size <= 2)
         return records.getOrNull(1)?.let { (if (it.isError) "!" else "") + it.message }
     }
@@ -50,7 +52,10 @@ class HandshakeRetriesTest {
         val retries = HandshakeRetries()
         retries.said(7, unfinished)
         retries.said(7, silent)
-        retries.succeeded(7)
+        assertEquals(
+            listOf(HandshakeRetries.Record("dtls_status", "[DTLS] $success", false, LogLevel.OK)),
+            retries.records(7, success),
+        )
         assertEquals("Поток 7: нет ответа, пробуем ещё раз", retries.said(7, silent))
         assertEquals("Поток 7: нет ответа, пробуем ещё раз", retries.said(7, silent))
         assertEquals("!Поток 7: сервер не отвечает, 3 попытки подряд", retries.said(7, silent))
@@ -60,19 +65,22 @@ class HandshakeRetriesTest {
     fun `each stream has a row of its own`() {
         val retries = HandshakeRetries()
         repeat(2) { for (id in 1..40) assertEquals("Поток $id: нет ответа, пробуем ещё раз", retries.said(id, silent)) }
-        retries.succeeded(8)
+        retries.records(8, success)
         assertEquals("!Поток 7: сервер не отвечает, 3 попытки подряд", retries.said(7, silent))
         assertEquals("Поток 8: нет ответа, пробуем ещё раз", retries.said(8, silent))
     }
 
     @Test
-    fun `a stream let go in the middle of a row, and a new run, count from nothing`() {
+    fun `streams wanted for a load, and a new run, count from nothing`() {
         val retries = HandshakeRetries()
         repeat(2) { retries.said(12, silent) }
-        retries.streamsReleased()
+        // let go in the middle of its next handshake, which ends after the shrink (the review's F1)
+        assertEquals("!Поток 12: подключение не завершается, 3 попытки подряд", retries.said(12, unfinished))
+        retries.streamsWanted()
         // the line of a failure recorded before it is still that failure's
-        assertTrue(retries.covers(worker(12, 2)))
-        assertEquals("Поток 12: нет ответа, пробуем ещё раз", retries.said(12, silent))
+        assertTrue(retries.covers(worker(12, 3)))
+        repeat(2) { assertEquals("Поток 12: нет ответа, пробуем ещё раз", retries.said(12, silent)) }
+        assertEquals("!Поток 12: сервер не отвечает, 3 попытки подряд", retries.said(12, silent))
         assertEquals("Поток 12: нет ответа, пробуем ещё раз", HandshakeRetries().said(12, silent))
     }
 
@@ -80,7 +88,11 @@ class HandshakeRetriesTest {
     fun `any other ending is not a try made again and ends the row`() {
         val retries = HandshakeRetries()
         repeat(2) { retries.said(3, silent) }
-        assertNull(retries.failed(3, "рукопожатие не состоялось (DTLS: сервер прервал рукопожатие (alert 40))"))
+        val refused = "рукопожатие не состоялось (DTLS: сервер прервал рукопожатие (alert 40))"
+        assertEquals(
+            listOf(HandshakeRetries.Record("dtls_err_3", "[DTLS] Поток 3: $refused", true, LogLevel.ERR)),
+            retries.records(3, refused),
+        )
         assertFalse("its worker's line is an error as before", retries.covers(worker(3, 3)))
         assertEquals("Поток 3: нет ответа, пробуем ещё раз", retries.said(3, silent))
     }
@@ -96,7 +108,7 @@ class HandshakeRetriesTest {
         assertTrue(retries.covers(worker(7)))
         assertFalse(retries.covers(worker(7)))
         retries.said(7, silent)
-        retries.succeeded(7)
+        retries.records(7, success)
         assertFalse(retries.covers(worker(7)))
     }
 
@@ -108,7 +120,7 @@ class HandshakeRetriesTest {
         val ends = listOf(37 to silent, 15 to silent, 38 to unfinished, 37 to silent, 15 to silent, 37 to silent, 15 to unfinished)
         book.beginConnection()
         for ((id, message) in ends) {
-            for (record in retries.failed(id, message)!!) book.append(record.key, record.message, 30, record.isError, null)
+            for (record in retries.records(id, message)) book.append(record.key, record.message, 30, record.isError, record.level)
         }
         fun at(level: LogLevelFilter) = LogFilter.shown(book.snapshot(), level, null).drop(1).map { it.message }
         val failing = listOf("Поток 37: сервер не отвечает, 3 попытки подряд", "Поток 15: подключение не завершается, 3 попытки подряд")

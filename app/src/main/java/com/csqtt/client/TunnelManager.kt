@@ -1253,32 +1253,8 @@ object TunnelManager {
             }
             is TunnelEventParser.Event.Dtls -> {
                 if (isCurrent(identity)) {
-                    val suffix = event.message.trim()
-                    val isError = suffix.contains("не состоялось") || suffix.contains("ошибка", ignoreCase = true)
-                    val level = if (isError) LogLevel.ERR else LogLevel.OK
-                    if (isError) {
-                        val retried = identity.handshakeRetries.failed(event.worker, suffix)
-                        if (retried == null) {
-                            val message = "[DTLS] Поток ${event.worker}: $suffix"
-                            updateProcessLog(identity, "dtls_err_${event.worker}", message, 30, true, level)
-                        } else {
-                            for (record in retried) {
-                                updateProcessLog(
-                                    identity, record.key, record.message, 30, record.isError,
-                                    if (record.isError) LogLevel.ERR else LogLevel.NET,
-                                )
-                            }
-                        }
-                    } else {
-                        identity.handshakeRetries.succeeded(event.worker)
-                        val message = if (suffix.contains("завершено")) {
-                            "[DTLS] Рукопожатие завершено, ключи SRTP установлены ✓"
-                        } else if (suffix.isNotEmpty()) {
-                            "[DTLS] $suffix"
-                        } else {
-                            "[DTLS] Рукопожатие выполняется"
-                        }
-                        updateProcessLog(identity, "dtls_status", message, 30, false, LogLevel.OK)
+                    for (record in identity.handshakeRetries.records(event.worker, event.message.trim())) {
+                        updateProcessLog(identity, record.key, record.message, 30, record.isError, record.level)
                     }
                 }
             }
@@ -2591,11 +2567,11 @@ object TunnelManager {
                                 text.contains("Перезапуск", true) -> "stream_probe_restart" to 59
                                 // «Динамически»'s grow and shrink (stream_demand.rs): said at every load and every quiet
                                 // minute, «Логи»'s heartbeat (card p3-b6a-logs; the operator, 2026-12-11: «Hide under «Обычные»»)
-                                text.startsWith(CORE_STREAM_LOAD) -> "stream_load" to 59
-                                text.startsWith(CORE_STREAM_IDLE) -> {
-                                    identity.handshakeRetries.streamsReleased()
-                                    "stream_idle" to 59
+                                text.startsWith(CORE_STREAM_LOAD) -> {
+                                    identity.handshakeRetries.streamsWanted()
+                                    "stream_load" to 59
                                 }
+                                text.startsWith(CORE_STREAM_IDLE) -> "stream_idle" to 59
                                 else -> "stream_probe_${text.take(24).hashCode()}" to 59
                             }
                             updateProcessLog(identity, stableKey, "[ПОТОКИ] $text", priority, isRepair, if (isRepair) LogLevel.ERR else LogLevel.LOG)

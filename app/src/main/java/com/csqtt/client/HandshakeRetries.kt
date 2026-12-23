@@ -12,7 +12,7 @@ internal const val CORE_DTLS_UNFINISHED = "DTLS handshake did not finish in time
  * alone uses it.
  */
 internal class HandshakeRetries {
-    data class Record(val key: String, val message: String, val isError: Boolean)
+    data class Record(val key: String, val message: String, val isError: Boolean, val level: LogLevel)
 
     private class Row(var failures: Int = 0, var heard: Boolean = false)
 
@@ -20,14 +20,23 @@ internal class HandshakeRetries {
     // the streams whose failure is recorded here and whose worker's own line on it may still come
     private val recorded = HashSet<Int>()
 
-    /** The records of [worker]'s failed handshake, or null for an ending that is not only a try made again. */
-    fun failed(worker: Int, message: String): List<Record>? {
+    /** The records of the core's DTLS event ([message]) of [worker]: a success, a failure made again, any other ending. */
+    fun records(worker: Int, message: String): List<Record> {
+        val failed = message.contains("не состоялось") || message.contains("ошибка", ignoreCase = true)
         val unfinished = message.contains(CORE_DTLS_UNFINISHED)
-        if (!unfinished && !message.contains(CORE_DTLS_SILENT)) {
-            rows.remove(worker)
-            recorded.remove(worker)
-            return null
+        if (failed && (unfinished || message.contains(CORE_DTLS_SILENT))) return triedAgain(worker, message, unfinished)
+        rows.remove(worker)
+        recorded.remove(worker)
+        if (failed) return listOf(Record("dtls_err_$worker", "[DTLS] Поток $worker: $message", true, LogLevel.ERR))
+        val said = when {
+            message.contains("завершено") -> "Рукопожатие завершено, ключи SRTP установлены ✓"
+            message.isNotEmpty() -> message
+            else -> "Рукопожатие выполняется"
         }
+        return listOf(Record("dtls_status", "[DTLS] $said", false, LogLevel.OK))
+    }
+
+    private fun triedAgain(worker: Int, message: String, unfinished: Boolean): List<Record> {
         recorded.add(worker)
         val row = rows.getOrPut(worker, ::Row)
         row.failures += 1
@@ -36,25 +45,22 @@ internal class HandshakeRetries {
         val said = when {
             row.failures < IN_A_ROW -> {
                 val what = if (unfinished) "подключение не завершилось" else "нет ответа"
-                Record("stream_retry_$worker", "$stream $what, пробуем ещё раз", false)
+                Record("stream_retry_$worker", "$stream $what, пробуем ещё раз", false, LogLevel.NET)
             }
             row.failures == IN_A_ROW -> {
                 val what = if (row.heard) "подключение не завершается" else "сервер не отвечает"
-                Record("stream_failing_$worker", "$stream $what, $IN_A_ROW попытки подряд", true)
+                Record("stream_failing_$worker", "$stream $what, $IN_A_ROW попытки подряд", true, LogLevel.ERR)
             }
             else -> null
         }
-        return listOfNotNull(Record("$DETAIL_KEY$worker", "[DTLS] $stream $message", false), said)
+        return listOfNotNull(Record("$DETAIL_KEY$worker", "[DTLS] $stream $message", false, LogLevel.NET), said)
     }
 
-    /** [worker]'s handshake succeeded: its row is over. */
-    fun succeeded(worker: Int) {
-        rows.remove(worker)
-        recorded.remove(worker)
-    }
-
-    /** «Динамически» let streams go: one that starts again later begins a row of its own. */
-    fun streamsReleased() = rows.clear()
+    /**
+     * «Динамически» grows for a load: a stream that starts again now begins a row of its own. Not at its shrink: a stream let
+     * go in the middle of a handshake says how that one ended up to 8 s later (the review's F1).
+     */
+    fun streamsWanted() = rows.clear()
 
     /** The worker's own line on a failure recorded here («Ошибка (попытка N): инициализация SRTP»): it says nothing more. */
     fun covers(line: String): Boolean {
