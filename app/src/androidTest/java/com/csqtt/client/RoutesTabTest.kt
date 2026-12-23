@@ -2,7 +2,9 @@ package com.csqtt.client
 
 import androidx.activity.BackEventCompat
 import androidx.activity.findViewTreeOnBackPressedDispatcherOwner
+import androidx.compose.runtime.snapshots.Snapshot
 import androidx.compose.ui.platform.ViewRootForTest
+import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.semantics.getOrNull
 import androidx.compose.ui.test.assertIsDisplayed
@@ -213,7 +215,15 @@ class RoutesTabTest {
                 compose.waitUntil(5_000) { displayed("Ящик Госключ") }
                 assertFalse(displayed("Приложение 01"))
                 assertTrue(displayed("Готовые списки"))
-                compose.onNodeWithText("Готовые списки").performClick()
+                // a phone draws the new order in the frame after the tap, before that frame's layout. The rule's clock lets the
+                // layout go first: the list, at its head in the old order, then keeps its first row in view by its key, and what
+                // was added stands above it. So the tap and its frame are one step here, as on a phone.
+                val tap = compose.onNodeWithText("Готовые списки").fetchSemanticsNode().config[SemanticsActions.OnClick].action
+                compose.runOnUiThread {
+                    checkNotNull(tap)()
+                    Snapshot.sendApplyNotifications()
+                    compose.mainClock.advanceTimeByFrame()
+                }
 
                 // what it added, ticked, at the head with the rest of the choice, the list at its start — nothing stored yet
                 compose.waitUntil(5_000) { shown("Выбрано: 3 · идут напрямую") }
