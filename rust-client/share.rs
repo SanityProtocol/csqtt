@@ -2,7 +2,7 @@
 //!
 //! Android sends what the guests send into a tun of its own beside the VPN's, already translated to that tun's address
 //! ([SHARE_ADDRESS]). The server takes packets from the session's tunnel address only, so a guest's packet gets that
-//! address and a port of a pool the phone itself does not use, and then goes the phone's own road (the dispatcher's
+//! address and a port of a pool the phone itself seldom uses, and then goes the phone's own road (the dispatcher's
 //! dispatch). On the way back a packet to a pool port a guest holds is the guest's; everything else is the phone's.
 //!
 //! The pool port is made from the guest's ([home]), so a restarted core, whose table is empty, gives a live connection
@@ -10,7 +10,7 @@
 //! no lock here, and with no sharing since the core's start they cost one load each way.
 //!
 //! A guest gets the internet only: IPv4, TCP, UDP and ping, no private address. The share tun names two resolvers of its
-//! own ([SHARE_RESOLVERS]), which stand for whatever the tunnel's resolvers are now.
+//! own ([SHARE_RESOLVERS]), which stand for whatever the tunnel's resolvers are now, for DNS alone.
 
 use crate::{
     direct_relay::is_local_or_private_ip,
@@ -244,6 +244,10 @@ impl Guests {
             let l4 = header_len(packet);
             if packet.len() < l4 + L4_LEAST[kind] || (kind == PING && packet[l4] != ECHO_REQUEST) {
                 return refuse(&counts.other);
+            }
+            // the resolver may be the server itself, and a guest gets its DNS alone, not its panel
+            if asked.is_some() && (kind == PING || word(packet, l4 + TO_AT[kind]) != 53) {
+                return refuse(&counts.private);
             }
             let from = l4 + FROM_AT[kind];
             let Some(port) = self.port_for(kind, word(packet, from), asked, target) else {
@@ -697,6 +701,12 @@ mod tests {
             assert!(!out(&share, &mut packet(6, SHARE_ADDRESS, private, 40000, 80, b"")), "{private:?}");
         }
         assert_eq!(count(|counts| &counts.private), 6);
+        // a resolver may be the server: its DNS alone, by UDP and TCP
+        for (protocol, first, second) in [(6, 40000, 46002), (17, 40000, 123), (1, 8, 40000)] {
+            assert!(!out(&share, &mut packet(protocol, SHARE_ADDRESS, SHARE_RESOLVERS[0], first, second, b"")));
+        }
+        assert_eq!(count(|counts| &counts.private), 9);
+        assert!(out(&share, &mut packet(6, SHARE_ADDRESS, SHARE_RESOLVERS[0], 40000, 53, b"")));
         assert!(out(&share, &mut packet(6, SHARE_ADDRESS, [172, 32, 0, 1], 40000, 80, b"")));
         // another source than the share tun's, IPv6, another protocol, a ping's answer, no tunnel address yet
         assert!(!out(&share, &mut packet(6, [192, 168, 43, 9], SITE, 40000, 80, b"")));

@@ -5715,18 +5715,42 @@ async fn the_guests_packets_stay_out_of_the_streams_counters() {
     for entry in rig.dispatcher.workers_snapshot().iter() {
         rig.dispatcher.register(WorkerChannels { counters: Some(counters.clone()), ..entry.channels.clone() });
     }
-    for (counted, expected) in [(false, 0), (true, 3)] {
-        for length in [600, 1400] {
-            let mut packet = rig.pool.acquire();
-            packet.read_area()[..length].fill(0x5a);
-            packet.set_read_len(length).unwrap();
-            rig.dispatcher.dispatch_from(packet, counted).await;
+    rig.dispatcher.share.set_tunnel("10.66.67.2");
+    rig.dispatcher.share.open(b"1.1.1.1", 8);
+    // the 1400-byte packet leaves as two pieces
+    for (shared, counted, left) in [(true, 0, 3), (false, 3, 6)] {
+        let (system, tun) = std::os::unix::net::UnixDatagram::pair().unwrap();
+        tun.set_nonblocking(true).unwrap();
+        let device = tokio::io::unix::AsyncFd::new(std::fs::File::from(std::os::fd::OwnedFd::from(tun))).unwrap();
+        let stop = CancellationToken::new();
+        let reader = tokio::spawn(rig.dispatcher.clone().read_tun(
+            Arc::new(device),
+            rig.pool.clone(),
+            Arc::new(Stats::default()),
+            stop.clone(),
+            shared,
+        ));
+        for length in [600u16, 1400] {
+            let mut packet = vec![0u8; usize::from(length)];
+            packet[0] = 0x45;
+            packet[2..4].copy_from_slice(&length.to_be_bytes());
+            (packet[8], packet[9]) = (64, 17);
+            packet[12..20].copy_from_slice(&[192, 0, 2, 1, 203, 0, 113, 7]);
+            packet[20..22].copy_from_slice(&40001u16.to_be_bytes());
+            packet[24..26].copy_from_slice(&(length - 20).to_be_bytes());
+            system.send(&packet).unwrap();
         }
-        assert_eq!(counters.up.packets.get(), expected, "counted: {counted}");
+        let sent = || rig.relay.meters.iter().map(|m| m.upstream_packets.load(Ordering::Relaxed)).sum::<u64>();
+        for _ in 0..500 {
+            if sent() >= left {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        stop.cancel();
+        reader.await.unwrap();
+        assert_eq!((sent(), counters.up.packets.get()), (left, counted), "the share tun: {shared}");
     }
-    tokio::time::sleep(Duration::from_millis(300)).await;
-    let sent: u64 = rig.relay.meters.iter().map(|m| m.upstream_packets.load(Ordering::Relaxed)).sum();
-    assert_eq!(sent, 6, "every packet left, counted or not");
     shutdown_fifty_stream_rig(rig).await;
 }
 

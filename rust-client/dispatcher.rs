@@ -1047,6 +1047,15 @@ impl Dispatcher {
                     .await;
             });
 
+            // what came before this tun may have come before sharing began or the address was known: a guest's answer among it
+            // would meet the phone's kernel, which resets the connection
+            if self.share.sharing().is_some() {
+                for _ in 0..self.inbound.len() {
+                    if let Some(packet) = self.inbound.pop() {
+                        self.push_inbound(packet);
+                    }
+                }
+            }
             let write_dispatcher = self.clone();
             let write_cancel = generation_cancel.clone();
             let write_stats = stats.clone();
@@ -1232,7 +1241,7 @@ impl Dispatcher {
     }
 
     #[cfg(unix)]
-    async fn read_tun(
+    pub(crate) async fn read_tun(
         self: Arc<Self>,
         device: Arc<tokio::io::unix::AsyncFd<File>>,
         pool: Arc<PacketPool>,
@@ -1678,7 +1687,7 @@ impl Dispatcher {
     }
 
     /// `counted`: see [Self::send_to_workers]
-    pub(crate) async fn dispatch_from(&self, mut packet: PacketBuf, counted: bool) {
+    async fn dispatch_from(&self, mut packet: PacketBuf, counted: bool) {
         self.inspect_domain_routing(&packet);
         if let Some(relay) = &self.direct_relay
             && relay.try_handle(&packet).await
@@ -2466,6 +2475,75 @@ mod tests {
         assert!(!cancel.is_cancelled());
         assert_eq!(dispatcher.termination(), None);
         tokio::time::timeout(WAIT, dispatcher.shutdown()).await.expect("sharing holds the core's end");
+    }
+
+    /// Card p3-share-path: after a core restart a site's segment comes before the address is known, or before the share tun; it
+    /// waits for the phone's tun, the last one handed over, and still goes to its guest.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_early_answer_waits_for_its_guest() {
+        use crate::tun::tests::{receive_ack, send_fd_with_text};
+        use std::os::{fd::OwnedFd, unix::net::UnixDatagram};
+        // 40001's pool port, and a port of the phone's own
+        const PORTS: [u16; 2] = [9281, 40001];
+        for address_first in [false, true] {
+            let name = |what: &str| format!("csqtt-early-{what}-{}-{}", std::process::id(), rand::random::<u64>());
+            let (share_name, vpn_name) = (name("share"), name("vpn"));
+            let (pool, cancel) = (PacketPool::new(16), CancellationToken::new());
+            let (dispatcher, _) = Dispatcher::start_with_domain_routing(
+                "127.0.0.1:0",
+                Some(vpn_name.clone()),
+                Some(share_name.clone()),
+                pool.clone(),
+                Arc::new(Stats::default()),
+                cancel.clone(),
+                DomainRoutingConfig::default(),
+                3,
+            )
+            .await
+            .unwrap();
+            let hand_over = async |name: &str| {
+                while !std::fs::read_to_string("/proc/net/unix").unwrap().contains(name) {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                let (system, tun) = UnixDatagram::pair().unwrap();
+                system.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+                let connection = send_fd_with_text(name, &File::from(OwnedFd::from(tun)), b"1.1.1.1");
+                assert_eq!(receive_ack(&connection), 1);
+                (system, connection)
+            };
+            let arrive = || {
+                for port in PORTS {
+                    let mut bytes = ipv4_packet(6, 443, port, 60);
+                    bytes[12..16].copy_from_slice(&[203, 0, 113, 7]);
+                    bytes[16..20].copy_from_slice(&[10, 66, 67, 2]);
+                    let mut packet = pool.acquire();
+                    packet.extend_tail(bytes.len()).unwrap().copy_from_slice(&bytes);
+                    dispatcher.push_inbound(packet);
+                }
+            };
+            let share_tun;
+            if address_first {
+                dispatcher.share.set_tunnel("10.66.67.2");
+                arrive();
+                share_tun = hand_over(&share_name).await;
+            } else {
+                share_tun = hand_over(&share_name).await;
+                arrive();
+                dispatcher.share.set_tunnel("10.66.67.2");
+            }
+            while dispatcher.share.sharing().is_none() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            let vpn_tun = hand_over(&vpn_name).await;
+            for (system, address) in [(&share_tun.0, [192, 0, 2, 1]), (&vpn_tun.0, [10, 66, 67, 2])] {
+                let mut packet = [0u8; 100];
+                assert_eq!(system.recv(&mut packet).unwrap(), 60, "address first: {address_first}");
+                assert_eq!(packet[16..20], address);
+                assert_eq!(packet[22..24], 40001u16.to_be_bytes());
+            }
+            tokio::time::timeout(Duration::from_secs(5), dispatcher.shutdown()).await.unwrap();
+        }
     }
 
     #[test]
