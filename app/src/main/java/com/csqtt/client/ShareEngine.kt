@@ -59,9 +59,10 @@ internal sealed interface ShareState {
     data object Stopping : ShareState
     /**
      * The hotspot we started may be on and csqtt cannot switch it off: the user is asked to. Its guests stay in our network
-     * while csqtt lives; [past]: csqtt and the helper were both gone, and the guests go past the VPN.
+     * while csqtt lives; [past]: csqtt and the helper were both gone, and the guests go past the VPN. [lacks]: what kept a new
+     * helper from starting when sharing was asked for again.
      */
-    data class Lost(val past: Boolean) : ShareState
+    data class Lost(val past: Boolean, val lacks: ShareEnd? = null) : ShareState
 }
 
 /** Where the hotspot goes out: nowhere yet, through our network, or past the VPN. */
@@ -326,7 +327,7 @@ internal class ShareEngine(private val world: ShareWorld) {
         if (mayBeOn) {
             show(ShareState.Stopping)
             if (hands == null || !hands.alive.value || !switchOff(hands)) {
-                show(ShareState.Lost(past))
+                show(ShareState.Lost(past, why.takeIf { it == ShareEnd.NeedsWifi || it == ShareEnd.NeedsDebugging || it == ShareEnd.NotSetUp }))
                 return
             }
         }

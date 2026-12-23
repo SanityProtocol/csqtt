@@ -374,7 +374,8 @@ class ShareEngineTest {
             phone.obstacle = ShareEnd.NeedsDebugging
             engine.on()
             advanceTimeBy(3_000)
-            assertEquals(ShareState.Lost(past = true), engine.state.value)
+            assertEquals("and why", ShareState.Lost(past = true, lacks = ShareEnd.NeedsDebugging), engine.state.value)
+            assertTrue(phone.kept)
             phone.obstacle = null
             phone.next.hotspot.value = HotspotView(true, 1, ShareWay.Other)
             engine.on()
