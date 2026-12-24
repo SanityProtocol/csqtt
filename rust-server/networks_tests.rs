@@ -33,7 +33,7 @@ fn tells(server: &mut Server, session: &Arc<Session>, now: Instant) -> Vec<Vec<S
     told(&server.words_for(session.id))
 }
 
-fn packet(from: [u8; 4], to: [u8; 4]) -> Vec<u8> {
+pub(super) fn packet(from: [u8; 4], to: [u8; 4]) -> Vec<u8> {
     let mut packet = vec![0u8; 28];
     (packet[0], packet[3], packet[8], packet[9]) = (0x45, 28, 64, 17);
     packet[12..16].copy_from_slice(&from);
@@ -253,8 +253,8 @@ async fn a_dataplane_made_anew_starts_with_the_networks_the_server_has() {
 
 /// Keeps what is written to the TUN and which device's packets were asked to go down.
 #[derive(Default)]
-struct Kept {
-    tun: Vec<Vec<u8>>,
+pub(super) struct Kept {
+    pub(super) tun: Vec<Vec<u8>>,
     down: std::cell::RefCell<Vec<usize>>,
 }
 

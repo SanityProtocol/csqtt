@@ -1672,11 +1672,9 @@ pub(crate) enum ProtocolCommand {
         worker_id: u16,
         desired_count: u16,
     },
+    /// The datagram that asked for the tunnel, once it is there
     InjectTun {
         session_id: u64,
-        // swg-panel: the sending session's assigned tunnel address, so the executor can drop a spoofed source
-        // on this pre-tunnel path exactly as write_ingress_packet does on the steady-state path.
-        ip: [u8; 4],
         payload: Vec<u8>,
     },
     UpdateEpoch {
@@ -4199,19 +4197,10 @@ impl DataplaneLogic for ProtocolEngine {
             } => {
                 self.activate_tunnel(session_id, ip, registration_id, worker_id, desired_count);
             }
-            ProtocolCommand::InjectTun {
-                session_id,
-                ip,
-                payload,
-            } => {
-                // swg-panel: the same source guard as write_ingress_packet — never write a spoofed source to TUN.
-                if uplink_source_matches(&payload, Some(ip))
-                    && let Some(slot) = self.by_id.get(&session_id).copied()
-                    && sink.write_tun(&payload)
-                {
-                    let session = &mut self.sessions[slot];
-                    session.up_total = session.up_total.saturating_add(payload.len() as u64);
-                    session.record_debug_up(payload.len() as u64, self.debug_enabled);
+            ProtocolCommand::InjectTun { session_id, payload } => {
+                // ActivateTunnel came before it: the same path and the same source guard as every later datagram
+                if let Some(slot) = self.by_id.get(&session_id).copied() {
+                    self.write_ingress_packet(slot, &payload, sink);
                 }
             }
             ProtocolCommand::UpdateEpoch {
@@ -4412,18 +4401,22 @@ impl DataplaneLogic for ProtocolEngine {
                     .public
                     .last_inbound
                     .store(wall_now.saturating_sub(idle_ms / 1_000), Ordering::Relaxed);
-                if (session.registration_id.is_none() && idle_ms >= SESSION_SETUP_IDLE_MS)
+                // ended by the server, and the word of it (DropSession, DropPassword) found the queue full
+                if session.cold.public.cancel_token.is_cancelled()
+                    || (session.registration_id.is_none() && idle_ms >= SESSION_SETUP_IDLE_MS)
                     || (session.registration_id.is_some() && idle_ms >= SESSION_AUTH_IDLE_MS)
                 {
                     self.stale_slots.push(slot);
                 }
             }
             while let Some(slot) = self.stale_slots.pop() {
-                let reason = hot_session_idle_reason(
-                    self.sessions
-                        .get(slot)
-                        .is_some_and(|session| session.registration_id.is_some()),
-                );
+                let reason = self.sessions.get(slot).map_or("gone", |session| {
+                    if session.cold.public.cancel_token.is_cancelled() {
+                        "ended-by-the-server"
+                    } else {
+                        hot_session_idle_reason(session.registration_id.is_some())
+                    }
+                });
                 self.remove_slot_with_reason(slot, reason);
             }
             let mut ended = std::mem::take(&mut self.ice_ended);
@@ -4852,12 +4845,13 @@ fn is_idle_keepalive(payload: &[u8]) -> bool {
 #[inline(always)]
 fn should_flush_udp_immediately(payload: &[u8]) -> bool {
     // control messages only (send_plain); tunnel data goes through send_data_client. A non-priority control packet is
-    // dropped when the TX headroom is gone, and HASHES has no retry, so it is priority like ROUTING; NOTICE likewise (S9), and
-    // NETWORKS, which is said again only a minute later
+    // dropped when the TX headroom is gone, and HASHES has no retry, so it is priority like ROUTING; TURNLOGINS and NOTICE (S9)
+    // likewise, and NETWORKS, which is said again only a minute later
     payload.starts_with(b"GETCONF:")
         || payload.starts_with(b"TUNCONF:")
         || payload.starts_with(b"ROUTING:")
         || payload.starts_with(b"HASHES:")
+        || payload.starts_with(b"TURNLOGINS:")
         || payload.starts_with(b"NOTICE:")
         || payload.starts_with(b"NETWORKS:")
         || payload.starts_with(b"WORKERS:")
@@ -5288,17 +5282,8 @@ async fn process_ingress_before_tunnel_event(
                 "TUN",
                 &format!("{address}: tunnel setup pending: {error}"),
             );
-        } else if let Some(ip) = *lock_unpoison(&session.tunnel_ip) {
-            // swg-panel: ensure_control_tunnel resolved (and set) this session's assigned address; carry it so
-            // the executor can drop a spoofed source. No address ⇒ nothing to attribute the packet to ⇒ drop.
-            let _ = command(
-                &app,
-                ProtocolCommand::InjectTun {
-                    session_id,
-                    ip,
-                    payload,
-                },
-            );
+        } else {
+            let _ = command(&app, ProtocolCommand::InjectTun { session_id, payload });
         }
     }
 }
@@ -7421,6 +7406,9 @@ mod controls_tests;
 #[cfg(test)]
 #[path = "networks_tests.rs"]
 mod networks_tests;
+#[cfg(test)]
+#[path = "engine_tests.rs"]
+mod engine_tests;
 
 #[cfg(test)]
 #[path = "address_rest_tests.rs"]
@@ -7559,6 +7547,7 @@ mod tests {
         assert!(!is_control_payload(b"NOTICE:START:1"), "the client never sends a set");
         assert!(should_flush_udp_immediately(b"NOTICE:1:1:H4sI"));
         assert!(should_flush_udp_immediately(b"NETWORKS:{}") && is_dpi_control(b"NETWORKS:{}"));
+        assert!(should_flush_udp_immediately(b"TURNLOGINS:1:1:H4sI"));
         assert!(is_dpi_control(b"NOTICE:FINISH:1") && is_dpi_control(b"NOTICEACK:a:1"));
         // an IPv4 packet whose header starts with N (IHL 14) is tunnel data, not an ack
         assert!(!is_control_payload(&[0x4e, 0x00, 0x00, 0x54, 0, 0, 0, 0]));
