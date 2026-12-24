@@ -82,7 +82,7 @@ const DIRECT_PER_SOURCE_PER_MIN: u32 = 60;
 /// address — the one probe left that named the server; the operator, 2026-12-09: «Fix now»).
 const ANSWERED_KEEP_SECS: u64 = 2 * turn_logins::REQUEST_WINDOW_SECS;
 const KEY_FILE: &str = "vk-account.key";
-const SEALED_FILE: &str = "vk-account.sealed";
+pub(crate) const SEALED_FILE: &str = "vk-account.sealed";
 /// The issued logins, sealed with the account's key: a restart keeps rule (a) and «the same ones to a reconnect» (F5)
 const LOGINS_FILE: &str = "vk-logins.sealed";
 /// The account mint's words for VK's 429: the mint's caller reads it as a limit ([Refused::Limited]).
@@ -264,7 +264,7 @@ pub(crate) fn write_private(path: &std::path::Path, bytes: &[u8]) -> Result<()> 
     std::fs::rename(&temporary, path).with_context(|| format!("запись {}", path.display()))
 }
 
-const VK_AAD: &[u8] = b"csqtt vk account";
+pub(crate) const VK_AAD: &[u8] = b"csqtt vk account";
 
 fn seal(key: &[u8; 32], plain: &[u8]) -> Result<String> {
     seal_with(key, VK_AAD, plain)

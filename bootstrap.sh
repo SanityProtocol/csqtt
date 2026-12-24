@@ -96,11 +96,12 @@ judge() {
 		for (b = 16; b < 32; b++) if ((r = block(172, b, all)) != "") return r
 		return block(192, 168, all)
 	}
-	# what is listened on or claimed, and the ports of the stock servers and of swgPanel (Proposer.FAMILY_PORTS, SWG_PORTS)
-	function busy(p) {return (p in port) || p == 46000 || p >= 46002 && p <= 46004 || p == 46100 || p == 46102 || p >= 42821 && p <= 42899 || p == 51820 || p >= 56000 && p <= 56009}
+	# what is listened on or claimed, and the ports of swgPanel (Proposer.SWG_PORTS); the family ports are never drawn, only taken when asked for
+	function family(p) {return p == 46000 || p >= 46002 && p <= 46004 || p == 46100 || p == 46102}
+	function busy(p) {return (p in port) || p >= 42821 && p <= 42899 || p == 51820 || p >= 56000 && p <= 56009}
 	function pick(want, other, p) {
 		if (want != "") {if (want !~ /^[0-9]+$/ || want + 0 < 1024 || want + 0 > 65535 || busy(want + 0) || want + 0 == other) print "bad|" want; return want + 0}
-		do p = 40000 + int(rand() * 20000); while (busy(p) || p == other)
+		do p = 40000 + int(rand() * 20000); while (busy(p) || family(p) || p == other)
 		return p
 	}
 	{delete v; for (i = 3; i <= NF; i++) {k = $i; sub(/=.*/, "", k); v[k] = substr($i, length(k) + 2)}}
@@ -494,7 +495,7 @@ cmd_uninstall() {
 	[ "$PICK_WHAT" != move ] || die "$(moving "$un_id")"
 	# (run.sh refuses it too: said here before the question)
 	[ ! -f "$STATE/$un_id/docker" ] || docker info >/dev/null 2>&1 || die "sqc-$un_id работает в Docker, а Docker не отвечает. Запустите его (systemctl start docker) и повторите. Ничего не изменено"
-	say "Будет удалён sqc-$un_id: сервер, веб-панель, все пользователи, пароли и настройки. Вернуть их будет нельзя."
+	say "Будет удалён sqc-$un_id: сервер, веб-панель, все пользователи, пароли и настройки. Вернуть их можно будет только из скачанной копии."
 	# (no default: Enter alone is a no)
 	[ $YES = 1 ] || { ask "Введите «удалить» (или yes):" ''; case $REPLY in удалить | yes) ;; *) die "Ничего не изменено" ;; esac; }
 	plan_remove "$un_id" >"$T/up/plan"

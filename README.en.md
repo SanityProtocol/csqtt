@@ -71,6 +71,36 @@ older apps. On an «Отдельно» server both its switches, «Провер�
 are on — on a new one and after an update from the app; to let older apps connect, switch both off in the server's web
 panel. On swgPanel they are on for new servers and are switched in swgPanel itself.
 
+### Backup
+
+In the server's web panel: «Настройки» (Settings) → «Резервная копия» (Backup) → «Сохранить копию» (Save a copy). The file
+holds the clients, groups, rules, messages and settings. Keep it somewhere other than the server.
+
+- **With a password,** the VK and Dion sign-ins go in too, and the panel's certificate if the server made it itself. A
+  forgotten password cannot be recovered.
+- **Without a password,** anyone who gets the file can open it and has every client's access.
+
+While it has clients, the server also keeps a copy of its own every day, the last seven of them. They do not help when the server itself is lost.
+
+**I broke something.** «Восстановить из копии» (Restore from a copy) → a copy on the server or a file. The panel shows who
+goes, who comes back and what changes, and only then asks for the panel's password. Changed your mind? «Вернуть как было»
+(Put it back).
+
+**The server is gone, the new one has the same address.**
+
+1. Install the server again with the ports it had: in the app, or with the command and `install --port … --web-port …`. If
+   it had a domain, name it: in the app, or with `--address`. If you do not remember the ports, the panel names them once
+   you choose the file.
+2. Sign in to the new panel with its own password and restore the copy. The old links work again. If the copy has no password,
+   the app may ask clients to check the subscription's certificate.
+
+**The new server has another address.** If the links lead to a domain, point it at the new server first, then do the same. If
+they lead to an IP address, do the same and give clients new links from «Клиенты» (Clients).
+
+A file from 2.5 or 2.6.0 («Экспорт») works too: the panel says what it lacks. It does not name the panel's port, and for older
+apps to connect to a new server, switch off both switches of «Защита от сканеров». «Добавить к имеющимся» (Add to what is here)
+takes from a copy only those the server does not have. swgPanel has a backup of its own.
+
 ## Connecting
 
 The server's owner gives you a `csqtt://` link or a QR code — from the server's web panel or from a swgPanel

@@ -121,6 +121,18 @@ class ManagerTest {
     }
 
     @Test
+    fun theOldPortsAreNeverDrawn() {
+        // free are only them and 60 others: a draw that did not look would soon give one (card p3-backup)
+        val free = Proposer.FAMILY_PORTS + (45_000..45_059)
+        val (c, inv) = box(*(Proposer.PORT_LO..Proposer.PORT_HI).filter { it !in free }
+            .map { "CSQTT_INV|listen|proto=udp|addr=0.0.0.0|port=$it|comm=x|pid=1" }.toTypedArray())
+        repeat(100) { seed ->
+            val p = Proposer.propose(c, inv, Random(seed))
+            assertTrue("seed $seed: ${p.udpPort}, ${p.webPort}", p.udpPort in 45_000..45_059 && p.webPort in 45_000..45_059)
+        }
+    }
+
+    @Test
     fun takenSubnetsPortsAndSlotsAreSkippedOrRefused() {
         // 10.77.0.0/24 an address, 10.77.1.0/24 a route, 10.77.2.0/24 a claim: the first free is 10.77.3.0/24
         val (c, inv) = box(
@@ -132,8 +144,10 @@ class ManagerTest {
         val p = Proposer.propose(c, inv, Random(7))
         assertEquals("10.77.3.0/24", p.subnet)
         assertEquals("sqc1", p.iface)
-        // an edit that takes a listener's port, the family's, or an unknown slot says which field and why
-        val bad = p.copy(udpPort = 41000, webPort = 46002, slot = 9, webBind = "0.0.0.0", subnet = "10.77.1.0/24")
+        // the family's ports are never proposed, but a server put back from a copy asks for them (card p3-backup)
+        assertEquals(emptyList<ProposalProblem>(), Proposer.problems(p.copy(udpPort = 46000, webPort = 46002), c, inv))
+        // an edit that takes a listener's port, swgPanel's, or an unknown slot says which field and why
+        val bad = p.copy(udpPort = 41000, webPort = 56000, slot = 9, webBind = "0.0.0.0", subnet = "10.77.1.0/24")
         assertEquals(setOf("udpPort", "webPort", "slot", "webBind", "subnet"), Proposer.problems(bad, c, inv).map { it.field }.toSet())
         // six instances of ours already hold slots 2–7: a seventh is refused with the reason
         val ours = (2..7).flatMap { slot ->

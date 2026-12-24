@@ -1310,6 +1310,8 @@ async fn async_main() -> Result<()> {
     }
 
     let mut db = load_database(&args.config_dir)?;
+    // card p3-backup: a restore's accounts and certificate take their place before anything reads them
+    web_panel::backup::finish_restore(&args.config_dir, db.restored.as_ref());
     db.admin_id.clear();
     db.bot_token.clear();
     db.web_sessions.clear();
@@ -1589,6 +1591,7 @@ async fn async_main() -> Result<()> {
         tokio::spawn(swgpanel_desired_loop(app.clone(), desired));
     } else {
         tokio::spawn(protocol::password_janitor(app.clone()));
+        tokio::spawn(web_panel::backup::copies_loop(app.clone()));
     }
     tokio::spawn(password_epoch_sweeper(app.clone()));
     tokio::spawn(ice_count_heartbeat(app.clone()));

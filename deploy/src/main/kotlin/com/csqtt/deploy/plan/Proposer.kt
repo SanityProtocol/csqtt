@@ -44,7 +44,10 @@ object Proposer {
     const val PORT_LO = 40_000
     const val PORT_HI = 59_999
 
-    /** The family's own ports (main, side, the diagnostics): a stock install may come back on them. */
+    /**
+     * The family's own ports (main, side, the diagnostics): a stock install may come back on them. Never proposed; taken when asked
+     * for, so that a server put back from a copy keeps the ports its people's links name (card p3-backup).
+     */
     val FAMILY_PORTS = setOf(46_000, 46_002, 46_003, 46_004, 46_100, 46_102)
 
     /** swg-panel's own pools (§1.5): its dial-in exits' 42821–42899, WireGuard's 51820, its WDTT and csqtt defaults from 56000. */
@@ -90,7 +93,7 @@ object Proposer {
             ?: throw ProposalRefused("все частные подсети /24 на сервере заняты" + (covering(takenNets(classification, inv))?.let { " (${it.name})" } ?: ""))
         val slot = SLOTS.firstOrNull { it !in usedSlots(classification) }
             ?: throw ProposalRefused("на сервере уже ${SLOTS.count()} наших экземпляров — больше не поддерживается")
-        val ports = takenPorts(classification, inv)
+        val ports = FAMILY_PORTS + takenPorts(classification, inv)
         fun pick(other: Int?): Int {
             repeat(10_000) {
                 val port = PORT_LO + random.nextInt(PORT_HI - PORT_LO + 1)
@@ -282,7 +285,7 @@ object Proposer {
     }
 
     private fun takenPorts(c: Classification, inv: Inventory): Set<Int> =
-        FAMILY_PORTS + SWG_PORTS + c.installations.flatMap { listOfNotNull(it.claims.udpPort, it.claims.webPort) } + inv.listens.mapNotNull { it.port }
+        SWG_PORTS + c.installations.flatMap { listOfNotNull(it.claims.udpPort, it.claims.webPort) } + inv.listens.mapNotNull { it.port }
 
     private fun ip(a: Int, b: Int): Int = (a shl 24) or (b shl 16)
     private fun text(n: Int): String = "${n ushr 24 and 255}.${n ushr 16 and 255}.${n ushr 8 and 255}.${n and 255}"

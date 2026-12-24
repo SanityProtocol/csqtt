@@ -89,6 +89,26 @@ pub fn device_from_hex(hex: &str) -> Option<u128> {
     (hex.len() == 32 && hex.bytes().all(|byte| byte.is_ascii_hexdigit())).then(|| u128::from_str_radix(hex, 16).ok()).flatten()
 }
 
+/// Card p3-backup: the bindings inside a copy, each `[device id, bound_at, last_at]`.
+pub mod bound_json {
+    use super::{BoundDevice, device_from_hex, device_hex};
+    use serde::{Deserialize, Deserializer, Serialize, Serializer, de::Error};
+
+    pub fn serialize<S: Serializer>(bound: &[BoundDevice], serializer: S) -> Result<S::Ok, S::Error> {
+        bound.iter().map(|one| (device_hex(one.device), one.bound_at, one.last_at)).collect::<Vec<_>>().serialize(serializer)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<BoundDevice>, D::Error> {
+        Vec::<(String, i64, i64)>::deserialize(deserializer)?
+            .into_iter()
+            .map(|(device, bound_at, last_at)| {
+                let device = device_from_hex(&device).ok_or_else(|| D::Error::custom("a device id is 32 hex digits"))?;
+                Ok(BoundDevice { device, bound_at, last_at })
+            })
+            .collect()
+    }
+}
+
 /// desired.json's `unbind`: `<device id>@<bound_at>`, one exact binding.
 pub fn parse_unbind(text: &str) -> Option<(u128, i64)> {
     let (device, bound_at) = text.split_once('@')?;

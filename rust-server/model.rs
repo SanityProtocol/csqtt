@@ -218,7 +218,7 @@ pub struct PasswordEntry {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub no_id_at: Option<i64>,
     /// Card p3-controls-server: the devices that hold the key's places while «bind to device» is on (table `bound_devices`)
-    #[serde(skip)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty", with = "crate::owner_controls::bound_json")]
     pub bound: Vec<crate::owner_controls::BoundDevice>,
 }
 
@@ -568,6 +568,18 @@ pub struct Database {
     /// `--desired`, swg-panel's (desired.json `notices`); tables `notices` and `notice_acks`
     #[serde(default)]
     pub notices: BTreeMap<String, Notice>,
+    /// Card p3-backup: the last restore from a copy (meta row `restored`), written with the state it brought; never in a copy
+    #[serde(skip)]
+    pub restored: Option<Restored>,
+}
+
+/// Card p3-backup: a restore that reached the store. `id` names the files staged beside it (backup.rs, `finish_restore`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Restored {
+    pub id: String,
+    pub at: i64,
+    /// when the copy was made
+    pub from: i64,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -1340,6 +1352,12 @@ pub fn is_expired(entry: &PasswordEntry) -> bool {
     entry.expires_at != 0 && now() > entry.expires_at
 }
 
+/// Whether the server removes a client: its term is over. One a restore brought back with its term already over stays a day, so that
+/// the owner can prolong it (card p3-backup); it cannot connect meanwhile.
+pub fn is_overdue(entry: &PasswordEntry, restored: Option<&Restored>) -> bool {
+    is_expired(entry) && !restored.is_some_and(|restored| entry.expires_at <= restored.at && now() < restored.at.saturating_add(86_400))
+}
+
 /// S9 (card p3-b8-notices): a message's text, at most this many characters (code points)
 pub const NOTICE_TEXT_MAX: usize = 1000;
 /// S9: at most this many live messages a server; a password gets at most these
@@ -2025,6 +2043,7 @@ fn write_database_snapshot(connection: &mut Connection, db: &Database) -> Result
         // card p3-swg-server: the accounts' state for the swg panel, only under --desired (empty otherwise: no row)
         ("vk_account", (!db.swg_vk_account.is_empty()).then(|| db.swg_vk_account.clone())),
         ("dion_account", (!db.swg_dion_account.is_empty()).then(|| db.swg_dion_account.clone())),
+        ("restored", db.restored.as_ref().and_then(|restored| serde_json::to_string(restored).ok())),
     ] {
         match value {
             Some(value) => transaction
@@ -2398,6 +2417,7 @@ fn read_database_snapshot(config_dir: &Path) -> Result<Database> {
                     db.address_given_back = rows.into_iter().collect();
                 }
                 "link_title" => db.set_link_title(value),
+                "restored" => db.restored = serde_json::from_str(&value).ok(),
                 _ => {}
             }
         }

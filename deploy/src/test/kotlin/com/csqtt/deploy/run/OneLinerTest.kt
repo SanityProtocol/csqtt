@@ -128,6 +128,13 @@ class OneLinerTest {
         // app's own proposal gives up after 10 000 draws)
         val busy = box(*(40_000..59_999).filter { it % 10 != 0 }.map { "CSQTT_INV|listen|proto=udp|addr=0.0.0.0|port=$it|comm=x|pid=1" }.toTypedArray())
         for (seed in 1..5) agrees("few ports, seed $seed", busy, seed)
+        // the ports of servers of old are taken when typed and never drawn (card p3-backup): here only they and two more are free
+        val old = box(*(40_000..59_999).filter { it !in Proposer.FAMILY_PORTS && it != 45_001 && it != 45_003 }
+            .map { "CSQTT_INV|listen|proto=udp|addr=0.0.0.0|port=$it|comm=x|pid=1" }.toTypedArray())
+        for (seed in 1..5) {
+            val drawn = judge(old, seed = seed).filter { it.startsWith("udp=") || it.startsWith("web=") }.map { it.substringAfter('=').toInt() }
+            assertEquals("seed $seed", setOf(45_001, 45_003), drawn.toSet())
+        }
     }
 
     @Test
@@ -136,9 +143,11 @@ class OneLinerTest {
         val inv = Inventory.from((LineCodec.parse(here) as Report.Complete).lines)
         val c = Classifier.classify(inv)
         val fresh = Proposer.propose(c, inv)
-        for (port in listOf(1023, 1024, 8443, 8444, 42821, 42899, 42900, 46000, 46001, 46003, 46100, 46101, 51820, 56000, 56009, 56010, 65535, 65536)) {
+        for (port in listOf(1023, 1024, 8443, 8444, 42821, 42899, 42900, 46000, 46001, 46002, 46003, 46004, 46100, 46101, 46102, 51820, 56000, 56009, 56010, 65535, 65536)) {
             val ok = Proposer.problems(fresh.copy(udpPort = port), c, inv).isEmpty()
             assertEquals("$port", ok, judge(here, udp = "$port").none { it.startsWith("bad|") })
+            val web = Proposer.problems(fresh.copy(webPort = port), c, inv).isEmpty()
+            assertEquals("the panel's $port", web, judge(here, web = "$port").none { it.startsWith("bad|") })
         }
         assertTrue("udp=12345" in judge(here, udp = "12345", web = "12346") && "web=12346" in judge(here, udp = "12345", web = "12346"))
         assertEquals(listOf("bad|12345"), judge(here, udp = "12345", web = "12345").filter { it.startsWith("bad|") })

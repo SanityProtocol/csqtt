@@ -31,6 +31,9 @@ use std::{
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+#[path = "backup.rs"]
+pub(crate) mod backup;
+
 #[derive(Clone)]
 struct WebState {
     app: Arc<App>,
@@ -778,6 +781,16 @@ fn authorized(app: &App, headers: &HeaderMap) -> bool {
     false
 }
 
+/// Whether a request comes from who signed in to the panel or has its password; the main password, which [authorized] takes too, is
+/// not that (card p3-backup).
+fn signed_in_to_panel(app: &App, headers: &HeaderMap) -> bool {
+    let session = |token: &str| app.web_sessions.get(&hash_token(token)).is_some_and(|expiry| *expiry > now());
+    let header = |name: &str| headers.get(name).and_then(|value| value.to_str().ok()).map(str::trim);
+    let bearer = header("authorization").and_then(|value| value.strip_prefix("Bearer ").or_else(|| value.strip_prefix("bearer ")));
+    cookie_tokens(headers).iter().any(|token| session(token))
+        || [header("x-api-key"), bearer].into_iter().flatten().map(str::trim).any(|key| !key.is_empty() && (secret_eq(key, &app.web_pass) || session(key)))
+}
+
 async fn auth_middleware(
     State(state): State<WebState>,
     request: Request<Body>,
@@ -1030,6 +1043,10 @@ fn login_source(peer: std::net::IpAddr, forwarded_for: Option<&str>, trust_xff: 
     peer.to_string()
 }
 
+fn trust_xff() -> bool {
+    std::env::var("CSQTT_TRUST_XFF").is_ok_and(|value| value == "1" || value.eq_ignore_ascii_case("true"))
+}
+
 async fn login(
     State(state): State<WebState>,
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
@@ -1039,8 +1056,7 @@ async fn login(
     if let Err(message) = validate_login_request(&request) {
         return (StatusCode::BAD_REQUEST, message).into_response();
     }
-    let trust_xff = std::env::var("CSQTT_TRUST_XFF")
-        .is_ok_and(|value| value == "1" || value.eq_ignore_ascii_case("true"));
+    let trust_xff = trust_xff();
     let source = login_source(addr.ip(), headers.get("x-forwarded-for").and_then(|v| v.to_str().ok()), trust_xff);
     if trust_xff
         && let Some(forwarded) = headers
@@ -2328,7 +2344,8 @@ async fn clients_create(
         if request.vk_token && owner_hashes(&db, &group_id).trim().is_empty() {
             return (StatusCode::BAD_REQUEST, OWNER_HASHES_FIRST).into_response();
         }
-        db.passwords.retain(|_, entry| !is_expired(entry));
+        let restored = db.restored.clone();
+        db.passwords.retain(|_, entry| !model::is_overdue(entry, restored.as_ref()));
 
         let client_name = if request.name.trim().is_empty() {
             model::generate_unique_client_name(model::existing_client_names_in_scope(
@@ -3107,8 +3124,8 @@ struct ExportClientEntry {
     device_limit: Option<u32>,
 }
 
-async fn api_export_get(State(state): State<WebState>) -> Response {
-    let db = state.app.db.read().await;
+/// The store as an export carries it: `/api/export`, and what «Добавить к имеющимся» takes from a copy.
+fn export_of(db: &model::Database, exported_at: i64) -> ServerExportData {
     let clients: Vec<ExportClientEntry> = db
         .passwords
         .iter()
@@ -3133,9 +3150,9 @@ async fn api_export_get(State(state): State<WebState>) -> Response {
             device_limit: entry.device_limit,
         })
         .collect();
-    let export = ServerExportData {
+    ServerExportData {
         version: EXPORT_VERSION,
-        exported_at: now(),
+        exported_at,
         main_password: db.main_password.clone(),
         dns: db.dns.clone(),
         dns_provider: db.dns_provider.clone(),
@@ -3152,8 +3169,11 @@ async fn api_export_get(State(state): State<WebState>) -> Response {
         groups: db.groups.clone(),
         routing_rules: db.routing_rules.clone(),
         clients,
-    };
-    drop(db);
+    }
+}
+
+async fn api_export_get(State(state): State<WebState>) -> Response {
+    let export = export_of(&*state.app.db.read().await, now());
     match serde_json::to_vec(&export) {
         Ok(file) if file.len() > EXPORT_LIMIT_BYTES => (StatusCode::CONFLICT, EXPORT_TOO_BIG).into_response(),
         Ok(file) => ([(header::CONTENT_TYPE, "application/json")], file).into_response(),
@@ -3179,6 +3199,73 @@ const EXPORT_VERSION: u32 = 2;
 /// every key, and is read as such a store is (`read_stored_default_limits_once`): a 3 is no own number.
 fn imported_device_limit(limit: Option<u32>, version: u32) -> Option<u32> {
     model::device_limit_in_range(limit).filter(|limit| version >= EXPORT_VERSION || *limit != model::DEFAULT_DEVICE_LIMIT)
+}
+
+/// A client of an export as the store keeps it, everything the file says of it.
+fn imported_entry(c: ExportClientEntry, version: u32) -> PasswordEntry {
+    PasswordEntry {
+        ip: c.ip,
+        expires_at: c.expires_at,
+        down_bytes: c.down_bytes,
+        up_bytes: c.up_bytes,
+        vk_hash: c.vk_hash,
+        ports: c.ports,
+        is_deactivated: c.is_deactivated,
+        name: c.name,
+        vk_hashes: c.vk_hashes,
+        vk_token_enabled: c.vk_token_enabled,
+        dtls_port: c.dtls_port,
+        wg_port: 0,
+        local_port: c.local_port,
+        group_id: c.group_id,
+        routing_rule_id: c.routing_rule_id,
+        sub_uuid: c.sub_uuid,
+        workers: c.workers.filter(|&w| (3..=100).contains(&w)),
+        device_limit: imported_device_limit(c.device_limit, version),
+        ..Default::default()
+    }
+}
+
+/// The settings of an export over the store's; what the file leaves out stays.
+fn import_settings(db: &mut model::Database, export: &ServerExportData, vk_works: bool) {
+    if !export.main_password.is_empty() && !db.passwords.contains_key(&export.main_password) {
+        db.main_password = export.main_password.clone();
+    }
+    if !export.dns.is_empty() {
+        db.dns = export.dns.clone();
+        db.dns_provider = export.dns_provider.clone();
+    }
+    if let Some(hours) = export.auto_restart_interval_hours {
+        db.set_auto_restart_interval_hours(hours);
+    }
+    if !export.vk_hashes.is_empty() {
+        db.vk_hashes = export.vk_hashes.clone();
+    }
+    if let Some(stored) = imported_vk_calls(&export.vk_calls, vk_works) {
+        db.vk_calls = stored;
+    }
+    match export.prov.as_str() {
+        model::PROV_VK => db.prov = String::new(),
+        model::PROV_DION => db.prov = model::PROV_DION.to_owned(),
+        _ => {}
+    }
+    if let Some(template) = &export.link_title
+        && link_title_template_ok(template).is_ok()
+    {
+        db.set_link_title(template.clone());
+    }
+    if let Some(limit) = model::device_limit_in_range(export.device_limit) {
+        db.device_limit = Some(limit);
+    }
+    if let Some(on) = export.strict_apps {
+        db.strict_apps = on;
+    }
+    if let Some(on) = export.bind_devices {
+        db.set_bind_devices(on);
+    }
+    if let Some(set) = &export.client_set {
+        db.client_set = set.clone().cleaned();
+    }
 }
 
 #[derive(Deserialize)]
@@ -3222,7 +3309,7 @@ async fn api_import_post(
     Json(payload): Json<ServerImportPayload>,
 ) -> Response {
     let export_opt = payload.config.or(payload.direct_config);
-    let Some(export) = export_opt else {
+    let Some(mut export) = export_opt else {
         return (StatusCode::BAD_REQUEST, "invalid or empty config").into_response();
     };
     let do_clients = payload.import_clients.unwrap_or(true);
@@ -3235,105 +3322,40 @@ async fn api_import_post(
         let mut db = state.app.db.write().await;
         if do_clients {
             let held = crate::protocol::held_addresses(&state.app);
-            for c in export.clients {
+            for c in std::mem::take(&mut export.clients) {
                 if !db.passwords.contains_key(&c.password) {
-                    let sub_uuid = if c.sub_uuid.trim().is_empty() {
-                        model::random_uuid_v4()
-                    } else {
-                        c.sub_uuid
-                    };
-                    let ip = model::import_ip(&db, &c.ip, &held);
-                    let client_name = if c.name.trim().is_empty()
-                        || model::is_client_name_taken(
-                            model::existing_client_names_in_scope(&db, &c.group_id, None),
-                            &c.name,
-                        ) {
-                        model::generate_unique_client_name(model::existing_client_names_in_scope(
-                            &db,
-                            &c.group_id,
-                            None,
-                        ))
-                    } else {
-                        c.name
-                    };
-                    db.passwords.insert(
-                        c.password.clone(),
-                        PasswordEntry {
-                            ip,
-                            expires_at: c.expires_at,
-                            down_bytes: c.down_bytes,
-                            up_bytes: c.up_bytes,
-                            vk_hash: c.vk_hash,
-                            ports: c.ports,
-                            is_deactivated: c.is_deactivated,
-                            name: client_name,
-                            vk_hashes: c.vk_hashes,
-                            vk_token_enabled: c.vk_token_enabled,
-                            dtls_port: c.dtls_port,
-                            wg_port: 0,
-                            local_port: c.local_port,
-                            group_id: c.group_id,
-                            routing_rule_id: c.routing_rule_id,
-                            sub_uuid,
-                            workers: c.workers.filter(|&w| (3..=100).contains(&w)),
-                            device_limit: imported_device_limit(c.device_limit, export.version),
-                            ..Default::default()
-                        },
-                    );
+                    let password = c.password.clone();
+                    let mut entry = imported_entry(c, export.version);
+                    if entry.sub_uuid.trim().is_empty() {
+                        entry.sub_uuid = model::random_uuid_v4();
+                    }
+                    entry.ip = model::import_ip(&db, &entry.ip, &held);
+                    let group = entry.group_id.clone();
+                    if entry.name.trim().is_empty()
+                        || model::is_client_name_taken(model::existing_client_names_in_scope(&db, &group, None), &entry.name)
+                    {
+                        entry.name = model::generate_unique_client_name(model::existing_client_names_in_scope(&db, &group, None));
+                    }
+                    db.passwords.insert(password, entry);
                     added_clients += 1;
                 }
             }
-            for (gid, mut g) in export.groups {
+            for (gid, mut g) in std::mem::take(&mut export.groups) {
                 g.vk_token = None; // a 2.5 export carries group tokens; the server keeps none (M-169)
                 db.groups.entry(gid).or_insert(g);
             }
-            for (rid, r) in export.routing_rules {
+            for (rid, r) in std::mem::take(&mut export.routing_rules) {
                 db.routing_rules.entry(rid).or_insert(r);
             }
         }
         if do_settings {
-            if !export.main_password.is_empty() && !db.passwords.contains_key(&export.main_password)
-            {
-                db.main_password = export.main_password;
-            }
-            if !export.dns.is_empty() {
-                applied_dns = (db.dns != export.dns).then(|| export.dns.clone());
-                db.dns = export.dns;
-                db.dns_provider = export.dns_provider;
-            }
-            if let Some(hours) = export.auto_restart_interval_hours {
-                db.set_auto_restart_interval_hours(hours);
-                applied_interval = Some(hours);
-            }
-            if !export.vk_hashes.is_empty() {
-                db.vk_hashes = export.vk_hashes;
-            }
-            if let Some(stored) = imported_vk_calls(&export.vk_calls, state.app.vk.works()) {
-                db.vk_calls = stored;
+            applied_dns = (!export.dns.is_empty() && db.dns != export.dns).then(|| export.dns.clone());
+            applied_interval = export.auto_restart_interval_hours;
+            let vk_works = state.app.vk.works();
+            import_settings(&mut db, &export, vk_works);
+            if imported_vk_calls(&export.vk_calls, vk_works).is_some() {
                 // the keeper of the server's VK Teams links looks at once (card p3-teams-links; the review's F7)
                 state.app.vk.teams_wake.notify_one();
-            }
-            match export.prov.as_str() {
-                model::PROV_VK => db.prov = String::new(),
-                model::PROV_DION => db.prov = model::PROV_DION.to_owned(),
-                _ => {}
-            }
-            if let Some(template) = export.link_title
-                && link_title_template_ok(&template).is_ok()
-            {
-                db.set_link_title(template);
-            }
-            if let Some(limit) = model::device_limit_in_range(export.device_limit) {
-                db.device_limit = Some(limit);
-            }
-            if let Some(on) = export.strict_apps {
-                db.strict_apps = on;
-            }
-            if let Some(on) = export.bind_devices {
-                db.set_bind_devices(on);
-            }
-            if let Some(set) = export.client_set {
-                db.client_set = set.cleaned();
             }
         }
         state.app.db_persistence.submit(db.clone())
@@ -6432,6 +6454,10 @@ fn web_router(app: &Arc<App>) -> Router {
         .route("/api/diagnostics/dpi", get(api_diagnostics_dpi))
         .route("/api/export", get(api_export_get))
         .route("/api/import", post(api_import_route).layer(DefaultBodyLimit::max(IMPORT_BODY_LIMIT_BYTES)))
+        .route("/api/backup", get(backup::backup_get).post(backup::backup_post))
+        .route("/api/restore/check", post(backup::restore_check).layer(DefaultBodyLimit::max(backup::BODY_LIMIT_BYTES)))
+        .route("/api/restore/apply", post(backup::restore_apply).layer(DefaultBodyLimit::max(backup::BODY_LIMIT_BYTES)))
+        .route("/api/restore/add", post(backup::restore_add).layer(DefaultBodyLimit::max(backup::BODY_LIMIT_BYTES)))
         .route("/api/reboot", post(reboot))
         .route_layer(middleware::from_fn_with_state(
             state.clone(),
@@ -6639,7 +6665,7 @@ macro_rules! icon_sprite {
             "<!-- The icons are Lucide's, https://lucide.dev. Their licence:\n\n",
             include_str!("../app/src/main/assets/licenses/Lucide-LICENSE.txt"),
             "-->",
-            r##"<svg width="0" height="0" style="position: absolute" aria-hidden="true"><symbol id="i-activity" viewBox="0 0 24 24"><path d="M22 12h-4l-3 9L9 3l-3 9H2"></path></symbol><symbol id="i-users" viewBox="0 0 24 24"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"></path><circle cx="9" cy="7" r="4"></circle><path d="M22 21v-2a4 4 0 0 0-3-3.87"></path><path d="M16 3.13a4 4 0 0 1 0 7.75"></path></symbol><symbol id="i-phone" viewBox="0 0 24 24"><rect x="6" y="2" width="12" height="20" rx="2.5"></rect><path d="M11 18h2"></path></symbol><symbol id="i-user" viewBox="0 0 24 24"><path d="M19 21v-2a4 4 0 0 0-4-4H9a4 4 0 0 0-4 4v2"></path><circle cx="12" cy="7" r="4"></circle></symbol><symbol id="i-terminal" viewBox="0 0 24 24"><path d="m4 17 6-6-6-6"></path><path d="M12 19h8"></path></symbol><symbol id="i-settings" viewBox="0 0 24 24"><path d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z"></path><circle cx="12" cy="12" r="3"></circle></symbol><symbol id="i-search" viewBox="0 0 24 24"><circle cx="11" cy="11" r="8"></circle><path d="m21 21-4.3-4.3"></path></symbol><symbol id="i-x" viewBox="0 0 24 24"><path d="M18 6 6 18"></path><path d="m6 6 12 12"></path></symbol><symbol id="i-plus" viewBox="0 0 24 24"><path d="M5 12h14"></path><path d="M12 5v14"></path></symbol><symbol id="i-link" viewBox="0 0 24 24"><path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"></path><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"></path></symbol><symbol id="i-list" viewBox="0 0 24 24"><path d="M3 6h18"></path><path d="M7 12h10"></path><path d="M10 18h4"></path></symbol><symbol id="i-qr" viewBox="0 0 24 24"><rect width="5" height="5" x="3" y="3" rx="1"></rect><rect width="5" height="5" x="16" y="3" rx="1"></rect><rect width="5" height="5" x="3" y="16" rx="1"></rect><path d="M21 16h-3a2 2 0 0 0-2 2v3"></path><path d="M21 21v.01"></path><path d="M12 7v3a2 2 0 0 1-2 2H7"></path><path d="M3 12h.01"></path><path d="M12 3h.01"></path><path d="M12 16v.01"></path><path d="M16 12h1"></path><path d="M21 12v.01"></path><path d="M12 21v-1"></path></symbol><symbol id="i-copy" viewBox="0 0 24 24"><rect width="14" height="14" x="8" y="8" rx="2"></rect><path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2"></path></symbol><symbol id="i-pencil" viewBox="0 0 24 24"><path d="M21.174 6.812a1 1 0 0 0-3.986-3.987L3.842 16.174a2 2 0 0 0-.5.83l-1.321 4.352a.5.5 0 0 0 .623.622l4.353-1.32a2 2 0 0 0 .83-.497z"></path></symbol><symbol id="i-trash" viewBox="0 0 24 24"><path d="M3 6h18"></path><path d="M19 6v14c0 1-1 2-2 2H7c-1 0-2-1-2-2V6"></path><path d="M8 6V4c0-1 1-2 2-2h4c1 0 2 1 2 2v2"></path></symbol><symbol id="i-check" viewBox="0 0 24 24"><path d="M20 6 9 17l-5-5"></path></symbol><symbol id="i-alert" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"></circle><path d="M12 8v4"></path><path d="M12 16h.01"></path></symbol><symbol id="i-refresh" viewBox="0 0 24 24"><path d="M3 12a9 9 0 0 1 9-9 9.75 9.75 0 0 1 6.74 2.74L21 8"></path><path d="M21 3v5h-5"></path><path d="M21 12a9 9 0 0 1-9 9 9.75 9.75 0 0 1-6.74-2.74L3 16"></path><path d="M8 16H3v5"></path></symbol><symbol id="i-power" viewBox="0 0 24 24"><path d="M12 2v10"></path><path d="M18.4 6.6a9 9 0 1 1-12.77.04"></path></symbol><symbol id="i-help" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"></circle><path d="M9.09 9a3 3 0 0 1 5.83 1c0 2-3 3-3 3"></path><path d="M12 17h.01"></path></symbol><symbol id="i-external" viewBox="0 0 24 24"><path d="M15 3h6v6"></path><path d="M10 14 21 3"></path><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"></path></symbol><symbol id="i-download" viewBox="0 0 24 24"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path><path d="m7 10 5 5 5-5"></path><path d="M12 15V3"></path></symbol><symbol id="i-chevron-right" viewBox="0 0 24 24"><path d="m9 18 6-6-6-6"></path></symbol><symbol id="i-info" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"></circle><path d="M12 16v-4"></path><path d="M12 8h.01"></path></symbol><symbol id="i-server" viewBox="0 0 24 24"><rect width="20" height="8" x="2" y="2" rx="2"></rect><rect width="20" height="8" x="2" y="14" rx="2"></rect><path d="M6 6h.01"></path><path d="M6 18h.01"></path></symbol><symbol id="i-cpu" viewBox="0 0 24 24"><rect width="16" height="16" x="4" y="4" rx="2"></rect><rect width="6" height="6" x="9" y="9"></rect><path d="M15 2v2"></path><path d="M15 20v2"></path><path d="M2 15h2"></path><path d="M2 9h2"></path><path d="M20 15h2"></path><path d="M20 9h2"></path><path d="M9 2v2"></path><path d="M9 20v2"></path></symbol><symbol id="i-drive" viewBox="0 0 24 24"><path d="M22 12H2"></path><path d="M5.45 5.11 2 12v6a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-6l-3.45-6.89A2 2 0 0 0 16.76 4H7.24a2 2 0 0 0-1.79 1.11z"></path><path d="M6 16h.01"></path><path d="M10 16h.01"></path></symbol><symbol id="i-updown" viewBox="0 0 24 24"><path d="m21 16-4 4-4-4"></path><path d="M17 20V4"></path><path d="m3 8 4-4 4 4"></path><path d="M7 4v16"></path></symbol><symbol id="i-clock" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"></circle><path d="M12 6v6l4 2"></path></symbol><symbol id="i-eye" viewBox="0 0 24 24"><path d="M2 12s3-7 10-7 10 7 10 7-3 7-10 7-10-7-10-7Z"></path><circle cx="12" cy="12" r="3"></circle></symbol><symbol id="i-eye-off" viewBox="0 0 24 24"><path d="M9.88 9.88a3 3 0 1 0 4.24 4.24"></path><path d="M10.73 5.08A10.43 10.43 0 0 1 12 5c7 0 10 7 10 7a13.16 13.16 0 0 1-1.67 2.68"></path><path d="M6.61 6.61A13.526 13.526 0 0 0 2 12s3 7 10 7a9.74 9.74 0 0 0 5.39-1.61"></path><path d="m2 2 20 20"></path></symbol><symbol id="i-play" viewBox="0 0 24 24"><path d="m6 3 14 9-14 9V3Z"></path></symbol><symbol id="i-stop" viewBox="0 0 24 24"><rect width="18" height="18" x="3" y="3" rx="2"></rect></symbol><symbol id="i-moon" viewBox="0 0 24 24"><path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"></path></symbol><symbol id="i-code" viewBox="0 0 24 24"><path d="m16 18 6-6-6-6"></path><path d="m8 6-6 6 6 6"></path></symbol><symbol id="i-send" viewBox="0 0 24 24"><path d="m22 2-7 20-4-9-9-4Z"></path><path d="M22 2 11 13"></path></symbol><symbol id="i-message" viewBox="0 0 24 24"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"></path></symbol><symbol id="i-shield" viewBox="0 0 24 24"><path d="M20 13c0 5-3.5 7.5-7.66 8.95a1 1 0 0 1-.67-.01C7.5 20.5 4 18 4 13V6a1 1 0 0 1 1-1c2 0 4.5-1.2 6.24-2.72a1.17 1.17 0 0 1 1.52 0C14.51 3.81 17 5 19 5a1 1 0 0 1 1 1z"></path><path d="m9 12 2 2 4-4"></path></symbol></svg>"##
+            r##"<svg width="0" height="0" style="position: absolute" aria-hidden="true"><symbol id="i-activity" viewBox="0 0 24 24"><path d="M22 12h-4l-3 9L9 3l-3 9H2"></path></symbol><symbol id="i-users" viewBox="0 0 24 24"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"></path><circle cx="9" cy="7" r="4"></circle><path d="M22 21v-2a4 4 0 0 0-3-3.87"></path><path d="M16 3.13a4 4 0 0 1 0 7.75"></path></symbol><symbol id="i-phone" viewBox="0 0 24 24"><rect x="6" y="2" width="12" height="20" rx="2.5"></rect><path d="M11 18h2"></path></symbol><symbol id="i-user" viewBox="0 0 24 24"><path d="M19 21v-2a4 4 0 0 0-4-4H9a4 4 0 0 0-4 4v2"></path><circle cx="12" cy="7" r="4"></circle></symbol><symbol id="i-terminal" viewBox="0 0 24 24"><path d="m4 17 6-6-6-6"></path><path d="M12 19h8"></path></symbol><symbol id="i-settings" viewBox="0 0 24 24"><path d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z"></path><circle cx="12" cy="12" r="3"></circle></symbol><symbol id="i-search" viewBox="0 0 24 24"><circle cx="11" cy="11" r="8"></circle><path d="m21 21-4.3-4.3"></path></symbol><symbol id="i-x" viewBox="0 0 24 24"><path d="M18 6 6 18"></path><path d="m6 6 12 12"></path></symbol><symbol id="i-plus" viewBox="0 0 24 24"><path d="M5 12h14"></path><path d="M12 5v14"></path></symbol><symbol id="i-link" viewBox="0 0 24 24"><path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"></path><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"></path></symbol><symbol id="i-list" viewBox="0 0 24 24"><path d="M3 6h18"></path><path d="M7 12h10"></path><path d="M10 18h4"></path></symbol><symbol id="i-qr" viewBox="0 0 24 24"><rect width="5" height="5" x="3" y="3" rx="1"></rect><rect width="5" height="5" x="16" y="3" rx="1"></rect><rect width="5" height="5" x="3" y="16" rx="1"></rect><path d="M21 16h-3a2 2 0 0 0-2 2v3"></path><path d="M21 21v.01"></path><path d="M12 7v3a2 2 0 0 1-2 2H7"></path><path d="M3 12h.01"></path><path d="M12 3h.01"></path><path d="M12 16v.01"></path><path d="M16 12h1"></path><path d="M21 12v.01"></path><path d="M12 21v-1"></path></symbol><symbol id="i-copy" viewBox="0 0 24 24"><rect width="14" height="14" x="8" y="8" rx="2"></rect><path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2"></path></symbol><symbol id="i-pencil" viewBox="0 0 24 24"><path d="M21.174 6.812a1 1 0 0 0-3.986-3.987L3.842 16.174a2 2 0 0 0-.5.83l-1.321 4.352a.5.5 0 0 0 .623.622l4.353-1.32a2 2 0 0 0 .83-.497z"></path></symbol><symbol id="i-trash" viewBox="0 0 24 24"><path d="M3 6h18"></path><path d="M19 6v14c0 1-1 2-2 2H7c-1 0-2-1-2-2V6"></path><path d="M8 6V4c0-1 1-2 2-2h4c1 0 2 1 2 2v2"></path></symbol><symbol id="i-check" viewBox="0 0 24 24"><path d="M20 6 9 17l-5-5"></path></symbol><symbol id="i-alert" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"></circle><path d="M12 8v4"></path><path d="M12 16h.01"></path></symbol><symbol id="i-refresh" viewBox="0 0 24 24"><path d="M3 12a9 9 0 0 1 9-9 9.75 9.75 0 0 1 6.74 2.74L21 8"></path><path d="M21 3v5h-5"></path><path d="M21 12a9 9 0 0 1-9 9 9.75 9.75 0 0 1-6.74-2.74L3 16"></path><path d="M8 16H3v5"></path></symbol><symbol id="i-power" viewBox="0 0 24 24"><path d="M12 2v10"></path><path d="M18.4 6.6a9 9 0 1 1-12.77.04"></path></symbol><symbol id="i-help" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"></circle><path d="M9.09 9a3 3 0 0 1 5.83 1c0 2-3 3-3 3"></path><path d="M12 17h.01"></path></symbol><symbol id="i-external" viewBox="0 0 24 24"><path d="M15 3h6v6"></path><path d="M10 14 21 3"></path><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"></path></symbol><symbol id="i-download" viewBox="0 0 24 24"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path><path d="m7 10 5 5 5-5"></path><path d="M12 15V3"></path></symbol><symbol id="i-upload" viewBox="0 0 24 24"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path><path d="m17 8-5-5-5 5"></path><path d="M12 3v12"></path></symbol><symbol id="i-file" viewBox="0 0 24 24"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"></path><path d="M14 2v6h6"></path></symbol><symbol id="i-undo" viewBox="0 0 24 24"><path d="M9 14 4 9l5-5"></path><path d="M4 9h10.5a5.5 5.5 0 0 1 0 11H11"></path></symbol><symbol id="i-chevron-right" viewBox="0 0 24 24"><path d="m9 18 6-6-6-6"></path></symbol><symbol id="i-info" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"></circle><path d="M12 16v-4"></path><path d="M12 8h.01"></path></symbol><symbol id="i-server" viewBox="0 0 24 24"><rect width="20" height="8" x="2" y="2" rx="2"></rect><rect width="20" height="8" x="2" y="14" rx="2"></rect><path d="M6 6h.01"></path><path d="M6 18h.01"></path></symbol><symbol id="i-cpu" viewBox="0 0 24 24"><rect width="16" height="16" x="4" y="4" rx="2"></rect><rect width="6" height="6" x="9" y="9"></rect><path d="M15 2v2"></path><path d="M15 20v2"></path><path d="M2 15h2"></path><path d="M2 9h2"></path><path d="M20 15h2"></path><path d="M20 9h2"></path><path d="M9 2v2"></path><path d="M9 20v2"></path></symbol><symbol id="i-drive" viewBox="0 0 24 24"><path d="M22 12H2"></path><path d="M5.45 5.11 2 12v6a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-6l-3.45-6.89A2 2 0 0 0 16.76 4H7.24a2 2 0 0 0-1.79 1.11z"></path><path d="M6 16h.01"></path><path d="M10 16h.01"></path></symbol><symbol id="i-updown" viewBox="0 0 24 24"><path d="m21 16-4 4-4-4"></path><path d="M17 20V4"></path><path d="m3 8 4-4 4 4"></path><path d="M7 4v16"></path></symbol><symbol id="i-clock" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"></circle><path d="M12 6v6l4 2"></path></symbol><symbol id="i-eye" viewBox="0 0 24 24"><path d="M2 12s3-7 10-7 10 7 10 7-3 7-10 7-10-7-10-7Z"></path><circle cx="12" cy="12" r="3"></circle></symbol><symbol id="i-eye-off" viewBox="0 0 24 24"><path d="M9.88 9.88a3 3 0 1 0 4.24 4.24"></path><path d="M10.73 5.08A10.43 10.43 0 0 1 12 5c7 0 10 7 10 7a13.16 13.16 0 0 1-1.67 2.68"></path><path d="M6.61 6.61A13.526 13.526 0 0 0 2 12s3 7 10 7a9.74 9.74 0 0 0 5.39-1.61"></path><path d="m2 2 20 20"></path></symbol><symbol id="i-play" viewBox="0 0 24 24"><path d="m6 3 14 9-14 9V3Z"></path></symbol><symbol id="i-stop" viewBox="0 0 24 24"><rect width="18" height="18" x="3" y="3" rx="2"></rect></symbol><symbol id="i-moon" viewBox="0 0 24 24"><path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"></path></symbol><symbol id="i-code" viewBox="0 0 24 24"><path d="m16 18 6-6-6-6"></path><path d="m8 6-6 6 6 6"></path></symbol><symbol id="i-send" viewBox="0 0 24 24"><path d="m22 2-7 20-4-9-9-4Z"></path><path d="M22 2 11 13"></path></symbol><symbol id="i-message" viewBox="0 0 24 24"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"></path></symbol><symbol id="i-shield" viewBox="0 0 24 24"><path d="M20 13c0 5-3.5 7.5-7.66 8.95a1 1 0 0 1-.67-.01C7.5 20.5 4 18 4 13V6a1 1 0 0 1 1-1c2 0 4.5-1.2 6.24-2.72a1.17 1.17 0 0 1 1.52 0C14.51 3.81 17 5 19 5a1 1 0 0 1 1 1z"></path><path d="m9 12 2 2 4-4"></path></symbol></svg>"##
         )
     };
 }
@@ -7806,7 +7832,8 @@ const GROUP_ADMIN_HTML: &str = concat!(
             document.getElementById('editPass').value = c.password;
             let remainingDays = 0;
             if (c.expires) {
-                remainingDays = Math.max(0, Math.ceil((c.expires * 1000 - Date.now()) / 86400000));
+                // 0 is «бессрочно»: whose term is over is not given that by a save
+                remainingDays = Math.max(1, Math.ceil((c.expires * 1000 - Date.now()) / 86400000));
             }
             document.getElementById('editDays').value = c.expires ? remainingDays : 0;
             document.getElementById('editDaysHint').textContent = (c.expires ? termText(c) + ' · ' : '') + '0 — бессрочно · до 365';
@@ -8476,7 +8503,6 @@ const PANEL_HTML: &str = concat!(
                     <svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><polyline points="16 18 22 12 16 6"></polyline><polyline points="8 6 2 12 8 18"></polyline></svg>
                     <span>API</span>
                 </button>
-                <button class="ib sm" onclick="openImportExportDlg()" title="Импорт / Экспорт конфигурации" aria-label="Импорт и экспорт"><svg class="ic" aria-hidden="true"><use href="#i-updown"></use></svg></button>
                 <button class="ib sm" onclick="toggleTheme()" title="Сменить тему" aria-label="Сменить тему">
                     <svg id="themeIcon" class="ic" viewBox="0 0 24 24" aria-hidden="true"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"></path></svg>
                 </button>
@@ -8814,6 +8840,16 @@ const PANEL_HTML: &str = concat!(
                             <button class="btn btn-sm" onclick="document.getElementById('rebootDlg').showModal()"><svg class="ic" aria-hidden="true"><use href="#i-refresh"></use></svg>Перезапустить сейчас</button>
                             <button id="saveAutoRestartIntervalBtn" class="btn btn-tonal btn-wide" onclick="saveAutoRestartInterval()" disabled>Сохранить</button>
                         </div>
+                    </div>
+                    <div class="card setting-card" id="backupCard">
+                        <h3>Резервная копия</h3>
+                        <span class="s">Файл, из которого этот сервер можно собрать заново: клиенты, группы, правила и настройки.</span>
+                        <div class="note calm" id="backupRestored" hidden></div>
+                        <div class="btns">
+                            <button class="btn btn-tonal grow" onclick="openBackupDlg()"><svg class="ic" aria-hidden="true"><use href="#i-download"></use></svg>Сохранить копию</button>
+                            <button class="btn grow" onclick="openRestoreDlg()"><svg class="ic" aria-hidden="true"><use href="#i-upload"></use></svg>Восстановить из копии</button>
+                        </div>
+                        <button class="btn btn-ghost btn-sm" style="align-self: flex-start" onclick="document.getElementById('restoreHelpDlg').showModal()"><svg class="ic" aria-hidden="true"><use href="#i-help"></use></svg>Как восстановить</button>
                     </div>
                     <div class="card setting-card switch-card" id="iceLockCard">
                         <h3>Защита от сканеров</h3>
@@ -9421,7 +9457,7 @@ const PANEL_HTML: &str = concat!(
                     <button class="btn btn-tonal btn-sm" id="vkAccountSaveBtn" onclick="saveVkAccount()">Сохранить</button>
                     <button class="btn btn-sm" id="vkAccountRemoveBtn" style="display: none;" onclick="removeVkAccount()">Убрать</button>
                 </div>
-                <span class="s" id="vkAccountNote">Запасной путь для «С сервера»: сервер войдёт через этот аккаунт, если VK закроет вход гостям. Хранится на сервере зашифрованным, в экспорт не попадает.</span>
+                <span class="s" id="vkAccountNote">Запасной путь для «С сервера»: сервер войдёт через этот аккаунт, если VK закроет вход гостям. Хранится на сервере зашифрованным, в резервную копию попадает только с паролем.</span>
             </div>
             <div class="card">
                 <h3>Ссылки VK</h3>
@@ -9515,38 +9551,41 @@ const PANEL_HTML: &str = concat!(
         </div>
     </dialog>
 
-    <dialog id="importExportDlg">
-        <div class="dlg-header">
-            <div>
-                <h2>Импорт и экспорт</h2>
-                <span class="s">Резервная копия, перенос клиентов и настроек</span>
+    <!-- card p3-backup: «Резервная копия» — the file is made, the file is looked at and put back, and how to -->
+    <dialog id="backupDlg" onclose="document.getElementById('backupPass').value = ''">
+        <div class="dlg-header"><h2>Сохранить копию</h2><button class="close-btn" onclick="document.getElementById('backupDlg').close()" aria-label="Закрыть"><svg class="ic" aria-hidden="true"><use href="#i-x"></use></svg></button></div>
+        <p id="backupOf" hidden></p>
+        <div class="kv"><span>В копии</span><span id="backupIn"></span><span>Не войдёт</span><span id="backupOut"></span></div>
+        <div class="cells">
+            <label class="cell pick"><input type="radio" name="backupLock" value="on" checked onchange="renderBackupDlg()"><span class="grow"><span class="t">С паролем</span><span class="s">Без пароля копию не откроет никто, и вы тоже. Забытый пароль восстановить нельзя.</span></span></label>
+            <label class="cell pick"><input type="radio" name="backupLock" value="off" onchange="renderBackupDlg()"><span class="grow"><span class="t">Без пароля</span><span class="s">Кто получит файл, получит доступ всех клиентов из него.</span></span></label>
+        </div>
+        <div class="input-group" id="backupPassGroup">
+            <label for="backupPass">Пароль копии</label>
+            <div class="field-row">
+                <input id="backupPass" type="password" autocomplete="new-password" spellcheck="false" maxlength="128" oninput="renderBackupDlg()" onkeydown="if (event.key === 'Enter' &amp;&amp; !document.getElementById('backupSaveBtn').disabled) saveBackup()">
+                <button class="ib sm" type="button" onclick="togglePasswordReveal('backupPass', this)" title="Показать пароль" aria-label="Показать пароль"><svg class="ic" aria-hidden="true"><use href="#i-eye"></use></svg></button>
             </div>
-            <button class="close-btn" onclick="document.getElementById('importExportDlg').close()" aria-label="Закрыть"><svg class="ic" aria-hidden="true"><use href="#i-x"></use></svg></button>
+            <span class="hint">Не меньше 8 символов. Запишите его отдельно от файла.</span>
         </div>
-        <div class="seg">
-            <button id="btnTabExport" class="btn btn-primary" onclick="switchImportExportTab('export')">Экспорт</button>
-            <button id="btnTabImport" class="btn btn-ghost" onclick="switchImportExportTab('import')">Импорт</button>
+        <div class="note calm" id="backupIp" hidden><svg class="ic" aria-hidden="true"><use href="#i-alert"></use></svg><span class="s"></span></div>
+        <span class="s err" id="backupError" role="alert" hidden></span>
+        <div class="dlg-actions">
+            <button class="btn btn-ghost" onclick="document.getElementById('backupDlg').close()">Отмена</button>
+            <button class="btn btn-primary btn-wide" id="backupSaveBtn" onclick="saveBackup()"><svg class="ic" aria-hidden="true"><use href="#i-download"></use></svg><span>Скачать</span></button>
         </div>
-        <div class="btns">
-            <label class="btns grow"><input type="checkbox" id="ieOptClients" checked><span class="t">Клиенты</span></label>
-            <label class="btns grow"><input type="checkbox" id="ieOptSettings" checked><span class="t">Настройки</span></label>
-        </div>
-        <div id="iePaneExport" style="display: flex; flex-direction: column; gap: 12px;">
-            <div class="btns">
-                <button class="btn grow" onclick="executeExportDownload()"><svg class="ic" aria-hidden="true"><use href="#i-download"></use></svg>Скачать</button>
-                <button class="btn grow" onclick="executeExportCopy()"><svg class="ic" aria-hidden="true"><use href="#i-copy"></use></svg>Копировать</button>
-            </div>
-        </div>
-        <div id="iePaneImport" style="display: none; flex-direction: column; gap: 12px;">
-            <div class="btns">
-                <label class="btn grow" id="ieImportFile">
-                    <svg class="ic" aria-hidden="true"><use href="#i-plus"></use></svg><span>Загрузить файл</span>
-                    <input type="file" id="ieFileInput" accept=".json" style="display: none;" onchange="handleImportFile(event)">
-                </label>
-                <button class="btn grow" id="ieImportPaste" onclick="executeImportFromClipboard()"><svg class="ic" aria-hidden="true"><use href="#i-copy"></use></svg>Вставить из буфера</button>
-            </div>
-            <div id="ieImportStatus" style="font-size: 13px; font-weight: 600; display: none; text-align: center;"></div>
-        </div>
+    </dialog>
+    <dialog id="restoreDlg" onclose="forgetRestore()">
+        <div class="dlg-header"><h2 id="restoreTitle" tabindex="-1">Восстановить из копии</h2><button class="close-btn" onclick="document.getElementById('restoreDlg').close()" aria-label="Закрыть"><svg class="ic" aria-hidden="true"><use href="#i-x"></use></svg></button></div>
+        <div id="restoreBody" class="restore-body"></div>
+        <input type="file" id="restoreFile" accept=".json,application/json" hidden onchange="takeRestoreFile(this)">
+    </dialog>
+    <dialog id="restoreHelpDlg">
+        <div class="dlg-header"><h2>Как восстановить</h2><button class="close-btn" onclick="document.getElementById('restoreHelpDlg').close()" aria-label="Закрыть"><svg class="ic" aria-hidden="true"><use href="#i-x"></use></svg></button></div>
+        <p>Проверьте копию заранее: выберите файл и посмотрите список. До кнопки «Восстановить» ничего не меняется.</p>
+        <div><span class="t b">Я что-то сломал</span><ol class="steps"><li>«Восстановить из копии», последняя хорошая копия.</li><li>Посмотрите список и нажмите «Восстановить».</li><li>Передумали: «Вернуть как было».</li></ol></div>
+        <div><span class="t b">Сервера больше нет, у нового тот же адрес</span><ol class="steps"><li>Создайте сервер в приложении CSQTT с теми же портами и, если был, с тем же доменом. Какие они были, покажет список изменений.</li><li>Войдите в панель, «Восстановить из копии».</li></ol><span class="s">Прежние ссылки заработают. Если копия без пароля, приложение может попросить клиентов проверить сертификат подписки.</span></div>
+        <div><span class="t b">У нового сервера другой адрес</span><ol class="steps"><li>Есть домен: сначала направьте его на новый сервер.</li><li>Создайте сервер и восстановите копию, как выше.</li><li>Домена не было: раздайте клиентам новые ссылки.</li></ol></div>
     </dialog>
 
     <!-- API Documentation Modal -->
@@ -10248,11 +10287,11 @@ const PANEL_HTML: &str = concat!(
                     <span class="api-method get">GET</span>
                     <span class="api-method post" style="margin-left: -4px;">POST</span>
                     <span class="api-path">/api/export и /api/import</span>
-                    <span class="api-desc">Резервная копия и неразрушающее слияние</span>
+                    <span class="api-desc">Выгрузка и неразрушающее слияние</span>
                 </div>
                 <div class="api-card-body">
                     <p style="font-size: 12px; color: var(--text-muted);">
-                        <code>GET /api/export</code> выгружает полный JSON базы. <code>POST /api/import</code> производит умное слияние: клиенты и настройки добавляются к существующим без перезаписи и потери трафика. Копия — не больше 8 МБ в обе стороны.
+                        <code>GET /api/export</code> выгружает JSON базы. <code>POST /api/import</code> производит умное слияние: клиенты и настройки добавляются к существующим без перезаписи и потери трафика. Копия — не больше 8 МБ в обе стороны. Полная копия, из которой сервер восстанавливается целиком: <code>POST /api/backup</code> с <code>{"password": "…"}</code>, она же в «Настройках». Входы VK и Dion и сертификат панели войдут в неё, только если в <code>X-API-Key</code> пароль от панели, а не главный; с <code>{}</code> файл без пароля и без них.
                     </p>
                 </div>
             </div>
@@ -10468,7 +10507,7 @@ const PANEL_HTML: &str = concat!(
         let apiNetworkToastShown = false;
         // a rule and a copy of the store have limits of their own (card p3-panel-rule-size); a body over its limit is not sent:
         // the server would answer in the middle of it, and the browser would show a broken connection
-        const RULE_BODY_LIMIT = 4194304, IMPORT_BODY_LIMIT = 8454144;
+        const RULE_BODY_LIMIT = 4194304;
         const longSignal = () => typeof AbortSignal !== 'undefined' && AbortSignal.timeout ? AbortSignal.timeout(120000) : undefined;
 
         async function api(u, o = {}) {
@@ -11863,183 +11902,268 @@ const PANEL_HTML: &str = concat!(
             });
         }
 
-        function openImportExportDlg() {
-            switchImportExportTab('export');
-            const st = document.getElementById('ieImportStatus');
-            if (st && !importRuns) { st.style.display = 'none'; st.textContent = ''; }
-            document.getElementById('importExportDlg').showModal();
+        // card p3-backup: «Резервная копия». The file and both passwords live in these variables only and are dropped with the window
+        const BACKUP_FILE_LIMIT = 11534336;
+        const copyDay = new Intl.DateTimeFormat('ru-RU', { day: 'numeric', month: 'long' });
+        const copyTime = at => new Date(at * 1000).toLocaleTimeString('ru-RU', { hour: '2-digit', minute: '2-digit' });
+        const copyDate = (at, year) => copyDay.format(new Date(at * 1000)) + (year ? ' ' + new Date(at * 1000).getFullYear() : '') + ', ' + copyTime(at);
+        const clientsCount = n => n + ' ' + plural(n, 'клиент', 'клиента', 'клиентов');
+        const groupsCount = n => n + ' ' + plural(n, 'группа', 'группы', 'групп');
+        let backupInfo = null, backupOf = null;
+        let restore = {};
+        async function loadBackup() {
+            const r = await api('/api/backup', { signal: longSignal() });
+            if (!r.ok) return false;
+            backupInfo = await r.json();
+            const note = document.getElementById('backupRestored'), last = backupInfo.restored;
+            const undo = last && backupInfo.kept.some(copy => copy.name === 'before-restore');
+            note.hidden = !undo;
+            if (undo) note.innerHTML = ic('undo') + '<span class="grow"><span class="t b">Восстановлено из копии от ' + copyDate(last.from) + '</span>'
+                + '<span class="s">Что было до этого, лежит на сервере до следующего восстановления, вместе с паролями клиентов.</span></span>'
+                + '<button class="btn btn-sm" onclick="undoRestore()">Вернуть как было</button>';
+            return true;
         }
 
-        function switchImportExportTab(tab) {
-            const btnExp = document.getElementById('btnTabExport');
-            const btnImp = document.getElementById('btnTabImport');
-            const paneExp = document.getElementById('iePaneExport');
-            const paneImp = document.getElementById('iePaneImport');
-            if (tab === 'export') {
-                btnExp.className = 'btn btn-primary';
-                btnImp.className = 'btn btn-ghost';
-                btnImp.style.border = '1px solid var(--border)';
-                paneExp.style.display = 'flex';
-                paneImp.style.display = 'none';
-            } else {
-                btnImp.className = 'btn btn-primary';
-                btnExp.className = 'btn btn-ghost';
-                btnExp.style.border = '1px solid var(--border)';
-                paneExp.style.display = 'none';
-                paneImp.style.display = 'flex';
-            }
+        async function openBackupDlg(kept) {
+            if (!await loadBackup().catch(() => false)) { showToast('Сервер не ответил', 'error'); return; }
+            backupOf = kept ? backupInfo.kept.find(copy => copy.name === kept) : backupInfo.now;
+            if (!backupOf) return;
+            document.getElementById('restoreDlg').close();
+            const of = document.getElementById('backupOf');
+            of.hidden = !kept;
+            of.textContent = kept ? 'Копия с этого сервера от ' + copyDate(backupOf.at, true) + '.' : '';
+            document.getElementById('backupPass').value = '';
+            document.querySelector('input[name=backupLock][value=on]').checked = true;
+            document.getElementById('backupError').hidden = true;
+            renderBackupDlg();
+            document.getElementById('backupDlg').showModal();
         }
 
-        async function fetchExportData() {
-            const r = await api('/api/export', { signal: longSignal() });
-            if (!r.ok) throw new Error('Ошибка экспорта: ' + (await r.text() || r.statusText));
-            const data = await r.json();
-            const incClients = document.getElementById('ieOptClients').checked;
-            const incSettings = document.getElementById('ieOptSettings').checked;
-            const filtered = {
-                version: data.version,
-                exported_at: data.exported_at
-            };
-            if (incClients) {
-                filtered.clients = data.clients;
-                filtered.groups = data.groups;
-                filtered.routing_rules = data.routing_rules;
-            }
-            if (incSettings) {
-                filtered.main_password = data.main_password;
-                filtered.dns = data.dns;
-                filtered.dns_provider = data.dns_provider;
-                filtered.auto_restart_interval_hours = data.auto_restart_interval_hours;
-                filtered.vk_access_token = data.vk_access_token;
-                filtered.vk_hashes = data.vk_hashes;
-                filtered.vk_calls = data.vk_calls;
-                filtered.prov = data.prov;
-                filtered.link_title = data.link_title;
-                filtered.device_limit = data.device_limit;
-                filtered.strict_apps = data.strict_apps;
-                filtered.bind_devices = data.bind_devices;
-                filtered.client_set = data.client_set;
-            }
-            return filtered;
+        function renderBackupDlg() {
+            const locked = document.querySelector('input[name=backupLock]:checked').value === 'on', b = backupOf;
+            document.querySelectorAll('input[name=backupLock]').forEach(one => one.closest('.cell').classList.toggle('on', one.checked));
+            const secrets = [b.vk && b.dion ? 'входы VK и Dion' : b.vk ? 'вход VK' : b.dion ? 'вход Dion' : '', b.cert ? 'сертификат панели' : ''].filter(Boolean);
+            const inside = [clientsCount(b.clients), b.groups ? groupsCount(b.groups) : '', b.rules ? b.rules + ' ' + plural(b.rules, 'правило', 'правила', 'правил') : '',
+                b.notices ? 'сообщения' : '', 'настройки сервера'].filter(Boolean);
+            document.getElementById('backupIn').textContent = inside.concat(locked ? secrets : []).join(', ');
+            document.getElementById('backupOut').textContent = (locked ? [] : secrets).concat(b.cert_issued ? ['сертификат панели (новый сервер получит свой)'] : [], ['логи', 'вход в эту панель']).join(', ');
+            document.getElementById('backupPassGroup').hidden = !locked;
+            const ip = document.getElementById('backupIp');
+            ip.hidden = !b.host_is_ip;
+            ip.querySelector('.s').textContent = 'Ссылки клиентов ведут на IP-адрес ' + b.host + '. При переезде на другой адрес всем понадобятся новые. Если ссылки ведут на домен, не понадобятся.';
+            document.getElementById('backupSaveBtn').disabled = locked && [...document.getElementById('backupPass').value].length < 8;
         }
 
-        async function executeExportDownload() {
+        async function saveBackup() {
+            const button = document.getElementById('backupSaveBtn'), error = document.getElementById('backupError');
+            const locked = document.querySelector('input[name=backupLock]:checked').value === 'on';
+            const body = { kept: backupOf.name || null, password: locked ? document.getElementById('backupPass').value : null };
+            error.hidden = true;
+            button.disabled = true;
+            button.lastElementChild.textContent = 'Готовим…';
             try {
-                const data = await fetchExportData();
-                const jsonStr = JSON.stringify(data, null, 2);
-                const hostIp = window.location.hostname || 'server';
-                const safeIp = hostIp.replace(/[^a-zA-Z0-9]/g, '-').replace(/-+/g, '-').replace(/^-|-$/g, '');
-                const filename = (safeIp || 'server') + '-config.json';
-                const blob = new Blob([jsonStr], { type: 'application/json' });
-                const url = URL.createObjectURL(blob);
-                const a = document.createElement('a');
+                const r = await api('/api/backup', { method: 'POST', body: JSON.stringify(body), signal: longSignal() });
+                if (!r.ok) throw new Error(await r.text());
+                const url = URL.createObjectURL(await r.blob()), a = document.createElement('a'), at = new Date(body.kept ? backupOf.at * 1000 : Date.now());
                 a.href = url;
-                a.download = filename;
+                a.download = 'csqttPanel-backup-' + [at.getFullYear(), at.getMonth() + 1, at.getDate()].map(n => String(n).padStart(2, '0')).join('-') + '.json';
                 document.body.appendChild(a);
                 a.click();
-                document.body.removeChild(a);
-                URL.revokeObjectURL(url);
+                a.remove();
+                setTimeout(() => URL.revokeObjectURL(url), 60000);
+                document.getElementById('backupDlg').close();
+                showToast('Храните копию не на этом сервере');
             } catch (e) {
-                alert(e.message || 'Ошибка скачивания конфигурации');
+                error.textContent = ['TimeoutError', 'AbortError', 'TypeError'].includes(e.name) ? 'Сервер не ответил. Попробуйте ещё раз.' : e.message;
+                error.hidden = false;
             }
+            button.lastElementChild.textContent = 'Скачать';
+            renderBackupDlg();
         }
 
-        async function executeExportCopy() {
-            try {
-                const data = await fetchExportData();
-                const jsonStr = JSON.stringify(data, null, 2);
-                await navigator.clipboard.writeText(jsonStr);
-                alert('Конфигурация скопирована в буфер обмена ✓');
-            } catch (e) {
-                alert(e.message || 'Ошибка копирования');
-            }
+        function forgetRestore() {
+            restore = {};
+            document.getElementById('restoreBody').innerHTML = '';
         }
 
-        function handleImportFile(event) {
-            const file = event.target.files && event.target.files[0];
+        function showRestore(title, html) {
+            document.getElementById('restoreTitle').textContent = title;
+            document.getElementById('restoreBody').innerHTML = html;
+            document.getElementById('restoreDlg').scrollTop = 0;
+            document.getElementById('restoreTitle').focus();
+        }
+        const restoreNote = (kind, title, text) => '<div class="note ' + kind + '">' + ic('alert') + '<span class="grow"><span class="t b">' + esc(title) + '</span>'
+            + (text ? '<span class="s">' + esc(text) + '</span>' : '') + '</span></div>';
+        // a refusal's first sentence is its title
+        function restoreRefusal(text) {
+            const end = text.indexOf('. ');
+            return end < 0 ? restoreNote('bad', text) : restoreNote('bad', text.slice(0, end), text.slice(end + 2));
+        }
+
+        async function openRestoreDlg() {
+            forgetRestore();
+            const loaded = await loadBackup().catch(() => false);
+            pickRestore(loaded ? '' : restoreRefusal('Копии на этом сервере не показаны. Сервер не ответил, обновите страницу.'));
+            document.getElementById('restoreDlg').showModal();
+        }
+
+        function pickRestore(refusal) {
+            const midnight = new Date().setHours(0, 0, 0, 0) / 1000;
+            const day = at => at >= midnight ? 'Сегодня' : at >= midnight - 86400 ? 'Вчера' : copyDay.format(new Date(at * 1000));
+            const kept = (backupInfo ? backupInfo.kept : []).map(copy => {
+                const before = copy.name === 'before-restore';
+                return '<div class="cell">' + ic(before ? 'undo' : 'clock') + '<span class="grow"><span class="t">' + (before ? 'До восстановления' : day(copy.at)) + '</span><span class="s">' + (before ? copyDate(copy.at) : copyTime(copy.at)) + ', ' + clientsCount(copy.clients) + '</span></span>'
+                    + '<span class="copy-btns"><button class="ib sm" title="Скачать" aria-label="Скачать" onclick="openBackupDlg(\'' + copy.name + '\')">' + ic('download') + '</button>'
+                    + '<button class="btn btn-sm" onclick="checkRestore({ kept: \'' + copy.name + '\' })">Восстановить</button></span></div>';
+            }).join('');
+            showRestore('Восстановить из копии', (refusal || '<p>Сначала покажем, что изменится. До кнопки «Восстановить» сервер работает как работал.</p>')
+                + '<button class="btn btn-tonal" onclick="document.getElementById(\'restoreFile\').click()">' + ic('file') + (refusal ? 'Выбрать другой файл' : 'Выбрать файл') + '</button>'
+                + (kept ? '<span class="sec">Копии на этом сервере</span><div class="cells">' + kept + '</div>' : ''));
+        }
+
+        function takeRestoreFile(input) {
+            const file = input.files[0];
+            input.value = '';
             if (!file) return;
-            const reader = new FileReader();
-            reader.onload = async function(e) {
-                await processImportJson(e.target.result);
-            };
-            reader.readAsText(file);
-            event.target.value = '';
+            if (file.size > BACKUP_FILE_LIMIT) { restore = {}; pickRestore(restoreRefusal('Файл больше 8 МБ: это не копия этой панели. Ничего не изменилось.')); return; }
+            checkRestore({ file });
         }
 
-        async function executeImportFromClipboard() {
-            const statusEl = document.getElementById('ieImportStatus');
-            statusEl.style.display = 'block';
-            statusEl.style.color = 'var(--text-muted)';
-            statusEl.textContent = 'Чтение буфера...';
+        // one line of what is asked, then the file as it is
+        function restoreRequest(more) {
+            const head = JSON.stringify({ password: restore.password || null, kept: restore.kept || null, ...more });
+            return { method: 'POST', body: new Blob([head, '\n', restore.file || '']), signal: longSignal() };
+        }
+
+        async function checkRestore(from) {
+            restore = { ...from };
+            const asked = restore;
+            showRestore('Восстановить из копии', '<p>Проверяем копию…</p>');
             try {
-                const text = await navigator.clipboard.readText();
-                if (!text || !text.trim()) {
-                    statusEl.style.color = 'var(--danger)';
-                    statusEl.textContent = 'Буфер обмена пуст';
-                    return;
-                }
-                await processImportJson(text.trim());
+                const r = await api('/api/restore/check', restoreRequest());
+                const said = r.ok ? await r.json() : await r.text();
+                if (restore !== asked) return;
+                if (r.ok && said.locked) lockedRestore('');
+                else if (r.ok) { restore.said = said; listRestore(''); }
+                else if (restore.password) lockedRestore(said);
+                else pickRestore(restoreRefusal(said));
             } catch (e) {
-                statusEl.style.color = 'var(--danger)';
-                statusEl.textContent = 'Ошибка чтения буфера: ' + (e.message || e);
+                if (restore === asked) pickRestore(restoreRefusal('Файл не проверен. Сервер не ответил, попробуйте ещё раз. Ничего не изменилось.'));
             }
         }
 
-        // a large file takes its time: until the server has answered neither way in can be pressed again
-        let importRuns = false;
-        function setImportRuns(on) {
-            importRuns = on;
-            const file = document.getElementById('ieImportFile'), paste = document.getElementById('ieImportPaste');
-            document.getElementById('ieFileInput').disabled = paste.disabled = on;
-            for (const button of [file, paste]) {
-                button.style.opacity = on ? '0.5' : '';
-                button.style.pointerEvents = on ? 'none' : '';
-            }
-            file.querySelector('span').textContent = on ? 'Загружается…' : 'Загрузить файл';
+        function lockedRestore(refusal) {
+            showRestore('Восстановить из копии', (refusal ? restoreRefusal(refusal) : '<p>Копия с паролем. Введите тот, что задали, когда её сохраняли.</p>')
+                + '<form class="restore-body" onsubmit="event.preventDefault(); checkRestore({ file: restore.file, password: this.elements.p.value })">'
+                + '<div class="input-group"><label for="restorePass">Пароль копии</label><div class="field-row"><input id="restorePass" name="p" type="password" autocomplete="off" spellcheck="false" required>'
+                + '<button class="ib sm" type="button" onclick="togglePasswordReveal(\'restorePass\', this)" title="Показать пароль" aria-label="Показать пароль">' + ic('eye') + '</button></div></div>'
+                + '<div class="dlg-actions"><button class="btn btn-ghost" type="button" onclick="pickRestore(\'\')">Назад</button><button class="btn btn-primary btn-wide">Открыть</button></div></form>');
+            document.getElementById('restorePass').focus();
         }
 
-        async function processImportJson(text) {
-            if (importRuns) return;
-            const statusEl = document.getElementById('ieImportStatus');
-            statusEl.style.display = 'block';
-            let parsed;
+        // ten names, the rest behind «и ещё N»
+        function restoreNames(names, between) {
+            const shown = names.slice(0, 10).map(esc).join(between);
+            return names.length <= 10 ? shown : shown + '<span hidden>' + between + names.slice(10).map(esc).join(between) + '</span> '
+                + '<button class="more" type="button" onclick="this.previousElementSibling.hidden = false; this.remove()">и ещё ' + (names.length - 10) + '</button>';
+        }
+
+        function listRestore(notice) {
+            const said = restore.said, c = said.changes;
+            const part = (kind, title, names, between) => names.length ? '<div class="chg ' + kind + '"><div class="chg-h">' + title + '</div><div class="chg-n">' + restoreNames(names, between) + '</div></div>' : '';
+            const parts = part('gone', 'Пропадут доступы: ' + c.gone.length, c.gone, ', ') + part('come', 'Вернутся: ' + c.back.length, c.back, ', ')
+                + part('', 'Изменятся: ' + c.changed.length, c.changed, '. ') + part('', 'Настройки', c.settings, '. ');
+            const add = '<button class="btn btn-ghost" type="button" onclick="addRestore()">Добавить к имеющимся</button>';
+            const cancel = '<button class="btn btn-ghost" type="button" onclick="document.getElementById(\'restoreDlg\').close()">Отмена</button>';
+            let html = notice + '<p>Копия от ' + copyDate(said.made_at, true) + (said.made_by ? ', сделана в версии ' + esc(said.made_by) : '') + (said.clients ? ': ' + clientsCount(said.clients) : '')
+                + (said.groups ? ', ' + groupsCount(said.groups) : '') + '.</p>';
+            if (!said.restore) {
+                html += '<p>В этой копии нет клиентов, только настройки. Её можно добавить к имеющимся.</p><div class="dlg-actions">' + cancel + add + '</div>';
+            } else if (said.nothing) {
+                html += '<p>Всё уже так, как в копии.</p><div class="dlg-actions">' + cancel + '</div>';
+            } else {
+                html += c.notes.map(note => restoreNote('', note.title, note.text)).join('') + '<div class="chgs">' + parts + '</div>'
+                    + '<span class="s">' + (c.same ? 'Без изменений: ' + c.same + '. ' : '') + 'Счётчики трафика станут такими, как в копии.</span>'
+                    + (said.missing.length ? '<span class="s">Копия старая. В ней нет: ' + esc(said.missing.join(', ')) + '. Это останется как сейчас.</span>' : '')
+                    + '<div class="hr"></div><span class="s">Сервер перезапустится: все отключатся и подключатся сами. Вход в панель останется прежним. Что есть сейчас, сохранится: можно будет вернуть как было.</span>'
+                    + '<form class="restore-body" onsubmit="event.preventDefault(); applyRestore(this)"><div class="input-group"><label for="restorePanelPass">Пароль от этой панели</label>'
+                    + '<input id="restorePanelPass" name="p" type="password" autocomplete="current-password" required><span class="s err" id="restoreError" role="alert" hidden></span></div>'
+                    + '<div class="dlg-actions split">' + (restore.kept ? '' : add) + '<span>' + cancel
+                    + '<button class="btn ' + (c.gone.length ? 'btn-danger' : 'btn-primary') + ' btn-wide" id="restoreGo">Восстановить</button></span></div></form>';
+            }
+            showRestore('Что изменится', html);
+        }
+
+        async function applyRestore(form) {
+            const asked = restore, error = document.getElementById('restoreError'), go = document.getElementById('restoreGo');
+            const refuse = text => { error.textContent = text; error.hidden = false; go.disabled = false; go.textContent = 'Восстановить'; };
+            error.hidden = true;
+            go.disabled = true;
+            go.textContent = 'Восстанавливаем…';
             try {
-                parsed = JSON.parse(text);
+                const r = await api('/api/restore/apply', restoreRequest({ seen: restore.said.seen, panel_password: form.elements.p.value }));
+                const json = (r.headers.get('content-type') || '').includes('json'), said = json ? await r.json() : await r.text();
+                if (restore !== asked) return;
+                if (r.ok) restoreDone(said);
+                else if (json) { restore.said = said; listRestore(restoreNote('', 'Пока вы смотрели, на сервере что-то изменилось', 'Вот новый список.')); }
+                else refuse(said);
             } catch (e) {
-                statusEl.style.color = 'var(--danger)';
-                statusEl.textContent = 'Ошибка: невалидный JSON';
+                if (restore === asked) refuse('Сервер не ответил. Обновите страницу и посмотрите, что в карточке «Резервная копия».');
+            }
+        }
+
+        function restoreDone(said) {
+            if (!said.restarts) {
+                showRestore('Восстановлено', restoreNote('', 'Перезапустите сервер, чтобы закончить', 'Сам он перезапуститься не смог. Клиенты уже из копии, а часть настроек пока прежняя.')
+                    + '<div class="dlg-actions"><button class="btn btn-primary btn-wide" onclick="document.getElementById(\'restoreDlg\').close()">Понятно</button></div>');
                 return;
             }
-            const incClients = document.getElementById('ieOptClients').checked;
-            const incSettings = document.getElementById('ieOptSettings').checked;
-            statusEl.style.color = 'var(--text-muted)';
-            statusEl.textContent = 'Загружаем копию. Большой файл может занять до 2 минут…';
-            setImportRuns(true);
+            apiNetworkToastShown = true;
+            if (said.cert) {
+                // the browser refuses the other certificate until the owner opens the page anew: asking from here would never end
+                showRestore('Восстановлено', '<p>Сервер перезапускается. Сертификат панели теперь тот, что в копии: через минуту обновите страницу, браузер спросит о нём ещё раз. Потом снова войдите в панель.</p>');
+                return;
+            }
+            showRestore('Восстановлено', '<p>Сервер перезапускается. Страница обновится сама, останется снова войти в панель. Если не обновилась, обновите её через минуту.</p>');
+            const again = () => api('/api/settings').then(() => location.reload(), () => { apiNetworkToastShown = true; setTimeout(again, 2000); });
+            setTimeout(again, 5000);
+        }
+
+        function undoRestore() {
+            forgetRestore();
+            document.getElementById('restoreDlg').showModal();
+            checkRestore({ kept: 'before-restore' });
+        }
+
+        function addRestore() {
+            const only = !restore.said.restore;
+            showRestore('Добавить к имеющимся', '<p>Клиенты, группы и правила, которых здесь нет, добавятся. Те, что уже есть, не изменятся.</p>'
+                + '<form class="restore-body" onsubmit="event.preventDefault(); sendAdd(this)"><div class="cells">'
+                + '<label class="cell pick"><input type="checkbox" name="clients"' + (only ? ' disabled' : ' checked') + '><span class="grow"><span class="t">Клиенты, группы и правила</span></span></label>'
+                + '<label class="cell pick"><input type="checkbox" name="settings"' + (only ? ' checked' : '') + '><span class="grow"><span class="t">Настройки</span><span class="s">Главный пароль, DNS, звонки, автоперезапуск, название и число подключений, ограничения клиентов станут как в копии. Остальное не изменится.</span></span></label></div>'
+                + '<span class="s err" id="restoreError" role="alert" hidden></span>'
+                + '<div class="dlg-actions"><button class="btn btn-ghost" type="button" onclick="listRestore(\'\')">Назад</button><button class="btn btn-primary btn-wide" id="restoreGo">Добавить</button></div></form>');
+        }
+
+        async function sendAdd(form) {
+            const asked = restore, error = document.getElementById('restoreError'), go = document.getElementById('restoreGo');
+            const refuse = text => { error.textContent = text; error.hidden = false; go.disabled = false; go.textContent = 'Добавить'; };
+            const more = { clients: form.elements.clients.checked, settings: form.elements.settings.checked };
+            if (!more.clients && !more.settings) return refuse('Отметьте, что добавить.');
+            error.hidden = true;
+            go.disabled = true;
+            go.textContent = 'Добавляем…';
             try {
-                const body = JSON.stringify({
-                    import_clients: incClients,
-                    import_settings: incSettings,
-                    config: parsed
-                });
-                if (new Blob([body]).size > IMPORT_BODY_LIMIT) throw new Error('файл слишком большой: панель загружает копии не больше 8 МБ.');
-                const r = await api('/api/import', { method: 'POST', body, signal: longSignal() });
-                if (!r.ok) {
-                    const err = await r.text();
-                    throw new Error(err || r.statusText);
-                }
-                const res = await r.json();
-                statusEl.style.color = 'var(--ok)';
-                statusEl.textContent = 'Успешно! Добавлено новых клиентов: ' + (res.added_clients || 0) + ' ✓';
-                if (typeof loadClients === 'function') loadClients();
-                if (typeof loadSettings === 'function') loadSettings();
-                setTimeout(() => {
-                    document.getElementById('importExportDlg').close();
-                }, 1500);
+                const r = await api('/api/restore/add', restoreRequest(more));
+                const said = r.ok ? await r.json() : await r.text();
+                if (restore !== asked) return;
+                if (!r.ok) return refuse(said);
+                document.getElementById('restoreDlg').close();
+                showToast(more.clients ? 'Добавлено клиентов: ' + said.added_clients : 'Настройки взяты из копии');
+                loadClients();
+                loadSettings();
             } catch (e) {
-                statusEl.style.color = 'var(--danger)';
-                statusEl.textContent = 'Ошибка: ' + (['TimeoutError', 'AbortError', 'TypeError'].includes(e.name) ? 'сервер не ответил. Обновите страницу и проверьте, добавились ли клиенты.' : e.message || 'Не удалось импортировать');
-            } finally {
-                setImportRuns(false);
+                if (restore === asked) refuse('Сервер не ответил. Обновите страницу и проверьте, добавились ли клиенты.');
             }
         }
 
@@ -12196,7 +12320,8 @@ const PANEL_HTML: &str = concat!(
 
             let remainingDays = 0;
             if (c.expires) {
-                remainingDays = Math.max(0, Math.ceil((c.expires * 1000 - Date.now()) / 86400000));
+                // 0 is «бессрочно»: whose term is over is not given that by a save
+                remainingDays = Math.max(1, Math.ceil((c.expires * 1000 - Date.now()) / 86400000));
             }
             document.getElementById('edit_days').value = c.expires ? remainingDays : 0;
             document.getElementById('edit_days_hint').textContent = (c.expires ? termText(c) + ' · ' : '') + '0 — бессрочно · до 365';
@@ -12612,10 +12737,10 @@ const PANEL_HTML: &str = concat!(
             if (remove) remove.style.display = state === 'none' ? 'none' : '';
             const note = document.getElementById('dionAccountNote');
             if (note) note.textContent = state === 'ok'
-                ? 'Комната на сервере Dion — одна, постоянная: в неё входят гости сервера. Сервер проверяет её раз в час. Хранится на сервере зашифрованным, в экспорт не попадает.'
+                ? 'Комната на сервере Dion — одна, постоянная: в неё входят гости сервера. Сервер проверяет её раз в час. Хранится на сервере зашифрованным, в резервную копию попадает только с паролем.'
                 // card p3-swg-server (the operator, 2026-12-16: the two account cards one shape): how to get a sign-in is the
                 // (?)'s; the card says what it is for, where it is kept, and the one-sign-in rule
-                : 'Нужен, чтобы сервер создал свою комнату Dion и раздавал звонки Dion. Хранится на сервере зашифрованным, в экспорт не попадает. Один вход — один сервер.';
+                : 'Нужен, чтобы сервер создал свою комнату Dion и раздавал звонки Dion. Хранится на сервере зашифрованным, в резервную копию попадает только с паролем. Один вход — один сервер.';
         }
 
         async function saveDionAccount() {
@@ -12682,10 +12807,10 @@ const PANEL_HTML: &str = concat!(
             if (remove) remove.style.display = state === 'none' ? 'none' : '';
             const note = document.getElementById('vkAccountNote');
             if (note) note.textContent = state !== 'ok'
-                ? 'Запасной путь для «С сервера»: сервер войдёт через этот аккаунт, если VK закроет вход гостям. Хранится на сервере зашифрованным, в экспорт не попадает.'
+                ? 'Запасной путь для «С сервера»: сервер войдёт через этот аккаунт, если VK закроет вход гостям. Хранится на сервере зашифрованным, в резервную копию попадает только с паролем.'
                 : used
-                    ? 'Сервер вернётся к гостям сам, как только VK снова их пустит. Хранится на сервере зашифрованным, в экспорт не попадает.'
-                    : 'Для «С сервера»: сервер войдёт через этот аккаунт, только если VK закроет вход гостям. Хранится на сервере зашифрованным, в экспорт не попадает.';
+                    ? 'Сервер вернётся к гостям сам, как только VK снова их пустит. Хранится на сервере зашифрованным, в резервную копию попадает только с паролем.'
+                    : 'Для «С сервера»: сервер войдёт через этот аккаунт, только если VK закроет вход гостям. Хранится на сервере зашифрованным, в резервную копию попадает только с паролем.';
             // card p3-dion: either provider is the other's reserve, so a working Dion account offers it too
             const offered = guests === 'ok' || state === 'ok' || dionWorksNow;
             const option = document.getElementById('vkCallsServerOption');
@@ -14075,6 +14200,9 @@ const PANEL_HTML: &str = concat!(
             if (tabId === 'logs') {
                 loadLogs();
             }
+            if (tabId === 'settings') {
+                loadBackup().catch(() => {});
+            }
         }
 
         const savedTab = localStorage.getItem('csqtt-active-tab') || 'monitoring';
@@ -14721,9 +14849,9 @@ pub(crate) mod tests {
         assert!(!PANEL_HTML.contains("Как взять: откройте dion.vc"), "the steps only in the (?)");
         // each card says where it is kept, in every state: VK in its markup and its script's three notes, Dion with and
         // without an account
-        assert_eq!(PANEL_HTML.matches("Хранится на сервере зашифрованным, в экспорт не попадает.").count(), 6);
+        assert_eq!(PANEL_HTML.matches("Хранится на сервере зашифрованным, в резервную копию попадает только с паролем.").count(), 6);
         for state in ["'Сервер вернётся к гостям сам, как только VK снова их пустит.", "'Для «С сервера»: сервер войдёт через этот аккаунт, только если VK закроет вход гостям."] {
-            assert!(PANEL_HTML.contains(&format!("{state} Хранится на сервере зашифрованным, в экспорт не попадает.'")), "{state}");
+            assert!(PANEL_HTML.contains(&format!("{state} Хранится на сервере зашифрованным, в резервную копию попадает только с паролем.'")), "{state}");
         }
         // what the dialog promises, the server takes: both names of Dion's access cookie, and a whole Cookie header for VK
         let (access, refresh) = crate::dion_server::tests::tokens(3600, 7200);
@@ -15195,18 +15323,18 @@ pub(crate) mod tests {
         assert_eq!((parsed.strict_apps, parsed.bind_devices, parsed.client_set), (None, None, None));
     }
 
-    /// Card p3-controls-panel: the files «Импорт и экспорт» really writes — both boxes, «Клиенты» alone, «Настройки» alone — by
-    /// the fields its script keeps, on another server: each brings its half and touches nothing of the other.
+    /// Card p3-controls-panel: the files «Импорт и экспорт» wrote until 2.6.1 — both boxes, «Клиенты» alone, «Настройки» alone —
+    /// on another server: each brings its half and touches nothing of the other.
     #[tokio::test]
-    async fn each_file_the_panel_writes_is_taken_back() {
+    async fn each_file_the_panel_wrote_is_taken_back() {
         use axum::extract::State;
         use axum::{Json, response::IntoResponse};
-        let script = PANEL_HTML.split("async function fetchExportData() {").nth(1).unwrap().split("return filtered;").next().unwrap();
-        let kept = |part: &str| -> BTreeSet<String> {
-            part.split("filtered.").skip(1).map(|rest| rest.split(" = ").next().unwrap().to_owned()).collect()
-        };
-        let (clients, settings) = script.split("if (incClients) {").nth(1).unwrap().split_once("if (incSettings) {").unwrap();
-        let (clients, settings) = (kept(clients), kept(settings));
+        let set = |names: &[&str]| -> BTreeSet<String> { names.iter().map(|name| (*name).to_owned()).collect() };
+        let clients = set(&["clients", "groups", "routing_rules"]);
+        let settings = set(&[
+            "main_password", "dns", "dns_provider", "auto_restart_interval_hours", "vk_access_token", "vk_hashes", "vk_calls", "prov",
+            "link_title", "device_limit", "strict_apps", "bind_devices", "client_set",
+        ]);
 
         let app = router_app("");
         {
@@ -15224,7 +15352,7 @@ pub(crate) mod tests {
         let response = super::api_export_get(State(super::WebState { app: app.clone() })).await.into_response();
         let mut whole: serde_json::Value =
             serde_json::from_slice(&axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap()).unwrap();
-        // no field of the export is forgotten by the script (vk_access_token is always empty)
+        // no field of the export is forgotten here (vk_access_token is always empty)
         let all: BTreeSet<String> = whole.as_object().unwrap().keys().cloned().collect();
         let named: BTreeSet<String> = clients.iter().chain(&settings).cloned().chain(["version".to_owned(), "exported_at".to_owned()]).collect();
         assert_eq!(all, named);
@@ -15290,17 +15418,16 @@ pub(crate) mod tests {
         assert_eq!(
             panel,
             set(&[
+                "/api/backup",
                 "/api/clients",
                 "/api/clients/{}",
                 "/api/clients/{}/toggle",
                 "/api/clients/{}/unbind",
                 "/api/dion-account",
-                "/api/export",
                 "/api/groups",
                 "/api/groups/{}",
                 "/api/groups/{}/admin-link",
                 "/api/groups/{}/admin-link/regenerate",
-                "/api/import",
                 "/api/local-proxy",
                 "/api/local-proxy/activate/{}",
                 "/api/local-proxy/deactivate",
@@ -15312,6 +15439,9 @@ pub(crate) mod tests {
                 "/api/notices",
                 "/api/notices/{}",
                 "/api/reboot",
+                "/api/restore/add",
+                "/api/restore/apply",
+                "/api/restore/check",
                 "/api/routing-rules",
                 "/api/routing-rules/{}",
                 "/api/settings",
@@ -15555,6 +15685,7 @@ pub(crate) mod tests {
             handler_names(PANEL_HTML),
             set(&[
                 "activateProxy",
+                "addRestore",
                 "applyHubDeviceLimitDirect",
                 "applyHubVkHashesDirect",
                 "applyHubVkTokenDirect",
@@ -15562,6 +15693,7 @@ pub(crate) mod tests {
                 "askUnbind",
                 "autoSaveHubVkHashes",
                 "changeUpdateInterval",
+                "checkRestore",
                 "clearGroupSearch",
                 "clearHubSearch",
                 "clearLogs",
@@ -15586,21 +15718,18 @@ pub(crate) mod tests {
                 "deleteGroupAdminLink",
                 "deleteProxy",
                 "executeDelete",
-                "executeExportCopy",
-                "executeExportDownload",
-                "executeImportFromClipboard",
                 "executeReboot",
                 "executeToggle",
                 "filterTemplateDomains",
                 "handleGroupSearch",
                 "handleHubClientCbChange",
                 "handleHubSearch",
-                "handleImportFile",
                 "filterThirdParty",
                 "handleMainSearch",
                 "insertLinkTitleToken",
                 "limitValue",
                 "linkTitleChanged",
+                "listRestore",
                 "logout",
                 "nameEmptyLimits",
                 "noticeGroupHint",
@@ -15609,12 +15738,12 @@ pub(crate) mod tests {
                 "onRuleDomainsModeChange",
                 "onRuleModeChange",
                 "openApiDocsDlg",
+                "openBackupDlg",
                 "openEditClientDlgByPassword",
                 "openEditRoutingRuleDlg",
                 "openGroupDlg",
                 "openIceLockDlg",
                 "openLicenceDlg",
-                "openImportExportDlg",
                 "openLinksAndTokensDlg",
                 "openNewClientDlg",
                 "openNewGroupDlg",
@@ -15622,14 +15751,18 @@ pub(crate) mod tests {
                 "openProfileDlg",
                 "openQrModalForActiveClient",
                 "openQrModalForClient",
+                "openRestoreDlg",
                 "openRoutingRulesDlg",
                 "openTemplateDomainsDlg",
                 "openThirdPartyDlg",
+                "pickRestore",
                 "promptBatchAction",
                 "removeDionAccount",
+                "renderBackupDlg",
                 "renderNoticePick",
                 "removeVkAccount",
                 "saveAutoRestartInterval",
+                "saveBackup",
                 "saveClientChanges",
                 "saveClientSet",
                 "saveDionAccount",
@@ -15648,8 +15781,8 @@ pub(crate) mod tests {
                 "sendNotice",
                 "serverDeviceLimitChanged",
                 "switchApiDocsTab",
-                "switchImportExportTab",
                 "switchTab",
+                "takeRestoreFile",
                 "toggleGroupInlineEdit",
                 "toggleIceSwitch",
                 "toggleLoggingActive",
@@ -15658,6 +15791,7 @@ pub(crate) mod tests {
                 "toggleRuleTargetItem",
                 "toggleSelectAllHubClients",
                 "toggleTheme",
+                "undoRestore",
             ])
         );
         assert_eq!(
@@ -16445,7 +16579,9 @@ pub(crate) mod tests {
         assert!((3649 * 86400..=3650 * 86400).contains(&term), "{term}");
 
         // the page holds a body to the same numbers before it sends it
-        let numbers = format!("const RULE_BODY_LIMIT = {RULE_BODY_LIMIT_BYTES}, IMPORT_BODY_LIMIT = {IMPORT_BODY_LIMIT_BYTES};");
+        let numbers = format!("const RULE_BODY_LIMIT = {RULE_BODY_LIMIT_BYTES};");
+        let copies = format!("const BACKUP_FILE_LIMIT = {};", super::backup::FILE_LIMIT_BYTES);
+        assert!(PANEL_HTML.contains(&copies) && PANEL_HTML.contains(super::backup::TOO_BIG));
         assert!(PANEL_HTML.contains(&numbers) && PANEL_HTML.contains(super::RULE_TOO_BIG));
         for app in [app, other] {
             let _ = std::fs::remove_dir_all(&app.config_dir);

@@ -4,7 +4,7 @@ use crate::{
     lock_unpoison, log_event,
     model::{
         Database, TrafficCounters, TrafficSnapshot, cached_now, derive_wrap_key, get_next_ip,
-        is_expired, now, resolve_session_ip, secret_eq, secret_tag,
+        is_expired, is_overdue, now, resolve_session_ip, secret_eq, secret_tag,
     },
     packet::{PACKET_CAPACITY, PacketBuf, PacketBuffer},
     tokio_io::{IoCounters, PacketOutput},
@@ -7322,14 +7322,14 @@ fn prune_public_sessions(app: &Arc<App>, current_wall: u64) {
     }
 }
 
-async fn run_password_janitor_cycle(app: &Arc<App>) {
+pub(crate) async fn run_password_janitor_cycle(app: &Arc<App>) {
     let expired = {
         let Ok(db) = db_read(app).await else {
             return;
         };
         db.passwords
             .iter()
-            .filter(|(_, entry)| is_expired(entry))
+            .filter(|(_, entry)| is_overdue(entry, db.restored.as_ref()))
             .map(|(password, _)| password.clone())
             .collect::<Vec<String>>()
     };
@@ -7339,7 +7339,7 @@ async fn run_password_janitor_cycle(app: &Arc<App>) {
             let Ok(mut db) = db_write(app).await else {
                 continue;
             };
-            if !db.passwords.get(&password).is_some_and(is_expired) {
+            if !db.passwords.get(&password).is_some_and(|entry| is_overdue(entry, db.restored.as_ref())) {
                 continue;
             }
             db.passwords.remove(&password);

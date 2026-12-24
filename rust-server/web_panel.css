@@ -241,6 +241,29 @@ dialog p { font-size: 14px; line-height: 20px; color: var(--muted); }
 .steps { margin: 0 0 8px; padding-left: 20px; color: var(--muted); font-size: 14px; line-height: 21px; }
 .steps a { font-weight: 600; }
 
+/* «Резервная копия»: a note with what to do, and the list of what a restore changes */
+.pick > input[type="radio"] { width: 20px; height: 20px; padding: 0; flex: none; accent-color: var(--accent); cursor: pointer; }
+.note { display: flex; gap: 10px; align-items: flex-start; border-radius: 14px; padding: 10px 12px; background: var(--warn-soft); }
+.note > .ic { color: var(--warn); margin-top: 1px; }
+.note.calm { background: var(--raised); align-items: center; }
+.note.calm > .ic { color: var(--muted); }
+.note.calm > .s { flex: 1 1 0; }
+.note.bad { background: var(--danger-soft); }
+.note.bad > .ic, .s.err { color: var(--danger); }
+.note[hidden], .input-group[hidden], .s[hidden] { display: none; }
+#restoreTitle:focus { outline: none; }
+.restore-body { display: flex; flex-direction: column; gap: 14px; }
+.copy-btns { display: flex; gap: 6px; align-items: center; flex: none; }
+.chgs { display: flex; flex-direction: column; gap: 12px; }
+.chg { border-left: 3px solid var(--track); padding-left: 12px; }
+.chg-h { font-weight: 600; font-size: 15px; line-height: 20px; }
+.chg-n { font-size: 14px; line-height: 20px; color: var(--muted); overflow-wrap: anywhere; }
+.chg.gone { border-color: var(--danger); }
+.chg.gone > .chg-h { color: var(--danger); }
+.chg.come { border-color: var(--ok); }
+.chg.come > .chg-h { color: var(--ok); }
+.more { border: 0; background: none; color: var(--accent-text); padding: 0; }
+
 /* monitoring */
 .dashboard { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 14px; align-items: start; }
 .dashboard .traffic-card { grid-column: span 2; }
@@ -353,6 +376,11 @@ textarea.plain { font-family: inherit; font-size: 15px; line-height: 21px; min-h
     .wrap-tags { flex-wrap: wrap; }
     .wrap-tags > .tags { order: 9; flex: 1 1 100%; max-width: none; justify-content: flex-start; }
     .hub-row > .tags { padding-left: 32px; }
+    #backupCard .btns > .btn { flex: 1 1 100%; }
+    #restoreBody .cell > .ic { display: none; }
+    .note.calm { flex-wrap: wrap; }
+    .note.calm > .btn { margin-left: 28px; }
+    .note.calm > .grow { flex: 1 1 80%; }
     dialog.sheet { margin: auto 0 0; width: 100%; max-width: 100%; max-height: 92vh; border-radius: 24px 24px 0 0; border-width: 1px 0 0; padding: 18px 16px 24px; }
 }
 @media (max-width: 480px) {

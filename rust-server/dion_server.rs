@@ -25,8 +25,8 @@ use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use std::sync::{Arc, Mutex as StdMutex};
 
-const SEALED_FILE: &str = "dion-account.sealed";
-const AAD: &[u8] = b"csqtt dion account";
+pub(crate) const SEALED_FILE: &str = "dion-account.sealed";
+pub(crate) const AAD: &[u8] = b"csqtt dion account";
 /// A login is handed out until Dion's own end less this (VK's margin).
 const END_MARGIN_SECS: u64 = 30 * 60;
 /// A login whose username names no end lives this long (D-M2: 12.00 h).
