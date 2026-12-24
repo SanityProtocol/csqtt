@@ -66,9 +66,9 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
 
-/** The set-up from its beginning. */
-internal fun openShareSetup(nav: NavModel) {
-    ShareManager.forgetTrial()
+/** The set-up from its beginning; not [anew]: on what a start has just ended with. */
+internal fun openShareSetup(nav: NavModel, anew: Boolean = true) {
+    if (anew) ShareManager.forgetTrial()
     nav.open(Routes.shareSetup())
 }
 

@@ -1,12 +1,19 @@
 package com.csqtt.client
 
+import kotlinx.coroutines.flow.asFlow
+import kotlinx.coroutines.flow.emptyFlow
+import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.io.DataInputStream
 import java.io.File
+import java.net.InetAddress
+import java.net.ServerSocket
+import kotlin.concurrent.thread
 
 /** The helper's start over the phone's own Wireless debugging (card p3-share-helper), against a phone of the test's. */
 class ShareStartTest {
@@ -35,12 +42,16 @@ class ShareStartTest {
 
         override suspend fun key() = key
         override suspend fun dropKey() { key = null }
+        override var attended = true
         override fun justPaired() = pairedNow
         override fun onWifi() = wifi
         var wireless = false
-        override fun wirelessOn() { wireless = true }
+        override fun debugging() = debugging
+        override suspend fun wirelessOn() { wireless = true }
         override fun wirelessBack() { wireless = false }
-        override suspend fun connectPort() = if (debugging && wifi) ports.next() else null
+        /** The debugging is on and nothing of it is found. */
+        var hidden = false
+        override suspend fun connectPort() = if (debugging && wifi && !hidden) ports.next() else null
         override suspend fun start(port: Int, key: String): AdbAnswer {
             asked += port
             return AdbAnswer(if (answers.size > 1) answers.removeAt(0) else answers.single())
@@ -84,6 +95,10 @@ class ShareStartTest {
         val phone = Phone(AdbAnswer.Result.NotPaired)
         assertEquals(ShareEnd.NotSetUp, startShareHelper(phone))
         assertNull(phone.key)
+        assertTrue("on for the code that is asked for next", phone.wireless)
+        val alone = Phone(AdbAnswer.Result.NotPaired).apply { attended = false }
+        assertEquals(ShareEnd.NotSetUp, startShareHelper(alone))
+        assertFalse("nobody is there to type one", alone.wireless)
         assertEquals(ShareEnd.NotSetUp, startShareHelper(phone))
         assertEquals(1, phone.asked.size)
     }
@@ -97,11 +112,62 @@ class ShareStartTest {
     fun whatStandsInTheWay() = runTest {
         assertEquals(ShareEnd.NeedsWifi, startShareHelper(Phone(AdbAnswer.Result.Done).apply { wifi = false }))
         assertEquals(ShareEnd.NeedsDebugging, startShareHelper(Phone(AdbAnswer.Result.Done).apply { debugging = false }))
+        assertEquals(ShareEnd.NoPort, startShareHelper(Phone(AdbAnswer.Result.Done).apply { hidden = true }))
         assertEquals(ShareEnd.HelperFailed, startShareHelper(Phone(AdbAnswer.Result.Done).apply { arrives = false }))
         assertEquals(ShareEnd.HelperFailed, startShareHelper(Phone(AdbAnswer.Result.Failed)))
         val refusing = Phone(AdbAnswer.Result.Refused)
-        assertEquals(ShareEnd.NeedsDebugging, startShareHelper(refusing))
+        assertEquals(ShareEnd.NoAnswer, startShareHelper(refusing))
         assertEquals(4, refusing.asked.size)
+    }
+
+    /** What listens on this computer as things on a phone do; [says]: its answer to the first message, null for none. */
+    private fun listener(says: String?): ServerSocket = ServerSocket(0, 50, InetAddress.getByName("127.0.0.1")).also { server ->
+        thread(isDaemon = true) {
+            while (true) {
+                val guest = runCatching { server.accept() }.getOrNull() ?: break
+                val head = ByteArray(24 + 7)
+                runCatching { DataInputStream(guest.getInputStream()).readFully(head) }
+                if (says != null && String(head, 0, 4) == "CNXN") runCatching { guest.getOutputStream().write(says.toByteArray() + ByteArray(20)) }
+            }
+        }
+    }
+
+    @Test
+    fun aPortThePhoneNoLongerAnnounces() = runBlocking {
+        // Android 13 forgets the announcement 10 s after a search; the port stays open
+        val others = listOf(listener("CNXN"), listener("AUTH"), listener(null))
+        val debugging = listener("STLS")
+        try {
+            val all = (others + debugging).map { it.localPort }
+            val among = all.min()..all.max()
+            val seen = ShareAdb.Seen()
+            assertEquals(debugging.localPort, ShareAdb.debuggingPort(emptyFlow(), seen, among))
+            assertTrue(seen.taken.get() >= 4)
+            // an announced one is asked too, and comes without a look at the others
+            val quick = ShareAdb.Seen()
+            assertEquals(debugging.localPort, ShareAdb.debuggingPort((others + debugging).map { it.localPort }.asFlow(), quick, among))
+            assertEquals(0, quick.taken.get())
+            // off: nothing answers as it does
+            debugging.close()
+            assertNull(ShareAdb.debuggingPort(others.map { it.localPort }.asFlow(), ShareAdb.Seen(), among))
+        } finally {
+            (others + debugging).forEach { it.close() }
+        }
+    }
+
+    @Test
+    fun aHelperThePhoneEndedIsStartedAgain() {
+        val hour = 3_600_000L
+        assertTrue(ShareManager.startsAgain(idle = true, granted = true, debugging = true, sameWifi = true, since = null))
+        assertTrue(ShareManager.startsAgain(idle = true, granted = true, debugging = true, sameWifi = true, since = hour))
+        // a phone that ends each one is not fought with
+        assertFalse(ShareManager.startsAgain(idle = true, granted = true, debugging = true, sameWifi = true, since = 60_000))
+        assertFalse(ShareManager.startsAgain(idle = false, granted = true, debugging = true, sameWifi = true, since = null))
+        assertFalse(ShareManager.startsAgain(idle = true, granted = false, debugging = true, sameWifi = true, since = null))
+        // the user switched the developer options or USB debugging off, and the helper with them
+        assertFalse(ShareManager.startsAgain(idle = true, granted = true, debugging = false, sameWifi = true, since = null))
+        // another network: Android would ask about it out of nowhere
+        assertFalse(ShareManager.startsAgain(idle = true, granted = true, debugging = true, sameWifi = false, since = null))
     }
 
     @Test

@@ -1632,7 +1632,8 @@
     <string name="share_said_stopped">Раздача остановлена</string>
     <string name="share_more">Подробнее</string>
     <string name="share_setup_lead">Настроить нужно один раз. Телефон должен быть в сети Wi-Fi.</string>
-    <string name="share_setup_lead_again">Телефон выключил отладку по Wi-Fi, так бывает после перезагрузки. Включите её ещё раз, код больше не нужен.</string>
+    <string name="share_setup_lead_again">Отладка по Wi-Fi выключена. Включите её, дальше CSQTT всё сделает сам.</string>
+    <string name="share_setup_lead_forgot">Телефон забыл CSQTT, поэтому код нужен ещё раз.</string>
     <string name="share_setup_foot">Отладка по USB останется включённой: без неё раздача не работает. Новый компьютер подключится только с вашего разрешения, а разрешённые раньше перестанут забываться через 7 дней.</string>
     <string name="share_step1">Включите режим разработчика</string>
     <string name="share_step1_done">Режим разработчика включён</string>
@@ -1642,6 +1643,7 @@
     <string name="share_step2">Включите отладку по Wi-Fi</string>
     <string name="share_step2_done">Отладка по Wi-Fi включена</string>
     <string name="share_step2_text">Откроется список настроек с этой строкой. Включите её. В окне с вопросом отметьте «Всегда разрешать отладку в этой сети».</string>
+    <string name="share_step2_text_again">Откроется список настроек с этой строкой. Включите её и вернитесь: код не нужен. Если телефон спросит про сеть, отметьте «Всегда разрешать отладку в этой сети».</string>
     <string name="share_step2_line">Отладка по Wi-Fi</string>
     <string name="share_step2_line_sub">Режим отладки при подключении по Wi-Fi</string>
     <string name="share_step3">Введите код</string>
@@ -1661,7 +1663,10 @@
     <string name="share_checking">Проверяем точку доступа</string>
     <string name="share_checking_text">Она включится на несколько секунд и выключится сама.</string>
     <string name="share_check_failed">Проверить не получилось</string>
-    <string name="share_check_failed_text">Телефон не ответил. Попробуйте ещё раз.</string>
+    <string name="share_check_failed_text">Попробуйте ещё раз. Причина записана в «Логах».</string>
+    <string name="share_check_past_text">Телефон повёл точку доступа мимо VPN, и CSQTT её выключил. Попробуйте ещё раз.</string>
+    <string name="share_check_silent">Отладка по Wi-Fi не отвечает</string>
+    <string name="share_check_silent_text">Выключите её и включите снова, дальше CSQTT всё сделает сам. Код не нужен.</string>
     <string name="share_check_again">Проверить ещё раз</string>
     <string name="share_ready">Готово, можно раздавать</string>
     <string name="share_ready_text">Раздачу включает и выключает значок точки доступа на «Главной».</string>

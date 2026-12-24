@@ -7,18 +7,26 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.channels.awaitClose
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.callbackFlow
+import kotlinx.coroutines.flow.channelFlow
+import kotlinx.coroutines.flow.firstOrNull
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONObject
+import java.io.DataInputStream
 import java.io.File
 import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.NetworkInterface
-import java.net.ServerSocket
+import java.net.Socket
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 import kotlin.coroutines.resume
 
 /*
@@ -97,12 +105,65 @@ internal object ShareAdb {
         }
     }
 
+    /** What a search for the debugging's port saw, for «Логи». */
+    class Seen {
+        /** Announced by this phone, and by another one of the network. */
+        val ours = AtomicInteger()
+        val foreign = AtomicInteger()
+        /** Taken by somebody on this phone, in the last look at each port. */
+        val taken = AtomicInteger()
+
+        override fun toString() = "объявлений этого телефона ${ours.get()}, чужих ${foreign.get()}, занятых портов ${taken.get()}"
+    }
+
+    /**
+     * The port this phone's debugging takes csqtt at; null: none in [PORT_MS]. It is announced once, as the debugging is
+     * switched on, and Android 13 drops what is announced 10 s after the last search by anyone: found no more, though it is
+     * open. So after [QUIET_MS] the phone's own ports are looked at as well. Either way a port is one that answers as it does.
+     */
+    suspend fun connectPort(context: Context, seen: Seen): Int? = debuggingPort(ports(context, CONNECT, seen), seen)
+
+    internal suspend fun debuggingPort(announced: Flow<Int>, seen: Seen, among: IntRange = OWN_PORTS): Int? = withTimeoutOrNull(PORT_MS) {
+        channelFlow {
+            fun ask(port: Int) = launch(Dispatchers.IO) { if (greets(port)) send(port) }
+            launch { announced.collect { ask(it) } }
+            launch(Dispatchers.IO) {
+                while (true) {
+                    delay(QUIET_MS)
+                    val taken = among.filter {
+                        ensureActive()
+                        taken(it)
+                    }
+                    seen.taken.set(taken.size)
+                    taken.forEach { ask(it) }
+                }
+            }
+        }.firstOrNull()
+    }
+
+    /** The debugging's port asks for TLS on the protocol's first message; whoever else listens here does not. */
+    private fun greets(port: Int): Boolean = runCatching {
+        Socket().use {
+            it.connect(InetSocketAddress(HERE, port), GREET_MS)
+            it.soTimeout = GREET_MS
+            it.getOutputStream().write(GREETING)
+            DataInputStream(it.getInputStream()).readInt() == STLS
+        }
+    }.getOrDefault(false)
+
+    /** CNXN, the version, the largest message, the data's length and sum, the command's complement; the data. */
+    private val GREETING: ByteArray = "host::".toByteArray().let { data ->
+        ByteBuffer.allocate(24 + data.size + 1).order(ByteOrder.LITTLE_ENDIAN)
+            .putInt(CNXN).putInt(0x01000001).putInt(1 shl 20).putInt(data.size + 1).putInt(data.sumOf { it.toInt() }).putInt(CNXN.inv())
+            .put(data).array()
+    }
+
     /**
      * The ports this phone's debugging announces as [type], each as it is found; ends where Android does not let the app
      * look. Another phone on the same network announces its own: only this one's addresses count, and a port something
      * listens on (Android goes on announcing an old one for a while).
      */
-    fun ports(context: Context, type: String): Flow<Int> = callbackFlow {
+    fun ports(context: Context, type: String, seen: Seen = Seen()): Flow<Int> = callbackFlow {
         val nsd = context.getSystemService(NsdManager::class.java)
         val found = Channel<NsdServiceInfo>(Channel.UNLIMITED)
         val listener = object : NsdManager.DiscoveryListener {
@@ -121,7 +182,11 @@ internal object ShareAdb {
                     val resolved = resolve(nsd, info) ?: continue
                     @Suppress("DEPRECATION")
                     val host = resolved.host ?: continue
-                    if (isOurs(host) && listens(resolved.port)) send(resolved.port)
+                    if (!isOurs(host)) seen.foreign.incrementAndGet()
+                    else {
+                        seen.ours.incrementAndGet()
+                        if (taken(resolved.port)) send(resolved.port)
+                    }
                 }
             }
         }
@@ -150,15 +215,21 @@ internal object ShareAdb {
     }.getOrDefault(false)
 
     /** A port that cannot be taken is taken: no connection is made to a pairing window, which counts them. */
-    private fun listens(port: Int): Boolean = runCatching {
-        ServerSocket().use {
-            it.reuseAddress = false
-            it.bind(InetSocketAddress("127.0.0.1", port))
-        }
-    }.isFailure
+    private fun taken(port: Int): Boolean = runCatching { Socket().use { it.bind(InetSocketAddress(HERE, port)) } }.isFailure
+
+    private val HERE = InetAddress.getByAddress(byteArrayOf(127, 0, 0, 1))
+    private const val CNXN = 0x4e584e43
+    /** «STLS», as it is read off the wire. */
+    private const val STLS = 0x53544c53
+
+    /** The debugging takes any free port, and the system gives those from 32768 on. */
+    private val OWN_PORTS = 30_000..65_535
 
     // the core gives a job 15 s, and as long again for the job to be handed over
     private const val JOB_MS = 25_000L
+    private const val PORT_MS = 10_000L
+    private const val QUIET_MS = 2_000L
+    private const val GREET_MS = 1_000
 }
 
 /** What the helper's start needs of the phone; the tests put a fake here. */
@@ -166,13 +237,18 @@ internal interface ShareStartWorld {
     /** The pairing's key; null: never paired. */
     suspend fun key(): String?
     suspend fun dropKey()
+    /** Somebody is there: to answer the phone, and to type a code. */
+    val attended: Boolean
     /** The pairing was made a moment ago: the phone may not have written it down yet. */
     fun justPaired(): Boolean
     fun onWifi(): Boolean
-    /** Switches Wireless debugging on, where csqtt was given the right to; otherwise nothing. */
-    fun wirelessOn()
+    /** Wireless debugging is on, by the phone's own word. */
+    fun debugging(): Boolean
+    /** Switches Wireless debugging on, where csqtt was given the right to, and waits for what the user answers Android; otherwise nothing. */
+    suspend fun wirelessOn()
     /** No helper came of it: off again, if [wirelessOn] switched it on. */
     fun wirelessBack()
+    /** The port the debugging takes csqtt at; null: none, or it is off. */
     suspend fun connectPort(): Int?
     suspend fun start(port: Int, key: String): AdbAnswer
     /** The helper started just now handed itself over. */
@@ -184,11 +260,12 @@ internal interface ShareStartWorld {
 
 /** The helper's start: null when it lives, else what stands in the way. */
 internal suspend fun startShareHelper(world: ShareStartWorld): ShareEnd? {
-    var lives = false
+    var stays = false
     try {
-        return tryShareHelper(world).also { lives = it == null }
+        // where the phone forgot csqtt the debugging is needed for the code, which is asked for next
+        return tryShareHelper(world).also { stays = it == null || it == ShareEnd.NotSetUp && world.attended }
     } finally {
-        if (!lives) world.wirelessBack()
+        if (!stays) world.wirelessBack()
     }
 }
 
@@ -198,7 +275,11 @@ private suspend fun tryShareHelper(world: ShareStartWorld): ShareEnd? {
     var failure = ShareEnd.HelperFailed
     repeat(START_TRIES) {
         world.wirelessOn()
-        val port = world.connectPort() ?: return if (world.onWifi()) ShareEnd.NeedsDebugging else ShareEnd.NeedsWifi
+        val port = world.connectPort() ?: return when {
+            !world.onWifi() -> ShareEnd.NeedsWifi
+            !world.debugging() -> ShareEnd.NeedsDebugging
+            else -> ShareEnd.NoPort
+        }
         when (world.start(port, key).result) {
             AdbAnswer.Result.Done -> {
                 if (!world.arrived()) return ShareEnd.HelperFailed
@@ -212,7 +293,7 @@ private suspend fun tryShareHelper(world: ShareStartWorld): ShareEnd? {
             AdbAnswer.Result.Failed -> return ShareEnd.HelperFailed
             // the debugging is starting again (another port), or makes its own key after a reboot
             else -> {
-                failure = ShareEnd.NeedsDebugging
+                failure = ShareEnd.NoAnswer
                 world.pause(1_000L)
             }
         }

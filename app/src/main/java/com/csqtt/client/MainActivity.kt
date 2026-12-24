@@ -27,6 +27,7 @@ import com.csqtt.client.ui.design.systemBars
 import com.csqtt.client.ui.legacy.utils.parseCsqttLink
 import com.csqtt.client.ui.home.HomeLayoutSwitch
 import com.csqtt.client.ui.share.ShareWords
+import com.csqtt.client.ui.share.openShareSetup
 import com.csqtt.client.ui.shell.FirstFrame
 import com.csqtt.client.ui.shell.LegacyEffects
 import com.csqtt.client.ui.shell.HeaderActions
@@ -60,6 +61,8 @@ class MainActivity : ComponentActivity() {
         const val EXTRA_TAB = "com.csqtt.client.TAB"
         /** S9: a message's notification was tapped — the list of the servers' messages opens. */
         const val EXTRA_MESSAGES = "com.csqtt.client.MESSAGES"
+        /** «Раздать VPN»: the notification that the phone is set up, or is not, was tapped. */
+        const val EXTRA_SHARE_SETUP = "com.csqtt.client.SHARE_SETUP"
 
         @Volatile
         var activeActivities = 0
@@ -76,6 +79,7 @@ class MainActivity : ComponentActivity() {
         activeActivities++
         // what a run that ended well said while the app was in the background is no news once it is in front (§0 item 26)
         ServerNews.clear(this)
+        SharePairing.seen(this)
         ManlCaptchaWebViewManager.checkAndShowPendingCaptcha(this)
         checkSystemStop()
     }
@@ -157,6 +161,7 @@ class MainActivity : ComponentActivity() {
             openServer(intent)
             openTab(intent)
             openMessages(intent)
+            openShare(intent)
         }
 
         TunnelManager.initObservers(this)
@@ -272,6 +277,15 @@ class MainActivity : ComponentActivity() {
         openServer(intent)
         openTab(intent)
         openMessages(intent)
+        openShare(intent)
+    }
+
+    /** [EXTRA_SHARE_SETUP], read once: the set-up over «Главная», which looks at the phone anew. */
+    private fun openShare(intent: Intent?) {
+        if (intent?.getBooleanExtra(EXTRA_SHARE_SETUP, false) != true) return
+        intent.removeExtra(EXTRA_SHARE_SETUP)
+        nav.select(Tab.Home)
+        openShareSetup(nav)
     }
 
     /** [EXTRA_MESSAGES], read once: a recreate must not open the list again. */

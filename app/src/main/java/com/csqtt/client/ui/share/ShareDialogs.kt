@@ -64,7 +64,7 @@ internal fun ShareWords() {
             ShareWord.Idle -> messages.show(text(R.string.share_said_idle))
             ShareWord.HotspotOff -> messages.show(text(R.string.share_said_hotspot_off))
             ShareWord.NeedsWifi -> nav.open(Routes.shareAsk(ShareAsk.WIFI))
-            ShareWord.SetUp -> openShareSetup(nav)
+            ShareWord.SetUp -> openShareSetup(nav, anew = false)
             ShareWord.NotStarted -> failed(R.string.share_said_not_started)
             ShareWord.Stopped -> failed(R.string.share_said_stopped)
             ShareWord.NotAllowed -> {

@@ -39,6 +39,9 @@ internal enum class ShareEnd(val log: String) {
     NotSetUp("настройка не пройдена"),
     NeedsWifi("для запуска нужна сеть Wi-Fi"),
     NeedsDebugging("отладка по Wi-Fi выключена"),
+    /** It is on, and its port is not found. */
+    NoPort("порт отладки по Wi-Fi не найден"),
+    NoAnswer("отладка по Wi-Fi не отвечает"),
     HelperFailed("помощник не запустился"),
     HelperGone("помощник остановлен телефоном"),
     /** The hotspot did not go off on our word. */
@@ -243,7 +246,13 @@ internal class ShareEngine(private val world: ShareWorld) {
     /** Null: the hotspot is on and goes out through our network. */
     private suspend fun switchOn(hands: ShareHands, trial: Boolean): ShareEnd? {
         var last: ShareWay? = null
-        repeat(WAY_TRIES) {
+        repeat(WAY_TRIES) { attempt ->
+            // the way was chosen by the order the phone keeps its networks in: the same network would meet the same one
+            if (attempt > 0) {
+                world.closeNetwork()
+                if (!world.openNetwork()) return ShareEnd.NoNetwork
+                if (!trial && !world.giveCore()) return ShareEnd.NoCore
+            }
             mayBeOn = true
             world.keepMayBeOn(true)
             // a phone that refuses on 5 GHz may start on 2.4
@@ -327,7 +336,7 @@ internal class ShareEngine(private val world: ShareWorld) {
         if (mayBeOn) {
             show(ShareState.Stopping)
             if (hands == null || !hands.alive.value || !switchOff(hands)) {
-                show(ShareState.Lost(past, why.takeIf { it == ShareEnd.NeedsWifi || it == ShareEnd.NeedsDebugging || it == ShareEnd.NotSetUp }))
+                show(ShareState.Lost(past, why.takeIf { it == ShareEnd.NeedsWifi || it == ShareEnd.NotSetUp || it in DEBUGGING_ENDS }))
                 return
             }
         }
@@ -347,3 +356,24 @@ internal class ShareEngine(private val world: ShareWorld) {
         private const val LOOK_MS = 250L
     }
 }
+
+/** What the phone's debugging stood in the way with: the set-up says what to do. */
+internal val DEBUGGING_ENDS = setOf(ShareEnd.NeedsDebugging, ShareEnd.NoPort, ShareEnd.NoAnswer)
+
+/**
+ * Android's hotspot is told of the phone's networks one by one as it starts, takes the default one if that comes before
+ * ours, and since Android 14 does not look again: its guests would go past the VPN. The order is the phone's, by chance and
+ * fixed for as long as a network stands, so before any hotspot is on ours is made anew until it stands [first], for
+ * [FIRST_MS] at most. Null: no network came; else whether ours stands first.
+ */
+internal suspend fun openStandingFirst(now: () -> Long, open: suspend () -> Boolean, first: suspend () -> Boolean, close: suspend () -> Unit): Boolean? {
+    val until = now() + FIRST_MS
+    while (true) {
+        if (!open()) return null
+        if (first()) return true
+        if (now() >= until) return false
+        close()
+    }
+}
+
+private const val FIRST_MS = 3_000L

@@ -1,5 +1,7 @@
 package com.csqtt.client
 
+import android.app.PendingIntent
+import android.content.Intent
 import android.os.SystemClock
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.semantics.getOrNull
@@ -25,12 +27,14 @@ import androidx.test.platform.app.InstrumentationRegistry
 import com.csqtt.client.ShellTestKit.recreateFromSavedStateAlone
 import com.csqtt.client.ShellTestKit.savedStateBytes
 import com.csqtt.client.ui.shell.Routes
+import com.csqtt.client.ui.shell.Tab
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertTrue
 import org.junit.Assume.assumeTrue
 import org.junit.Before
@@ -268,6 +272,41 @@ class ShareScreensUiTest {
             wait("Раздача не включилась")
             compose.onNode(hasText("Подробнее") and hasClickAction()).performClick()
             compose.waitUntil(5_000) { compose.onAllNodes(hasText("Логи") and isSelectable()).fetchSemanticsNodes().any { it.config.getOrNull(SemanticsProperties.Selected) == true } }
+        }
+    }
+
+    @Test
+    fun theSetUpsNotificationOpensItOverHome() {
+        val tap = SharePairing.opensSetup(context)
+        // the VPN's notification opens csqtt as well: one intent for both would take the set-up from the one or give it to the other
+        val vpn = PendingIntent.getActivity(
+            context, 0, Intent(context, MainActivity::class.java), PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+        )
+        assertNotEquals(vpn, tap)
+        val lead = "Настроить нужно один раз. Телефон должен быть в сети Wi-Fi."
+        // the scenario knows its activity by the intent: the tap's own shape
+        ActivityScenario.launch<MainActivity>(
+            Intent(context, MainActivity::class.java).setAction(MainActivity.EXTRA_SHARE_SETUP).putExtra(MainActivity.EXTRA_SHARE_SETUP, true),
+        ).use { scenario ->
+            wait(lead)
+            // tapped with the set-up open, and with another tab in front
+            for (tab in listOf(null, Tab.Logs)) {
+                scenario.open {
+                    if (tab != null) it.nav.select(tab)
+                    tap.send()
+                }
+                compose.waitUntil(10_000) {
+                    var there = false
+                    scenario.open { there = it.nav.tab == Tab.Home && it.nav.stack.map { dest -> dest.route } == listOf(Routes.SHARE_SETUP) }
+                    there
+                }
+            }
+            // read once: a recreate does not open it again
+            compose.onNode(hasContentDescription("Назад")).performClick()
+            compose.waitUntil(10_000) { iconIsThere() }
+            scenario.recreate()
+            compose.waitUntil(10_000) { iconIsThere() }
+            assertFalse(shown(lead))
         }
     }
 

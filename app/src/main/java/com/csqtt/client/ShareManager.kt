@@ -23,6 +23,7 @@ import androidx.core.content.ContextCompat
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
@@ -33,7 +34,6 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.first
-import kotlinx.coroutines.flow.firstOrNull
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
@@ -68,6 +68,22 @@ internal object ShareManager {
 
     @Volatile
     private var pairedAt = Long.MIN_VALUE
+
+    /** The phone has forgotten the pairing, since this process began; the set-up says why the code is asked for again. */
+    @Volatile
+    var forgot = false
+        private set
+
+    /**
+     * The Wi-Fi where csqtt last switched the debugging on and the phone asked nothing. It can ask once more at another
+     * access point of the same network, which csqtt does not see.
+     */
+    @Volatile
+    private var unasked: Network? = null
+
+    /** The last start nobody asked for. */
+    @Volatile
+    private var startedByItself = Long.MIN_VALUE
 
     private val mutableTrial = MutableStateFlow<ShareTrial?>(null)
     private lateinit var app: Context
@@ -108,6 +124,8 @@ internal object ShareManager {
         paired = store.shareKey() != null,
         notifications = NotificationManagerCompat.from(app).areNotificationsEnabled(),
         nearby = nearbyGranted(),
+        forgot = forgot,
+        itself = granted(Manifest.permission.WRITE_SECURE_SETTINGS),
     )
 
     /** USB debugging was switched on for the helper and is still on. */
@@ -119,12 +137,14 @@ internal object ShareManager {
 
     @Suppress("DEPRECATION")
     @SuppressLint("MissingPermission")
-    private fun onWifi(): Boolean {
-        val connectivity = app.getSystemService(ConnectivityManager::class.java) ?: return false
-        return connectivity.allNetworks.any { connectivity.getNetworkCapabilities(it)?.let { caps ->
+    private fun wifi(): Network? {
+        val connectivity = app.getSystemService(ConnectivityManager::class.java) ?: return null
+        return connectivity.allNetworks.firstOrNull { connectivity.getNetworkCapabilities(it)?.let { caps ->
             caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) && !caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)
         } == true }
     }
+
+    private fun onWifi(): Boolean = wifi() != null
 
     /** What of the set-up is missing; null: all done, as far as the phone tells. */
     suspend fun missing(): ShareStep? = when {
@@ -152,26 +172,60 @@ internal object ShareManager {
     /** The six digits for the window at [port]; the key a done pairing brings is kept, encrypted. */
     suspend fun pair(port: Int, code: String): AdbAnswer {
         val answer = ShareAdb.run(app, ShareAdb.pairJob(port, code))
+        when (answer.result) {
+            AdbAnswer.Result.Done -> say("pair", "Код принят")
+            AdbAnswer.Result.WrongCode -> say("pair", "Код не подошёл")
+            else -> say("pair", "Окно с кодом не ответило (${answer.result.word})")
+        }
         if (answer.result != AdbAnswer.Result.Done) return answer
         val key = answer.key ?: return AdbAnswer(AdbAnswer.Result.Failed, why = "нет ключа")
         store.saveShareKey(key)
         ShareBoot.enable(app, store.shareEnabled.first())
         pairedAt = SystemClock.elapsedRealtime()
+        forgot = false
         return AdbAnswer(AdbAnswer.Result.Done)
     }
 
-    /** The helper lives, or is started; else what stands in the way. */
-    suspend fun wakeHelper(): ShareEnd? = starts.withLock {
+    /** The helper lives, or is started; else what stands in the way. [attended]: somebody asked for it and is there. */
+    suspend fun wakeHelper(attended: Boolean = true): ShareEnd? = starts.withLock {
         when {
             !store.shareEnabled.first() -> ShareEnd.NotSetUp
             helper.value?.alive?.value == true -> null
-            else -> startShareHelper(Start())
+            else -> startShareHelper(Start(attended))
         }
     }
 
+    /**
+     * The phone ended the helper. Started again at once it is there when sharing is asked for, away from any Wi-Fi too; but
+     * never where Android would come up with its question about the network, and not over and over on a phone that ends each.
+     */
+    private fun helperGone(lived: Long) {
+        // the start under way sees it itself
+        if (starts.isLocked) return
+        say("gone", "Телефон остановил помощника, он работал ${lived / 60_000} мин")
+        scope.launch {
+            delay(AGAIN_AFTER_MS)
+            val now = SystemClock.elapsedRealtime()
+            val again = startsAgain(
+                idle = engine.state.value is ShareState.Off && !engine.isWanted,
+                granted = granted(Manifest.permission.WRITE_SECURE_SETTINGS),
+                debugging = global(Settings.Global.DEVELOPMENT_SETTINGS_ENABLED) && global(Settings.Global.ADB_ENABLED),
+                sameWifi = unasked != null && unasked == wifi(),
+                since = if (startedByItself == Long.MIN_VALUE) null else now - startedByItself,
+            )
+            if (!again) return@launch
+            startedByItself = now
+            wakeHelper(attended = false)?.let { say("again", "Помощник сам не запустился: ${it.log}") }
+        }
+    }
+
+    /** [since]: the last start nobody asked for; null: there was none. */
+    internal fun startsAgain(idle: Boolean, granted: Boolean, debugging: Boolean, sameWifi: Boolean, since: Long?): Boolean =
+        idle && granted && debugging && sameWifi && (since == null || since >= AGAIN_EVERY_MS)
+
     /** After a restart of the phone ([ShareBoot]). */
     suspend fun wakeAfterBoot() {
-        wakeHelper()?.let { notWoken(it.log) }
+        wakeHelper(attended = false)?.let { notWoken(it.log) }
     }
 
     /** Written down at once: Android ends a process that has nothing else to do. */
@@ -265,11 +319,17 @@ internal object ShareManager {
         override val alive = MutableStateFlow(true)
         override val hotspot = MutableStateFlow(HotspotView())
         private val answers = Channel<Int>(Channel.CONFLATED)
+        private val since = SystemClock.elapsedRealtime()
+
+        /** csqtt's own word ends it. */
+        @Volatile
+        private var dismissed = false
 
         fun attach() {
             ipc.asBinder().linkToDeath({
                 alive.value = false
                 helper.compareAndSet(this, null)
+                if (!dismissed) helperGone(SystemClock.elapsedRealtime() - since)
             }, 0)
             ipc.attach(this)
         }
@@ -311,8 +371,13 @@ internal object ShareManager {
         suspend fun unshare() { ask { it.unshare() } }
         suspend fun settle(): Int? = ask { it.settle() }
         suspend fun wirelessOff() { ask { it.wirelessOff() } }
-        suspend fun forget() { ask { it.forget() } }
-        suspend fun quit() { ask { it.quit() } }
+        suspend fun forget() = dismiss { it.forget() }
+        suspend fun quit() = dismiss { it.quit() }
+
+        private suspend fun dismiss(call: (IShareHelper) -> Unit) {
+            dismissed = true
+            ask(call)
+        }
     }
 
     // ---- the phone, as the rules see it ----
@@ -353,14 +418,59 @@ internal object ShareManager {
             }
             if (runCatching { connectivity.requestNetwork(request, callback) }.isFailure) return false
             asked = callback
-            link = ShareLink(hands.share() ?: return false)
-            return withTimeoutOrNull(NETWORK_MS) { network.first { it } } != null
+            val first = openStandingFirst(
+                now = SystemClock::elapsedRealtime,
+                open = {
+                    link = hands.share()?.let(::ShareLink)
+                    link != null && withTimeoutOrNull(NETWORK_MS) { network.first { it } } != null
+                },
+                first = { standsFirst() },
+                close = {
+                    hands.unshare()
+                    link?.close()
+                    withTimeoutOrNull(NETWORK_MS) { network.first { !it } }
+                },
+            )
+            if (first == false) say("order", "Сеть раздачи стоит в телефоне не первой: точка доступа может пойти мимо VPN")
+            return first != null
+        }
+
+        /** Whether whoever asks of all networks is told of ours before the one the phone itself uses. */
+        private suspend fun standsFirst(): Boolean {
+            val ours = ShareManager.network.value ?: return true
+            var ear: ConnectivityManager.NetworkCallback? = null
+            try {
+                return withTimeoutOrNull(ORDER_MS) {
+                    suspendCancellableCoroutine { waiting ->
+                        val listener = object : ConnectivityManager.NetworkCallback() {
+                            private var other = false
+
+                            override fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) {
+                                if (network == ours) {
+                                    if (waiting.isActive) waiting.resume(!other)
+                                } else if (caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
+                                    caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_FOREGROUND) &&
+                                    !caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)
+                                ) other = true
+                            }
+                        }
+                        ear = listener
+                        connectivity.registerNetworkCallback(NetworkRequest.Builder().clearCapabilities().build(), listener)
+                    }
+                } ?: true
+            } catch (_: RuntimeException) {
+                // the phone does not let csqtt ask: the hotspot is tried as it is
+                return true
+            } finally {
+                ear?.let { runCatching { connectivity.unregisterNetworkCallback(it) } }
+            }
         }
 
         override suspend fun giveCore(): Boolean = link?.give(resolvers.value, CORE_MS) == true
 
-        override suspend fun closeNetwork() {
-            val callback = asked ?: return
+        /** Whole, also where the start that makes it anew is ended by a tap. */
+        override suspend fun closeNetwork() = withContext(NonCancellable) {
+            val callback = asked ?: return@withContext
             asked = null
             ShareManager.helper.value?.unshare()
             runCatching { connectivity.unregisterNetworkCallback(callback) }
@@ -434,13 +544,18 @@ internal object ShareManager {
             if (state is ShareState.On) sharedSince = true else if (state is ShareState.Off) sharedSince = false
             if (trying && state is ShareState.Off) mutableTrial.value = ShareTrial(over = true, end = state.why)
             if (trying && state is ShareState.Lost) mutableTrial.value = ShareTrial(over = true, end = state.lacks ?: ShareEnd.StillOn)
+            // the set-up opens on it and does not try the same again at once: Android would ask the same question twice
+            val lacks = if (trying) null else (state as? ShareState.Off)?.why ?: (state as? ShareState.Lost)?.lacks
+            if (lacks in DEBUGGING_ENDS || lacks == ShareEnd.NotSetUp) mutableTrial.value = ShareTrial(over = true, end = lacks)
             ShareNews.changed(app, state, trying)
         }
     }
 
-    private class Start : ShareStartWorld {
+    private class Start(override val attended: Boolean) : ShareStartWorld {
         override suspend fun key(): String? = store.shareKey()
         override suspend fun dropKey() {
+            forgot = true
+            say("forgot", "Телефон забыл CSQTT: код нужен ещё раз")
             store.saveShareKey(null)
             ShareBoot.enable(app, false)
         }
@@ -450,16 +565,36 @@ internal object ShareManager {
 
         private var switchedOn = false
 
-        override fun wirelessOn() {
+        override fun debugging() = global(WIRELESS)
+
+        /** In a Wi-Fi network new to it the phone puts the switch back, asks the user, and switches it on at their «yes». */
+        override suspend fun wirelessOn() {
             if (!granted(Manifest.permission.WRITE_SECURE_SETTINGS) || global(WIRELESS)) return
-            if (runCatching { Settings.Global.putInt(app.contentResolver, WIRELESS, 1) }.getOrDefault(false)) switchedOn = true
+            if (!runCatching { Settings.Global.putInt(app.contentResolver, WIRELESS, 1) }.getOrDefault(false)) return
+            switchedOn = true
+            unasked = null
+            if (!becomes(false, PUT_BACK_MS)) {
+                unasked = wifi()
+                return
+            }
+            say("asks", "Телефон спрашивает, разрешить ли отладку в этой сети Wi-Fi")
+            becomes(true, ANSWER_MS)
         }
+
+        private suspend fun becomes(on: Boolean, within: Long) = withTimeoutOrNull(within) { while (global(WIRELESS) != on) delay(LOOK_MS) } != null
 
         override fun wirelessBack() {
             if (switchedOn && helper.value?.alive?.value != true) runCatching { Settings.Global.putInt(app.contentResolver, WIRELESS, 0) }
         }
 
-        override suspend fun connectPort(): Int? = withTimeoutOrNull(PORT_MS) { ShareAdb.ports(app, ShareAdb.CONNECT).firstOrNull() }
+        override suspend fun connectPort(): Int? {
+            if (!becomes(true, SWITCH_MS)) return null
+            val seen = ShareAdb.Seen()
+            val port = ShareAdb.connectPort(app, seen)
+            if (port == null) say("port", "Порт отладки не найден: $seen")
+            else if (seen.taken.get() > 0) say("port", "Телефон не объявил порт отладки, CSQTT нашёл его сам")
+            return port
+        }
 
         override suspend fun start(port: Int, key: String): AdbAnswer =
             ShareAdb.run(app, ShareAdb.startJob(port, key, app.applicationInfo.sourceDir)).also {
@@ -473,7 +608,13 @@ internal object ShareManager {
             // no answer: it most likely died on it, and Android's word of that is a moment behind
             val done = hands.settle() ?: return withTimeoutOrNull(SETTLE_MS) { hands.alive.first { !it } } == null
             if (done and ShareHelper.SETTLED_USB_JUST_NOW != 0 && withTimeoutOrNull(SETTLE_MS) { hands.alive.first { !it } } != null) return false
-            if (done and ShareHelper.SETTLED_USB != 0) hands.wirelessOff()
+            // off on a phone that keeps csqtt from switching it on as well (the operator, 2026-12-24): the next start asks the user for it
+            val off = done and ShareHelper.SETTLED_USB != 0
+            if (off) hands.wirelessOff()
+            say("helper", "Помощник запущен, отладка по Wi-Fi " + when {
+                off -> "больше не нужна и выключена"
+                else -> "остаётся включённой"
+            } + if (done and ShareHelper.SETTLED_GRANTED == 0) "; включать её сам телефон CSQTT не разрешил" else "")
             return hands.alive.value
         }
 
@@ -495,7 +636,13 @@ internal object ShareManager {
     private const val NETWORK_MS = 10_000L
     private const val CORE_MS = 15_000L
     private const val RESTART_MS = 5_000L
-    private const val PORT_MS = 10_000L
+    private const val ORDER_MS = 1_000L
+    private const val LOOK_MS = 100L
+    private const val PUT_BACK_MS = 1_000L
+    private const val ANSWER_MS = 30_000L
+    private const val SWITCH_MS = 2_000L
+    private const val AGAIN_AFTER_MS = 3_000L
+    private const val AGAIN_EVERY_MS = 10 * 60_000L
     private const val ARRIVAL_MS = 20_000L
     private const val SETTLE_MS = 5_000L
     private const val AWAKE_MS = 30_000L

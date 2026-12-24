@@ -25,7 +25,10 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -48,6 +51,7 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.repeatOnLifecycle
+import com.csqtt.client.CheckMiss
 import com.csqtt.client.CodeNeeds
 import com.csqtt.client.R
 import com.csqtt.client.SetupEnd
@@ -100,7 +104,7 @@ internal fun ShareSetupScreen(close: () -> Unit) {
     LaunchedEffect(setup, trial) {
         if (setup == null) return@LaunchedEffect
         if (setup.end == SetupEnd.Checking && trial == null) ShareManager.tryPhone()
-        if (trialIsStale(setup, trial)) ShareManager.forgetTrial()
+        if (facts?.let { trialIsStale(it, trial) } == true) ShareManager.forgetTrial()
     }
 
     val leave = {
@@ -109,7 +113,15 @@ internal fun ShareSetupScreen(close: () -> Unit) {
     }
     BackHandler { leave() }
     // the code's window is looked for from before the settings open: from behind them csqtt may start nothing
-    val beginPairing = { if (facts?.notifications == true || notificationsAllowed(context)) runCatching { SharePairing.begin(context) } }
+    // and the debugging of a phone that keeps its pairing is waited for, notifications or not
+    val beginPairing = {
+        val paired = facts?.paired == true
+        if (paired || notificationsAllowed(context)) runCatching { SharePairing.begin(context, paired) }
+    }
+    // the code is asked for as it is found to be needed: the user may have the phone's window open already
+    LaunchedEffect(setup?.forgot == true && setup.needs == null) {
+        if (setup?.forgot == true && setup.needs == null) beginPairing()
+    }
     val beforeSettings = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) {
         beginPairing()
         SharePages.debugging(context)
@@ -127,7 +139,7 @@ internal fun ShareSetupScreen(close: () -> Unit) {
                 developer = { SharePages.about(context) },
                 wireless = {
                     val ask = missingPermissions(context)
-                    if (setup.again) SharePages.debugging(context) else if (ask.isEmpty()) {
+                    if (ask.isEmpty()) {
                         beginPairing()
                         SharePages.debugging(context)
                     } else beforeSettings.launch(ask.toTypedArray())
@@ -146,6 +158,10 @@ internal fun ShareSetupScreen(close: () -> Unit) {
                 },
                 wifi = { SharePages.wifi(context) },
                 check = { ShareManager.tryPhone() },
+                restart = {
+                    beginPairing()
+                    SharePages.wireless(context)
+                },
                 share = {
                     ShareNews.ask.value = true
                     nav.select(Tab.Home)
@@ -178,14 +194,19 @@ internal class ShareSetupActs(
     val code: () -> Unit = {},
     val wifi: () -> Unit = {},
     val check: () -> Unit = {},
+    /** The debugging is to be switched off and on. */
+    val restart: () -> Unit = {},
     val share: () -> Unit = {},
 )
 
+/** The code's step is there while it is needed, and as done where it was needed since the screen opened. */
 @Composable
 internal fun ShareSetupBody(setup: ShareSetup, acts: ShareSetupActs) {
     val colors = Csq.colors
+    var withCode by rememberSaveable { mutableStateOf(false) }
+    if (setup.code != SetupMark.Done) withCode = true
     Text(
-        stringResource(if (setup.again) R.string.share_setup_lead_again else R.string.share_setup_lead),
+        stringResource(if (setup.again) R.string.share_setup_lead_again else if (setup.forgot) R.string.share_setup_lead_forgot else R.string.share_setup_lead),
         style = Type.fact, color = colors.muted, modifier = Modifier.padding(horizontal = 4.dp),
     )
     Card(gap = 0.dp) {
@@ -194,12 +215,12 @@ internal fun ShareSetupBody(setup: ShareSetup, acts: ShareSetupActs) {
             SystemLine(stringResource(R.string.share_step1_line), Build.DISPLAY)
             StepButton(stringResource(R.string.share_step1_open), acts.developer)
         }
-        SetupStep(2, setup.wireless, stringResource(if (setup.wireless == SetupMark.Done) R.string.share_step2_done else R.string.share_step2)) {
-            StepText(stringResource(R.string.share_step2_text))
+        SetupStep(2, setup.wireless, stringResource(if (setup.wireless == SetupMark.Done) R.string.share_step2_done else R.string.share_step2), last = !withCode) {
+            StepText(stringResource(if (setup.again) R.string.share_step2_text_again else R.string.share_step2_text))
             SystemLine(stringResource(R.string.share_step2_line), stringResource(R.string.share_step2_line_sub), switch = true)
             StepButton(stringResource(R.string.share_open_setting), acts.wireless)
         }
-        SetupStep(3, setup.code, stringResource(if (setup.code == SetupMark.Done) R.string.share_step3_done else R.string.share_step3), last = true) {
+        if (withCode) SetupStep(3, setup.code, stringResource(if (setup.code == SetupMark.Done) R.string.share_step3_done else R.string.share_step3), last = true) {
             when (setup.needs) {
                 CodeNeeds.Notifications -> {
                     StepText(stringResource(R.string.share_step3_notifications))
@@ -222,8 +243,15 @@ internal fun ShareSetupBody(setup: ShareSetup, acts: ShareSetupActs) {
             Btn(stringResource(R.string.share_no_wifi_open), acts.wifi, Modifier.fillMaxWidth())
         }
         SetupEnd.Checking -> EndCard(colors.surface, null, colors.accent, stringResource(R.string.share_checking), stringResource(R.string.share_checking_text), edge = colors.line)
-        SetupEnd.Again -> EndCard(colors.warnSoft, Icons.alert, colors.warn, stringResource(R.string.share_check_failed), stringResource(R.string.share_check_failed_text)) {
-            Btn(stringResource(R.string.share_check_again), acts.check, Modifier.fillMaxWidth())
+        SetupEnd.Again -> if (setup.miss == CheckMiss.Debugging) {
+            EndCard(colors.warnSoft, Icons.alert, colors.warn, stringResource(R.string.share_check_silent), stringResource(R.string.share_check_silent_text)) {
+                Btn(stringResource(R.string.share_open_setting), acts.restart, Modifier.fillMaxWidth())
+            }
+        } else {
+            val why = if (setup.miss == CheckMiss.PastVpn) R.string.share_check_past_text else R.string.share_check_failed_text
+            EndCard(colors.warnSoft, Icons.alert, colors.warn, stringResource(R.string.share_check_failed), stringResource(why)) {
+                Btn(stringResource(R.string.share_check_again), acts.check, Modifier.fillMaxWidth())
+            }
         }
         SetupEnd.Ready, SetupEnd.ReadyByHand -> EndCard(
             colors.okSoft, Icons.check, colors.ok, stringResource(R.string.share_ready),

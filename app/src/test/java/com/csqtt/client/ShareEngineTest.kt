@@ -28,6 +28,8 @@ class ShareEngineTest {
         var obstacle: ShareEnd? = null
         var coreAnswers = true
         var networkComes = true
+        /** Each network is gone this long after it came; null: it stays. */
+        var networkLasts: Long? = null
         val shown = mutableListOf<ShareState>()
         /** When each start and each stop was sent. */
         val starts = mutableListOf<Long>()
@@ -49,6 +51,7 @@ class ShareEngineTest {
         override suspend fun openNetwork(): Boolean {
             done += "network"
             network.value = networkComes
+            networkLasts?.let { later(it) { network.value = false } }
             return networkComes
         }
 
@@ -194,8 +197,8 @@ class ShareEngineTest {
         phone.next.way = ShareWay.Other
         engine.on()
         ends(engine, ShareEnd.NotOurs, 5_000)
-        assertEquals(2, phone.done.count { it == "on" })
-        assertEquals("network off", phone.done.last())
+        // the second one in a network of its own: the first would be met in the same order again
+        assertEquals(listOf("helper", "network", "core", "on", "off", "network off", "network", "core", "on", "off", "network off"), phone.done)
         phone.next.way = ShareWay.Ours
         engine.on()
         advanceTimeBy(3_000)
@@ -209,7 +212,7 @@ class ShareEngineTest {
             set(phone)
             if (trial) engine.trial() else engine.on()
             advanceTimeBy(30_000)
-            assertEquals("$why", listOf("helper", "network") + (if (trial) emptyList() else listOf("core")) + listOf("on", "off", "on", "off"), phone.done.filter { it != "network off" })
+            assertEquals("$why", listOf("helper") + (1..2).flatMap { listOf("network") + (if (trial) emptyList() else listOf("core")) + listOf("on", "off") }, phone.done.filter { it != "network off" })
             assertEquals("$why", listOf(onFor, onFor), phone.stops.zip(phone.starts) { off, on -> off - on })
             assertFalse("$why", phone.kept)
             assertFalse("$why", phone.network.value)
@@ -219,12 +222,43 @@ class ShareEngineTest {
             misses(ShareEnd.NotOurs, 300, trial) { it.next.way = ShareWay.Other }
             misses(ShareEnd.NoWay, 10_000, trial) { it.next.way = ShareWay.None }
             // the network goes between the start and the hotspot's coming on; the hotspot names it all the same, or another way
-            misses(ShareEnd.NetworkLost, 300, trial) { it.later(1_100) { it.network.value = false } }
+            misses(ShareEnd.NetworkLost, 300, trial) { it.networkLasts = 100 }
             misses(ShareEnd.NetworkLost, 300, trial) { phone ->
                 phone.next.way = ShareWay.Other
-                phone.later(1_100) { phone.network.value = false }
+                phone.networkLasts = 100
             }
         }
+        // one that went once is made anew
+        rules { engine, phone ->
+            phone.later(1_100) { phone.network.value = false }
+            engine.on()
+            advanceTimeBy(5_000)
+            assertTrue(engine.state.value is ShareState.On)
+        }
+    }
+
+    /** Our network is made anew until the phone names it first, before any hotspot, and not for ever. */
+    @Test
+    fun theNetworkStandsFirst() = runTest {
+        suspend fun opened(firstAt: Int, comes: Boolean = true): Triple<Boolean?, Int, Int> {
+            var opens = 0
+            var closes = 0
+            val stands = openStandingFirst(
+                now = { testScheduler.currentTime },
+                open = { opens++; delay(100); comes },
+                first = { opens >= firstAt },
+                close = { closes++; delay(100) },
+            )
+            return Triple(stands, opens, closes)
+        }
+        assertEquals(Triple(true, 1, 0), opened(1))
+        assertEquals(Triple(true, 4, 3), opened(4))
+        assertEquals(Triple(null, 1, 0), opened(1, comes = false))
+        val began = testScheduler.currentTime
+        val (stands, opens, closes) = opened(1_000)
+        assertEquals(false, stands)
+        assertEquals("the last one is kept", opens - 1, closes)
+        assertTrue(testScheduler.currentTime - began in 3_000L..3_200L)
     }
 
     /** The same three while it is on. */
