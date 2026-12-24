@@ -36,7 +36,8 @@ pub(crate) const MAX_ACTIVE_SESSIONS: usize = 3072;
 const CONTROL_EVENT_CAPACITY: usize = 1024;
 const CONTROL_TASK_CAPACITY: usize = 128;
 /// [`send_chunked`]'s pace: the client's queue of a stream takes 16 packets (rust-client turn.rs) and VK's relay about 2 Mbit/s
-/// a stream; a GETCONF goes out twice, so two copies of a set come at once: 8 pieces each 30 ms, 1.6 Mbit/s.
+/// a stream; a GETCONF goes out twice, so two copies of a set come at once: 8 pieces each 30 ms, 1.6 Mbit/s. The messages go
+/// beside a long rule for a moment; what is lost then, the client asks for again.
 const CHUNKS_AT_ONCE: usize = 4;
 const CHUNKS_PAUSE: Duration = Duration::from_millis(30);
 const DB_LOCK_TIMEOUT: Duration = Duration::from_secs(5);
@@ -5205,7 +5206,7 @@ async fn push_turn_logins(app: &Arc<App>, password: &str, device: DeviceKey, ses
     let Ok(json) = serde_json::to_string(&logins) else {
         return;
     };
-    send_chunked(&ControlWriter { app, session_id }, "TURNLOGINS", &json).await;
+    send_chunked(&ControlWriter { app, session_id }, "TURNLOGINS", json).await;
 }
 
 /// «С сервера» (D5a): every few minutes, fresh logins to each connected client whose group ends soon — one
@@ -6115,7 +6116,7 @@ fn send_notices(app: &Arc<App>, session: &Arc<Session>, password: String) {
         let _sending = session.notice_send.lock().await;
         session.reads_notices.store(true, Ordering::Release);
         if let Ok(json) = notices_json(&app, &password).await {
-            send_chunked(&ControlWriter { app: &app, session_id: session.id }, "NOTICE", &json).await;
+            send_chunked(&ControlWriter { app: &app, session_id: session.id }, "NOTICE", json).await;
         }
     });
 }
@@ -6123,7 +6124,8 @@ fn send_notices(app: &Arc<App>, session: &Arc<Session>, password: String) {
 /// Sends `json` as `<PREFIX>:START:<n>`, `<PREFIX>:<i>:<n>:<base64 gzip>` in 650-byte chunks, `<PREFIX>:FINISH:<n>`:
 /// ROUTING's framing, which S8's HASHES shares. A pause after every [`CHUNKS_AT_ONCE`]: sent at once, a long set ran over
 /// the queues on its way and did not come whole (card p3-core-words). It ends with its session.
-async fn send_chunked(writer: &ControlWriter<'_>, prefix: &str, json: &str) {
+/// `json` is let go of before the first pause: after a restart many phones' sets are on their way at once.
+async fn send_chunked(writer: &ControlWriter<'_>, prefix: &str, json: String) {
     use base64::Engine;
     use flate2::Compression;
     use flate2::write::GzEncoder;
@@ -6136,7 +6138,9 @@ async fn send_chunked(writer: &ControlWriter<'_>, prefix: &str, json: &str) {
     } else {
         json.as_bytes().to_vec()
     };
+    drop(json);
     let encoded = base64::engine::general_purpose::STANDARD.encode(&payload_bytes);
+    drop(payload_bytes);
     let chunk_size = 650;
     let total_chunks = encoded.len().div_ceil(chunk_size).max(1);
     let _ = writer.write(format!("{prefix}:START:{total_chunks}").as_bytes()).await;
@@ -7000,7 +7004,7 @@ async fn handle_getconf(
             let writer = ControlWriter { app: &app, session_id };
             for (prefix, json) in [("HASHES", hashes), ("ROUTING", routing)] {
                 if let Some(json) = json {
-                    send_chunked(&writer, prefix, &json).await;
+                    send_chunked(&writer, prefix, json).await;
                     tokio::time::sleep(CHUNKS_PAUSE).await;
                 }
             }
