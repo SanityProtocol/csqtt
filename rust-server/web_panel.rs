@@ -11,7 +11,7 @@ use crate::{
 use axum::{
     Json, Router,
     body::Body,
-    extract::{ConnectInfo, DefaultBodyLimit, Extension, Path, Query, State},
+    extract::{ConnectInfo, DefaultBodyLimit, Extension, FromRequest, Path, Query, State},
     http::{HeaderMap, Request, StatusCode, header},
     middleware::{self, Next},
     response::{Html, IntoResponse, Redirect, Response},
@@ -304,6 +304,18 @@ pub(crate) fn deploy_dns_profile_or_yandex(existing_dns: &str) -> String {
 }
 
 const WEB_BODY_LIMIT_BYTES: usize = 16 * 1024;
+/// A routing rule (card p3-panel-rule-size): three lists of [model::ROUTING_LIST_MAX] of the longest names, 2.3 MB, and room.
+const RULE_BODY_LIMIT_BYTES: usize = 4 * 1024 * 1024;
+const RULE_TOO_BIG: &str = "Правило слишком большое: все его списки вместе занимают больше 4 МБ. Сократите списки.";
+/// The panel's own copy of its store: what is exported is loaded again, so the export keeps to it too, and the import takes
+/// it with what the page wraps around it.
+const EXPORT_LIMIT_BYTES: usize = 8 * 1024 * 1024;
+const IMPORT_BODY_LIMIT_BYTES: usize = EXPORT_LIMIT_BYTES + 64 * 1024;
+const IMPORT_TOO_BIG: &str = "Файл слишком большой: панель загружает копии не больше 8 МБ.";
+const EXPORT_TOO_BIG: &str =
+    "Копия больше 8 МБ, загрузить её обратно панель не сможет. Сократите списки в правилах маршрутизации.";
+/// How long a large body may take on its way.
+const BIG_BODY_TIMEOUT: Duration = Duration::from_secs(120);
 const MAX_LOGIN_FIELD_BYTES: usize = 256;
 const MAX_CLIENT_NAME_BYTES: usize = 128;
 const MAX_PROXY_PROFILE_NAME_BYTES: usize = 64;
@@ -3095,7 +3107,7 @@ struct ExportClientEntry {
     device_limit: Option<u32>,
 }
 
-async fn api_export_get(State(state): State<WebState>) -> impl IntoResponse {
+async fn api_export_get(State(state): State<WebState>) -> Response {
     let db = state.app.db.read().await;
     let clients: Vec<ExportClientEntry> = db
         .passwords
@@ -3141,7 +3153,12 @@ async fn api_export_get(State(state): State<WebState>) -> impl IntoResponse {
         routing_rules: db.routing_rules.clone(),
         clients,
     };
-    Json(export)
+    drop(db);
+    match serde_json::to_vec(&export) {
+        Ok(file) if file.len() > EXPORT_LIMIT_BYTES => (StatusCode::CONFLICT, EXPORT_TOO_BIG).into_response(),
+        Ok(file) => ([(header::CONTENT_TYPE, "application/json")], file).into_response(),
+        Err(error) => (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()).into_response(),
+    }
 }
 
 /// «Звонки VK» of an imported file as the store keeps it («Свой звонок» is the empty default); none for a file that
@@ -3174,6 +3191,30 @@ struct ServerImportPayload {
     config: Option<ServerExportData>,
     #[serde(flatten)]
     direct_config: Option<ServerExportData>,
+}
+
+/// The body of a route with a limit of its own, read after the login check: a refusal the owner can read, in place of axum's.
+async fn read_big_json<T: serde::de::DeserializeOwned>(request: Request<Body>, too_big: &'static str) -> Result<Json<T>, Response> {
+    match tokio::time::timeout(BIG_BODY_TIMEOUT, Json::<T>::from_request(request, &())).await {
+        Ok(Ok(json)) => Ok(json),
+        Ok(Err(refused)) if refused.status() == StatusCode::PAYLOAD_TOO_LARGE => {
+            Err((StatusCode::PAYLOAD_TOO_LARGE, too_big).into_response())
+        }
+        Ok(Err(refused)) => Err(refused.into_response()),
+        Err(_) => Err((StatusCode::REQUEST_TIMEOUT, "Данные не пришли за 2 минуты. Попробуйте ещё раз.").into_response()),
+    }
+}
+
+/// One file at a time: read and taken apart, one of 8 MB costs several times its size. The next waits, unread; refused at
+/// once, its browser would still be sending it and would show a broken connection.
+static IMPORTING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+async fn api_import_route(state: State<WebState>, request: Request<Body>) -> Response {
+    let _one = IMPORTING.lock().await;
+    match read_big_json(request, IMPORT_TOO_BIG).await {
+        Ok(payload) => api_import_post(state, payload).await,
+        Err(refused) => refused,
+    }
 }
 
 async fn api_import_post(
@@ -4599,7 +4640,7 @@ async fn group_admin_client_create(
     }
     let now_ts = model::now();
     let expires_at = if payload.days > 0 {
-        now_ts.saturating_add(payload.days.saturating_mul(86400))
+        now_ts.saturating_add(payload.days.min(3650) * 86400)
     } else {
         0
     };
@@ -4858,7 +4899,7 @@ async fn group_admin_client_update(
     }
     if let Some(days) = payload.days {
         if days > 0 {
-            entry.expires_at = model::now().saturating_add(days.saturating_mul(86400));
+            entry.expires_at = model::now().saturating_add(days.min(3650) * 86400);
         } else {
             entry.expires_at = 0;
         }
@@ -5045,6 +5086,20 @@ struct CreateRoutingRuleRequest {
     assigned_clients: Vec<String>,
     #[serde(default)]
     target_client_passwords: Option<Vec<String>>,
+}
+
+async fn routing_rules_create_route(state: State<WebState>, request: Request<Body>) -> Response {
+    match read_big_json(request, RULE_TOO_BIG).await {
+        Ok(rule) => routing_rules_create(state, rule).await,
+        Err(refused) => refused,
+    }
+}
+
+async fn routing_rules_update_route(state: State<WebState>, id: Path<String>, request: Request<Body>) -> Response {
+    match read_big_json(request, RULE_TOO_BIG).await {
+        Ok(rule) => routing_rules_update(state, id, rule).await,
+        Err(refused) => refused,
+    }
 }
 
 async fn routing_rules_create(
@@ -6329,11 +6384,11 @@ fn web_router(app: &Arc<App>) -> Router {
         )
         .route(
             "/api/routing-rules",
-            get(routing_rules_get).post(routing_rules_create),
+            get(routing_rules_get).post(routing_rules_create_route).layer(DefaultBodyLimit::max(RULE_BODY_LIMIT_BYTES)),
         )
         .route(
             "/api/routing-rules/{id}",
-            put(routing_rules_update).delete(routing_rules_delete),
+            put(routing_rules_update_route).delete(routing_rules_delete).layer(DefaultBodyLimit::max(RULE_BODY_LIMIT_BYTES)),
         )
         .route("/api/template-domains", get(template_domains_get))
         .route("/api/logs", get(logs_get))
@@ -6376,7 +6431,7 @@ fn web_router(app: &Arc<App>) -> Router {
         .route("/api/groups/{id}/clients", get(group_clients_get))
         .route("/api/diagnostics/dpi", get(api_diagnostics_dpi))
         .route("/api/export", get(api_export_get))
-        .route("/api/import", post(api_import_post))
+        .route("/api/import", post(api_import_route).layer(DefaultBodyLimit::max(IMPORT_BODY_LIMIT_BYTES)))
         .route("/api/reboot", post(reboot))
         .route_layer(middleware::from_fn_with_state(
             state.clone(),
@@ -9484,11 +9539,11 @@ const PANEL_HTML: &str = concat!(
         </div>
         <div id="iePaneImport" style="display: none; flex-direction: column; gap: 12px;">
             <div class="btns">
-                <label class="btn grow">
+                <label class="btn grow" id="ieImportFile">
                     <svg class="ic" aria-hidden="true"><use href="#i-plus"></use></svg><span>Загрузить файл</span>
                     <input type="file" id="ieFileInput" accept=".json" style="display: none;" onchange="handleImportFile(event)">
                 </label>
-                <button class="btn grow" onclick="executeImportFromClipboard()"><svg class="ic" aria-hidden="true"><use href="#i-copy"></use></svg>Вставить из буфера</button>
+                <button class="btn grow" id="ieImportPaste" onclick="executeImportFromClipboard()"><svg class="ic" aria-hidden="true"><use href="#i-copy"></use></svg>Вставить из буфера</button>
             </div>
             <div id="ieImportStatus" style="font-size: 13px; font-weight: 600; display: none; text-align: center;"></div>
         </div>
@@ -10005,7 +10060,7 @@ const PANEL_HTML: &str = concat!(
                 </div>
                 <div class="api-card-body">
                     <p style="font-size: 12px; color: var(--text-muted); margin-bottom: 8px;">
-                        <code>GET</code> возвращает список правил. <code>POST</code> создаёт правило. Режим каждого списка: <code>"blacklist"</code> — всё через VPN, кроме перечисленного; <code>"whitelist"</code> — через VPN только перечисленное. Пустые строки и повторы отбрасываются; недопустимое имя пакета или список длиннее 4096 записей — ошибка 400 с названием записи:
+                        <code>GET</code> возвращает список правил. <code>POST</code> создаёт правило. Режим каждого списка: <code>"blacklist"</code> — всё через VPN, кроме перечисленного; <code>"whitelist"</code> — через VPN только перечисленное. Пустые строки и повторы отбрасываются; недопустимое имя пакета или список длиннее 4096 записей — ошибка 400 с названием записи. Запрос с правилом — не больше 4 МБ:
                     </p>
                     <pre class="api-code-block"><code>{
   "name": "Обход блокировок",
@@ -10197,7 +10252,7 @@ const PANEL_HTML: &str = concat!(
                 </div>
                 <div class="api-card-body">
                     <p style="font-size: 12px; color: var(--text-muted);">
-                        <code>GET /api/export</code> выгружает полный JSON базы. <code>POST /api/import</code> производит умное слияние: клиенты и настройки добавляются к существующим без перезаписи и потери трафика.
+                        <code>GET /api/export</code> выгружает полный JSON базы. <code>POST /api/import</code> производит умное слияние: клиенты и настройки добавляются к существующим без перезаписи и потери трафика. Копия — не больше 8 МБ в обе стороны.
                     </p>
                 </div>
             </div>
@@ -10411,6 +10466,11 @@ const PANEL_HTML: &str = concat!(
         }));
 
         let apiNetworkToastShown = false;
+        // a rule and a copy of the store have limits of their own (card p3-panel-rule-size); a body over its limit is not sent:
+        // the server would answer in the middle of it, and the browser would show a broken connection
+        const RULE_BODY_LIMIT = 4194304, IMPORT_BODY_LIMIT = 8454144;
+        const longSignal = () => typeof AbortSignal !== 'undefined' && AbortSignal.timeout ? AbortSignal.timeout(120000) : undefined;
+
         async function api(u, o = {}) {
             try {
                 let url = (basePath || '') + u;
@@ -11430,14 +11490,23 @@ const PANEL_HTML: &str = concat!(
         }
 
         async function openRoutingRulesDlg() {
-            await loadRoutingRules();
             document.getElementById('routingRulesDlg').showModal();
+            await loadRoutingRules();
         }
 
         async function loadRoutingRules() {
-            let r = await api("/api/routing-rules");
-            if (!r.ok) { showToast("Не удалось загрузить правила", "error"); return; }
-            window.routingRulesData = await r.json() || [];
+            // no old row can be opened, and saved back, while the new list is on its way
+            document.getElementById('routingRulesList').innerHTML = `<div class="empty-state">Загружаем правила…</div>`;
+            let rules = null;
+            try {
+                const r = await api("/api/routing-rules", { signal: longSignal() });
+                if (r.ok) rules = await r.json() || [];
+            } catch (e) {}
+            if (!rules) {
+                document.getElementById('routingRulesList').innerHTML = `<div class="empty-state">Не удалось загрузить правила. Закройте окно и откройте его снова.</div>`;
+                return;
+            }
+            window.routingRulesData = rules;
             renderRoutingRulesList();
         }
 
@@ -11548,7 +11617,9 @@ const PANEL_HTML: &str = concat!(
         window.addEventListener('mouseup', () => { isDragSelecting = false; dragStartItem = null; });
         window.addEventListener('touchend', () => { isDragSelecting = false; dragStartItem = null; });
 
+        let ruleEditor = 0;
         function openEditRoutingRuleDlg(ruleId) {
+            ruleEditor += 1;
             const rule = ruleId ? (window.routingRulesData || []).find(r => r.id === ruleId) : null;
             document.getElementById('ruleId').value = rule ? rule.id : '';
             document.getElementById('editRoutingRuleTitle').textContent = rule ? 'Редактирование правила' : 'Создание правила';
@@ -11695,6 +11766,8 @@ const PANEL_HTML: &str = concat!(
 
             const btn = document.getElementById('ruleSaveBtn');
             btn.disabled = true;
+            btn.textContent = 'Сохраняем…';
+            const editor = ruleEditor;
             try {
                 const payload = {
                     name,
@@ -11712,28 +11785,31 @@ const PANEL_HTML: &str = concat!(
                     assigned_groups: target_group_ids,
                     assigned_clients: target_client_passwords
                 };
+                const body = JSON.stringify(payload);
+                if (new Blob([body]).size > RULE_BODY_LIMIT) {
+                    showToast("Правило слишком большое: все его списки вместе занимают больше 4 МБ. Сократите списки.", "error");
+                    return;
+                }
                 let r;
                 if (id) {
-                    r = await api("/api/routing-rules/" + encodeURIComponent(id), {
-                        method: "PUT",
-                        body: JSON.stringify(payload)
-                    });
+                    r = await api("/api/routing-rules/" + encodeURIComponent(id), { method: "PUT", body, signal: longSignal() });
                 } else {
-                    r = await api("/api/routing-rules", {
-                        method: "POST",
-                        body: JSON.stringify(payload)
-                    });
+                    r = await api("/api/routing-rules", { method: "POST", body, signal: longSignal() });
                 }
                 if (r.ok) {
                     showToast("Правило сохранено");
-                    document.getElementById('editRoutingRuleDlg').close();
-                    await loadRoutingRules();
+                    // another rule may have been opened while this one was on its way
+                    if (editor === ruleEditor) document.getElementById('editRoutingRuleDlg').close();
+                    loadRoutingRules();
                     loadClients();
                 } else {
                     showToast(await r.text(), "error");
                 }
+            } catch (e) {
+                showToast("Сервер не ответил. Закройте список правил, откройте его снова и проверьте, сохранилось ли правило.", "error");
             } finally {
                 btn.disabled = false;
+                btn.textContent = 'Сохранить';
             }
         }
 
@@ -11790,7 +11866,7 @@ const PANEL_HTML: &str = concat!(
         function openImportExportDlg() {
             switchImportExportTab('export');
             const st = document.getElementById('ieImportStatus');
-            if (st) { st.style.display = 'none'; st.textContent = ''; }
+            if (st && !importRuns) { st.style.display = 'none'; st.textContent = ''; }
             document.getElementById('importExportDlg').showModal();
         }
 
@@ -11815,8 +11891,8 @@ const PANEL_HTML: &str = concat!(
         }
 
         async function fetchExportData() {
-            const r = await api('/api/export');
-            if (!r.ok) throw new Error('Ошибка экспорта: ' + r.statusText);
+            const r = await api('/api/export', { signal: longSignal() });
+            if (!r.ok) throw new Error('Ошибка экспорта: ' + (await r.text() || r.statusText));
             const data = await r.json();
             const incClients = document.getElementById('ieOptClients').checked;
             const incSettings = document.getElementById('ieOptSettings').checked;
@@ -11909,7 +11985,21 @@ const PANEL_HTML: &str = concat!(
             }
         }
 
+        // a large file takes its time: until the server has answered neither way in can be pressed again
+        let importRuns = false;
+        function setImportRuns(on) {
+            importRuns = on;
+            const file = document.getElementById('ieImportFile'), paste = document.getElementById('ieImportPaste');
+            document.getElementById('ieFileInput').disabled = paste.disabled = on;
+            for (const button of [file, paste]) {
+                button.style.opacity = on ? '0.5' : '';
+                button.style.pointerEvents = on ? 'none' : '';
+            }
+            file.querySelector('span').textContent = on ? 'Загружается…' : 'Загрузить файл';
+        }
+
         async function processImportJson(text) {
+            if (importRuns) return;
             const statusEl = document.getElementById('ieImportStatus');
             statusEl.style.display = 'block';
             let parsed;
@@ -11923,16 +12013,16 @@ const PANEL_HTML: &str = concat!(
             const incClients = document.getElementById('ieOptClients').checked;
             const incSettings = document.getElementById('ieOptSettings').checked;
             statusEl.style.color = 'var(--text-muted)';
-            statusEl.textContent = 'Импортирование...';
+            statusEl.textContent = 'Загружаем копию. Большой файл может занять до 2 минут…';
+            setImportRuns(true);
             try {
-                const r = await api('/api/import', {
-                    method: 'POST',
-                    body: JSON.stringify({
-                        import_clients: incClients,
-                        import_settings: incSettings,
-                        config: parsed
-                    })
+                const body = JSON.stringify({
+                    import_clients: incClients,
+                    import_settings: incSettings,
+                    config: parsed
                 });
+                if (new Blob([body]).size > IMPORT_BODY_LIMIT) throw new Error('файл слишком большой: панель загружает копии не больше 8 МБ.');
+                const r = await api('/api/import', { method: 'POST', body, signal: longSignal() });
                 if (!r.ok) {
                     const err = await r.text();
                     throw new Error(err || r.statusText);
@@ -11947,7 +12037,9 @@ const PANEL_HTML: &str = concat!(
                 }, 1500);
             } catch (e) {
                 statusEl.style.color = 'var(--danger)';
-                statusEl.textContent = 'Ошибка: ' + (e.message || 'Не удалось импортировать');
+                statusEl.textContent = 'Ошибка: ' + (['TimeoutError', 'AbortError', 'TypeError'].includes(e.name) ? 'сервер не ответил. Обновите страницу и проверьте, добавились ли клиенты.' : e.message || 'Не удалось импортировать');
+            } finally {
+                setImportRuns(false);
             }
         }
 
@@ -16247,6 +16339,136 @@ pub(crate) mod tests {
         let (status, headers) = (response.status(), response.headers().clone());
         let body = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
         (status, headers, body.to_vec())
+    }
+
+    /// Card p3-panel-rule-size: a rule and a copy of the store have limits of their own, after the login check; every other
+    /// route keeps the 16 KB. Whatever the panel exports it loads again, and a refused file changes nothing.
+    #[tokio::test]
+    async fn a_whole_rule_and_the_panels_own_copy_fit_and_nothing_else_grows() {
+        use super::{EXPORT_LIMIT_BYTES, IMPORT_BODY_LIMIT_BYTES, RULE_BODY_LIMIT_BYTES, WEB_BODY_LIMIT_BYTES};
+        use axum::{body::Body, http::StatusCode};
+        use tower_service::Service;
+        let ask = async |app: &std::sync::Arc<crate::App>, method: &str, path: &str, login: bool, body: Body| {
+            let from = axum::extract::ConnectInfo(std::net::SocketAddr::from(([203, 0, 113, 9], 50_000)));
+            let mut request = axum::http::Request::builder().method(method).uri(path).header("content-type", "application/json").extension(from);
+            if login {
+                request = request.header("x-api-key", "owner-main-password");
+            }
+            let response = super::web_router(app).call(request.body(body).unwrap()).await.unwrap();
+            let (status, stealth) = (response.status(), response.headers().contains_key(super::STEALTH_ABORT_HEADER));
+            let text = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
+            (status, String::from_utf8(text.to_vec()).unwrap(), stealth)
+        };
+        let store = async |app: &std::sync::Arc<crate::App>| serde_json::to_string(&*app.db.read().await).unwrap();
+        let app = router_app("");
+
+        // the longest rule the server keeps, every list full of the longest names
+        let name = |i: usize, dot: &str, len: usize| format!("{}{dot}n{i:04}", "a".repeat(len - 5 - dot.len()));
+        let list = |dot: &str, len: usize| (0..crate::model::ROUTING_LIST_MAX).map(|i| name(i, dot, len)).collect::<Vec<_>>();
+        let ips: Vec<String> = (0..crate::model::ROUTING_LIST_MAX).map(|i| format!("100.100.{}.{}-200.200.200.200", 100 + i / 256, i % 256)).collect();
+        let longest = serde_json::json!({ "name": "r", "packages": list(".", 255), "domains": list(".", 254), "ips": ips, "forced": true }).to_string();
+        assert!((2_200_000..RULE_BODY_LIMIT_BYTES).contains(&longest.len()), "{}", longest.len());
+        let (status, text, _) = ask(&app, "POST", "/api/routing-rules", true, longest.clone().into()).await;
+        assert_eq!(status, StatusCode::OK, "{}", &text[..text.len().min(200)]);
+        let id = serde_json::from_str::<serde_json::Value>(&text).unwrap()["id"].as_str().unwrap().to_owned();
+        let rule = format!("/api/routing-rules/{id}");
+        assert_eq!(ask(&app, "PUT", &rule, true, longest.into()).await.0, StatusCode::OK);
+        assert_eq!(app.db.read().await.routing_rules[&id].direct_domains.len(), crate::model::ROUTING_LIST_MAX);
+
+        // over its limit: the owner's own language, and the store as it was
+        let filler = |bytes: usize| Body::from(format!("{{\"name\":\"{}\"}}", "x".repeat(bytes)));
+        let before = store(&app).await;
+        for (method, path, limit, words) in [
+            ("POST", "/api/routing-rules", RULE_BODY_LIMIT_BYTES, super::RULE_TOO_BIG),
+            ("PUT", rule.as_str(), RULE_BODY_LIMIT_BYTES, super::RULE_TOO_BIG),
+            ("POST", "/api/import", IMPORT_BODY_LIMIT_BYTES, super::IMPORT_TOO_BIG),
+        ] {
+            assert_eq!(ask(&app, method, path, true, filler(limit)).await, (StatusCode::PAYLOAD_TOO_LARGE, words.to_owned(), false));
+        }
+        // every other route as before
+        for path in ["/api/groups", "/api/clients", "/api/settings", "/api/notices", "/api/login"] {
+            assert_eq!(ask(&app, "POST", path, true, filler(WEB_BODY_LIMIT_BYTES)).await.0, StatusCode::PAYLOAD_TOO_LARGE, "{path}");
+        }
+        // nobody's body is read before the login check
+        for (method, path) in [("POST", "/api/routing-rules"), ("PUT", rule.as_str()), ("POST", "/api/import")] {
+            let unread = Body::from_stream(tokio_util::io::ReaderStream::new(NeverRead));
+            assert!(ask(&app, method, path, false, unread).await.2, "{method} {path}");
+        }
+        // a file cut short, and one that waits, unread, while another is loading
+        let half = Body::from(r#"{"import_clients":true,"config":{"version":2,"exported_at":1,"clients":[{"password":"half-a-file-1","na"#);
+        assert_eq!(ask(&app, "POST", "/api/import", true, half).await.0, StatusCode::BAD_REQUEST);
+        {
+            let _one = super::IMPORTING.lock().await;
+            let unread = Body::from_stream(tokio_util::io::ReaderStream::new(NeverRead));
+            let waits = tokio::time::timeout(std::time::Duration::from_millis(200), ask(&app, "POST", "/api/import", true, unread)).await;
+            assert!(waits.is_err(), "{waits:?}");
+        }
+        assert_eq!(store(&app).await, before);
+
+        // the largest copy the panel gives out, to the last bytes, is loaded whole by a new server as the page sends it
+        {
+            let mut db = app.db.write().await;
+            for i in 0..248 {
+                let key = crate::model::PasswordEntry { name: format!("Телефон {i}"), sub_uuid: format!("sub-{i}"), ..Default::default() };
+                db.passwords.insert(format!("a-key-of-the-copy-{i:03}"), key);
+            }
+            let mut more = db.routing_rules[&id].clone();
+            for i in 0..2 {
+                more.id = format!("rule_more{i}");
+                db.routing_rules.insert(more.id.clone(), more.clone());
+            }
+        }
+        let size = ask(&app, "GET", "/api/export", true, Body::empty()).await.1.len();
+        let fill = crate::model::RoutingRule { id: "rule_fill".into(), direct_domains: vec![String::new()], ..Default::default() };
+        app.db.write().await.routing_rules.insert("rule_fill".into(), fill);
+        let with_rule = ask(&app, "GET", "/api/export", true, Body::empty()).await.1.len();
+        assert!(size < with_rule && with_rule < EXPORT_LIMIT_BYTES);
+        let to_the_brim = "x".repeat(EXPORT_LIMIT_BYTES - with_rule);
+        app.db.write().await.routing_rules.get_mut("rule_fill").unwrap().direct_domains = vec![to_the_brim.clone()];
+        let (status, copy, _) = ask(&app, "GET", "/api/export", true, Body::empty()).await;
+        assert_eq!((status, copy.len()), (StatusCode::OK, EXPORT_LIMIT_BYTES));
+        let other = router_app("");
+        let sent = format!("{{\"import_clients\":true,\"import_settings\":true,\"config\":{copy}}}");
+        let (status, text, _) = ask(&other, "POST", "/api/import", true, sent.into()).await;
+        assert_eq!(status, StatusCode::OK, "{text}");
+        assert!(text.contains("\"added_clients\":248"), "{text}");
+        assert_eq!(serde_json::to_string(&other.db.read().await.routing_rules).unwrap(), serde_json::to_string(&app.db.read().await.routing_rules).unwrap());
+        // one byte more is not given out: it could not be loaded
+        app.db.write().await.routing_rules.get_mut("rule_fill").unwrap().direct_domains = vec![to_the_brim + "x"];
+        let refused = ask(&app, "GET", "/api/export", true, Body::empty()).await;
+        assert_eq!(refused, (StatusCode::CONFLICT, super::EXPORT_TOO_BIG.to_owned(), false));
+
+        // a term a group's admin mistyped is ten years at most, as one the owner types: with 15 digits the page could not write it back
+        let mistyped = r#"{"name":"Срок","days":999999999999999}"#;
+        assert_eq!(ask(&other, "POST", "/group-admin/api/clients", false, mistyped.into()).await.0, StatusCode::OK);
+        let term = other.db.read().await.passwords.values().find(|key| key.name == "Срок").unwrap().expires_at - crate::model::now();
+        assert!((3649 * 86400..=3650 * 86400).contains(&term), "{term}");
+
+        // the page holds a body to the same numbers before it sends it
+        let numbers = format!("const RULE_BODY_LIMIT = {RULE_BODY_LIMIT_BYTES}, IMPORT_BODY_LIMIT = {IMPORT_BODY_LIMIT_BYTES};");
+        assert!(PANEL_HTML.contains(&numbers) && PANEL_HTML.contains(super::RULE_TOO_BIG));
+        for app in [app, other] {
+            let _ = std::fs::remove_dir_all(&app.config_dir);
+        }
+    }
+
+    /// A file that stops on its way does not hold the next one's turn for ever.
+    #[tokio::test(start_paused = true)]
+    async fn an_import_that_stops_coming_ends_in_two_minutes() {
+        let (_never_written, stalled) = tokio::io::duplex(16);
+        let body = axum::body::Body::from_stream(tokio_util::io::ReaderStream::new(stalled));
+        let request = axum::http::Request::builder().header("content-type", "application/json").body(body).unwrap();
+        let begun = tokio::time::Instant::now();
+        let ended = super::read_big_json::<serde_json::Value>(request, "").await.map(|_| ()).unwrap_err();
+        assert_eq!((ended.status(), begun.elapsed().as_secs()), (axum::http::StatusCode::REQUEST_TIMEOUT, 120));
+    }
+
+    /// A body nobody may touch.
+    struct NeverRead;
+    impl tokio::io::AsyncRead for NeverRead {
+        fn poll_read(self: std::pin::Pin<&mut Self>, _: &mut std::task::Context<'_>, _: &mut tokio::io::ReadBuf<'_>) -> std::task::Poll<std::io::Result<()>> {
+            panic!("the body was read before the login check")
+        }
     }
 
     /// The files the panel's page links beside itself.
