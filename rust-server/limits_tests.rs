@@ -20,6 +20,9 @@ pub(super) struct Server {
     next: u64,
     /// the words of `caps=` an app that sends an id says
     pub(super) says: &'static str,
+    /// the last networks the dataplane was told (card p3-networks)
+    pub(super) last_table: Option<crate::networks::Table>,
+    names: Vec<&'static str>,
 }
 
 /// A phone's answer: the line it was sent, and its session.
@@ -28,6 +31,8 @@ pub(super) struct Answer {
     pub(super) session: Arc<Session>,
     /// what came after the line, whole
     pub(super) after: Vec<String>,
+    /// what the dataplane was told up to the line, by name (card p3-networks)
+    pub(super) commands: Vec<&'static str>,
 }
 
 impl Answer {
@@ -54,7 +59,7 @@ impl Server {
         let (handle, sent) = DataplaneHandle::unattended();
         assert!(app.dataplane.set(handle).is_ok());
         *app.db.try_write().unwrap() = Database { main_password: "owner-main-password".into(), ..db };
-        Self { app, sent, next: 0, says: "h1" }
+        Self { app, sent, next: 0, says: "h1", last_table: None, names: Vec::new() }
     }
 
     pub(super) fn new(keys: &[(&str, &str, Option<u32>)], by_swg: bool) -> Self {
@@ -73,17 +78,22 @@ impl Server {
         let mut line = format!("GETCONF:9000|{password}|{run}|salt-{run}|{worker}|{count}");
         if let Some(device) = device {
             line.push_str(&format!("|caps={}|dev={device:032x}", self.says));
+        } else if self.says.contains("w1") {
+            // a core says it only with an id; a server hears it of one without (card p3-networks)
+            line.push_str(&format!("|caps={}", self.says));
         }
         let (.., key) = parse_getconf_identity(line.as_bytes()).unwrap();
         let address = SocketAddr::from(([198, 51, 100, 1], 10_000 + id as u16));
         let session =
             Session::new(id, address, password, key, run, &format!("salt-{run}"), false, Arc::new(AtomicBool::new(false)), now() as u64);
         self.app.sessions.insert(id, session.clone());
-        self.sent.drain();
+        self.commands();
+        self.names.clear();
         process_control_payload(&self.app, &session, line.as_bytes()).await.unwrap();
         // the sets go out on a task of their own, the rule one pause after the settings (card p3-core-words)
         let mut sent = self.words_for(id).into_iter();
         let line = sent.next().expect("an answer");
+        let commands = std::mem::take(&mut self.names);
         let mut after: Vec<_> = sent.collect();
         for _ in 0..8 {
             tokio::task::yield_now().await;
@@ -93,12 +103,28 @@ impl Server {
             tokio::time::sleep(CHUNKS_PAUSE + Duration::from_millis(5)).await;
             after.extend(self.words_for(id));
         }
-        Answer { line, session, after }
+        Answer { line, session, after, commands }
+    }
+
+    /// Every command since the last look; the networks and the order of two of them are kept.
+    pub(super) fn commands(&mut self) -> Vec<ProtocolCommand> {
+        let commands = self.sent.drain();
+        for command in &commands {
+            match command {
+                ProtocolCommand::SetNetworks(table) => {
+                    self.last_table = Some(table.clone());
+                    self.names.push("SetNetworks");
+                }
+                ProtocolCommand::ActivateTunnel { .. } => self.names.push("ActivateTunnel"),
+                _ => {}
+            }
+        }
+        commands
     }
 
     /// The lines queued for a session since the last look.
     pub(super) fn words_for(&mut self, id: u64) -> Vec<String> {
-        let words = self.sent.drain().into_iter().filter_map(|command| match command {
+        let words = self.commands().into_iter().filter_map(|command| match command {
             ProtocolCommand::SendPlain { session_id, payload } if session_id == id => Some(String::from_utf8(payload).unwrap()),
             _ => None,
         });

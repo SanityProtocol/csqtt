@@ -38,6 +38,7 @@ mod model;
 #[path = "../shared/mss_clamp.rs"]
 mod mss_clamp;
 mod net_setup;
+mod networks;
 mod owner_controls;
 mod packet;
 mod path_probe;
@@ -441,6 +442,8 @@ pub struct App {
         std::sync::OnceLock<dataplane::DataplaneHandle<protocol::ProtocolCommand>>,
     /// «С сервера»: the server's VK account and the TURN logins it hands out (vk_server.rs)
     pub vk: vk_server::VkServer,
+    /// Card p3-networks: the home networks behind its clients that are routers
+    pub networks: Arc<networks::Networks>,
 }
 
 #[inline]
@@ -1469,6 +1472,7 @@ async fn async_main() -> Result<()> {
         memory_trim_last_unix: AtomicU64::new(0),
         auto_restart_interval_tx,
         restart_pending: AtomicBool::new(false),
+        networks: Default::default(),
         dataplane: std::sync::OnceLock::new(),
         vk: vk_server::VkServer::new(args.config_dir.clone(), Box::new(vk_http::Https::new(&args.config_dir))),
     });
@@ -1589,6 +1593,9 @@ async fn async_main() -> Result<()> {
         Some(tls_config)
     };
 
+    if swgpanel::run_by_swg() {
+        networks::forget_file(&app.config_dir);
+    }
     let protocol_runtime = protocol::start(app.clone()).await?;
     // S2: from here on both loops tick, and a stall of either exits the process so its supervisor restarts it
     watchdog::spawn();
@@ -1908,6 +1915,9 @@ struct SwgDesiredPw {
     // longer reports it; one the store does not hold changes nothing
     #[serde(default)]
     unbind: Vec<String>,
+    // card p3-networks: the networks behind this password's router; read on its own, so a wrong shape holds back no password
+    #[serde(default)]
+    nets: serde_json::Value,
     // This password's own App routing, overriding the server's: absent → the server's rule; present → its own rule, and
     // one with everything at its default means NO rule for it, whatever the server's says.
     #[serde(default)]
@@ -1925,6 +1935,7 @@ async fn swgpanel_desired_loop(app: Arc<App>, path: std::path::PathBuf) {
     if let Some(given) = swgpanel_reconcile_desired(&app, &path).await {
         gives.send_replace(given);
     }
+    tokio::spawn(networks::run(app.clone()));
     let mut last = std::fs::metadata(&path).and_then(|m| m.modified()).ok();
     let mut sighup = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup()).ok();
     let mut ticker = tokio::time::interval(Duration::from_secs(3));
@@ -2179,6 +2190,11 @@ async fn swgpanel_reconcile_desired(app: &Arc<App>, path: &std::path::Path) -> O
     {
         eprintln!("[DESIRED] refresh credentials: {error:#}");
     }
+    let main_pw = app.db.read().await.main_password.clone();
+    networks::take_desired(
+        app,
+        desired.passwords.iter().filter(|p| !p.password.is_empty() && p.password != main_pw && !p.is_deactivated).map(|p| (p.password.as_str(), &p.nets)),
+    );
     // S9: a change of the messages reaches the phones that are connected now (a removed or switched-off password's sessions
     // are dropped above; a new one has none yet)
     if notices_changed {
@@ -2652,7 +2668,7 @@ mod swg_app_routing_tests {
     }
 
     fn pw(p: &str, own: Option<SwgAppRouting>) -> SwgDesiredPw {
-        SwgDesiredPw { password: p.into(), expires_at: 0, vk_hash: String::new(), name: String::new(), is_deactivated: false, workers: None, device_limit: None, unbind: Vec::new(), app_routing: own }
+        SwgDesiredPw { password: p.into(), expires_at: 0, vk_hash: String::new(), name: String::new(), is_deactivated: false, workers: None, device_limit: None, unbind: Vec::new(), nets: Default::default(), app_routing: own }
     }
 
     fn db_with(pws: &[&str]) -> model::Database {

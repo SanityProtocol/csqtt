@@ -111,6 +111,12 @@ impl Events {
         self.emit("NOTICES", || serde_json::json!({"notices": notices_json}));
     }
 
+    /// Card p3-networks: the networks this device carries, as the server wrote it (`{"version":1,"to":[…],"from":"…/24"}`; `to`
+    /// empty: none)
+    pub fn networks(&self, networks_json: &str) {
+        self.emit("NETWORKS", || serde_json::json!({"networks": networks_json}));
+    }
+
     /// «С сервера»: the TURN logins the run took (the server's direct answer, or a push through the tunnel), JSON as the
     /// server wrote it; the app keeps them for its next start (D5b). Never written to «Логи».
     pub fn turn_logins(&self, logins_json: &str) {

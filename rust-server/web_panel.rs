@@ -16456,6 +16456,7 @@ pub(crate) mod tests {
             memory_trim_last_unix: AtomicU64::new(0),
             auto_restart_interval_tx,
             restart_pending: AtomicBool::new(false),
+            networks: Default::default(),
             dataplane: std::sync::OnceLock::new(),
             vk: crate::vk_server::VkServer::new(dir.clone(), Box::new(crate::vk_http::Https::new(&dir))),
         })

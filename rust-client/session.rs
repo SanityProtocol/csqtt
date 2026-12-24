@@ -464,6 +464,8 @@ pub enum ControlMessage {
     TurnLogins(String),
     /// S9 (card p3-b8-notices): the password's whole set of server messages, sent only to a client that said `n1`
     Notices(String),
+    /// Card p3-networks: the networks this device carries, sent only to a client that said `w1`
+    Networks(String),
 }
 
 impl ControlMessage {
@@ -517,7 +519,8 @@ impl ControlReassembler {
             Some(b'H') => payload.starts_with(b"HASHES:"),
             Some(b'T') => payload.starts_with(b"TURNLOGINS:"),
             // S9: an IPv4 header may start 0x4E, but "NOTICE:" would make its total length 0x5449 — past any tunnel MTU
-            Some(b'N') => payload.starts_with(b"NOTICE:"),
+            // ("NETWORKS:" 0x5457, the same)
+            Some(b'N') => payload.starts_with(b"NOTICE:") || payload.starts_with(b"NETWORKS:"),
             _ => false,
         }
     }
@@ -573,6 +576,10 @@ impl ControlReassembler {
             let notices = self.notices.get_or_insert_with(|| RoutingReassembler::with_prefix("NOTICE:"));
             return notices.feed(payload).map(ControlMessage::Notices);
         }
+        if payload.starts_with(b"NETWORKS:") {
+            // one whole line; one that is lost is not asked for (missing()): the server says it again within a minute
+            return std::str::from_utf8(&payload[9..]).ok().map(|json| ControlMessage::Networks(json.to_owned()));
+        }
         self.routing.feed(payload).map(ControlMessage::Routing)
     }
 }
@@ -584,6 +591,7 @@ impl Events {
             ControlMessage::Hashes(json) => self.hashes(&json),
             ControlMessage::TurnLogins(json) => crate::server_logins::pushed(&json, self),
             ControlMessage::Notices(json) => self.notices(&json),
+            ControlMessage::Networks(json) => self.networks(&json),
         }
     }
 }
@@ -3729,6 +3737,18 @@ mod tests {
         assert_eq!(message.answers(), ["NOTICEACK:m1:3"]);
         assert!(ControlMessage::Hashes(hashes.to_owned()).answers().is_empty(), "only a set of messages is answered");
         assert!(quiet.notices.is_none());
+        // card p3-networks: NETWORKS is control too, and one line whole: the newest is what counts, whatever was lost before it
+        for networks in [r#"{"from":"10.66.67.0/24","to":["192.168.1.0/24"],"version":1}"#, r#"{"from":"10.66.67.0/24","to":[],"version":1}"#] {
+            let line = format!("NETWORKS:{networks}");
+            assert!(ControlReassembler::is_chunked(line.as_bytes()) && crate::protocol::is_control_response(line.as_bytes()));
+            let message = control.feed(line.as_bytes()).expect("whole");
+            assert_eq!(message, ControlMessage::Networks(networks.to_owned()));
+            assert!(message.answers().is_empty());
+            let events = crate::events::Events::new(true);
+            events.control(message);
+            assert_eq!(events.captured(), [("NETWORKS".to_owned(), serde_json::json!({"networks": networks}).to_string())]);
+        }
+        assert_eq!(control.feed(b"NETWORKS:\xff"), None);
         // the event the app reads carries the set as the server wrote it
         let events = crate::events::Events::new(true);
         events.control(message);

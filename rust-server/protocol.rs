@@ -182,6 +182,7 @@ fn is_dpi_control(plain: &[u8]) -> bool {
         || plain.starts_with(b"ROUTING:")
         || plain.starts_with(b"HASHES:")
         || plain.starts_with(b"NOTICE:")
+        || plain.starts_with(b"NETWORKS:")
         || plain.starts_with(NOTICE_ACK)
         || plain.starts_with(b"WORKERS:")
         || plain.starts_with(b"GETWORKERS:")
@@ -335,6 +336,7 @@ pub fn record_packet_dpi(
         b"ROUTING:".as_slice(),
         b"HASHES:".as_slice(),
         b"NOTICE:".as_slice(),
+        b"NETWORKS:".as_slice(),
         NOTICE_ACK,
         b"WORKERS:".as_slice(),
         b"GETWORKERS:".as_slice(),
@@ -896,6 +898,9 @@ pub struct Session {
     /// Card p3-controls-server: its client said `o1` (set at admission, under the db lock): the sessions that did not end when
     /// «only apps that follow the restrictions» goes on
     pub follows: AtomicBool,
+    /// Card p3-networks: its client said `w1` and was accepted: it can carry the home networks of its password
+    pub carries: AtomicBool,
+    pub networks_told: crate::networks::Told,
     pub stream_debug: StreamDebugMetrics,
     pub cancel_token: CancellationToken,
 }
@@ -934,6 +939,8 @@ impl Session {
             reads_notices: AtomicBool::new(false),
             notice_send: tokio::sync::Mutex::new(()),
             follows: AtomicBool::new(false),
+            carries: AtomicBool::new(false),
+            networks_told: Default::default(),
             stream_debug: StreamDebugMetrics::new(stream_debug_active),
             cancel_token: CancellationToken::new(),
         })
@@ -1690,6 +1697,8 @@ pub(crate) enum ProtocolCommand {
         requester_session_id: u64,
     },
     ReplaceCredentials(Arc<CredentialSet>),
+    /// Card p3-networks: the home networks and the device each is given to, whole
+    SetNetworks(crate::networks::Table),
     DropSession {
         session_id: u64,
     },
@@ -1843,6 +1852,7 @@ pub async fn start(app: Arc<App>) -> Result<ProtocolRuntime> {
             ice_lock: app.ice_lock.clone(),
             dtls_only: app.dtls_only.clone(),
             ice_unknown: app.ice_unknown.clone(),
+            networks: app.networks.clone(),
         };
         move || {
             let (credentials, epochs) = latest_engine_state();
@@ -2053,7 +2063,7 @@ pub async fn compact_memory(app: &Arc<App>) -> Result<bool> {
         .map_err(|_| anyhow!("dataplane stopped before memory compaction"))
 }
 
-fn command(app: &Arc<App>, command_value: ProtocolCommand) -> Result<()> {
+pub(crate) fn command(app: &Arc<App>, command_value: ProtocolCommand) -> Result<()> {
     app.dataplane
         .get()
         .ok_or_else(|| anyhow!("dataplane is not initialized"))?
@@ -2128,6 +2138,8 @@ struct ProtocolEngine {
     by_peer: HashMap<EndpointKey, usize>,
     by_id: HashMap<u64, usize>,
     routes: RouteTable,
+    /// Card p3-networks: read only for a packet to or from an address outside the /24
+    networks: crate::networks::Table,
     control_tx: mpsc::Sender<ControlEvent>,
     stream_debug_active: Arc<AtomicBool>,
     global_up: Arc<AtomicU64>,
@@ -2216,6 +2228,8 @@ struct EngineShared {
     ice_lock: Arc<AtomicBool>,
     dtls_only: Arc<AtomicBool>,
     ice_unknown: Arc<AtomicU64>,
+    /// Card p3-networks: what a dataplane made anew starts with
+    networks: Arc<crate::networks::Networks>,
 }
 
 impl ProtocolEngine {
@@ -2237,6 +2251,7 @@ impl ProtocolEngine {
             by_peer: HashMap::with_capacity(HOT_TABLE_RESERVE),
             by_id: HashMap::with_capacity(HOT_TABLE_RESERVE),
             routes: RouteTable::new(),
+            networks: shared.networks.table(),
             control_tx,
             stream_debug_active,
             global_up: shared.global_up,
@@ -2814,7 +2829,7 @@ impl ProtocolEngine {
             .map(|session| session.peer.to_string())
             .unwrap_or_default();
         eprintln!(
-            "[CSQTT] dropped uplink IPv4 packet from {peer}: source address is not the session tunnel IP (total {})",
+            "[CSQTT] dropped uplink IPv4 packet from {peer}: source address is neither the session tunnel IP nor one of its networks towards the tunnel (total {})",
             self.uplink_source_drops
         );
     }
@@ -3613,7 +3628,7 @@ impl ProtocolEngine {
                 if self
                     .reassembler
                     .process_fragment_from(peer, frag_slice, now, |assembled| {
-                        if uplink_source_matches(assembled, tunnel_ip) {
+                        if uplink_source_matches(assembled, tunnel_ip) || self.networks.passes(assembled, tunnel_ip) {
                             written = sink.write_tun(assembled);
                         } else {
                             spoofed = true;
@@ -3646,7 +3661,7 @@ impl ProtocolEngine {
                 break;
             }
             let slice = &rem[..pkt_len];
-            if !uplink_source_matches(slice, tunnel_ip) {
+            if !uplink_source_matches(slice, tunnel_ip) && !self.networks.passes(slice, tunnel_ip) {
                 self.record_uplink_source_drop(slot);
                 offset += pkt_len;
                 continue;
@@ -4027,7 +4042,7 @@ impl ProtocolEngine {
     }
 
     fn handle_tun_packet(&mut self, packet: &mut [u8], sink: &mut impl PacketOutput) {
-        let Some(key) = RouteTable::packet_key(packet) else {
+        let Some(key) = RouteTable::packet_key(packet).or_else(|| self.networks.key_of(packet)) else {
             return;
         };
         let active_clients = self.routes.active_client_count();
@@ -4289,6 +4304,7 @@ impl DataplaneLogic for ProtocolEngine {
                 }
                 self.credentials = credentials;
             }
+            ProtocolCommand::SetNetworks(table) => self.networks = table,
             ProtocolCommand::DropSession { session_id } => {
                 if let Some(slot) = self.by_id.get(&session_id).copied() {
                     self.remove_slot_with_reason(slot, "requested-session-drop");
@@ -4836,12 +4852,14 @@ fn is_idle_keepalive(payload: &[u8]) -> bool {
 #[inline(always)]
 fn should_flush_udp_immediately(payload: &[u8]) -> bool {
     // control messages only (send_plain); tunnel data goes through send_data_client. A non-priority control packet is
-    // dropped when the TX headroom is gone, and HASHES has no retry, so it is priority like ROUTING; NOTICE likewise (S9)
+    // dropped when the TX headroom is gone, and HASHES has no retry, so it is priority like ROUTING; NOTICE likewise (S9), and
+    // NETWORKS, which is said again only a minute later
     payload.starts_with(b"GETCONF:")
         || payload.starts_with(b"TUNCONF:")
         || payload.starts_with(b"ROUTING:")
         || payload.starts_with(b"HASHES:")
         || payload.starts_with(b"NOTICE:")
+        || payload.starts_with(b"NETWORKS:")
         || payload.starts_with(b"WORKERS:")
         || payload.starts_with(b"GETWORKERS:")
         || payload.starts_with(b"TUNWORKERS:")
@@ -5926,6 +5944,9 @@ struct ClientCaps {
     /// `o1` (card p3-controls-server): holds to the owner's restrictions — the streams limit, a forced rule, the client settings —
     /// and sends a device id. It is the app's word, not a proof
     follows: bool,
+    /// `w1` (card p3-networks): a router's program that takes traffic to the networks behind it, and whose owner allowed that;
+    /// reads `NETWORKS:`
+    carries: bool,
 }
 
 impl ClientCaps {
@@ -5945,6 +5966,7 @@ impl ClientCaps {
                 "i1" => caps.ice = true,
                 "n1" => caps.notices = true,
                 "o1" => caps.follows = true,
+                "w1" => caps.carries = true,
                 _ => {}
             }
         }
@@ -6767,6 +6789,7 @@ async fn handle_getconf(
                 decision @ (PasswordEpochDecision::Current | PasswordEpochDecision::Replaced) => {
                     set_public_epoch(session, generation_id, session_salt);
                     session.follows.store(caps.follows, Ordering::Release);
+                    session.carries.store(caps.carries && device != DeviceKey::Legacy, Ordering::Release);
                     session
                         .worker_id
                         .store(u64::from(worker_id), Ordering::Release);
@@ -6923,6 +6946,8 @@ async fn handle_getconf(
         session
             .desired_stream_count
             .store(u64::from(effective_desired_count), Ordering::Release);
+        // card p3-networks: before the address is this session's on the dataplane, whose networks went to it is settled
+        crate::networks::settle(app);
         command(
             app,
             ProtocolCommand::ActivateTunnel {
@@ -7015,6 +7040,10 @@ async fn handle_getconf(
     if sends_notices(&caps, worker_id, reject_session) {
         send_notices(app, session, password.to_owned());
     }
+    // card p3-networks: what this router carries, if it said it can; an answer that is asked for again has it again
+    if !reject_session {
+        crate::networks::tell(app, session, Instant::now(), Duration::ZERO);
+    }
     if reject_session {
         drop_exact_session(app, session);
     }
@@ -7061,6 +7090,8 @@ async fn ensure_control_tunnel(app: &Arc<App>, session: &Arc<Session>) -> Result
         .ok()
         .filter(|count| (1..=MAX_STREAM_WORKERS_U16).contains(count) && worker_id <= *count)
         .unwrap_or_default();
+    // card p3-networks: as in handle_getconf
+    crate::networks::settle(app);
     command(
         app,
         ProtocolCommand::ActivateTunnel {
@@ -7387,6 +7418,9 @@ mod limits_tests;
 #[cfg(test)]
 #[path = "controls_tests.rs"]
 mod controls_tests;
+#[cfg(test)]
+#[path = "networks_tests.rs"]
+mod networks_tests;
 
 #[cfg(test)]
 #[path = "address_rest_tests.rs"]
@@ -7524,6 +7558,7 @@ mod tests {
         assert!(is_control_payload(b"NOTICEACK:m7f3a2c:2"));
         assert!(!is_control_payload(b"NOTICE:START:1"), "the client never sends a set");
         assert!(should_flush_udp_immediately(b"NOTICE:1:1:H4sI"));
+        assert!(should_flush_udp_immediately(b"NETWORKS:{}") && is_dpi_control(b"NETWORKS:{}"));
         assert!(is_dpi_control(b"NOTICE:FINISH:1") && is_dpi_control(b"NOTICEACK:a:1"));
         // an IPv4 packet whose header starts with N (IHL 14) is tunnel data, not an ack
         assert!(!is_control_payload(&[0x4e, 0x00, 0x00, 0x54, 0, 0, 0, 0]));
@@ -7640,7 +7675,7 @@ mod tests {
         }
     }
 
-    fn fixture_engine(password: &str) -> (ProtocolEngine, mpsc::Receiver<ControlEvent>) {
+    pub(super) fn fixture_engine(password: &str) -> (ProtocolEngine, mpsc::Receiver<ControlEvent>) {
         fixture_engine_of(&[password])
     }
 
@@ -7660,12 +7695,13 @@ mod tests {
                 ice_lock: Arc::new(AtomicBool::new(false)),
                 dtls_only: Arc::new(AtomicBool::new(false)),
                 ice_unknown: Arc::new(AtomicU64::new(0)),
+                networks: Default::default(),
             },
         );
         (engine, control_rx)
     }
 
-    fn fixture_wire() -> Vec<u8> {
+    pub(super) fn fixture_wire() -> Vec<u8> {
         hex::decode(crate::wire_protocol::CLIENT_GETCONF_AUDIO_FIXTURE).unwrap()
     }
 

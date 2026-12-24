@@ -53,6 +53,21 @@ address nothing listens on. Nothing else changes.
 - **Routing rules (M-16, M-56):** a rule the client would refuse (a bad package name, a list over 4096) is refused at
   save with the entry named; one stored before is sent without those entries, with one warning per rule.
 
+## 2.6.1: home networks behind a router (card p3-networks)
+- **`desired.json`, `nets` beside a password:** `["192.168.1.0/24"]`, the IPv4 networks behind that password's router; the first 8 entries are read. A value that is no
+  network, overlaps the server's own /24 or an earlier network is left out; the rest of the file applies. Without `--desired` there are none.
+- **Who carries:** a device whose program says `w1` in its `GETCONF` caps and has a device id (the core says it with `CSQTT_NETWORKS=1`; the app never
+  does). Of two such devices of a password the first keeps them while it is on; silent for 30 s, it gives way to one that is on.
+- **Dataplane:** a source other than the client's own address passes only from the device that carries that network and only towards the server's own /24;
+  a packet to a network goes to that device. A packet of the client's own address, or to the /24, is not looked up. The node routes the networks to the
+  TUN and puts its own tunnel address on what comes from its other interfaces.
+- **`<config dir>/networks.json`** (0600), for the node: `{"<password>": {"held": ["192.168.1.0/24"], "by": "10.66.67.5"}}`, `by` is empty while nobody carries, and while the
+  device that carries is silent for 30 s, though the networks still go to it.
+  Removed at the start before the TUN is there, written at once (`{}` without networks), when it changes and when it is gone.
+  That it is there says the server can: whoever puts an older program in its place removes it, after this server has stopped (a running one puts it back).
+- **`NETWORKS:{"version":1,"to":["192.168.1.0/24"],"from":"10.66.67.0/24"}`**, one line, tells the router its networks, the same again every minute; `to` is empty when
+  it carries nothing. The core passes it on as the event `NETWORKS`.
+
 ## Node (swg-noded) consequences
 - `_csqtt_read_store` selects `device_id` FROM passwords + reads `devices`: a 2.5 store has neither → the query fails
   silently → the instance reports an empty store. It must read by the line that runs: 2.5 → `passwords.ip`, 2.1 →
