@@ -93,7 +93,10 @@ async fn a_forced_rule_and_the_client_settings_reach_only_an_app_that_said_the_w
     let old = server.connect("alice", A, 1).await;
     assert!(message(&old, "ROUTING").unwrap().get("forced").is_none(), "2.6.0 is told nothing new");
     assert!(message(&old, "HASHES").is_none(), "no links, so no message, as before");
-    assert!(!old.line.contains("says"), "{}", old.line);
+    let as_before = ":stream-v1:workers=";
+    let (address, words) = old.line.split_once(as_before).unwrap();
+    assert!(address.starts_with("TUNCONF:10.66.67.3:"), "{address}");
+    assert_eq!(words.split_once(':').unwrap().1, "keep-v1:call-v1:rtp-v1:ice-v1", "2.6.0's line to the byte");
     server.stop(&old);
 
     server.says = FOLLOWS;
