@@ -53,7 +53,7 @@ const LOCAL_BUFFER: usize = 64 * 1024;
 const QUEUE: usize = 512;
 const HEADERS: usize = 40;
 const MTU: usize = crate::wire_protocol::TUNNEL_TCP_MSS as usize + HEADERS;
-/// Packets made before they are sent on.
+/// Packets made before what arrives waits until they are sent on.
 const BURST: usize = 16;
 const MAX_HEAD: usize = 4096;
 
@@ -183,7 +183,10 @@ impl Device for Wire {
     }
 
     fn transmit(&mut self, _now: StackInstant) -> Option<Leaving<'_>> {
-        (self.leaving.len() < BURST).then_some(Leaving(&mut self.leaving))
+        // never refused: smoltcp 0.14 takes a fast resend off its list, and stops its timer, before it asks for this token, so
+        // a refusal lost both and the connection stood still. What one poll makes is bounded without it: the window once
+        // ([SEND_BUFFER], resent or not) and an answer to each of [BURST] arrivals
+        Some(Leaving(&mut self.leaving))
     }
 
     fn capabilities(&self) -> DeviceCapabilities {
@@ -723,8 +726,57 @@ mod tests {
         writing.await.unwrap();
         assert!(back == sent, "{} bytes back of {}", back.len(), sent.len());
         ended(&dispatcher).await;
-        assert!(dispatcher.pop_inbound().is_none(), "a packet of the dial reached the TUN");
+        // the port is given up with the connection: the target's last bare ACK may come after it, and is the phone's to refuse
+        while let Some(late) = dispatcher.pop_inbound() {
+            let late = late.as_slice();
+            assert!(late.len() == HEADERS && late[33] == 0x10, "a packet of the dial reached the TUN: {late:02x?}");
+        }
         assert!(dispatcher.demand.is_wanted());
+    }
+
+    /// The target asks for a lost segment in the same poll in which [BURST] of its packets are answered: the resend must not
+    /// be lost for want of room (CI 51478142266: the connection stood until its limit).
+    #[test]
+    fn a_resend_is_not_lost_when_many_packets_wait() {
+        let (own, target): (std::net::SocketAddr, std::net::SocketAddr) =
+            (format!("{TUNNEL}:{FIRST_PORT}").parse().unwrap(), format!("{TARGET}:22").parse().unwrap());
+        let packet = |seq: u32, ack: u32, flags: u8, payload: &[u8]| {
+            let mut bytes = vec![0; HEADERS + payload.len() + if flags & 2 != 0 { 4 } else { 0 }];
+            assert!(crate::direct_relay::craft_tcp_packet_into(target, own, seq, ack, flags, payload, &mut bytes));
+            bytes
+        };
+        let word = |packet: &[u8], at: usize| u32::from_be_bytes(packet[at..at + 4].try_into().unwrap());
+        let mut wire = Wire::default();
+        let mut interface = Interface::new(Config::new(HardwareAddress::Ip), &mut wire, StackInstant::ZERO);
+        let address: Ipv4Addr = TUNNEL.parse().unwrap();
+        interface.update_ip_addrs(|a| a.push(IpCidr::new(IpAddress::Ipv4(address), 32)).unwrap());
+        interface.routes_mut().add_default_ipv4_route(address).unwrap();
+        let mut socket = tcp::Socket::new(
+            tcp::SocketBuffer::new(vec![0; RECEIVE_BUFFER]),
+            tcp::SocketBuffer::new(vec![0; SEND_BUFFER]),
+        );
+        let to = (IpAddress::Ipv4(TARGET.parse().unwrap()), 22);
+        socket.connect(interface.context(), to, (address, FIRST_PORT)).unwrap();
+        let mut sockets = SocketSet::new(Vec::new());
+        let handle = sockets.add(socket);
+        let mut poll = |ms: i64, arrives: Vec<Vec<u8>>, sockets: &mut SocketSet| {
+            wire.arrived.extend(arrives);
+            interface.poll(StackInstant::from_millis(ms), &mut wire, sockets);
+            std::mem::take(&mut wire.leaving)
+        };
+        let first = word(&poll(0, Vec::new(), &mut sockets)[0], 24).wrapping_add(1);
+        poll(1, vec![packet(1_000, first, 0x12, &[])], &mut sockets);
+        let socket = sockets.get_mut::<tcp::Socket>(handle);
+        assert_eq!(socket.state(), tcp::State::Established);
+        assert_eq!(socket.send_slice(&[7; 4_000]).unwrap(), 4_000);
+        assert!(poll(2, Vec::new(), &mut sockets).iter().any(|sent| word(sent, 24) == first && sent.len() > HEADERS));
+        // the first segment is lost: the target says so four times, and what it sends past a hole is answered at once
+        let mut arrives = vec![packet(1_001, first, 0x10, &[]); 4];
+        arrives.extend(vec![packet(3_001, first, 0x18, &[7; 100]); BURST]);
+        let mut sent = poll(3, arrives, &mut sockets);
+        assert!(sent.len() >= BURST, "{} answers: the room was never taken", sent.len());
+        sent.extend(poll(4, Vec::new(), &mut sockets));
+        assert!(sent.iter().any(|sent| word(sent, 24) == first && sent.len() > HEADERS), "the resend was lost");
     }
 
     /// A 1 Mbit/s uplink, whose queue delays every answer by more than a round trip: what waits is not sent again (3 MB went
