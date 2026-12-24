@@ -260,7 +260,7 @@ class DockerTest {
     @Test
     fun aCutOrFailedRunLeavesNoRootfsOrImageFilesBehind() {
         // B13a review F7
-        assertTrue("\"\$RUNS\"/*/core \"\$RUNS\"/*/rootfs 2>/dev/null" in runSh)
+        assertTrue("\"\$RUNS\"/*/core \"\$RUNS\"/*/rootfs \"\$RUNS\"/*/backup 2>/dev/null" in runSh)
         assertTrue("|| { rm -rf \"\$di_ctx\"; cr_fail \"Docker would not build the image\"; }" in body("dk_image"))
     }
 

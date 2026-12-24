@@ -44,6 +44,9 @@ object Proposer {
     const val PORT_LO = 40_000
     const val PORT_HI = 59_999
 
+    /** [ProposalProblem.reason] of a port something on the box holds. */
+    const val PORT_TAKEN = "занят"
+
     /**
      * The family's own ports (main, side, the diagnostics): a stock install may come back on them. Never proposed; taken when asked
      * for, so that a server put back from a copy keeps the ports its people's links name (card p3-backup).
@@ -105,8 +108,11 @@ object Proposer {
         return Proposal(id, iface, subnet, udp, pick(udp), slot)
     }
 
-    /** An edited proposal, held to what a fresh one is made from. */
-    fun problems(p: Proposal, classification: Classification, inv: Inventory): List<ProposalProblem> {
+    /**
+     * An edited proposal, held to what a fresh one is made from. [fromCopy]: a server made from a copy (card p3-backup) may have
+     * the ports its people's links name, whichever they are, as long as nothing on this box holds them.
+     */
+    fun problems(p: Proposal, classification: Classification, inv: Inventory, fromCopy: Boolean = false): List<ProposalProblem> {
         val out = mutableListOf<ProposalProblem>()
         if (!ID.matches(p.id)) out += ProposalProblem("id", "6 шестнадцатеричных цифр")
         else if (p.id in ourIds(classification, inv)) out += ProposalProblem("id", "уже занят")
@@ -121,10 +127,10 @@ object Proposer {
             !isPrivate(net.first) || inStock(net.first) -> out += ProposalProblem("subnet", "частная сеть вне 10.66.0.0/16, например 10.77.0.0/24")
             else -> blocking(classification, inv).firstOrNull { it.overlaps(net.first, 24) }?.let { out += ProposalProblem("subnet", "пересекается с ${it.name}") }
         }
-        val ports = takenPorts(classification, inv)
+        val ports = if (fromCopy) heldPorts(classification, inv) else takenPorts(classification, inv)
         for ((field, port) in listOf("udpPort" to p.udpPort, "webPort" to p.webPort)) {
-            if (port !in 1024..65_535) out += ProposalProblem(field, "1024–65535")
-            else if (port in ports) out += ProposalProblem(field, "занят")
+            if (port !in (if (fromCopy) 1 else 1024)..65_535) out += ProposalProblem(field, "1024–65535")
+            else if (port in ports) out += ProposalProblem(field, PORT_TAKEN)
         }
         if (p.udpPort == p.webPort) out += ProposalProblem("webPort", "совпадает с UDP-портом")
         if (p.slot !in SLOTS) out += ProposalProblem("slot", "${SLOTS.first}–${SLOTS.last}")
@@ -284,8 +290,13 @@ object Proposer {
         return covering(taken)?.let { "Подсети 10.77.0.0/16 заняты: ${it.name}. Взята свободная ${text(net)}/24" }
     }
 
-    private fun takenPorts(c: Classification, inv: Inventory): Set<Int> =
-        SWG_PORTS + c.installations.flatMap { listOfNotNull(it.claims.udpPort, it.claims.webPort) } + inv.listens.mapNotNull { it.port }
+    private fun takenPorts(c: Classification, inv: Inventory): Set<Int> = SWG_PORTS + heldPorts(c, inv)
+
+    private fun heldPorts(c: Classification, inv: Inventory): Set<Int> =
+        c.installations.flatMap { listOfNotNull(it.claims.udpPort, it.claims.webPort) }.toSet() + inv.listens.mapNotNull { it.port }
+
+    /** The installation on the box whose port [port] is, running or not; null: another program holds it. */
+    fun portHolder(port: Int, c: Classification): Installation? = c.installations.firstOrNull { port == it.claims.udpPort || port == it.claims.webPort }
 
     private fun ip(a: Int, b: Int): Int = (a shl 24) or (b shl 16)
     private fun text(n: Int): String = "${n ushr 24 and 255}.${n ushr 16 and 255}.${n ushr 8 and 255}.${n and 255}"

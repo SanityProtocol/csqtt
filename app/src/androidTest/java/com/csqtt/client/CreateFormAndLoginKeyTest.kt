@@ -70,14 +70,18 @@ class CreateFormAndLoginKeyTest {
         val lines = CopyOnWriteArrayList<String>()
         val signIns = CopyOnWriteArrayList<String>()
         @Volatile var leadsTo = listOf("198.51.100.9")
+        @Volatile var note: RunEvent.Note? = null
+        /** Another program holds UDP 48111. */
+        @Volatile var held = false
 
         override fun open(access: VpsAccess, pins: HostKeyPins, stage: (CheckStage, RootWay?) -> Unit): Box {
             signIns += if (access.byKey) "key" else "password ${access.password}"
             return object : Box {
-                override fun inspect(reach: List<String>): String = DeployChoiceSurvivesTest.report("noble")
+                override fun inspect(reach: List<String>): String = DeployChoiceSurvivesTest.report("noble").let { if (held) it.replace("port=68|", "port=48111|") else it }
                 override fun start(runId: String, plan: RunPlan): StartOutcome = StartOutcome.Started(runId).also { if (plan.action == "create") created = plan }
                 override fun attach(runId: String, onEvent: (RunEvent) -> Unit): Attached {
                     val result = RunResult("ok", "done", "", "")
+                    note?.let(onEvent)
                     onEvent(RunEvent.Result(result))
                     return Attached.Done(result)
                 }
@@ -191,6 +195,75 @@ class CreateFormAndLoginKeyTest {
             assertFalse("the form is gone", shown("Установить отдельно"))
             assertEquals(listOf(HOST, HOST, "127.0.0.1"), listOf("panel_host", "public_ip", "web_bind").map { server.created?.values?.get(it) })
             assertEquals("the form's passwords went with the run", drawn?.first(), server.created?.secrets?.get("main_password"))
+        }
+    }
+
+    /** A copy's content, as csqttPanel writes it (rust-server/backup.rs). */
+    private fun content(host: String, port: Int = 46000) = """{"made_at":1766000000,"made_by":"2.6.1","server":{"host":"$host","port":$port,"web_port":46002,"cert":""},""" +
+        """"store":{"main_password":"CopyMain12345678","passwords":{"a":{},"b":{},"c":{}},"groups":{"g":{}},"routing_rules":{},"ice_lock_off":true}}"""
+
+    @Test
+    fun aServerStartsFromACopyWithItsPortsAndEverybodyInIt() {
+        server.held = true
+        ActivityScenario.launch(MainActivity::class.java).use {
+            compose.waitUntil(15_000) { shown("Сервер") }
+            compose.onNodeWithText("Сервер").performClick()
+            compose.waitUntil(10_000) { shown("Проверить сервер") }
+            compose.onNodeWithText("Проверить сервер").performScrollTo().performClick()
+            compose.waitUntil(10_000) { shown("Создать новый") }
+            compose.onNodeWithText("Создать новый").performScrollTo().performClick()
+            compose.waitUntil(10_000) { shown("Из резервной копии") && shown("Выбрать файл") }
+
+            // a file from another server: its links cannot lead here, and the ports stay the ones drawn
+            fun pick(host: String, port: Int = 46000): com.csqtt.deploy.run.BackupSeal.OnTheWay {
+                val file = com.csqtt.deploy.run.BackupSeal.forTheWay(content(host, port).toByteArray())
+                compose.runOnUiThread { com.csqtt.client.ui.server.CreateCopies.take(vps, ServerCopy.read(file.bytes)) }
+                compose.waitUntil(5_000) { shown("Копия с паролем") }
+                return file
+            }
+            fun password(text: String) {
+                compose.onAllNodes(hasSetTextAction()).onLast().performTextClearance()
+                compose.onAllNodes(hasSetTextAction()).onLast().performTextInput(text)
+                compose.onNodeWithText("Открыть").performClick()
+            }
+            val other = pick("198.51.100.77")
+            password("not this one")
+            compose.waitUntil(10_000) { shown("Пароль не подошёл.") }
+            password(other.key)
+            compose.waitUntil(10_000) { shown("3 клиента, 1 группа") }
+            assertTrue(shown("Ссылки из копии ведут на 198.51.100.77. После установки раздайте клиентам новые."))
+            assertFalse(shown("46000"))
+            compose.onNode(hasContentDescription("Убрать копию")).performScrollTo().performClick()
+            compose.waitUntil(5_000) { shown("Выбрать файл") }
+
+            // this server's own: its address and its ports as in the copy, its connection password too
+            password(pick(HOST).key)
+            compose.waitUntil(10_000) { shown("46000") && shown("46002") }
+            assertFalse(shown("У этого сервера другой адрес"))
+            assertTrue(shown("пароль подключения из копии, вход в панель новый"))
+            assertTrue(shown("Из копии вернутся: 3 клиента, 1 группа и настройки сервера."))
+            assertFalse("what its server let in, this one lets in", shown("старые приложения не подключатся", substring = true))
+
+            // «На swgPanel» looked at and left: the copy is still the form's, its ports with it (the review of card p3-backup-create)
+            compose.onNodeWithText("На swgPanel").performScrollTo().performClick()
+            compose.waitUntil(5_000) { !shown("Из резервной копии") && !shown("Из копии вернутся", substring = true) }
+            compose.onNodeWithText("Отдельно").performScrollTo().performClick()
+            compose.waitUntil(5_000) { shown("Из копии вернутся", substring = true) }
+            assertTrue(shown("46000") && shown("46002"))
+
+            // a port of the copy that another program holds: said, and once the program is stopped «Установить» goes with no new check
+            compose.onNode(hasContentDescription("Убрать копию")).performScrollTo().performClick()
+            password(pick(HOST, 48111).key)
+            compose.waitUntil(10_000) { shown("Порт 48111 занят другой программой.", substring = true) }
+            server.held = false
+
+            server.note = RunEvent.Note("Сертификат панели здесь другой", "Подробности.")
+            compose.onNodeWithText("Установить отдельно").performScrollTo().performClick()
+            compose.waitUntil(15_000) { shown("Сертификат панели здесь другой. Подробности.") }
+            val created = checkNotNull(server.created)
+            assertEquals(listOf("1", "48111", "46002"), listOf("backup", "udp", "web").map { created.values[it] })
+            val way = ServerCopy.read(checkNotNull(created.backup)) as ServerCopy.Read.Locked
+            assertEquals(content(HOST, 48111), String((way.open(created.secrets.getValue("backup_key")) as ServerCopy.Read.Opened).copy.content))
         }
     }
 

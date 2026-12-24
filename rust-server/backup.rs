@@ -191,6 +191,15 @@ enum Opened {
     Old(Box<ServerExportData>),
 }
 
+impl Opened {
+    fn made_at(&self) -> i64 {
+        match self {
+            Self::New(content) => content.made_at,
+            Self::Old(old) => old.exported_at,
+        }
+    }
+}
+
 fn open(file: &[u8], password: Option<&str>) -> Result<Opened, Refusal> {
     let file = file.trim_ascii();
     // the other panel's file is not one JSON object: its first line says whose it is
@@ -213,16 +222,7 @@ fn open(file: &[u8], password: Option<&str>) -> Result<Opened, Refusal> {
     match shape.get("product").and_then(|product| product.as_str()) {
         Some(PRODUCT) => {}
         Some("swgPanel") => return Err(Refusal::OtherPanel("swgPanel".to_owned())),
-        None if shape.contains_key("version") && shape.contains_key("exported_at") => {
-            // the phone app's own file has a version and a time too, but nothing of a server
-            let of_a_server = ["clients", "main_password", "dns"].iter().any(|part| shape.contains_key(*part));
-            let old = serde_json::from_value::<ServerExportData>(shape.into()).map_err(|_| Refusal::Damaged)?;
-            return match (old.version > EXPORT_VERSION, of_a_server) {
-                (true, _) => Err(Refusal::Newer(String::new())),
-                (false, true) => Ok(Opened::Old(Box::new(old))),
-                (false, false) => Err(Refusal::NotOurs),
-            };
-        }
+        None => return open_old(shape),
         _ => return Err(Refusal::NotOurs),
     }
     let number = shape.get("backup").and_then(|number| number.as_u64()).ok_or(Refusal::Damaged)?;
@@ -252,7 +252,26 @@ fn open(file: &[u8], password: Option<&str>) -> Result<Opened, Refusal> {
                 .to_vec()
         }
     };
-    read_content(&plain).map(|content| Opened::New(Box::new(content))).ok_or(Refusal::Damaged)
+    match read_content(&plain) {
+        Some(content) => Ok(Opened::New(Box::new(content))),
+        // the app seals an old export the same way for a new server
+        None => open_old(serde_json::from_slice(&plain).map_err(|_| Refusal::Damaged)?).map_err(|_| Refusal::Damaged),
+    }
+}
+
+/// An export of 2.5 or 2.6.0.
+fn open_old(shape: serde_json::Map<String, serde_json::Value>) -> Result<Opened, Refusal> {
+    if !(shape.contains_key("version") && shape.contains_key("exported_at")) {
+        return Err(Refusal::NotOurs);
+    }
+    // the phone app's own file has a version and a time too, but nothing of a server
+    let of_a_server = ["clients", "main_password", "dns"].iter().any(|part| shape.contains_key(*part));
+    let old = serde_json::from_value::<ServerExportData>(shape.into()).map_err(|_| Refusal::Damaged)?;
+    match (old.version > EXPORT_VERSION, of_a_server) {
+        (true, _) => Err(Refusal::Newer(String::new())),
+        (false, true) => Ok(Opened::Old(Box::new(old))),
+        (false, false) => Err(Refusal::NotOurs),
+    }
 }
 
 fn read_content(plain: &[u8]) -> Option<Content> {
@@ -580,6 +599,14 @@ struct Around<'a> {
     old_apps_cut: bool,
     /// the file's main password is not taken: the server's own flags set one at every start
     main_password_stays: bool,
+    /// the server is only being made: nobody uses it yet
+    fresh: bool,
+    /// the file is an export of 2.5 or 2.6.0
+    old: bool,
+    /// the server's own address, where it is reached by another
+    own: &'a str,
+    /// where its panel is opened, while it is only being made
+    panel: &'a str,
     now: i64,
 }
 
@@ -587,13 +614,15 @@ fn notes(here: &Database, next: &Database, around: &Around<'_>) -> Vec<Note> {
     let mut notes = Vec::new();
     let mut note = |title: &str, text: String| notes.push(Note { title: title.to_owned(), text });
     let (facts, file) = (around.here, around.file);
-    let other_host = !file.host.is_empty() && !facts.host.is_empty() && !file.host.eq_ignore_ascii_case(&facts.host);
+    let other_host = !file.host.is_empty() && !facts.host.is_empty() && ![facts.host.as_str(), around.own].iter().any(|host| file.host.eq_ignore_ascii_case(host));
+    // (a new server's notes are read in the app, once it is there)
+    let (when, clients) = if around.fresh { ("", "«Клиенты» веб-панели сервера") } else { ("после восстановления ", "«Клиенты»") };
     // no old link leads here, whatever the ports are
     let links_dead = other_host && is_ip(&file.host);
     if links_dead {
         note(
             "У этого сервера другой адрес",
-            format!("В копии {}, здесь {}. Старые ссылки сюда не ведут: после восстановления раздайте новые, они в разделе «Клиенты».", file.host, facts.host),
+            format!("В копии {}, здесь {}. Старые ссылки сюда не ведут: {when}раздайте новые, они в разделе {clients}.", file.host, facts.host),
         );
     } else if other_host {
         note(
@@ -619,16 +648,38 @@ fn notes(here: &Database, next: &Database, around: &Around<'_>) -> Vec<Note> {
             format!("В копии {}, здесь {}. Ссылки подписок и администраторов групп со старым портом не откроются: раздайте новые.", file.web_port, facts.web_port),
         );
     }
-    if around.bring.other_cert && !links_dead {
+    if around.fresh && !other_host && !file.host.is_empty() && !file.host.eq_ignore_ascii_case(around.panel) {
+        // the copy's address is still this server's, but its panel is at another now, and so is its certificate: whether an app
+        // can be told to trust that one is its subscription's own setting
+        note(
+            "Подписки могут не обновляться",
+            format!("Адрес панели здесь другой: {}. Если подписка не обновляется, раздайте новую ссылку, она в разделе {clients}. VPN у клиентов работает.", around.panel),
+        );
+    } else if around.bring.other_cert && !links_dead {
         note(
             "Сертификат панели здесь другой",
-            "Подписки в приложении не обновятся, пока в них не нажать «Проверить сертификат», затем «Доверять новому». VPN у клиентов работает.".to_owned(),
+            if around.fresh {
+                "Если подписка в приложении не обновляется, нажмите в ней «Проверить сертификат», затем «Доверять новому». VPN у клиентов работает.".to_owned()
+            } else {
+                "Подписки в приложении не обновятся, пока в них не нажать «Проверить сертификат», затем «Доверять новому». VPN у клиентов работает.".to_owned()
+            },
+        );
+    }
+    if around.fresh && around.old {
+        note(
+            "В старой копии есть не всё",
+            format!(
+                "В ней нет адреса сервера, порта веб-панели и её сертификата. Если адрес теперь другой или подписки у клиентов не обновляются, раздайте им новые ссылки из раздела {clients}."
+            ),
         );
     }
     if around.old_apps_cut {
         note(
             "Старые приложения сюда не подключатся",
-            "Здесь включена «Защита от сканеров», а в такой копии о ней ничего нет. Если приложения у клиентов старые, выключите после восстановления оба её переключателя.".to_owned(),
+            format!(
+                "Здесь включена «Защита от сканеров», а в такой копии о ней ничего нет. Если приложения у клиентов старые, {when}выключите в {} оба её переключателя.",
+                if around.fresh { "веб-панели сервера" } else { "настройках" }
+            ),
         );
     }
     if let Some(profile) = next.local_proxy.active_profile()
@@ -647,7 +698,7 @@ fn notes(here: &Database, next: &Database, around: &Around<'_>) -> Vec<Note> {
         Some(old) => entry_changes(old, entry).contains(&"привязка"),
         None => !entry.bound.is_empty(),
     };
-    if next.bind_devices && next.passwords.iter().any(|(key, entry)| binding_moves(key, entry)) {
+    if !around.fresh && next.bind_devices && next.passwords.iter().any(|(key, entry)| binding_moves(key, entry)) {
         note(
             "Привязки устройств станут как в копии",
             "Устройство, которое привязали после копии, может не подключиться. Лишнее отвяжите в окне клиента.".to_owned(),
@@ -656,12 +707,15 @@ fn notes(here: &Database, next: &Database, around: &Around<'_>) -> Vec<Note> {
     if !around.accounts_missing.is_empty() {
         note(
             &format!("Входа {} в копии нет", around.accounts_missing.join(" и ")),
-            "Без пароля копия его не хранит. Войдите заново в разделе «Клиенты», если звонки даёт сервер.".to_owned(),
+            format!(
+                "{} копия его не хранит. Войдите заново в разделе {clients}, если звонки даёт сервер.",
+                if around.old { "Такая" } else { "Без пароля" }
+            ),
         );
     }
     if around.main_password_stays {
         note("Главный пароль останется прежним", "Его задают настройки запуска этого сервера.".to_owned());
-    } else if here.main_password != next.main_password {
+    } else if !around.fresh && here.main_password != next.main_password {
         note(
             "Главный пароль станет как в копии",
             "Телефон, который подключён по нынешнему, подключите заново: «Подключиться» у этого сервера в приложении.".to_owned(),
@@ -672,7 +726,7 @@ fn notes(here: &Database, next: &Database, around: &Around<'_>) -> Vec<Note> {
         ended.sort_by_key(|name| name.to_lowercase());
         let more = if ended.len() > 10 { format!(" и ещё {}", ended.len() - 10) } else { String::new() };
         ended.truncate(10);
-        note("Срок уже вышел", format!("{}{more}. Сутки они останутся в «Клиентах»: продлите тех, кто нужен, остальных сервер уберёт.", ended.join(", ")));
+        note("Срок уже вышел", format!("{}{more}. Сутки они останутся в разделе {clients}: продлите тех, кто нужен, остальных сервер уберёт.", ended.join(", ")));
     }
     notes
 }
@@ -783,6 +837,23 @@ fn main_password_fixed() -> bool {
         || std::env::args().any(|arg| arg == "--password" || arg.starts_with("--password="))
 }
 
+/// The server a file is put into.
+struct Place<'a> {
+    server: Facts,
+    dir: &'a std::path::Path,
+    vk_works: bool,
+    /// it is only being made ([restore_in])
+    fresh: bool,
+    /// its own address, where it is reached by another (a domain); else empty
+    own: &'a str,
+    /// where its panel is opened; told only of one being made
+    panel: &'a str,
+}
+
+fn place<'a>(app: &'a App, detected: &str) -> Place<'a> {
+    Place { server: facts(app, detected), dir: &app.config_dir, vk_works: app.vk.works(), fresh: false, own: "", panel: "" }
+}
+
 /// A file against the server as it is: the store it makes, and all that is said of it.
 struct Plan {
     next: Database,
@@ -790,19 +861,22 @@ struct Plan {
     missing: Vec<&'static str>,
 }
 
-fn plan(app: &App, here: &Database, detected: &str, opened: &Opened, bring: &Bring) -> Plan {
-    let server = facts(app, detected);
+fn plan(place: &Place<'_>, here: &Database, opened: &Opened, bring: &Bring) -> Plan {
+    let server = &place.server;
     let mut old_apps_cut = false;
     let (mut next, missing, file, accounts_missing) = match opened {
         Opened::Old(old) => {
-            let (next, missing) = old_next(here, old, app.vk.works());
+            let (next, missing) = old_next(here, old, place.vk_works);
             old_apps_cut = !(here.ice_lock_off && here.dtls_only_off) && !old.clients.iter().any(|client| here.passwords.contains_key(&client.password));
-            (next, missing, Facts { port: old_port(old), ..Default::default() }, Vec::new())
+            // (a server that is there keeps its own setting, and the page lists what the file has not)
+            let accounts = [(old.vk_calls == model::VK_CALLS_SERVER, "VK"), (old.prov == model::PROV_DION, "Dion")];
+            let accounts = accounts.into_iter().filter_map(|(used, name)| (place.fresh && used).then_some(name)).collect();
+            (next, missing, Facts { port: old_port(old), ..Default::default() }, accounts)
         }
         Opened::New(content) => {
             let accounts: Vec<&'static str> = [("vk", "VK", crate::vk_server::SEALED_FILE), ("dion", "Dion", crate::dion_server::SEALED_FILE)]
                 .into_iter()
-                .filter(|(name, _, file)| content.left_out.iter().any(|left| left == name) && !app.config_dir.join(file).exists())
+                .filter(|(name, _, file)| content.left_out.iter().any(|left| left == name) && !place.dir.join(file).exists())
                 .map(|(_, shown, _)| shown)
                 .collect();
             let mut store = content.store.clone();
@@ -830,7 +904,7 @@ fn plan(app: &App, here: &Database, detected: &str, opened: &Opened, bring: &Bri
     if main_password_stays {
         next.main_password.clone_from(&here.main_password);
     }
-    let around = Around { here: &server, file: &file, accounts_missing, bring, old_apps_cut, main_password_stays, now: now() };
+    let around = Around { here: server, file: &file, accounts_missing, bring, old_apps_cut, main_password_stays, fresh: place.fresh, old: matches!(opened, Opened::Old(_)), own: place.own, panel: place.panel, now: now() };
     let changes = changes(here, &next, &around);
     // what a start would mend anyway (addresses of another subnet, messages past their day), so that nothing of it is news
     next.repair_stale_password_bindings();
@@ -850,8 +924,6 @@ struct PendingFiles {
     secrets: Secrets,
 }
 
-/// What of a file's accounts and certificate this server takes: an account only where it has none — its own is the newer one —
-/// and the certificate only at the file's own address, over one the server made itself.
 /// What of a file is put in place beside the store, and whether the certificate stays another one than the file's server had.
 #[derive(Debug, Clone, Default, PartialEq)]
 struct Bring {
@@ -859,24 +931,29 @@ struct Bring {
     other_cert: bool,
 }
 
-async fn to_bring(app: &App, detected: &str, opened: &Opened) -> Bring {
+async fn to_bring(place: &Place<'_>, opened: &Opened) -> Bring {
     let Opened::New(content) = opened else {
         return Bring::default();
     };
-    let (dir, file) = (app.config_dir.as_path(), &content.server);
-    let same_host = !file.host.is_empty() && file.host.eq_ignore_ascii_case(&facts(app, detected).host);
+    let (dir, file) = (place.dir, &content.server);
+    let same_host = !file.host.is_empty() && [place.server.host.as_str(), place.own].iter().any(|host| file.host.eq_ignore_ascii_case(host));
     let secrets = match &content.secrets {
         Some(secrets) => files_to_bring(dir, secrets, same_host).await,
         None => Secrets::default(),
     };
-    // the app keeps to a certificate the server made itself; one from an authority may be any other of its name
-    let own = !file.cert.is_empty() && file.cert != CERT_ISSUED;
-    Bring { other_cert: own && secrets.cert.is_none() && file.cert != certificate_mark(dir), secrets }
+    // the app takes any certificate of an authority, and of those a server makes itself only the one it knows
+    let here = certificate_mark(dir);
+    let mut other_cert = secrets.cert.is_none() && !file.cert.is_empty() && here != file.cert && here != CERT_ISSUED;
+    // (a new server asks an authority for its own; that one was not got is said by the install)
+    other_cert &= !(place.fresh && file.cert == CERT_ISSUED);
+    Bring { other_cert, secrets }
 }
 
+/// What of a file's accounts and certificate this server takes: an account only where it has none — its own is the newer one —
+/// and the certificate only at the file's own address, over one the server made itself or where there is none yet.
 async fn files_to_bring(dir: &std::path::Path, secrets: &Secrets, same_host: bool) -> Secrets {
     let mine = read_secrets(dir);
-    let mut cert = secrets.cert.clone().filter(|cert| same_host && self_signed(&cert.0) && mine.cert.as_ref().is_some_and(|mine| mine != cert));
+    let mut cert = secrets.cert.clone().filter(|cert| same_host && self_signed(&cert.0) && certificate_mark(dir) != CERT_ISSUED && mine.cert.as_ref() != Some(cert));
     // a pair the panel could not start with would lock the owner out
     if let Some((pem, key)) = &cert
         && axum_server::tls_rustls::RustlsConfig::from_pem(pem.clone().into_bytes(), key.clone().into_bytes()).await.is_err()
@@ -946,15 +1023,13 @@ async fn apply(app: &Arc<App>, opened: &Opened, seen: &str) -> anyhow::Result<Ap
     let before = content_now(app).await?;
     let dir = app.config_dir.clone();
     let id = random_token(16);
-    let bring = to_bring(app, &detected, opened).await;
-    let from = match opened {
-        Opened::New(content) => content.made_at,
-        Opened::Old(old) => old.exported_at,
-    };
+    let place = place(app, &detected);
+    let bring = to_bring(&place, opened).await;
+    let from = opened.made_at();
     // asked before anything is written, and once more under the lock
     {
         let here = app.db.read().await;
-        let plan = plan(app, &here, &detected, opened, &bring);
+        let plan = plan(&place, &here, opened, &bring);
         if plan.changes.seen() != seen {
             return Ok(Applied::Changed(Box::new(plan.changes), plan.missing));
         }
@@ -978,7 +1053,7 @@ async fn apply(app: &Arc<App>, opened: &Opened, seen: &str) -> anyhow::Result<Ap
     };
     let (old, revision) = {
         let mut db = app.db.write().await;
-        let mut plan = plan(app, &db, &detected, opened, &bring);
+        let mut plan = plan(&place, &db, opened, &bring);
         if plan.changes.seen() != seen {
             drop(db);
             undo_files();
@@ -1001,6 +1076,51 @@ async fn apply(app: &Arc<App>, opened: &Opened, seen: &str) -> anyhow::Result<Ap
     }
     undo_files();
     Err(failed)
+}
+
+/// The copy the app sends with the install of a new server, and the password it sealed it with for the way.
+const RESTORE_IN: &str = "restore-in";
+const RESTORE_KEY: &str = "restore-key";
+
+/// `--restore-in`: the store of a server that has never run, made from the copy its install left in [dir], by the same rules as
+/// a restore in the panel; its accounts and certificate wait for the first start. Says, as marker lines, what the owner must
+/// know and whether the main password is the copy's.
+/// [host]: what the clients dial; [own]: the server's own address, where that is another; [panel]: the panel's.
+pub(crate) async fn restore_in(dir: &std::path::Path, host: &str, own: &str, panel: &str, port: u16, web_port: u16) -> anyhow::Result<String> {
+    if crate::model::holds_store(dir) {
+        anyhow::bail!("здесь уже есть сервер со своими клиентами");
+    }
+    let file = std::fs::read(dir.join(RESTORE_IN)).context(RESTORE_IN)?;
+    let key = std::fs::read_to_string(dir.join(RESTORE_KEY)).context(RESTORE_KEY)?;
+    let opened = open(&file, Some(key.trim())).map_err(|refusal| anyhow::anyhow!(refusal.text()))?;
+    let server = Facts { host: host.trim().to_owned(), port, web_port, cert: String::new() };
+    // («С сервера» of an old file stays: VK's guests may do without an account, and that there is none is said)
+    let place = Place { server, dir, vk_works: true, fresh: true, own: own.trim(), panel: if panel.trim().is_empty() { host.trim() } else { panel.trim() } };
+    let bring = to_bring(&place, &opened).await;
+    let mut plan = plan(&place, &Database::default(), &opened, &bring);
+    // (a store of its own draws one: a file without a main password leaves it to the install, which has the owner's)
+    let theirs = match &opened {
+        Opened::New(content) => &content.store.main_password,
+        Opened::Old(old) => &old.main_password,
+    };
+    let main_password = !theirs.is_empty() && plan.next.main_password == *theirs;
+    let id = random_token(16);
+    plan.next.restored = Some(Restored { id: id.clone(), at: now(), from: opened.made_at() });
+    let write = || -> anyhow::Result<()> {
+        if bring.secrets != Secrets::default() {
+            save_private(dir, FILES, FILES_AAD, &serde_json::to_vec(&PendingFiles { id, secrets: bring.secrets.clone() })?)?;
+        }
+        crate::model::save_database(dir, &plan.next)
+    };
+    write().map_err(|error| anyhow::anyhow!(said(&error)))?;
+    let mut lines: Vec<String> = plan
+        .changes
+        .notes
+        .iter()
+        .map(|note| format!("CSQTT_NOTE|{}|{}", crate::marker_field(&note.title), crate::marker_field(&note.text)))
+        .collect();
+    lines.push(format!("CSQTT_RESTORED|clients={}|main_password={}", plan.next.passwords.len(), u8::from(main_password)));
+    Ok(format!("{}\nCSQTT_END|{}\n", lines.join("\n"), lines.len()))
 }
 
 fn put_back(dir: &std::path::Path, previous: Option<&[u8]>) {
@@ -1172,9 +1292,10 @@ pub(super) async fn restore_check(State(state): State<WebState>, request: Reques
         Err(response) => return response,
     };
     let detected = state.app.public_ip.read().await.clone();
-    let bring = to_bring(&state.app, &detected, &opened).await;
+    let place = place(&state.app, &detected);
+    let bring = to_bring(&place, &opened).await;
     let here = state.app.db.read().await.clone();
-    let plan = plan(&state.app, &here, &detected, &opened, &bring);
+    let plan = plan(&place, &here, &opened, &bring);
     no_store(shown(&opened, &plan.changes, &plan.missing))
 }
 

@@ -1,8 +1,11 @@
 package com.csqtt.client
 
 import com.csqtt.deploy.bundle.Bundle
+import com.csqtt.deploy.inspect.InstallState
+import com.csqtt.deploy.inspect.Installation
 import com.csqtt.deploy.plan.Action
 import com.csqtt.deploy.plan.Proposal
+import com.csqtt.deploy.plan.Proposer
 import com.csqtt.deploy.run.Core
 import com.csqtt.deploy.run.CreateRun
 import com.csqtt.deploy.run.Credentials
@@ -153,6 +156,59 @@ class DeployRunsTest {
         // the run's own line, where no form waits: each field named
         val line = FieldsRefused(mapOf("panel" to "Домен не найден", "udpPort" to "занят")).reason
         assertEquals("Адрес панели: Домен не найден; Порт (UDP): занят", line)
+    }
+
+    @Test
+    fun `a create from a copy carries it sealed, and is refused once the app has forgotten it - never an empty server`() {
+        val box = Reports.box(Reports.report())
+        val spec = CreateSpec.of(box.draft!!).copy(backup = true)
+        val request = RunRequest(Work.Create, create = spec)
+        assertEquals("Файл копии не сохранился: выберите его ещё раз", refused(request, box))
+        val run = DeployPlans.of(request, box, host, cores, null, credentials, copy = { "everybody".toByteArray() }).plan!!
+        assertEquals("1", run.values["backup"])
+        assertFalse("everybody" in String(run.backup!!))
+        assertTrue(run.secrets.getValue("backup_key").length == 64)
+        // «Продолжить» asks the box for the copy it holds, with nothing sent again
+        val cut = CutRun(RunInfo("20261224-1", active = false, result = "", action = "create"),
+            "action=create\n" + run.values.entries.joinToString("\n") { (key, value) -> "$key=$value" })
+        val again = plan(RunRequest(Work.Resume, resumeOf = "20261224-1"), box, cut).plan!!
+        assertEquals(listOf("1", "1", null, null), listOf(again.values["resume"], again.values["backup"], again.backup, again.secrets["backup_key"]))
+        // the form's note of it survives with the run
+        val record = RunRecord(request, "sqc-abc123", 5, runId = "r1")
+        assertEquals(spec, RunRecord.decode(record.encode())!!.request.create)
+        // «Будет»: what its server let in, the new one lets in too
+        val copy = { lockOff: Boolean, wrapOn: Boolean -> ServerCopy(ByteArray(0), 5, 1, 0, 0, "", 0, 0, true, lockOff, wrapOn) }
+        assertEquals(ProtectionLines.create, ProtectionLines.from(copy(false, false)))
+        assertEquals(emptyList<String>(), ProtectionLines.from(copy(true, true)))
+        assertEquals("Из копии вернутся: 1 клиент и настройки сервера.", copy(true, true).will)
+    }
+
+    @Test
+    fun `a copy's port is refused only where something holds it, and the form says what does`() {
+        val box = Reports.box(Reports.report())
+        // a port below 1024 and one of swgPanel's own pools: people's links name them, and nothing here has them
+        val spec = CreateSpec.of(box.draft!!).copy(udpPort = 56000, webPort = 443, backup = true)
+        val run = DeployPlans.of(RunRequest(Work.Create, create = spec), box, host, cores, null, credentials, copy = { ByteArray(1) }).plan!!
+        assertEquals(listOf("56000", "443", host), listOf("udp", "web", "own_ip").map { run.values[it] })
+        // clients dial a domain: the server's own address goes beside it, and again with «Продолжить»
+        val named = DeployPlans.of(RunRequest(Work.Create, create = spec.copy(connect = "vpn.example.net")), box, host, cores, null, credentials,
+            names = { com.csqtt.deploy.run.NameFacts(checked = false, own = emptySet(), names = emptyMap()) }, copy = { ByteArray(1) }).plan!!
+        val cut = CutRun(RunInfo("20261224-1", active = false, result = "", action = "create"),
+            "action=create\n" + named.values.entries.joinToString("\n") { (key, value) -> "$key=$value" })
+        for (it in listOf(named, plan(RunRequest(Work.Resume, resumeOf = "20261224-1"), box, cut).plan!!)) {
+            assertEquals("vpn.example.net" to host, it.values["public_ip"] to it.values["own_ip"])
+        }
+        val fields = runCatching { DeployPlans.of(RunRequest(Work.Create, create = spec.copy(backup = false)), box, host, cores, null, credentials) }
+        assertEquals(mapOf("udpPort" to "занят", "webPort" to "1024–65535"), (fields.exceptionOrNull() as FieldsRefused).fields)
+
+        val taken = Reports.box(Reports.report(more = Reports.ours("0a1b2c", 1)))
+        val server = taken.classification.installations.single { it.claims.udpPort != null }
+        assertEquals(server, Proposer.portHolder(server.claims.udpPort!!, taken.classification))
+        assertNull(Proposer.portHolder(22, taken.classification))
+        val words = { holder: Installation? -> CreateTexts.copyPortBusy(46000, web = false, holder) }
+        assertEquals("Порт 46000 занят другой программой. Освободите его или выберите другой: тогда клиентам понадобятся новые ссылки.", words(null))
+        assertTrue(words(server).startsWith("Порт 46000 у сервера, который уже есть на этом VPS. Если копия его, восстановите её в его веб-панели."))
+        assertTrue("«Удалить остатки»" in words(server.copy(state = InstallState.LEFTOVER)))
     }
 
     @Test

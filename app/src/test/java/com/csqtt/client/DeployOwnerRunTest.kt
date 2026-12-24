@@ -356,6 +356,27 @@ class DeployOwnerRunTest {
     }
 
     @Test
+    fun `a create from a copy sends it, says once what the owner must know of it, and keeps none of it`() {
+        val owner = checked()
+        val draft = (owner.states.value[3] as VpsState.Checked).box.draft!!
+        server.reports = ArrayDeque(listOf(Reports.report(), Reports.report(more = Reports.ours(draft.id, 2))))
+        // the run is followed again from its first line after a lost link: its note comes twice
+        server.attach = { runId, onEvent ->
+            val result = RunResult("ok", "done", "", "")
+            if (server.started.firstOrNull { it.first == runId }?.second?.action == "create") repeat(2) { onEvent(RunEvent.Note("У этого сервера другой порт", "Раздайте новые ссылки.")) }
+            onEvent(RunEvent.Result(result))
+            Attached.Done(result)
+        }
+        assertTrue(owner.run(3, RunRequest(Work.Create, create = CreateSpec.of(draft).copy(backup = true)), copy = "everybody-of-the-copy".toByteArray()))
+        val sent = server.started[0].second
+        assertTrue(sent.backup!!.isNotEmpty())
+        val end = ended(owner).end
+        assertTrue(end.ok)
+        assertEquals(1, end.notes.count { it == "У этого сервера другой порт. Раздайте новые ссылки." })
+        for (secret in listOf("everybody-of-the-copy", sent.secrets.getValue("backup_key"))) assertFalse(runFile.readText().contains(secret) || stateFile.readText().contains(secret))
+    }
+
+    @Test
     fun `a server that does not answer from outside still gets its profile, and is asked again without a run`() {
         reachable = "no"
         val owner = checked(Reports.report(more = Reports.ours("0a1b2c", 1)))

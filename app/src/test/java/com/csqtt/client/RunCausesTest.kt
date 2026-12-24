@@ -29,7 +29,7 @@ class RunCausesTest {
             "cv_id" to "3f2a1c", "cv_ctr" to CTR, "cv_key" to "CSQTT_WEB_PASS", "cv_to" to "docker", "cs_why" to "$UNIT is not active", "CV_GUARD" to "/etc/systemd/system/sanityprotocol-convert.service",
             "le_id" to "3f2a1c", "rbm_id" to "3f2a1c", "cr_of" to "20261210120000-ab12", "cr_made_by" to "20261210130000-cd34",
             "cr_slot" to "2", "rs_slot" to "2", "cr_who" to "sanity-csqtt-7a7a7a.service", "rs_who" to "sanity-csqtt-7a7a7a.service",
-            "cr_state" to STATE, "in_state" to STATE, "cr_release" to RELEASE, "up_new" to RELEASE, "up_old" to RELEASE,
+            "RUN_DIR" to "/var/lib/sanityprotocol/csqtt-deploy/20261224-1", "cr_state" to STATE, "in_state" to STATE, "cr_release" to RELEASE, "up_new" to RELEASE, "up_old" to RELEASE,
             "rc_new" to RELEASE, "cr_mv_dropin" to "/etc/systemd/system/csqtt.service.d/sanity-move.conf", "cr_mv_store" to "/etc/csqtt",
             "fr_v" to "/etc/csqtt", "cr_mv_role" to "main", "fr_role" to "main", "cr_mv_ctr" to CTR, "cr_ctr" to CTR, "rs_ctr" to CTR,
             "rt_ctr" to CTR, "up_ctr" to CTR, "iv_c" to CTR, "MV_STOCK" to "/var/lib/sanityprotocol/stock-", "cr_f" to "web_cert.pem",
@@ -181,6 +181,12 @@ class RunCausesTest {
             }
         }
         assertTrue(failures.joinToString("\n"), failures.isEmpty())
+    }
+
+    @Test
+    fun aCopyTheServerRefusesIsSaidInItsOwnWords() {
+        assertEquals("Сервер не принял копию: файл повреждён или скачан не полностью. Возьмите другую копию. Подробности в отчёте",
+            RunCauses.say("the copy is not taken: Файл повреждён или скачан не полностью. Возьмите другую копию. Ничего не изменилось."))
     }
 
     @Test

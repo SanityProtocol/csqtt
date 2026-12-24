@@ -86,7 +86,9 @@ While it has clients, the server also keeps a copy of its own every day, the las
 goes, who comes back and what changes, and only then asks for the panel's password. Changed your mind? «Вернуть как было»
 (Put it back).
 
-**The server is gone, the new one has the same address.**
+**The server is gone, the new one has the same address.** The easiest way is in the app: «Сервер» (Server) → «Создать новый»
+(Create new) → «Из резервной копии» (From a backup). The ports and the domain are filled in from the file, and the new server
+starts with everybody already on it. The same through the web panel:
 
 1. Install the server again with the ports it had: in the app, or with the command and `install --port … --web-port …`. If
    it had a domain, name it: in the app, or with `--address`. If you do not remember the ports, the panel names them once

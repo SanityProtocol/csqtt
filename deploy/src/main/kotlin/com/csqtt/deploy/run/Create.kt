@@ -101,9 +101,14 @@ object CreateRun {
      * [publicIp]: «Адрес подключения», what clients dial and the panel's links name (an address or a domain; the server's
      * `--public-ip`). [panelHost]: «Адрес панели», what the panel is opened at and its certificate is for; kept with the
      * instance, returned by the read-back.
+     *
+     * [backup]: the copy the server starts from, everybody in it (card p3-backup). [fromBackup] alone, with [resumeOf]: the run
+     * that was cut off had one, which the box still holds; without it that run fails, and never makes an empty server. [ownIp]:
+     * the server's own address, for a copy of a server that was at it though clients dial a domain now.
      */
     fun plan(p: Proposal, publicIp: String, core: Core, credentials: Credentials, resumeOf: String? = null,
-        rootfs: RootfsChoice? = null, panelHost: String = publicIp): RunPlan = RunPlan(
+        rootfs: RootfsChoice? = null, panelHost: String = publicIp, backup: BackupSeal.OnTheWay? = null,
+        fromBackup: Boolean = backup != null, ownIp: String = publicIp): RunPlan = RunPlan(
         action = "create",
         values = linkedMapOf(
             "id" to p.id, "iface" to p.iface, "subnet" to p.subnet, "udp" to p.udpPort.toString(), "web" to p.webPort.toString(),
@@ -112,12 +117,17 @@ object CreateRun {
             // what the run re-checks before it makes anything (§1.4): still free, or it fails cleaned
             "ports" to "${p.udpPort} ${p.webPort}",
         ) + (if (resumeOf != null) mapOf("resume" to "1", "resume_of" to resumeOf) else emptyMap()) +
+            (if (fromBackup) mapOf("backup" to "1", "own_ip" to plain(ownIp)) else emptyMap()) +
             if (p.docker) dockerKeys(checkNotNull(rootfs) { "a Docker create needs its root filesystem" }) else emptyMap(),
         secrets = linkedMapOf("main_password" to credentials.mainPassword, "web_pass" to credentials.webPass,
-            "secret_path" to credentials.secretPath),
+            "secret_path" to credentials.secretPath) + (if (backup != null) mapOf("backup_key" to backup.key) else emptyMap()),
         core = core.bytes,
         rootfs = (rootfs?.source as? DockerMode.Source.Upload)?.bytes?.takeIf { p.docker },
+        backup = backup?.bytes,
     )
+
+    /** A kept create plan («Продолжить») whose server was to start from a copy. */
+    fun fromBackup(text: String): Boolean = text.lines().any { it == "backup=1" }
 
     /** The two addresses land in the env file systemd and Docker read: an address's or a name's characters only. */
     private fun plain(address: String): String =

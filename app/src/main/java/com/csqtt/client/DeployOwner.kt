@@ -590,6 +590,8 @@ internal class DeployOwner(
         val list: ServerBox? = null, val connects: Boolean = false,
         /** A master's install (card p3-create-swg): its panel's password, in memory until the VPS record keeps it. */
         val swgPassword: String? = null,
+        /** The copy a new server starts from (card p3-backup), in memory alone. */
+        val copy: ByteArray? = null,
     ) {
         @Volatile var box: Box? = null
         @Volatile var at: TunnelAt? = null
@@ -1055,8 +1057,8 @@ internal class DeployOwner(
     }
 
     private fun begin(index: Int, view: RunProgress, before: VpsState?, credentials: Credentials? = null, connects: Boolean = false,
-        swgPassword: String? = null): Live {
-        val run = Live(index, view.copy(connects = connects), before, credentials, boxOf(before), connects, swgPassword)
+        swgPassword: String? = null, copy: ByteArray? = null): Live {
+        val run = Live(index, view.copy(connects = connects), before, credentials, boxOf(before), connects, swgPassword, copy)
         live = run
         running.value = index
         working.value = true
@@ -1109,10 +1111,10 @@ internal class DeployOwner(
      * where: one at a time, D32) or a check of this VPS does. [credentials]: «Создать новый»'s passwords as the form
      * holds them, kept in memory for the run's start alone (null: the engine draws them). [connects]: a read-back whose end,
      * with the app in front and the tunnel as the user left it, picks the profile it wrote and starts the VPN ([connects]
-     * the flow; §0 item 26, change 1 and Q6).
+     * the flow; §0 item 26, change 1 and Q6). [copy]: what the form's copy holds, for a create that starts from it.
      */
     fun run(index: Int, request: RunRequest, credentials: Credentials? = null, connects: Boolean = false,
-        swgPassword: String? = null): Boolean {
+        swgPassword: String? = null, copy: ByteArray? = null): Boolean {
         val run = synchronized(lock) {
             if (live != null || index in runs || index !in records || keyBusy(index)) return false
             // a new run on the VPS: a lost install's note is the record's, which this run replaces
@@ -1127,7 +1129,7 @@ internal class DeployOwner(
             }
             begin(index, RunProgress(request, name, now()).step(RunTexts.SIGN_IN), before, credentials,
                 connects = connects && (request.work == Work.Connect || request.work == Work.SwgConnect),
-                swgPassword = swgPassword)
+                swgPassword = swgPassword, copy = copy)
         }
         keepAlive()
         // the confirmation's «Приостановить туннель» (variant C): the run's card shows the same switch from here
@@ -1224,6 +1226,7 @@ internal class DeployOwner(
                     request, fresh, host, core, cut, credentials = { run.credentials ?: Credentials.generate() },
                     names = box::names, reachedAt = box.reachedAt, swgPassword = { swgPassword },
                     swgNode = swgNode ?: { _ -> throw PlanRefused(SWG_NO_ACCESS) },
+                    copy = { run.copy },
                 )
             } catch (refused: PlanRefused) {
                 // a form that waits keeps the proposal it shows: the list under it is the one the user opened it from
@@ -1598,6 +1601,7 @@ internal class DeployOwner(
                     is RunEvent.Beat -> view.beat(event.waitingFor)
                     is RunEvent.Step -> view.line("${event.name}: ${event.command}")
                     is RunEvent.Output -> view.line(event.line)
+                    is RunEvent.Note -> view.also { run.note("${event.title}. ${event.text}") }
                     is RunEvent.Result -> view
                 }
                 set(run.index, run.state)

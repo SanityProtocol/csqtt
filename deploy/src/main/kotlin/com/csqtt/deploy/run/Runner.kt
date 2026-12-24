@@ -30,7 +30,9 @@ class RunPlan(val action: String, val values: Map<String, String> = emptyMap(), 
      * Where the box may fetch [core] itself (2.6.1 item 13: CoreRelease): tried first, the client's upload of [core] when it
      * fails. The engine's alone: it is not written into the plan file.
      */
-    val coreUrl: String? = null) {
+    val coreUrl: String? = null,
+    /** The copy a new server starts from, sealed ([BackupSeal]); its key is among [secrets]. */
+    val backup: ByteArray? = null) {
     init {
         // one key=value line each: a key is a word, and no value may start another line
         for ((key, value) in values + secrets) {
@@ -39,7 +41,7 @@ class RunPlan(val action: String, val values: Map<String, String> = emptyMap(), 
     }
 
     /** This plan, its core fetched by the box from [url] first. */
-    fun fetchingCore(url: String): RunPlan = RunPlan(action, values, secrets, core, rootfs, url)
+    fun fetchingCore(url: String): RunPlan = RunPlan(action, values, secrets, core, rootfs, url, backup)
 
     internal fun planText(): String = (mapOf("action" to action) + values).entries.joinToString("") { "${it.key}=${it.value}\n" }
 
@@ -57,6 +59,8 @@ sealed interface RunEvent {
     data class Beat(val waitingFor: String) : RunEvent
     data class Step(val name: String, val command: String) : RunEvent
     data class Output(val line: String) : RunEvent
+    /** What the owner must know of the copy the new server was made from. */
+    data class Note(val title: String, val text: String) : RunEvent
     data class Result(val result: RunResult) : RunEvent
 }
 
@@ -143,7 +147,7 @@ class Runner(private val remote: Remote, private val root: RootRunner) {
     fun start(runId: String, plan: RunPlan, watch: StartWatch = StartWatch()): StartOutcome {
         clean(watch)
         val script = script()
-        val dir = Uploads.privateDir(remote, script.size.toLong() + (plan.core?.size ?: 0) + (plan.rootfs?.size ?: 0))
+        val dir = Uploads.privateDir(remote, script.size.toLong() + (plan.core?.size ?: 0) + (plan.rootfs?.size ?: 0) + (plan.backup?.size ?: 0))
         watch.left += dir
         try {
             Uploads.writeFile(remote, "$dir/run.sh", script)
@@ -158,6 +162,8 @@ class Runner(private val remote: Remote, private val root: RootRunner) {
                 }
             }
             plan.rootfs?.let { Uploads.writeFile(remote, "$dir/rootfs", it) }
+            // (before the secrets, which hold its key)
+            plan.backup?.let { Uploads.writeFile(remote, "$dir/backup", it) }
             Uploads.writeFile(remote, "$dir/plan", plan.planText().toByteArray())
             // the private directory is the login user's, 0700; run.sh installs the secrets 0600 for root and the directory goes
             if (plan.secrets.isNotEmpty()) Uploads.writeFile(remote, "$dir/secrets", plan.secretsText().toByteArray())
@@ -208,6 +214,7 @@ class Runner(private val remote: Remote, private val root: RootRunner) {
                 "BEAT" -> RunEvent.Beat(f.getOrElse(0) { "" })
                 "STEP" -> RunEvent.Step(f.getOrElse(0) { "" }, f.getOrElse(1) { "" })
                 "OUT" -> RunEvent.Output(f.getOrElse(0) { "" })
+                "NOTE" -> RunEvent.Note(f.getOrElse(0) { "" }, f.getOrElse(1) { "" })
                 "RESULT" -> RunEvent.Result(RunResult(f.getOrElse(0) { "" }, f.getOrElse(1) { "" }, f.getOrElse(2) { "" }, f.getOrElse(3) { "" }))
                 else -> null
             }

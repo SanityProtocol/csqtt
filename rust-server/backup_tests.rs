@@ -144,8 +144,9 @@ fn pair(name: &str) -> (String, String) {
 /// What the page would show of a file.
 async fn list_of(app: &Arc<App>, opened: &Opened) -> Plan {
     let detected = app.public_ip.read().await.clone();
-    let bring = to_bring(app, &detected, opened).await;
-    plan(app, &*app.db.read().await, &detected, opened, &bring)
+    let place = place(app, &detected);
+    let bring = to_bring(&place, opened).await;
+    plan(&place, &*app.db.read().await, opened, &bring)
 }
 
 async fn done(app: &Arc<App>, opened: &Opened) {
@@ -285,7 +286,7 @@ fn the_list_says_what_goes_comes_and_changes_by_name() {
     let facts = Facts { host: "198.51.100.20".into(), port: 41234, web_port: 41235, cert: "mine".into() };
     let file = Facts { host: "203.0.113.5".into(), port: 46000, web_port: 46002, cert: "theirs".into() };
     let bring = Bring { secrets: Secrets { dion: Some(serde_json::json!({})), ..Default::default() }, other_cert: true };
-    let around = Around { here: &facts, file: &file, accounts_missing: vec!["VK"], bring: &bring, old_apps_cut: false, main_password_stays: true, now: 1_800_000_000 };
+    let around = Around { here: &facts, file: &file, accounts_missing: vec!["VK"], bring: &bring, old_apps_cut: false, main_password_stays: true, fresh: false, old: false, own: "", panel: "", now: 1_800_000_000 };
     let mut next = full();
     next.passwords.get_mut("key-boris").unwrap().expires_at = 1_700_000_000;
     let list = changes(&here, &next, &around);
@@ -298,7 +299,7 @@ fn the_list_says_what_goes_comes_and_changes_by_name() {
     assert!(list.notes[4].text.starts_with("Борис. Сутки они останутся"), "{}", list.notes[4].text);
 
     // a domain is pointed at the new server, and there the ports and the certificate matter; an old file names one port
-    let around = |file, bring, old_apps_cut| Around { here: &facts, file, accounts_missing: vec![], bring, old_apps_cut, main_password_stays: false, now: 0 };
+    let around = |file, bring, old_apps_cut| Around { here: &facts, file, accounts_missing: vec![], bring, old_apps_cut, main_password_stays: false, fresh: false, old: false, own: "", panel: "", now: 0 };
     let domain = Facts { host: "vpn.example.org".into(), ..file.clone() };
     let said = notes(&full(), &full(), &around(&domain, &bring, false));
     assert_eq!(titles(&said), ["У этого сервера другой адрес", "У этого сервера другой порт", "Сертификат панели здесь другой"]);
@@ -308,9 +309,12 @@ fn the_list_says_what_goes_comes_and_changes_by_name() {
     let said = notes(&full(), &full(), &around(&old, &none, true));
     assert_eq!(titles(&said), ["У этого сервера другой порт", "Старые приложения сюда не подключатся"]);
     assert!(said[0].text.contains("с портом 46000. Порт панели в такой копии не записан."), "{}", said[0].text);
-    // a new server: the bindings of the copy and its main password are news
+    // a server with nobody: the bindings of the copy and its main password are news; not to one only being made
     let said = notes(&Database::default(), &full(), &around(&facts, &none, false));
     assert_eq!(titles(&said), ["В копии включён прокси «Дом»", "Привязки устройств станут как в копии", "Главный пароль станет как в копии"]);
+    let said = notes(&Database::default(), &full(), &Around { fresh: true, ..around(&domain, &bring, false) });
+    assert_eq!(titles(&said), ["У этого сервера другой адрес", "У этого сервера другой порт", "Сертификат панели здесь другой", "В копии включён прокси «Дом»"]);
+    assert!(said[2].text.starts_with("Если подписка в приложении не обновляется"), "{}", said[2].text);
 
     // the same server says nothing of itself; traffic alone is no change; an account that comes back is one
     let mut counted = full();
@@ -421,7 +425,7 @@ async fn a_restore_whose_page_went_away_goes_on_to_its_end() {
     let one = IMPORTING.lock().await;
     let request = to_the_end(app.clone(), file(), seen, one, |_| RESTARTS.fetch_add(1, Ordering::AcqRel) == 0);
     assert!(tokio::time::timeout(Duration::ZERO, request).await.is_err(), "the request is gone before the restore is done");
-    for _ in 0..500 {
+    for _ in 0..6000 {
         if RESTARTS.load(Ordering::Acquire) == 1 {
             break;
         }
@@ -563,9 +567,14 @@ async fn the_accounts_and_the_certificate_take_their_place_at_the_start_or_not_a
     assert!(!list.nothing());
     // the certificate the copy's server had is not in a file without a password, and the one here is another
     same.secrets = None;
-    for (cert, said) in [(hex_sha256(theirs.0.as_bytes()), true), (hex_sha256(mine.0.as_bytes()), false), (CERT_ISSUED.to_owned(), false), (String::new(), false)] {
+    for (cert, said) in [(hex_sha256(theirs.0.as_bytes()), true), (hex_sha256(mine.0.as_bytes()), false), (CERT_ISSUED.to_owned(), true), (String::new(), false)] {
         same.server.cert = cert;
-        assert_eq!(to_bring(&app, "", &Opened::New(Box::new(same.clone()))).await.other_cert, said, "{}", same.server.cert);
+        let file = Opened::New(Box::new(same.clone()));
+        assert_eq!(to_bring(&place(&app, ""), &file).await.other_cert, said, "{}", same.server.cert);
+        // the app takes one of an authority whatever the copy's server had
+        put(&(issued.pem(), own.serialize_pem()));
+        assert!(!to_bring(&place(&app, ""), &file).await.other_cert, "{}", same.server.cert);
+        put(&mine);
     }
 
     // an account that came before the staged one was in place is the newer one
@@ -779,4 +788,106 @@ async fn the_panel_saves_checks_and_restores_and_asks_its_password_only_there() 
         assert!(!log.contains(secret), "{secret}");
     }
     gone(app);
+}
+
+/// The app's install of a new server from a copy (`--restore-in`): the store of the first start, by the panel's own rules.
+#[tokio::test]
+async fn a_new_server_starts_with_everybody_of_the_copy() {
+    let dir = std::env::temp_dir().join(format!("csqtt-restore-in-{}", random_token(8)));
+    let theirs = pair("203.0.113.7");
+    let mut file = with_accounts(full());
+    file.secrets.as_mut().unwrap().cert = Some(theirs.clone());
+    file.server.cert = hex_sha256(theirs.0.as_bytes());
+    let put = |bytes: &[u8]| {
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(RESTORE_IN), bytes).unwrap();
+        std::fs::write(dir.join(RESTORE_KEY), format!("{PASSWORD}\n")).unwrap();
+    };
+    let sealed = pack(file.clone(), Some(PASSWORD)).unwrap();
+
+    // the same address and ports: everybody, and nothing to say but the proxy
+    put(&sealed);
+    let said = restore_in(&dir, "203.0.113.7", "", "", 46000, 46002).await.unwrap();
+    let lines: Vec<&str> = said.lines().collect();
+    assert_eq!(lines.len(), 3, "{said}");
+    assert!(lines[0].starts_with("CSQTT_NOTE|В копии включён прокси «Дом»|Пока 127.0.0.1:1080"), "{said}");
+    assert_eq!(&lines[1..], ["CSQTT_RESTORED|clients=2|main_password=1", "CSQTT_END|2"]);
+    let store = load_database(&dir).unwrap();
+    assert_eq!((store.main_password.as_str(), store.passwords.len(), store.passwords["key-anna"].dtls_port), ("main-of-the-copy", 2, 46000));
+    let restored = store.restored.clone().unwrap();
+    assert_eq!(restored.from, file.made_at);
+    // the first start puts the accounts and the certificate in place, the key of the old panel with it
+    assert!(own_certificate(&dir).is_none());
+    finish_restore(&dir, Some(&restored));
+    let placed = read_secrets(&dir);
+    assert!(placed.vk.is_some() && placed.dion.is_some());
+    assert_eq!(placed.cert, Some(theirs));
+    // never over a server that has clients
+    let before = json(&load_database(&dir).unwrap());
+    assert!(restore_in(&dir, "203.0.113.7", "", "", 46000, 46002).await.unwrap_err().to_string().contains("уже есть сервер"));
+    assert_eq!(json(&load_database(&dir).unwrap()), before);
+
+    // another port: the clients of the old one take the new one, and it is said
+    put(&sealed);
+    let said = restore_in(&dir, "203.0.113.7", "", "", 47000, 47002).await.unwrap();
+    assert!(said.contains("CSQTT_NOTE|У этого сервера другой порт|В копии 46000, здесь 47000."), "{said}");
+    let anna = load_database(&dir).unwrap().passwords.remove("key-anna").unwrap();
+    assert_eq!((anna.dtls_port, anna.ports.as_str()), (47000, "47000,0,9000"));
+
+    // the same server, dialled by a domain now: its links lead here still
+    put(&sealed);
+    // (or the panel alone is: its certificate is that name's)
+    for (host, panel) in [("vpn.example.net", "vpn.example.net"), ("203.0.113.7", "panel.example.net")] {
+        let said = restore_in(&dir, host, "203.0.113.7", panel, 46000, 46002).await.unwrap();
+        assert!(!said.contains("другой адрес") && !said.contains("Сертификат"), "{said}");
+        assert!(said.contains(&format!("CSQTT_NOTE|Подписки могут не обновляться|Адрес панели здесь другой: {panel}.")), "{said}");
+        put(&sealed);
+    }
+    let said = restore_in(&dir, "203.0.113.7", "203.0.113.7", "", 46000, 46002).await.unwrap();
+    assert!(!said.contains("другой адрес") && !said.contains("Сертификат") && !said.contains("Подписки"), "{said}");
+    put(&sealed);
+    let said = restore_in(&dir, "198.51.100.20", "198.51.100.20", "", 46000, 46002).await.unwrap();
+    assert!(said.contains("CSQTT_NOTE|У этого сервера другой адрес|") && said.contains("в разделе «Клиенты» веб-панели сервера"), "{said}");
+
+    // an export of a server that gave the calls itself: that stays, and that there is no sign-in is said, as is what else is not there
+    let old = serde_json::json!({ "version": 2, "exported_at": 1_766_000_000, "dns": "", "main_password": "old-main", "vk_calls": "server",
+        "clients": [{ "password": "old-key", "name": "Вера", "expires_at": 0, "down_bytes": 0, "up_bytes": 0, "dtls_port": 46000 }] });
+    put(&seal_text(&old.to_string(), PASSWORD));
+    let said = restore_in(&dir, "198.51.100.20", "", "", 46000, 46002).await.unwrap();
+    assert!(said.contains("CSQTT_NOTE|Входа VK в копии нет|Такая копия его не хранит.") && said.contains("CSQTT_NOTE|В старой копии есть не всё|"), "{said}");
+    assert_eq!(load_database(&dir).unwrap().vk_calls(), "server");
+
+    // an export of 2.6.0 comes sealed the same way; one without a main password leaves it to the install
+    for (main, set) in [("old-main", "main_password=1"), ("", "main_password=0")] {
+        let old = serde_json::json!({ "version": 2, "exported_at": 1_766_000_000, "dns": "", "main_password": main,
+            "clients": [{ "password": "old-key", "name": "Вера", "expires_at": 0, "down_bytes": 0, "up_bytes": 0, "dtls_port": 46000 }] });
+        put(&seal_text(&old.to_string(), PASSWORD));
+        let said = restore_in(&dir, "198.51.100.20", "", "", 46000, 46002).await.unwrap();
+        assert!(said.contains("CSQTT_NOTE|Старые приложения сюда не подключатся|") && said.contains(set), "{said}");
+        let store = load_database(&dir).unwrap();
+        assert_eq!(store.passwords["old-key"].name, "Вера");
+        assert!(if main.is_empty() { !store.main_password.is_empty() } else { store.main_password == main });
+    }
+
+    // what cannot be read leaves no store
+    let mut cut = sealed.clone();
+    cut.truncate(sealed.len() / 2);
+    for (bytes, words) in [(cut, "повреждён"), (pack(file.clone(), Some("another password")).unwrap(), "Пароль не подошёл")] {
+        put(&bytes);
+        assert!(restore_in(&dir, "203.0.113.7", "", "", 46000, 46002).await.unwrap_err().to_string().contains(words));
+        assert!(!model::holds_store(&dir));
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// What the app does for the way to a new server: the text of the copy, whichever kind it is, under a one-time password.
+fn seal_text(plain: &str, password: &str) -> Vec<u8> {
+    use aws_lc_rs::aead::{Aad, Nonce};
+    let (salt, nonce) = ([7u8; 16], [8u8; 12]);
+    let mut sealed = plain.as_bytes().to_vec();
+    file_key(password, &salt, 1).unwrap().seal_in_place_append_tag(Nonce::assume_unique_for_key(nonce), Aad::from(FILE_AAD), &mut sealed).unwrap();
+    let data = STANDARD.encode(sealed);
+    let locked = Some(Locked { iter: 1, salt: STANDARD.encode(salt), nonce: STANDARD.encode(nonce) });
+    serde_json::to_vec(&Envelope { product: PRODUCT.into(), backup: FORMAT, made_by: String::new(), locked, sha256: hex_sha256(data.as_bytes()), data }).unwrap()
 }

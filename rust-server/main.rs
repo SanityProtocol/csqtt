@@ -246,6 +246,16 @@ struct Args {
     // own; it reads a 2.5 store, a 2.1 one and 2.0.0's passwords.json alike, with no sqlite3 or python3 on the box.
     #[arg(long = "read-store", hide = true)]
     read_store: Option<std::path::PathBuf>,
+
+    // Card p3-backup: make the store of a new server from the copy its install left in --config-dir (web_panel/backup.rs), then
+    // exit. Before anything runs there; the other flags are the ones the server will be started with.
+    #[arg(long = "restore-in", hide = true)]
+    restore_in: bool,
+}
+
+/// A field of deploy v3's line protocol (deploy-bundle/lib/marker.sh).
+fn marker_field(text: &str) -> String {
+    text.replace('%', "%25").replace('|', "%7C").replace('\r', "%0D").replace('\n', "%0A")
 }
 
 /// `--read-store`'s report in deploy v3's line protocol (deploy-bundle/lib/marker.sh): the main password, escaped like every
@@ -257,7 +267,7 @@ fn read_store_report(dir: &std::path::Path) -> Result<String> {
         bail!("no csqtt store in {}", dir.display());
     }
     let db = load_database(dir)?;
-    let password = db.main_password.replace('%', "%25").replace('|', "%7C").replace('\r', "%0D").replace('\n', "%0A");
+    let password = marker_field(&db.main_password);
     // «Звонки VK» of the server (plan VK-ACCOUNT-ENTRY §4a.5): the deploy's profile takes the server's way from it
     Ok(format!("CSQTT_RB|main_password|{password}\nCSQTT_RB|vk_calls|{}\nCSQTT_RB|prov|{}\nCSQTT_END|1\n", db.vk_calls(), db.prov()))
 }
@@ -1246,6 +1256,13 @@ async fn async_main() -> Result<()> {
         args.instance_slot,
         args.host_tuning,
     )?);
+
+    // (after init: whose addresses are this server's is its --tun-addr's to say)
+    if args.restore_in {
+        let [own, panel] = ["CSQTT_OWN_IP", "CSQTT_PANEL_HOST"].map(|name| std::env::var(name).unwrap_or_default());
+        print!("{}", web_panel::backup::restore_in(&args.config_dir, &args.public_ip, &own, &panel, args.listen.port(), args.web_port).await?);
+        return Ok(());
+    }
 
     // As the short form above: without --instance the flag names the stock server's unit, which only a binary
     // installed as `csqtt` may act on (`csqtt25 --restart` restarted the stock server next to it).

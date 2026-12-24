@@ -214,6 +214,12 @@ internal object RunCauses {
         row("""cannot make (\S+)""", DISK) { "Не удалось создать папку ${it[1]}" },
         row("""cannot install the core""", DISK) { "Не удалось установить ядро CSQTT" },
         row("""cannot install the new release in (\S+)""", DISK) { "Не удалось установить новую сборку в ${it[1]}" },
+        // ── a server made from a copy (card p3-backup) ──
+        row("""the copy is not on the box any more""", "Откройте «Создать новый» и выберите его ещё раз") { "Файл копии на сервере не сохранился" },
+        // (why, in the server's own words where it says it in the owner's: rust-server/backup.rs)
+        row("""the copy is not taken: (.*)""", DETAILS) {
+            "Сервер не принял копию" + if (russian(it[1])) ": ${low(it[1].removeSuffix(" Ничего не изменилось.").removeSuffix("."))}" else ""
+        },
         row("""cannot write the main password""", DISK) { "Не удалось записать основной пароль" },
         row("""cannot write our renewal timer""", DISK) { "Не удалось записать таймер продления сертификата" },
         row("""cannot write (\S+)""", DISK) { "Не удалось записать ${it[1]}" },

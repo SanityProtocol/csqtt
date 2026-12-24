@@ -17,7 +17,8 @@
 # 5 s while it waits (naming the wait), CSQTT_STEP, then CSQTT_RESULT|<kind>|<step>|<cause>|<next> and the end line.
 # Results: ok, ok-unreachable-from-outside, failed-cleaned, failed-rolled-back, failed-not-rolled-back, and swg-install's
 # installed-not-working (swgPanel is on the box and does not work yet). Secrets never reach the log: every line a command
-# prints goes through run_redact, and the secrets file is deleted when the run ends.
+# prints goes through run_redact, and the secrets file is deleted when the run ends. A copy a new server starts from comes sealed
+# (`backup`), its one-time key in the secrets: what is left of an upload that was cut opens nothing.
 
 PATH=/usr/sbin:/usr/bin:/sbin:/bin:$PATH
 export LC_ALL=C
@@ -46,6 +47,8 @@ cmd_start() {
 	umask 022
 	valid_id "$rs_id" || { csqtt_emit START refused "a run id is a-z, 0-9 and -"; csqtt_end; exit 2; }
 	[ -f "$rs_up/plan" ] && [ -f "$rs_up/run.sh" ] || { csqtt_emit START refused "no plan in $rs_up"; csqtt_end; exit 2; }
+	# a start that is refused leaves no copy beside its key (card p3-backup): the client uploads anew for the next one
+	trap 'rm -f "$rs_up/secrets" "$rs_up/backup"' EXIT
 	# one run per box: a held lock or a live run unit means another run (the app offers to watch it)
 	rs_busy=''
 	if [ -e $LOCK ] && ! flock -n $LOCK true 2>/dev/null; then rs_busy=lock; fi
@@ -58,7 +61,7 @@ cmd_start() {
 	fi
 	# no run lives: what a killed or rebooted run left of its secrets and raw output goes now (its own ExecStopPost covers a
 	# stop; a power cut leaves them for this sweep)
-	rm -f "$RUNS"/*/secrets "$RUNS"/*/out "$RUNS"/*/core "$RUNS"/*/rootfs 2>/dev/null
+	rm -f "$RUNS"/*/secrets "$RUNS"/*/out "$RUNS"/*/core "$RUNS"/*/rootfs "$RUNS"/*/backup 2>/dev/null
 	mkdir -p "$RUNS" && chmod 755 "${RUNS%/*}" "$RUNS"
 	rs_dir=$(run_dir "$rs_id")
 	if [ -e "$rs_dir/log" ]; then csqtt_emit START refused "run $rs_id exists"; csqtt_end; exit 2; fi
@@ -78,6 +81,8 @@ cmd_start() {
 	[ ! -f "$rs_up/core" ] || install -m 700 "$rs_up/core" "$rs_dir/core"
 	# Docker mode's root filesystem, when the client brought it (P2 B13a): its sha checked against the plan before use
 	[ ! -f "$rs_up/rootfs" ] || install -m 600 "$rs_up/rootfs" "$rs_dir/rootfs"
+	# the copy a new server starts from (card p3-backup)
+	[ ! -f "$rs_up/backup" ] || { install -m 600 "$rs_up/backup" "$rs_dir/backup"; rm -f "$rs_up/backup"; }
 	: >"$rs_dir/log" && chown "$rs_uid" "$rs_dir/log" && chmod 600 "$rs_dir/log"
 	# the last KEEP runs are kept (the newest by name: run ids start with their UTC time)
 	ls -1 "$RUNS" 2>/dev/null | sort | awk -v keep=$KEEP '{a[NR] = $0} END {for (i = 1; i <= NR - keep; i++) print a[i]}' |
@@ -85,7 +90,7 @@ cmd_start() {
 			[ "$rs_old" = "$rs_id" ] || rm -rf "${RUNS:?}/$rs_old"
 		done
 	if ! systemd-run --unit "sanity-csqtt-deploy-$rs_id" --collect --quiet --property=KillMode=mixed \
-		--property="ExecStopPost=/bin/rm -f $rs_dir/secrets $rs_dir/out $rs_dir/core $rs_dir/rootfs" \
+		--property="ExecStopPost=/bin/rm -f $rs_dir/secrets $rs_dir/out $rs_dir/core $rs_dir/rootfs $rs_dir/backup" \
 		--property="ExecStopPost=-/bin/sh -c '[ ! -f $CV_GUARD ] || systemctl start ${CV_GUARD##*/}'" \
 		flock -n $LOCK /bin/sh "$rs_dir/run.sh" exec "$rs_id" >/dev/null 2>&1; then
 		csqtt_emit START failed "systemd-run refused the run"
@@ -225,8 +230,11 @@ run_result() {  # run_result <kind> <cause> <next action>
 	run_emit RESULT "$1" "$RUN_STEP" "$(printf '%s\n' "$2" | run_redact)" "$(printf '%s\n' "$3" | run_redact)"
 	# the kind alone (no secret) where every login reads it: the log is its starting login's own (B7 verify N2)
 	printf '%s\n' "$1" >"$RUN_DIR/result" && chmod 644 "$RUN_DIR/result"
-	rm -f "$RUN_DIR/secrets" "$RUN_DIR/core" "$RUN_DIR/rootfs"
+	rm -f "$RUN_DIR/secrets" "$RUN_DIR/core" "$RUN_DIR/rootfs" "$RUN_DIR/backup"
 	printf 'CSQTT_END|%s\n' "$(grep -c '^CSQTT_' "$RUN_LOG")" >>"$RUN_LOG"
+	# the copy a server was made from (RUN_COPY: its state dir) goes once the good end is on the disk: a power cut in between
+	# must find the one or the other (these two files alone: the client's next run comes at once, and a whole sync may be long)
+	[ -z "${RUN_COPY:-}" ] || { sync "$RUN_DIR/result" "$RUN_LOG"; rm -f "$RUN_COPY/restore-in" "$RUN_COPY/restore-key"; }
 	exit 0
 }
 
@@ -1102,7 +1110,7 @@ action_create() {
 	case $cr_id in [0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]) ;; *) run_result failed-cleaned "bad instance id $cr_id" "update the app" ;; esac
 	# the two addresses («Адрес подключения», «Адрес панели»: CREATE-NEW-PLAN §1.3) are typed by the user and land in the env
 	# file systemd and Docker read: an address or a name's characters only
-	case "$(plan public_ip)$(plan panel_host)" in *[!A-Za-z0-9.:_-]*) run_result failed-cleaned "the plan's address is no address" "update the app" ;; esac
+	case "$(plan public_ip)$(plan panel_host)$(plan own_ip)" in *[!A-Za-z0-9.:_-]*) run_result failed-cleaned "the plan's address is no address" "update the app" ;; esac
 	cr_root=/opt/sanityprotocol/csqtt/$cr_id cr_state=/var/lib/sanityprotocol/csqtt/$cr_id
 	cr_unit=sanity-csqtt-$cr_id.service
 	cr_release=$cr_root/releases/$cr_version-$(printf '%.8s' "$cr_sha")
@@ -1190,6 +1198,12 @@ action_create() {
 				break
 			done
 			run_cmd systemctl stop "$cr_unit"
+			# the copy that run was to start from (card p3-backup), out of the state dir before it goes
+			if [ -s "$cr_state/restore-in" ] && [ -s "$cr_state/restore-key" ]; then
+				# (moved: a full disk must not leave neither)
+				printf 'backup_key=%s\n' "$(cat "$cr_state/restore-key")" >>"$RUN_DIR/secrets" && mv -f "$cr_state/restore-in" "$RUN_DIR/backup" ||
+					run_result failed-cleaned "cannot write $RUN_DIR/secrets" "check again"
+			fi
 			mf_undo
 			cr_server_undo
 			host_undo
@@ -1249,6 +1263,15 @@ action_create() {
 	mf_add dir "$cr_state"
 	mkdir -m 700 "$cr_state" || cr_fail "cannot make $cr_state"
 	mf_write
+	# from a copy (card p3-backup): it stays here until the run ends well, for a «Продолжить» after a reboot. Without it nothing
+	# is made: an empty server in place of the one asked for would look like clients lost
+	if [ "$(plan backup)" = 1 ]; then
+		cr_key=$(sed -n 's/^backup_key=//p' "$RUN_DIR/secrets")
+		[ -s "$RUN_DIR/backup" ] && [ -n "$cr_key" ] || cr_fail "the copy is not on the box any more" "choose the file again"
+		install -m 600 "$RUN_DIR/backup" "$cr_state/restore-in" && (umask 077 && printf '%s\n' "$cr_key" >"$cr_state/restore-key") && sync ||
+			cr_fail "cannot write $cr_state/restore-in"
+		rm -f "$RUN_DIR/backup"
+	fi
 	# (once the state dir is there, so its manifest names each image and Docker change as it is made: a cut leaves them
 	# named for «Продолжить», P2 B13a review F1)
 	if [ $cr_docker = 1 ]; then
@@ -1290,7 +1313,21 @@ action_create() {
 			printf 'CSQTT_PUBLIC_IP=%s\n' "$(plan public_ip)"
 			printf 'CSQTT_PANEL_HOST=%s\n' "$(plan panel_host)"
 		} >"$cr_state/env" && chmod 600 "$cr_state/env" || cr_fail "cannot write $cr_state/env"
-		( umask 077 && printf '{"main_password":"%s"}\n' "$(sed -n 's/^main_password=//p' "$RUN_DIR/secrets" | sed 's/[\\"]/\\&/g')" \
+		cr_main=0 cr_notes=''
+		if [ "$(plan backup)" = 1 ]; then
+			# the server itself makes its store from the copy, before it runs for the first time; what the owner must know of it
+			# comes back as NOTE lines
+			(umask 077 && : >"$RUN_DIR/out")
+			# shellcheck disable=SC2086 # the flags are words of ours
+			CSQTT_PUBLIC_IP=$(plan public_ip) CSQTT_OWN_IP=$(plan own_ip) CSQTT_PANEL_HOST=$(plan panel_host) "$cr_release/csqtt-server" $cr_flags --restore-in >"$RUN_DIR/out" 2>&1 &&
+				grep -q '^CSQTT_END|' "$RUN_DIR/out" ||
+				cr_fail "the copy is not taken: $(grep -v '^CSQTT_' "$RUN_DIR/out" | tail -n 1 | sed 's/^Error: //')"
+			cr_notes=$(grep '^CSQTT_NOTE|' "$RUN_DIR/out")
+			! grep -q '^CSQTT_RESTORED|.*main_password=1' "$RUN_DIR/out" || cr_main=1
+			rm -f "$RUN_DIR/out"
+		fi
+		# (the copy's own main password stays: the links of everybody who connects by it name it)
+		[ $cr_main = 1 ] || ( umask 077 && printf '{"main_password":"%s"}\n' "$(sed -n 's/^main_password=//p' "$RUN_DIR/secrets" | sed 's/[\\"]/\\&/g')" \
 			>"$cr_state/deploy-overrides.json" ) || cr_fail "cannot write the main password"
 	fi
 	cr_open_unit=''
@@ -1395,6 +1432,9 @@ action_create() {
 	[ -z "$cr_why" ] || cr_fail "$cr_why"
 	# a move ends in the plan's order: its unit without the condition, the stock install's objects, the marker last
 	[ $cr_move = 0 ] || mv_finish
+	# (the server itself is on the disk before the result is said)
+	[ ! -e "$cr_state/restore-in" ] || { sync; RUN_COPY=$cr_state; }
+	[ -z "${cr_notes:-}" ] || printf '%s\n' "$cr_notes" >>"$RUN_LOG"
 	run_phase "done" 100
 	run_result ok "" "read the connection back"
 }
@@ -3505,6 +3545,10 @@ cmd_exec() {
 	ex_cut=$(sed -n 's/.* settle \([a-z0-9-]*\).*/\1/p' "$CV_GUARD" 2>/dev/null)
 	[ -z "$ex_cut" ] || sh "$RUN_DIR/run.sh" settle "$ex_cut"
 	run_recheck
+	# a server whose create was cut off and which came up by itself: any other work on it is the owner's word that it is fine, and
+	# the copy it was made from is needed no more (card p3-backup)
+	[ "$(plan action)" = create ] || ! inst_id_ok "$(plan id)" ||
+		rm -f "/var/lib/sanityprotocol/csqtt/$(plan id)/restore-in" "/var/lib/sanityprotocol/csqtt/$(plan id)/restore-key"
 	case $(plan action) in
 	selftest) action_selftest ;;
 	create) action_create ;;

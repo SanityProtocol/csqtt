@@ -1,12 +1,14 @@
 package com.csqtt.client
 
 import com.csqtt.deploy.inspect.InstallState
+import com.csqtt.deploy.inspect.Installation
 import com.csqtt.deploy.inspect.Owner
 import com.csqtt.deploy.plan.Action
 import com.csqtt.deploy.plan.Proposal
 import com.csqtt.deploy.plan.ProposalRefused
 import com.csqtt.deploy.plan.Proposer
 import com.csqtt.deploy.plan.Version
+import com.csqtt.deploy.run.BackupSeal
 import com.csqtt.deploy.run.BoxRepair
 import com.csqtt.deploy.run.Core
 import com.csqtt.deploy.run.CoreRelease
@@ -148,7 +150,7 @@ internal data class SwgServerAsk(val panel: String, val node: String, val iface:
  * server's own address, which the run finds on the box as it is then (card 4a: only a TYPED address is held to the
  * form's rules and asked on the box); [docker] the server in our Docker mode; [localPanel] the panel on 127.0.0.1 alone
  * («Панель только для своего прокси»: no certificate, no panel port in the firewall); [le] the certificate's run after
- * the install.
+ * the install; [backup] the server starts from a copy (card p3-backup), which the form holds in memory and no record does.
  */
 internal data class CreateSpec(
     val udpPort: Int,
@@ -160,6 +162,7 @@ internal data class CreateSpec(
     val docker: Boolean = false,
     val localPanel: Boolean = false,
     val le: Boolean = true,
+    val backup: Boolean = false,
 ) {
     /** The engine's proposal with the form's changes: the id and the slot stay the engine's. */
     fun applied(to: Proposal): Proposal = to.copy(
@@ -301,6 +304,8 @@ internal object DeployPlans {
         swgPassword: () -> String = { "" },
         /** A node's install: its record in the panel it joins, made LAST — after every check here passed (plan §1.5). */
         swgNode: (SwgNodeAsk) -> SwgMadeNode = { throw PlanRefused("Панель недоступна") },
+        /** What the form's copy holds (card p3-backup); null: it is gone from the memory. */
+        copy: () -> ByteArray? = { null },
     ): Planned {
         fun refuse(reason: String): Nothing = throw PlanRefused(reason)
         fun theCore(): Core {
@@ -327,7 +332,7 @@ internal object DeployPlans {
                 val spec = request.create
                 val proposal = spec?.applied(draft) ?: draft
                 // what the form holds, against the box as it is now: field by field, so the form can say each where it stands
-                val held = Proposer.problems(proposal, box.classification, box.inventory)
+                val held = Proposer.problems(proposal, box.classification, box.inventory, fromCopy = spec?.backup == true)
                 if (spec == null) held.firstOrNull()?.let { refuse("$CHANGED: ${fieldName(it.field)} — ${it.reason}. Проверьте сервер снова") }
                 val fields = LinkedHashMap<String, String>()
                 for (problem in held) if (problem.field in CreateTexts.FIELDS) fields.putIfAbsent(problem.field, problem.reason)
@@ -359,7 +364,9 @@ internal object DeployPlans {
                 }
                 if (fields.isNotEmpty()) throw FieldsRefused(fields)
                 val connect = spec?.connect ?: own
-                val plan = CreateRun.plan(proposal, connect, using, credentials(), rootfs = rootfs, panelHost = spec?.panel ?: own)
+                // (never an empty server in place of the one asked for)
+                val backup = if (spec?.backup != true) null else BackupSeal.forTheWay(copy() ?: refuse(CreateTexts.COPY_GONE))
+                val plan = CreateRun.plan(proposal, connect, using, credentials(), rootfs = rootfs, panelHost = spec?.panel ?: own, backup = backup, ownIp = own)
                 return Planned(plan, proposal.id, certificate = spec?.certificate ?: true, fresh = true, name = proposal.instance, version = using.version, notes = notes)
             }
             Work.SwgInstall -> {
@@ -412,7 +419,8 @@ internal object DeployPlans {
                 // a move's own plan again (its stock objects are in it); a create's from its proposal and its two addresses
                 val plan = MoveRun.resumePlan(kept, info.id, using, credentials(), choice) ?: CreateRun.addressesOfKeptPlan(text).let { (connect, panel) ->
                     CreateRun.plan(proposal, connect.ifEmpty { CreateRun.publicAddress(box.preflight, sshHost) }, using, credentials(), info.id, choice,
-                        panelHost = panel.ifEmpty { CreateRun.publicAddress(box.preflight, sshHost) })
+                        panelHost = panel.ifEmpty { CreateRun.publicAddress(box.preflight, sshHost) }, fromBackup = CreateRun.fromBackup(text),
+                        ownIp = CreateRun.publicAddress(box.preflight, sshHost))
                 }
                 // (the form's «Сертификат Let's Encrypt» rides with the request: a create it switched off continues without one)
                 return Planned(plan, proposal.id, certificate = request.create?.certificate ?: true, fresh = true, name = proposal.instance, version = using.version)
@@ -701,12 +709,12 @@ internal data class RunRecord(
 
         private fun CreateSpec.json() = JSONObject().put("udp", udpPort).put("web", webPort).put("iface", iface).put("subnet", subnet)
             .put("connect", connect ?: JSONObject.NULL).put("panel", panel ?: JSONObject.NULL)
-            .put("docker", docker).put("local_panel", localPanel).put("le", le)
+            .put("docker", docker).put("local_panel", localPanel).put("le", le).put("backup", backup)
 
         private fun spec(o: JSONObject) = CreateSpec(
             o.getInt("udp"), o.getInt("web"), o.getString("iface"), o.getString("subnet"),
             if (o.isNull("connect")) null else o.optString("connect"), if (o.isNull("panel")) null else o.optString("panel"),
-            o.optBoolean("docker"), o.optBoolean("local_panel"), o.optBoolean("le", true),
+            o.optBoolean("docker"), o.optBoolean("local_panel"), o.optBoolean("le", true), o.optBoolean("backup"),
         )
 
         private fun JSONArray?.ints(): List<Int> = if (this == null) emptyList() else (0 until length()).map { getInt(it) }
@@ -761,6 +769,19 @@ internal object CreateTexts {
         value.isEmpty() -> "не может быть пустым"
         value.length > PASSWORD_MAX || value.any { it !in SAFE } -> "только латиница, цифры и - _ ."
         else -> null
+    }
+
+    /** A server from a copy asked again after the app was closed: the form asks for the file. */
+    const val COPY_GONE = "Файл копии не сохранился: выберите его ещё раз"
+
+    /** The copy's port [port], held here by [holder], an installation of csqtt, or (null) by another program: [web] the panel's. */
+    fun copyPortBusy(port: Int, web: Boolean, holder: Installation?): String {
+        val other = if (web) "понадобятся новые ссылки подписок" else "клиентам понадобятся новые ссылки"
+        return when (holder?.state) {
+            null -> "Порт $port занят другой программой. Освободите его или выберите другой: тогда $other."
+            InstallState.LEFTOVER -> "Порт $port держат остатки прежнего сервера. Нажмите у них «Удалить остатки» или выберите другой порт: тогда $other."
+            else -> "Порт $port у сервера, который уже есть на этом VPS. Если копия его, восстановите её в его веб-панели. С другим портом $other."
+        }
     }
 
     /** «Домен vpn.example.net не проверен», for each name the box could not be asked about. */
@@ -1231,6 +1252,9 @@ internal object ProtectionLines {
         "Защита от сканеров будет включена: старые приложения не подключатся по DTLS.",
         "WRAP будет выключен: подключиться можно только по DTLS.",
     )
+
+    /** A create's from a copy: what its server let in, the new one lets in too. */
+    fun from(copy: ServerCopy): List<String> = listOfNotNull(create[0].takeUnless { copy.lockOff }, create[1].takeUnless { copy.wrapOn })
 
     /** An update's, a repair's or a restore's: what the build it replaces (or the store it brings back) did not keep. */
     fun of(build: com.csqtt.deploy.inspect.Build?): List<String> = listOfNotNull(

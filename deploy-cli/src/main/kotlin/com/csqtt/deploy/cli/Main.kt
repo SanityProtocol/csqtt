@@ -71,6 +71,7 @@ private const val USAGE = """usage: deploy-cli <command>
                           propose a new instance that collides with nothing (the words override the proposal), run it,
                           read the connection back and check it from here: a DTLS ClientHello on its UDP port and the
                           panel over HTTPS, its certificate pinned. The core is the target's core=<file>, core_version=…
+                          backup=<file>: the content of a csqttPanel backup, or an old export, the server starts from
                           resume=<run id>: «Продолжить» a create a reboot or a kill cut off, from the plan its run kept
                           mode=docker (B13a): the instance a container of our own image; its root filesystem the box
                           has, fetches (the release, or the target's rootfs_url=) or is given (the target's rootfs=<file>);
@@ -423,6 +424,7 @@ private fun follow(runner: Runner, coordinator: Coordinator, runId: String, befo
             is RunEvent.Beat -> "waiting: ${event.waitingFor}"
             is RunEvent.Step -> "step ${event.name}: ${event.command}"
             is RunEvent.Output -> "  ${event.line}"
+            is RunEvent.Note -> "note ${event.title}: ${event.text}"
             is RunEvent.Result -> "result ${event.result.kind} at ${event.result.step}: ${event.result.cause} ${event.result.next}".trim()
         })
     }
@@ -504,7 +506,7 @@ private fun rootOf(session: SshSession, p: Properties): RootRunner {
 private fun create(session: SshSession, p: Properties, target: File, words: List<String>): Int {
     val edits = words.associate { it.substringBefore('=') to it.substringAfter('=', "") }
     // every word known and every number a number (B8 review F7: a typo must not fall back to the proposal)
-    val unknown = edits.keys - setOf("id", "iface", "subnet", "udp", "web", "slot", "bind", "resume", "mode")
+    val unknown = edits.keys - setOf("id", "iface", "subnet", "udp", "web", "slot", "bind", "resume", "mode", "backup")
     val notNumbers = listOf("udp", "web", "slot").filter { it in edits && edits.getValue(it).toIntOrNull() == null }
     if (unknown.isNotEmpty() || notNumbers.isNotEmpty() || edits["mode"].let { it != null && it !in setOf("systemd", "docker") }) {
         println("unknown words: ${unknown.joinToString()}; not numbers: ${notNumbers.joinToString()}; mode: systemd or docker")
@@ -542,7 +544,8 @@ private fun create(session: SshSession, p: Properties, target: File, words: List
         println("will: «Продолжить» ${proposal.instance} from run $resumeOf: what it left goes, the create runs again")
         val rootfs = if (proposal.docker) rootfsChoice(preflight, inventory, core, p) ?: return 2 else null
         // (its two addresses as that run had them: what the user typed is kept)
-        return runCreate(remote, root, runner, target, proposal, CreateRun.addressesOfKeptPlan(kept), core, p, resumeOf = resumeOf, rootfs = rootfs)
+        return runCreate(remote, root, runner, target, preflight, proposal, CreateRun.addressesOfKeptPlan(kept), core, p, resumeOf = resumeOf, rootfs = rootfs,
+            fromBackup = CreateRun.fromBackup(kept))
     }
     val proposed = try {
         Proposer.propose(classification, inventory)
@@ -560,7 +563,7 @@ private fun create(session: SshSession, p: Properties, target: File, words: List
         webBind = if ("bind" in edits) edits["bind"]?.ifEmpty { null } else proposed.webBind,
         docker = docker,
     )
-    val problems = Proposer.problems(proposal, classification, inventory)
+    val problems = Proposer.problems(proposal, classification, inventory, fromCopy = "backup" in edits)
     if (problems.isNotEmpty()) {
         problems.forEach { println("problem ${it.field}: ${it.reason}") }
         return 2
@@ -578,7 +581,8 @@ private fun create(session: SshSession, p: Properties, target: File, words: List
     Proposer.subnetNote(proposal.subnet, classification, inventory)?.let { println("will: $it") }
     println("will: clients dial ${addresses.first}; the panel is opened at ${addresses.second}")
     plan.unchanged.forEach { println("unchanged: $it") }
-    return runCreate(remote, root, runner, target, proposal, addresses, core, p, resumeOf = null, rootfs = rootfs)
+    val backup = edits["backup"]?.let { com.csqtt.deploy.run.BackupSeal.forTheWay(File(it).readBytes()) }
+    return runCreate(remote, root, runner, target, preflight, proposal, addresses, core, p, resumeOf = null, rootfs = rootfs, backup = backup)
 }
 
 /**
@@ -623,12 +627,14 @@ private fun rootfsChoice(preflight: Preflight, inventory: Inventory, core: Core,
         ?: null.also { println("refused: Docker: the box cannot fetch its root filesystem and the target names no copy of it (rootfs=<file>)") }
 }
 
-private fun runCreate(remote: com.csqtt.deploy.ssh.Remote, root: RootRunner, runner: Runner, target: File,
+private fun runCreate(remote: com.csqtt.deploy.ssh.Remote, root: RootRunner, runner: Runner, target: File, preflight: Preflight,
     proposal: com.csqtt.deploy.plan.Proposal, addresses: Pair<String, String>, core: Core, p: Properties, resumeOf: String?,
-    rootfs: com.csqtt.deploy.run.RootfsChoice? = null): Int {
+    rootfs: com.csqtt.deploy.run.RootfsChoice? = null, backup: com.csqtt.deploy.run.BackupSeal.OnTheWay? = null,
+    fromBackup: Boolean = backup != null): Int {
     val credentials = Credentials.generate()
     val sshHost = p.prop("host").orEmpty()
-    val runPlan = CreateRun.plan(proposal, addresses.first, core, credentials, resumeOf, rootfs, panelHost = addresses.second)
+    val runPlan = CreateRun.plan(proposal, addresses.first, core, credentials, resumeOf, rootfs, panelHost = addresses.second, backup = backup, fromBackup = fromBackup,
+        ownIp = CreateRun.publicAddress(preflight, sshHost))
     val coordinator = coordinator(target)
     val runId = Runner.newRunId()
     val before = coordinator.state

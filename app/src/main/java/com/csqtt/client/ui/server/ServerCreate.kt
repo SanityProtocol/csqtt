@@ -23,6 +23,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -41,8 +42,10 @@ import com.csqtt.client.CreateSummary
 import com.csqtt.client.ProtectionLines
 import com.csqtt.client.CreateTexts
 import com.csqtt.client.R
+import com.csqtt.client.RunEnd
 import com.csqtt.client.RunRequest
 import com.csqtt.client.ServerBox
+import com.csqtt.client.ServerCopy
 import com.csqtt.client.VpsEntry
 import com.csqtt.client.VpsState
 import com.csqtt.client.Work
@@ -62,6 +65,7 @@ import com.csqtt.client.ui.shell.LocalOwners
 import com.csqtt.client.ui.shell.LocalStore
 import com.csqtt.client.ui.shell.Routes
 import com.csqtt.client.ui.shell.SecretDrafts
+import com.csqtt.deploy.plan.Proposal
 import com.csqtt.deploy.plan.Proposer
 import com.csqtt.deploy.run.Addresses
 import com.csqtt.deploy.run.CreateRun
@@ -104,7 +108,10 @@ internal object CreateDrafts {
 
     fun edited(vps: Int): Boolean = SecretDrafts.typed(key(vps, EDITED)) == "1"
 
-    fun clear(vps: Int) = SecretDrafts.clear("$PREFIX$vps:")
+    fun clear(vps: Int) {
+        SecretDrafts.clear("$PREFIX$vps:")
+        CreateCopies.clear(vps)
+    }
 
     fun problem(value: String): String? = CreateTexts.passwordProblem(value)
 
@@ -150,8 +157,6 @@ internal fun CreateForm(arg: String, close: () -> Unit) {
     val owners = LocalOwners.current
     val deploy = owners.deploy
     val store = LocalStore.current
-    val nav = LocalNav.current
-    val context = LocalContext.current.applicationContext
     val ready by deploy.ready.collectAsStateWithLifecycle()
     val states by deploy.states.collectAsStateWithLifecycle()
     val entries by store.vpsEntries.collectAsStateWithLifecycle(initialValue = null)
@@ -190,6 +195,7 @@ internal fun CreateForm(arg: String, close: () -> Unit) {
     // where the engine has no place for one of ours; «Отдельно» everywhere else — and where «Отдельно» was asked and did
     // not end well, since its «Повторить» is that again (card p3-alone-stays: it led to the swgPanel form on alb-onyx)
     var how by rememberSaveable(vps) { mutableStateOf(if (draft != null && (retry != null || box.swg?.role == null)) HOW_ALONE else HOW_SWG) }
+    val forms = rememberSaveableStateHolder()
     if (how == HOW_SWG || draft == null) {
         Sheet(
             onDismiss = leave, title = stringResource(R.string.server_create),
@@ -200,6 +206,20 @@ internal fun CreateForm(arg: String, close: () -> Unit) {
         }
         return
     }
+    // what the form holds stays while «На swgPanel» is looked at, a phone turned meanwhile included
+    forms.SaveableStateProvider(HOW_ALONE) { AloneForm(vps, entry, box, draft, failed, how, { how = it }, leave, close) }
+}
+
+/** «Отдельно»: the form of a server of our own on VPS [vps], from the check's proposal [draft] or the create that [failed]. */
+@Composable
+private fun AloneForm(vps: Int, entry: VpsEntry, box: ServerBox, draft: Proposal, failed: RunEnd?, how: String, choose: (String) -> Unit, leave: () -> Unit,
+    close: () -> Unit) {
+    val owners = LocalOwners.current
+    val deploy = owners.deploy
+    val store = LocalStore.current
+    val nav = LocalNav.current
+    val context = LocalContext.current.applicationContext
+    val retry = failed?.request?.create
     val own = remember(box, entry.host) { CreateRun.publicAddress(box.preflight, entry.host) }
     val start = retry ?: CreateSpec.of(draft)
     var connect by rememberSaveable(vps) { mutableStateOf(start.connect ?: own) }
@@ -219,23 +239,48 @@ internal fun CreateForm(arg: String, close: () -> Unit) {
     val profileName by produceState("", vps) { value = store.newServerProfileName(vps) }
     val dockerRefusal = DockerMode.refusal(box.preflight)
     fun typed(text: String) = text.trim().takeIf { it.isNotEmpty() && it != own }
+    // «Из резервной копии» (card p3-backup): asked for, and here in memory; one asked again after the app was closed is not
+    var fromCopy by rememberSaveable(vps) { mutableStateOf(start.backup) }
+    val copy = CreateCopies[vps]
+    /** The copy's ports, and its domain, where its links can lead to this server; an old export names its port alone. */
+    fun fill(c: ServerCopy) {
+        val name = c.host.takeIf(Addresses::isName)
+        if (name != null) {
+            connect = name
+            panel = name
+        } else if (c.host.isNotEmpty() && c.host != own && c.host != connect) return
+        if (c.port in PORTS) udp = c.port.toString()
+        if (c.webPort in PORTS) web = c.webPort.toString()
+    }
+    // (not where the file was picked: a phone whose theme or font changed meanwhile has this form drawn anew by then)
+    LaunchedEffect(copy) {
+        CreateCopies.toFill(vps)?.let {
+            fromCopy = true
+            refused = emptyMap()
+            fill(it)
+        }
+    }
     val spec = CreateSpec(
         udp.toIntOrNull() ?: 0, web.toIntOrNull() ?: 0, iface.trim(), subnet.trim(),
         // a panel only the user's own proxy reaches has no address of its own: one typed before the switch is not sent
         connect = typed(connect), panel = if (local) null else typed(panel), docker = docker && dockerRefusal == null, localPanel = local, le = le,
+        backup = fromCopy || copy != null,
     )
     // what the phone can hold the form to: the addresses' shape, and the engine's own rules against the list it has
     val local0 = buildMap {
         spec.connect?.let { a -> Addresses.problem(a)?.let { put("connect", it) } }
         spec.panel?.let { a -> Addresses.problem(a)?.let { put("panel", it) } }
-        for (problem in Proposer.problems(spec.applied(draft), box.classification, box.inventory)) {
+        for (problem in Proposer.problems(spec.applied(draft), box.classification, box.inventory, fromCopy = spec.backup)) {
             if (problem.field in CreateTexts.FIELDS) putIfAbsent(problem.field, problem.reason)
         }
         if (udp.toIntOrNull() == null) put("udpPort", "1024–65535")
         if (web.toIntOrNull() == null) put("webPort", "1024–65535")
     }
     val secretsBad = CreateDrafts.credentials(vps) == null
-    fun error(field: String): String? = refused[field] ?: local0[field]?.takeIf { asked }
+    /** The field holds the copy's own port: whatever is wrong with it is said at once, it was not typed here. */
+    fun copyPort(field: String): Int? = copy?.let { if (field == "udpPort") it.port else it.webPort }
+        ?.takeIf { it != 0 && it == (if (field == "udpPort") spec.udpPort else spec.webPort) }
+    fun error(field: String): String? = refused[field] ?: local0[field]?.takeIf { asked || field in PORT_FIELDS && copyPort(field) != null }
 
     /** «свободен ✓» (the board's): the value is free on this VPS as the check found it, while nothing is said against it. */
     val freeWords = mapOf(
@@ -243,7 +288,9 @@ internal fun CreateForm(arg: String, close: () -> Unit) {
         R.string.server_create_free_subnet to stringResource(R.string.server_create_free_subnet),
         R.string.server_create_free_iface to stringResource(R.string.server_create_free_iface),
     )
-    fun free(field: String, word: Int): String? = freeWords[word].takeIf { field !in local0 && field !in refused }
+    val asCopyFree = stringResource(R.string.server_copy_as_free)
+    fun free(field: String, word: Int): String? =
+        (if (field in PORT_FIELDS && copyPort(field) != null) asCopyFree else freeWords[word]).takeIf { field !in local0 && field !in refused }
     fun changed(field: String) {
         if (field in refused) refused = refused - field
     }
@@ -254,14 +301,34 @@ internal fun CreateForm(arg: String, close: () -> Unit) {
         title = stringResource(R.string.server_create),
         subtitle = if (box.entries.isEmpty()) stringResource(R.string.server_create_sub_empty) else stringResource(R.string.server_create_sub_beside),
     ) {
-        HowChoice(how, { how = it }, box.swg, aloneRefused = null)
+        HowChoice(how, choose, box.swg, aloneRefused = null)
+        CopyRow(
+            vps, missing = fromCopy && copy == null,
+            onDropped = {
+                CreateCopies.clear(vps)
+                fromCopy = false
+                refused = emptyMap()
+                connect = own
+                panel = own
+                udp = draft.udpPort.toString()
+                web = draft.webPort.toString()
+            },
+        )
+        if (copy != null && copy.host.isNotEmpty() && copy.host != shownConnect && copy.host != own) {
+            val text = if (Addresses.isName(copy.host)) R.string.server_copy_other_name_text else R.string.server_copy_other_host_text
+            NoteCard(Icons.warning, Csq.colors.warn, stringResource(R.string.server_copy_other_host), stringResource(text, copy.host))
+        }
+        if (copy?.old == true) {
+            NoteCard(Icons.warning, Csq.colors.warn, stringResource(R.string.server_copy_old), stringResource(R.string.server_copy_old_text))
+        }
+        val addressHint = { shown: String -> if (copy != null && copy.host == shown) R.string.server_copy_as else R.string.server_create_address_hint }
         SectionTitle(stringResource(R.string.server_create_sec_connection))
         Pair21(
             stringResource(R.string.server_create_connect) to stringResource(R.string.server_create_udp),
             { m, l ->
                 Field(
                     stringResource(R.string.server_create_connect), connect, { connect = it.trim(); changed("connect") }, m, labelLines = l, error = error("connect"),
-                    hint = stringResource(R.string.server_create_address_hint).takeIf { error("connect") == null },
+                    hint = stringResource(addressHint(shownConnect)).takeIf { error("connect") == null },
                     keyboard = KeyboardOptions(keyboardType = KeyboardType.Uri, autoCorrectEnabled = false),
                 )
             },
@@ -273,6 +340,7 @@ internal fun CreateForm(arg: String, close: () -> Unit) {
                 )
             },
         )
+        CopyPortBusy(box, copyPort("udpPort").takeIf { local0["udpPort"] == Proposer.PORT_TAKEN }, web = false)
         Pair21(
             stringResource(R.string.server_create_subnet) to stringResource(R.string.server_create_iface),
             { m, l ->
@@ -299,7 +367,7 @@ internal fun CreateForm(arg: String, close: () -> Unit) {
                 Field(
                     stringResource(R.string.server_create_panel), if (local) CreateSpec.LOCAL_PANEL else panel, { panel = it.trim(); changed("panel") }, m, labelLines = l,
                     error = error("panel").takeIf { !local },
-                    hint = stringResource(if (local) R.string.server_create_panel_local_hint else R.string.server_create_address_hint)
+                    hint = stringResource(if (local) R.string.server_create_panel_local_hint else addressHint(shownPanel))
                         .takeIf { local || error("panel") == null },
                     enabled = !local, keyboard = KeyboardOptions(keyboardType = KeyboardType.Uri, autoCorrectEnabled = false),
                 )
@@ -312,6 +380,7 @@ internal fun CreateForm(arg: String, close: () -> Unit) {
                 )
             },
         )
+        CopyPortBusy(box, copyPort("webPort").takeIf { local0["webPort"] == Proposer.PORT_TAKEN }, web = true)
         SectionTitle(stringResource(R.string.server_create_sec_options))
         ValueBox {
             Column(Modifier.padding(horizontal = 14.dp, vertical = 2.dp)) {
@@ -328,7 +397,8 @@ internal fun CreateForm(arg: String, close: () -> Unit) {
                 // a panel only the user's own proxy reaches gets no certificate (Le: none for 127.0.0.1)
                 if (!local) {
                     SwitchRow(
-                        stringResource(R.string.server_create_le), le, { le = it }, sub = stringResource(R.string.server_create_le_sub),
+                        stringResource(R.string.server_create_le), le, { le = it },
+                        sub = stringResource(if (copy?.issued == true && !le) R.string.server_copy_le_off else R.string.server_create_le_sub),
                         modifier = Modifier.padding(vertical = 4.dp),
                     )
                 }
@@ -341,6 +411,8 @@ internal fun CreateForm(arg: String, close: () -> Unit) {
                         Text(
                             when {
                                 secretsBad -> stringResource(R.string.server_create_secrets_bad)
+                                copy?.mainPassword == true ->
+                                    stringResource(if (CreateDrafts.edited(vps)) R.string.server_copy_secrets_yours else R.string.server_copy_secrets)
                                 CreateDrafts.edited(vps) -> stringResource(R.string.server_create_secrets_yours)
                                 else -> stringResource(R.string.server_create_secrets_auto)
                             },
@@ -356,7 +428,8 @@ internal fun CreateForm(arg: String, close: () -> Unit) {
                 Column(Modifier.padding(horizontal = 14.dp, vertical = 12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                     Text(stringResource(R.string.server_confirm_will), style = Type.bodyStrong, color = Csq.colors.text)
                     Text(CreateSummary.will(spec, draft.id, shownConnect, shownPanel, profileName), style = Type.sub, color = Csq.colors.text)
-                    for (line in ProtectionLines.create) Text(line, style = Type.sub, color = Csq.colors.text)
+                    if (copy != null) Text(copy.will, style = Type.sub, color = Csq.colors.text)
+                    for (line in copy?.let(ProtectionLines::from) ?: ProtectionLines.create) Text(line, style = Type.sub, color = Csq.colors.text)
                     Text(stringResource(R.string.server_confirm_unchanged), style = Type.bodyStrong, color = Csq.colors.text, modifier = Modifier.padding(top = 6.dp))
                     for (line in CreateSummary.unchanged(box)) Text(line, style = Type.sub, color = Csq.colors.text)
                     val changes = CreateSummary.changes(box, spec, shownPanel)
@@ -381,12 +454,16 @@ internal fun CreateForm(arg: String, close: () -> Unit) {
                 {
                     asked = true
                     val credentials = CreateDrafts.credentials(vps)
-                    // what the server refused is asked again as it stands: a name fixed at the hoster needs no edit here
-                    if (local0.isEmpty() && credentials != null) {
+                    // what the server refused is asked again as it stands: a name fixed at the hoster needs no edit here, nor does
+                    // the copy's own port once its program is stopped (the run looks at the server anew)
+                    val stands = local0.filterNot { (field, reason) ->
+                        reason == Proposer.PORT_TAKEN && copyPort(field)?.let { Proposer.portHolder(it, box.classification) == null } == true
+                    }
+                    if (stands.isEmpty() && credentials != null && !(fromCopy && copy == null)) {
                         refused = emptyMap()
                         // the install screen at once (card p3-alone-stays): what only the server can say, the run's first step
                         // asks; the passwords stay for its «Изменить»
-                        if (deploy.run(vps, RunRequest(Work.Create, create = spec), credentials)) {
+                        if (deploy.run(vps, RunRequest(Work.Create, create = spec), credentials, copy = copy?.content)) {
                             close()
                         } else {
                             val where = deploy.vpsTitle(deploy.active.value)
@@ -400,6 +477,15 @@ internal fun CreateForm(arg: String, close: () -> Unit) {
             )
         }
     }
+}
+
+private val PORTS = 1..65_535
+private val PORT_FIELDS = setOf("udpPort", "webPort")
+
+/** The copy's port is held by something here ([port] null: it is not), across the row: the field is too narrow for it. */
+@Composable
+private fun CopyPortBusy(box: ServerBox, port: Int?, web: Boolean) {
+    if (port != null) Text(CreateTexts.copyPortBusy(port, web, Proposer.portHolder(port, box.classification)), style = Type.sub, color = Csq.colors.danger, modifier = Modifier.padding(horizontal = 4.dp))
 }
 
 /**
@@ -430,11 +516,13 @@ internal fun CreateSecretsSheet(arg: String, close: () -> Unit) {
     }
     var shown by rememberSaveable { mutableStateOf(true) }
     var asked by rememberSaveable { mutableStateOf(false) }
+    // the copy's own password for the connection stays: everybody's links name it (card p3-backup)
+    val mainOfCopy = CreateCopies[vps]?.mainPassword == true
     val hidden: VisualTransformation = if (shown) VisualTransformation.None else PasswordVisualTransformation()
     fun err(value: String) = CreateDrafts.problem(value)?.takeIf { asked }
     fun accept(value: String) = value.filterNot(Char::isWhitespace).take(CreateDrafts.MAX)
-    Sheet(onDismiss = leave, title = stringResource(R.string.server_create_secrets), subtitle = stringResource(R.string.server_create_secrets_title_sub)) {
-        Field(
+    Sheet(onDismiss = leave, title = stringResource(R.string.server_create_secrets), subtitle = stringResource(if (mainOfCopy) R.string.server_copy_secrets_sub else R.string.server_create_secrets_title_sub)) {
+        if (!mainOfCopy) Field(
             stringResource(R.string.server_create_main), main, { SecretDrafts.type(sheet(CreateDrafts.MAIN), accept(it)) }, mono = true, visual = hidden, error = err(main),
             hint = stringResource(R.string.server_create_main_hint),
             keyboard = KeyboardOptions(keyboardType = KeyboardType.Password, autoCorrectEnabled = false),
