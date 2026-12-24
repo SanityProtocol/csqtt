@@ -241,6 +241,7 @@ async fn a_dataplane_made_anew_starts_with_the_networks_the_server_has() {
     let shared = EngineShared {
         global_up: Default::default(),
         global_down: Default::default(),
+        ended_traffic: Default::default(),
         ice_lock: Default::default(),
         dtls_only: Default::default(),
         ice_unknown: Default::default(),

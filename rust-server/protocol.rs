@@ -869,6 +869,31 @@ pub struct StreamDebugSnapshot {
     pub down_packets: u64,
 }
 
+/// What sessions carried after the last [flush_traffic] and before their end, up and down by password: the engine adds, the next flush takes.
+/// Everything here and there moves by swap, so no byte is counted twice whoever comes first.
+#[derive(Default)]
+pub struct EndedTraffic(std::sync::Mutex<HashMap<String, (u64, u64)>>);
+
+impl EndedTraffic {
+    fn add(&self, session: &Session) {
+        let (up, down) = (session.up_bytes.swap(0, Ordering::Relaxed), session.down_bytes.swap(0, Ordering::Relaxed));
+        if up != 0 || down != 0 {
+            let mut ended = lock_unpoison(&self.0);
+            let sum = ended.entry(session.password.clone()).or_default();
+            *sum = (sum.0.saturating_add(up), sum.1.saturating_add(down));
+        }
+    }
+}
+
+/// The password's counters were set to zero: what was carried and not saved yet goes with them.
+pub fn zero_unsaved_traffic(app: &App, password: &str) {
+    lock_unpoison(&app.ended_traffic.0).remove(password);
+    for session in app.sessions.iter().filter(|session| session.password == password) {
+        session.up_bytes.store(0, Ordering::Relaxed);
+        session.down_bytes.store(0, Ordering::Relaxed);
+    }
+}
+
 pub struct Session {
     pub id: u64,
     pub address: SocketAddr,
@@ -1847,6 +1872,7 @@ pub async fn start(app: Arc<App>) -> Result<ProtocolRuntime> {
         let shared = EngineShared {
             global_up: app.bytes_from_client.clone(),
             global_down: app.bytes_to_client.clone(),
+            ended_traffic: app.ended_traffic.clone(),
             ice_lock: app.ice_lock.clone(),
             dtls_only: app.dtls_only.clone(),
             ice_unknown: app.ice_unknown.clone(),
@@ -2142,6 +2168,7 @@ struct ProtocolEngine {
     stream_debug_active: Arc<AtomicBool>,
     global_up: Arc<AtomicU64>,
     global_down: Arc<AtomicU64>,
+    ended_traffic: Arc<EndedTraffic>,
     rng: SmallRng,
     setup_scratch: PacketBuffer,
     stale_slots: Vec<usize>,
@@ -2222,6 +2249,7 @@ struct StreamRepairLog {
 struct EngineShared {
     global_up: Arc<AtomicU64>,
     global_down: Arc<AtomicU64>,
+    ended_traffic: Arc<EndedTraffic>,
     /// Card p3-ice-in-channel: the lock's switch and the unknown count (App's); card p3-server-panel-fixes: «Только DTLS»
     ice_lock: Arc<AtomicBool>,
     dtls_only: Arc<AtomicBool>,
@@ -2254,6 +2282,7 @@ impl ProtocolEngine {
             stream_debug_active,
             global_up: shared.global_up,
             global_down: shared.global_down,
+            ended_traffic: shared.ended_traffic,
             rng,
             setup_scratch: PacketBuffer::new(),
             stale_slots: Vec::with_capacity(256),
@@ -2499,6 +2528,7 @@ impl ProtocolEngine {
             self.wall_now,
             self.debug_enabled,
         );
+        self.ended_traffic.add(&session.cold.public);
         self.by_peer
             .remove(&EndpointKey::new(session.peer, session.local_ip));
         self.by_id.remove(&session.id);
@@ -4051,6 +4081,17 @@ impl ProtocolEngine {
         let headroom = sink.client_data_headroom(key, active_clients, active_streams);
         if headroom > 0 {
             let _ = self.send_down_key(key, packet, headroom, sink);
+        }
+    }
+}
+
+/// An engine that ends, at a clean stop or to be made anew, puts aside what its sessions carried: the last pass was up to a second ago, and a
+/// session of its that leaves the server's list from here on is known to no engine.
+impl Drop for ProtocolEngine {
+    fn drop(&mut self) {
+        for (_, session) in &mut self.sessions {
+            session.publish_counters(&self.global_up, &self.global_down, self.wall_now, self.debug_enabled);
+            self.ended_traffic.add(&session.cold.public);
         }
     }
 }
@@ -7182,6 +7223,7 @@ pub async fn flush_traffic(app: &Arc<App>) {
         return;
     };
     let mut traffic = TrafficSnapshot::default();
+    let mut carried = std::mem::take(&mut *lock_unpoison(&app.ended_traffic.0));
     for entry in app.sessions.iter() {
         let session = entry.value();
         let up = session.up_bytes.swap(0, Ordering::Relaxed);
@@ -7191,20 +7233,18 @@ pub async fn flush_traffic(app: &Arc<App>) {
             let last = session.last_inbound.load(Ordering::Relaxed) as i64;
             db.address_used.entry(ip).and_modify(|used| *used = last.max(*used)).or_insert(last);
         }
-        if up == 0 && down == 0 {
-            continue;
+        if up != 0 || down != 0 {
+            let sum = carried.entry(session.password.clone()).or_default();
+            *sum = (sum.0.saturating_add(up), sum.1.saturating_add(down));
         }
-        if let Some(password) = db.passwords.get_mut(&session.password) {
+    }
+    for (name, (up, down)) in carried {
+        if let Some(password) = db.passwords.get_mut(&name) {
             password.up_bytes = password.up_bytes.saturating_add(up as i64);
             password.down_bytes = password.down_bytes.saturating_add(down as i64);
-            traffic.passwords.insert(
-                session.password.clone(),
-                TrafficCounters {
-                    up_bytes: password.up_bytes,
-                    down_bytes: password.down_bytes,
-                },
-            );
-        } else if session.password == db.main_password {
+            let counters = TrafficCounters { up_bytes: password.up_bytes, down_bytes: password.down_bytes };
+            traffic.passwords.insert(name, counters);
+        } else if name == db.main_password {
             db.main_up_bytes = db.main_up_bytes.saturating_add(up as i64);
             db.main_down_bytes = db.main_down_bytes.saturating_add(down as i64);
             traffic.main = Some(TrafficCounters {
@@ -7681,6 +7721,7 @@ mod tests {
             EngineShared {
                 global_up: Arc::new(AtomicU64::new(0)),
                 global_down: Arc::new(AtomicU64::new(0)),
+                ended_traffic: Default::default(),
                 ice_lock: Arc::new(AtomicBool::new(false)),
                 dtls_only: Arc::new(AtomicBool::new(false)),
                 ice_unknown: Arc::new(AtomicU64::new(0)),

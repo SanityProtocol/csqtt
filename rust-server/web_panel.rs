@@ -2673,23 +2673,13 @@ async fn client_reset_traffic(
         if secret_eq(&password, &db.main_password) {
             db.main_up_bytes = 0;
             db.main_down_bytes = 0;
-            for s in state.app.sessions.iter() {
-                if s.value().password == password {
-                    s.value().up_bytes.store(0, Ordering::Relaxed);
-                    s.value().down_bytes.store(0, Ordering::Relaxed);
-                }
-            }
+            crate::protocol::zero_unsaved_traffic(&state.app, &password);
             let revision = state.app.db_persistence.submit(db.clone());
             Some(revision)
         } else if let Some(entry) = db.passwords.get_mut(&password) {
             entry.up_bytes = 0;
             entry.down_bytes = 0;
-            for s in state.app.sessions.iter() {
-                if s.value().password == password {
-                    s.value().up_bytes.store(0, Ordering::Relaxed);
-                    s.value().down_bytes.store(0, Ordering::Relaxed);
-                }
-            }
+            crate::protocol::zero_unsaved_traffic(&state.app, &password);
             let revision = state.app.db_persistence.submit(db.clone());
             Some(revision)
         } else {
@@ -4362,10 +4352,12 @@ async fn api_clients_batch_reset_traffic(
             if pwd == &db.main_password {
                 db.main_down_bytes = 0;
                 db.main_up_bytes = 0;
+                crate::protocol::zero_unsaved_traffic(&state.app, pwd);
                 updated += 1;
             } else if let Some(entry) = db.passwords.get_mut(pwd) {
                 entry.down_bytes = 0;
                 entry.up_bytes = 0;
+                crate::protocol::zero_unsaved_traffic(&state.app, pwd);
                 updated += 1;
             }
         }
@@ -4377,14 +4369,6 @@ async fn api_clients_batch_reset_traffic(
     };
     if let Some(rev) = revision {
         let _ = wait_for_persistence(&state, rev).await;
-    }
-    for pwd in &req.passwords {
-        for s in state.app.sessions.iter() {
-            if &s.password == pwd {
-                s.down_bytes.store(0, Ordering::Relaxed);
-                s.up_bytes.store(0, Ordering::Relaxed);
-            }
-        }
     }
     (
         StatusCode::OK,
@@ -4775,12 +4759,7 @@ async fn group_admin_client_reset_traffic(
     }
     entry.up_bytes = 0;
     entry.down_bytes = 0;
-    for s in state.app.sessions.iter() {
-        if s.value().password == password {
-            s.value().up_bytes.store(0, Ordering::Relaxed);
-            s.value().down_bytes.store(0, Ordering::Relaxed);
-        }
-    }
+    crate::protocol::zero_unsaved_traffic(&state.app, &password);
     let snapshot = db.clone();
     drop(db);
     state.app.db_persistence.submit(snapshot);
@@ -16432,6 +16411,7 @@ pub(crate) mod tests {
             web_sessions: dashmap::DashMap::new(),
             login_limits: dashmap::DashMap::new(),
             web_auth_admission: std::sync::Mutex::new(()),
+            ended_traffic: Default::default(),
             bytes_from_client: std::sync::Arc::new(AtomicU64::new(0)),
             bytes_to_client: std::sync::Arc::new(AtomicU64::new(0)),
             total_connections: AtomicU64::new(0),

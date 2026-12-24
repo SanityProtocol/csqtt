@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 //! Card p3-engine-drops: what the dataplane does with a session the server ended, and with the datagram that asked for its tunnel.
 
+use super::limits_tests::Server;
 use super::networks_tests::{Kept, packet};
 use super::*;
 
@@ -37,4 +38,57 @@ async fn the_datagram_that_asked_for_the_tunnel_arrives_whole_and_nothing_forged
     engine.on_command(ProtocolCommand::InjectTun { session_id: id, payload: [own.clone(), other, own.clone()].concat() }, &mut sink);
     assert_eq!(sink.tun, [own.clone(), own]);
     assert_eq!(engine.uplink_source_drops, 1);
+}
+
+/// The end of a session, by the engine's hand, whoever wanted it: its last bytes are in the password's total after the next flush, once.
+#[tokio::test]
+async fn the_last_bytes_of_a_session_are_counted_once() {
+    let (mut engine, [(slot, id), (other, other_id)]) = two();
+    let password = engine.sessions[slot].cold.public.password.clone();
+    let server = Server::new(&[(&password, "10.66.67.3", None)], false);
+    engine.ended_traffic = server.app.ended_traffic.clone();
+    let total = async || {
+        flush_traffic(&server.app).await;
+        let db = server.app.db.read().await;
+        (db.passwords[&password].up_bytes, db.passwords[&password].down_bytes)
+    };
+    let public = engine.sessions[slot].cold.public.clone();
+    server.app.sessions.insert(id, public.clone());
+    // 100 were seen by the regular pass and are saved while it lives; 7 and 5 came after it
+    public.up_bytes.fetch_add(100, Ordering::Relaxed);
+    assert_eq!(total().await, (100, 0));
+    (engine.sessions[slot].up_total, engine.sessions[slot].down_total) = (7, 5);
+    // the server takes it off its list first, as every cut does; the engine hears of it later
+    server.app.sessions.remove(&id);
+    assert_eq!(total().await, (100, 0));
+    engine.on_command(ProtocolCommand::DropSession { session_id: id }, &mut Kept::default());
+    assert_eq!(total().await, (107, 5));
+    assert_eq!(total().await, (107, 5));
+    // a phone that connects anew: the engine ends the session first, while it is on the server's list
+    let live = engine.sessions[other].cold.public.clone();
+    server.app.sessions.insert(other_id, live.clone());
+    engine.sessions[other].up_total = 9;
+    engine.remove_slot_with_reason(other, "test");
+    assert_eq!(total().await, (116, 5));
+    assert_eq!(total().await, (116, 5));
+    // the counters set to zero: what an ended session left goes with them, and what a live one has not saved yet
+    live.up_bytes.fetch_add(4, Ordering::Relaxed);
+    engine.ended_traffic.add(&live);
+    live.up_bytes.fetch_add(4, Ordering::Relaxed);
+    zero_unsaved_traffic(&server.app, &password);
+    assert_eq!(total().await, (116, 5));
+}
+
+/// A clean stop, or an engine made anew: what was carried after the last pass is in the total, though its session has left the server's list.
+#[tokio::test]
+async fn an_engine_that_ends_leaves_its_sessions_bytes() {
+    let (mut engine, [(slot, _), (other, _)]) = two();
+    let password = engine.sessions[slot].cold.public.password.clone();
+    let server = Server::new(&[(&password, "10.66.67.3", None)], false);
+    engine.ended_traffic = server.app.ended_traffic.clone();
+    (engine.sessions[slot].up_total, engine.sessions[other].down_total) = (7, 5);
+    drop(engine);
+    flush_traffic(&server.app).await;
+    let db = server.app.db.read().await;
+    assert_eq!((db.passwords[&password].up_bytes, db.passwords[&password].down_bytes), (7, 5));
 }
