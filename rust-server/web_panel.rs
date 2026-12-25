@@ -7913,14 +7913,24 @@ const GROUP_ADMIN_HTML: &str = concat!(
         async function executeDeleteClient() {
             if (!activeClient) return;
             if (!confirm('Удалить клиента? Это действие необратимо.')) return;
+            const client = activeClient;
+            // another client's card may be open when the answer comes
+            const close = () => { if (activeClient === client) document.getElementById('editClientModal').close(); };
             try {
-                const r = await fetch('/' + encodeURIComponent(adminUuid) + '/api' + '/clients/' + encodeURIComponent(activeClient.password), { method: 'DELETE' });
-                if (r.ok) {
+                const r = await fetch('/' + encodeURIComponent(adminUuid) + '/api' + '/clients/' + encodeURIComponent(client.password), {
+                    method: 'DELETE',
+                    signal: typeof AbortSignal !== 'undefined' && AbortSignal.timeout ? AbortSignal.timeout(8000) : undefined
+                });
+                if (r.ok || r.status === 404) {
                     showToast('Клиент удалён');
-                    document.getElementById('editClientModal').close();
+                    close();
                     await loadData();
-                }
-            } catch (e) { showToast('Ошибка сети', true); }
+                } else showToast('Не удалось удалить', true);
+            } catch (e) {
+                // the VPN this page is open through may have been this client's: its answer never comes
+                showToast('Сервер не ответил. Обновите страницу и проверьте, остался ли клиент.', true);
+                close();
+            }
         }
 
         async function saveClientChanges() {
@@ -9539,14 +9549,17 @@ const PANEL_HTML: &str = concat!(
             <label class="cell pick"><input type="radio" name="backupLock" value="on" checked onchange="renderBackupDlg()"><span class="grow"><span class="t">С паролем</span><span class="s">Без пароля копию не откроет никто, и вы тоже. Забытый пароль восстановить нельзя.</span></span></label>
             <label class="cell pick"><input type="radio" name="backupLock" value="off" onchange="renderBackupDlg()"><span class="grow"><span class="t">Без пароля</span><span class="s">Кто получит файл, получит доступ всех клиентов из него.</span></span></label>
         </div>
-        <div class="input-group" id="backupPassGroup">
+        <!-- a form of its own, with a name of its own: a browser's password manager takes the nearest text field of the page for
+             the login otherwise, and keeps the file's password under it -->
+        <form class="input-group" id="backupPassGroup" onsubmit="event.preventDefault()">
+            <input type="text" name="username" autocomplete="username" value="Файл копии csqttPanel" readonly hidden>
             <label for="backupPass">Пароль копии</label>
             <div class="field-row">
                 <input id="backupPass" type="password" autocomplete="new-password" spellcheck="false" maxlength="128" oninput="renderBackupDlg()" onkeydown="if (event.key === 'Enter' &amp;&amp; !document.getElementById('backupSaveBtn').disabled) saveBackup()">
                 <button class="ib sm" type="button" onclick="togglePasswordReveal('backupPass', this)" title="Показать пароль" aria-label="Показать пароль"><svg class="ic" aria-hidden="true"><use href="#i-eye"></use></svg></button>
             </div>
             <span class="hint">Не меньше 8 символов. Запишите его отдельно от файла.</span>
-        </div>
+        </form>
         <div class="note calm" id="backupIp" hidden><svg class="ic" aria-hidden="true"><use href="#i-alert"></use></svg><span class="s"></span></div>
         <span class="s err" id="backupError" role="alert" hidden></span>
         <div class="dlg-actions">
@@ -12034,7 +12047,8 @@ const PANEL_HTML: &str = concat!(
         function lockedRestore(refusal) {
             showRestore('Восстановить из копии', (refusal ? restoreRefusal(refusal) : '<p>Копия с паролем. Введите тот, что задали, когда её сохраняли.</p>')
                 + '<form class="restore-body" onsubmit="event.preventDefault(); checkRestore({ file: restore.file, password: this.elements.p.value })">'
-                + '<div class="input-group"><label for="restorePass">Пароль копии</label><div class="field-row"><input id="restorePass" name="p" type="password" autocomplete="off" spellcheck="false" required>'
+                + '<input type="text" name="username" autocomplete="username" value="Файл копии csqttPanel" readonly hidden>'
+                + '<div class="input-group"><label for="restorePass">Пароль копии</label><div class="field-row"><input id="restorePass" name="p" type="password" autocomplete="current-password" spellcheck="false" required>'
                 + '<button class="ib sm" type="button" onclick="togglePasswordReveal(\'restorePass\', this)" title="Показать пароль" aria-label="Показать пароль">' + ic('eye') + '</button></div></div>'
                 + '<div class="dlg-actions"><button class="btn btn-ghost" type="button" onclick="pickRestore(\'\')">Назад</button><button class="btn btn-primary btn-wide">Открыть</button></div></form>');
             document.getElementById('restorePass').focus();
@@ -12374,14 +12388,26 @@ const PANEL_HTML: &str = concat!(
             loadClients();
         }
 
-        async function executeDelete() {
+        function executeDelete() {
             if (!activeClient) return;
-            let r = await api("/api/clients/" + encodeURIComponent(activeClient.password), {method: "DELETE"});
-            if (r.ok) {
-                showToast("Доступ удален");
-                document.getElementById('editDlg').close();
-                loadClients();
+            const client = activeClient;
+            showConfirm(`Удалить клиента «${client.name || 'Клиент'}»?`,
+                'Его ключ и ссылка перестанут работать, вернуть их нельзя. Если вы сами подключены через этот ключ, ваш VPN отключится.',
+                'Удалить', 'btn-danger', () => deleteClient(client));
+        }
+
+        async function deleteClient(client) {
+            try {
+                const r = await api("/api/clients/" + encodeURIComponent(client.password), {method: "DELETE"});
+                if (!r.ok && r.status !== 404) { showToast('Не удалось удалить', 'error'); return; }
+                showToast('Клиент удалён');
+            } catch (e) {
+                // the VPN this page is open through may have been this client's: its answer never comes
+                showToast('Сервер не ответил. Обновите страницу и проверьте, остался ли клиент.', 'error');
             }
+            // another client's card may be open by now
+            if (activeClient === client) document.getElementById('editDlg').close();
+            loadClients().catch(() => {});
         }
 
         async function saveClientChanges() {
@@ -15653,6 +15679,18 @@ pub(crate) mod tests {
             let select = &PANEL_HTML[PANEL_HTML.find(&format!("<select id=\"{id}\"")).unwrap()..];
             let select = &select[..select.find("</select>").unwrap()];
             assert_eq!(attribute_values(control, "data-value"), attribute_values(select, "value"), "{id}");
+        }
+    }
+
+    #[test]
+    fn a_backups_password_is_kept_by_the_browser_under_a_name_of_its_own() {
+        // a password manager takes the text field nearest before a password, in its form, for the login: outside a form that
+        // was the links' title on another page of the panel
+        for id in ["backupPass", "restorePass"] {
+            let field = PANEL_HTML.find(&format!("<input id=\"{id}\"")).unwrap();
+            let form = &PANEL_HTML[PANEL_HTML[..field].rfind("<form ").unwrap()..field];
+            assert!(!form.contains("</form>"), "{id} stands in no form");
+            assert!(form.contains("autocomplete=\"username\" value=\"Файл копии csqttPanel\" readonly hidden"), "{id}: {form}");
         }
     }
 

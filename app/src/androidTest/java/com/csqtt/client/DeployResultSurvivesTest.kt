@@ -318,7 +318,7 @@ class DeployResultSurvivesTest {
             assertTrue(shown("База клиентов: пароли и ссылки всех клиентов"))
             val delete = compose.onAllNodes(hasText("Удалить")).onLast()
             delete.assertIsNotEnabled()
-            compose.onNode(hasSetTextAction()).performTextInput("удалить sanity-csqtt-$id.service вместе с базой")
+            compose.onNode(hasSetTextAction()).performTextInput(" удалить с базой ")
             delete.assertIsEnabled()
             delete.performClick()
             compose.waitUntil(15_000) { shown("Удалено") }

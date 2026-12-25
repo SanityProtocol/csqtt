@@ -613,7 +613,7 @@ internal fun RunQuestion(vps: Int, confirmation: Confirmation, close: () -> Unit
         pauseRow()
         if (phrase != null) {
             Text(stringResource(R.string.server_confirm_type), style = Type.sub, color = Csq.colors.muted)
-            // whole, to be typed as it stands
+            // in any case, spaces at the ends dropped
             Text(phrase, style = Type.mono, color = Csq.colors.text)
             Field(stringResource(R.string.server_confirm_typed), typed, { typed = it }, mono = true)
         }

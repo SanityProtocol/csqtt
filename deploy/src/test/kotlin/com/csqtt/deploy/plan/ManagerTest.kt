@@ -9,7 +9,6 @@ import com.csqtt.deploy.wire.LineCodec
 import com.csqtt.deploy.wire.Report
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
-import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Assert.fail
@@ -48,7 +47,7 @@ class ManagerTest {
             assertTrue(entry.offers.first().recommended)
             val remove = entry.offers.last()
             assertTrue(remove.folded)
-            assertEquals("удалить csqtt.service", remove.confirm)
+            assertEquals("the store stays", "УДАЛИТЬ", remove.confirm)
         }
         // the 2.1 line: «Обновить до 2.6» with its warning, never the plain update
         offers("v219-systemd-noble").let { (entry, actions) ->
@@ -73,7 +72,7 @@ class ManagerTest {
         // the stock uninstall's leftovers: removal only, typed (its store holds the clients)
         offers("v253main-systemd-noble+B13").let { (entry, actions) ->
             assertEquals(listOf(Action.REMOVE_LEFTOVERS), actions)
-            assertNotNull(entry.offers.single().confirm)
+            assertEquals("УДАЛИТЬ С БАЗОЙ", entry.offers.single().confirm)
         }
     }
 
@@ -185,7 +184,7 @@ class ManagerTest {
         assertEquals("csqtt.service", move.expect.unit)
         assertEquals(64, move.expect.binarySha?.length)
         val remove = Proposer.offerPlan(entry, entry.offers.last(), c, inv, carried)
-        assertEquals("удалить csqtt.service", remove.confirm)
+        assertEquals("УДАЛИТЬ", remove.confirm)
         // a stock install's removal lists every object it has before the typed confirmation (B11b)
         assertTrue(remove.will.joinToString(), remove.will.first().startsWith("Будет удалено: csqtt.service, /usr/local/bin/csqtt"))
         assertTrue(remove.will.joinToString(), "База /etc/csqtt останется" in remove.will)
@@ -321,7 +320,8 @@ class ManagerTest {
             assertEquals(listOf(Action.REMOVE_LEFTOVERS), newer.offers.map { it.action })
             // verify N2: its clients are the newer app's to bring back, so its removal is folded and typed, recommended to nobody
             val removal = newer.offers.single()
-            assertTrue(removal.folded && !removal.recommended && removal.confirm != null)
+            assertTrue(removal.folded && !removal.recommended)
+            assertEquals("УДАЛИТЬ С БАЗОЙ", removal.confirm)
             assertEquals("Восстановить можно приложением версии 2.6.1 или новее", newer.note)
         }
     }
@@ -333,7 +333,7 @@ class ManagerTest {
         val remove = entry.offers.single { it.action == Action.REMOVE }
         assertEquals(null, remove.confirm)
         assertTrue(Proposer.offerPlan(entry, remove, c, inv, carried).will.single().contains("«Восстановить» вернёт клиентов"))
-        assertEquals("удалить sanity-csqtt-0a1b2c.service вместе с базой", entry.offers.single { it.action == Action.REMOVE_WITH_STORE }.confirm)
+        assertEquals("УДАЛИТЬ С БАЗОЙ", entry.offers.single { it.action == Action.REMOVE_WITH_STORE }.confirm)
     }
 
     @Test

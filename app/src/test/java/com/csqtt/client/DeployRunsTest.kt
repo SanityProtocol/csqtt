@@ -500,7 +500,7 @@ class DeployRunsTest {
         assertEquals("the read-back, were there one, goes to the profile on that server", 6, remove.request.profile)
 
         val purge = Confirmations.of(oursNow, view, Action.REMOVE_WITH_STORE, 0, host)!!
-        assertEquals("удалить $ours вместе с базой", purge.phrase)
+        assertEquals("the title names the server, the typed words are short", "Удалить $ours вместе с базой?" to "УДАЛИТЬ С БАЗОЙ", purge.title to purge.phrase)
         assertTrue(purge.dropByDefault)
         purge.lead!!.let { lead -> assertTrue(lead, lead.contains("его база клиентов удалится") && lead.contains("вернуть их будет нельзя")) }
         assertEquals(false to "База клиентов: пароли и ссылки всех клиентов", purge.facts.last())
