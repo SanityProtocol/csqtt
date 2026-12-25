@@ -25,6 +25,9 @@ pub(crate) const LOCAL_BUFFER: usize = 64 * 1024;
 /// Packets waiting for a connection's task; one more is lost, as on any full queue, and sent again by the target.
 pub(crate) const QUEUE: usize = 512;
 pub(crate) const HEADERS: usize = 40;
+/// A connection that carried this much since the last time gives its buffers' pages back once they are empty: their place moves
+/// on with every byte, so without that each connection would hold all of them after a while, 384 KB and more.
+const GIVE_BACK: usize = 64 * 1024;
 const MTU: usize = crate::wire_protocol::TUNNEL_TCP_MSS as usize + HEADERS;
 /// Packets made before what arrives waits until they are sent on.
 pub(crate) const BURST: usize = 16;
@@ -157,6 +160,97 @@ impl Pace {
     }
 }
 
+/// The memory of a connection's two buffers, apart from the process's allocator: what was never written takes none, and what
+/// was goes back to the system by [Mapping::give_back] and at the end. The only one that touches the pointer.
+#[cfg(unix)]
+struct Mapping {
+    at: *mut libc::c_void,
+    length: usize,
+}
+
+// the memory is this value's alone
+#[cfg(unix)]
+unsafe impl Send for Mapping {}
+
+#[cfg(unix)]
+impl Mapping {
+    /// With its two parts for the socket, which must be gone before it is. None: the system gives no such memory.
+    fn new(receive: usize, send: usize) -> Option<(Self, tcp::SocketBuffer<'static>, tcp::SocketBuffer<'static>)> {
+        let length = receive + send;
+        let (access, kind) = (libc::PROT_READ | libc::PROT_WRITE, libc::MAP_PRIVATE | libc::MAP_ANONYMOUS);
+        unsafe {
+            let at = libc::mmap(std::ptr::null_mut(), length, access, kind, -1, 0);
+            if at == libc::MAP_FAILED {
+                return None;
+            }
+            let (receive, send) = std::slice::from_raw_parts_mut(at.cast::<u8>(), length).split_at_mut(receive);
+            Some((Self { at, length }, tcp::SocketBuffer::new(receive), tcp::SocketBuffer::new(send)))
+        }
+    }
+
+    /// Only with nothing in either buffer: what was in them is gone after it. Refused, the memory stays, no more.
+    fn give_back(&self) {
+        unsafe { libc::madvise(self.at, self.length, libc::MADV_DONTNEED) };
+    }
+
+    /// Shows a read of what was given back.
+    #[cfg(test)]
+    fn spoil(&self) {
+        unsafe { std::ptr::write_bytes(self.at.cast::<u8>(), 0xee, self.length) };
+    }
+
+    /// Bytes of it that are there now.
+    #[cfg(all(test, target_os = "linux"))]
+    fn there(&self) -> usize {
+        let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as usize;
+        let mut seen = vec![0u8; self.length.div_ceil(page)];
+        assert_eq!(unsafe { libc::mincore(self.at, self.length, seen.as_mut_ptr()) }, 0);
+        seen.iter().filter(|seen| **seen & 1 != 0).count() * page
+    }
+}
+
+#[cfg(unix)]
+impl Drop for Mapping {
+    fn drop(&mut self) {
+        unsafe { libc::munmap(self.at, self.length) };
+    }
+}
+
+/// Whether bytes lie in the receive buffer ahead of a hole. The socket does not say so: its own count is of those before the
+/// hole.
+#[derive(Default)]
+struct Holes {
+    /// The end of the furthest bytes that arrived.
+    arrived: Option<u32>,
+    /// The last word to the target: it has all before this.
+    told: Option<u32>,
+}
+
+impl Holes {
+    fn arrive(&mut self, packet: &[u8]) {
+        let Some(tcp) = tcp_ends(packet).and_then(|_| packet.get(usize::from(packet[0] & 0x0f) * 4..)) else {
+            return;
+        };
+        let total = usize::from(u16::from_be_bytes([packet[2], packet[3]]));
+        let headers = packet.len() - tcp.len() + usize::from(tcp[12] >> 4) * 4;
+        let end = u32::from_be_bytes([tcp[4], tcp[5], tcp[6], tcp[7]]).wrapping_add(total.saturating_sub(headers) as u32);
+        if self.arrived.is_none_or(|arrived| (end.wrapping_sub(arrived) as i32) > 0) {
+            self.arrived = Some(end);
+        }
+    }
+
+    /// A packet of the stack's own, whose IPv4 header is 20 bytes.
+    fn leave(&mut self, packet: &[u8]) {
+        if packet.len() >= HEADERS && packet[33] & 0x10 != 0 {
+            self.told = Some(u32::from_be_bytes([packet[28], packet[29], packet[30], packet[31]]));
+        }
+    }
+
+    fn none(&self) -> bool {
+        self.arrived.zip(self.told).is_some_and(|(arrived, told)| (told.wrapping_sub(arrived) as i32) >= 0)
+    }
+}
+
 /// The way of a stack's packets into the tunnel.
 pub(crate) trait Road {
     /// Takes all of `packets`, in their order.
@@ -183,6 +277,15 @@ pub(crate) struct Stack<R> {
     sockets: SocketSet<'static>,
     handle: SocketHandle,
     answers: mpsc::Receiver<Vec<u8>>,
+    holes: Holes,
+    /// Bytes carried since the buffers' memory was given back.
+    carried: usize,
+    /// After `sockets`, which hold its parts. None: they are the allocator's, and nothing is given back.
+    #[cfg(unix)]
+    memory: Option<Mapping>,
+    /// tests: at every moment it may, with what it gave back spoiled
+    #[cfg(test)]
+    always: bool,
 }
 
 impl<R: Road> Stack<R> {
@@ -203,10 +306,15 @@ impl<R: Road> Stack<R> {
             let _ = addresses.push(IpCidr::new(IpAddress::Ipv4(*own.ip()), 32));
         });
         interface.routes_mut().add_default_ipv4_route(*own.ip()).ok()?;
-        let mut socket = tcp::Socket::new(
-            tcp::SocketBuffer::new(vec![0; RECEIVE_BUFFER]),
-            tcp::SocketBuffer::new(vec![0; send_buffer]),
-        );
+        let plain = |size: usize| tcp::SocketBuffer::new(vec![0; size]);
+        #[cfg(unix)]
+        let (memory, receive, send) = match Mapping::new(RECEIVE_BUFFER, send_buffer) {
+            Some((memory, receive, send)) => (Some(memory), receive, send),
+            None => (None, plain(RECEIVE_BUFFER), plain(send_buffer)),
+        };
+        #[cfg(not(unix))]
+        let (receive, send) = (plain(RECEIVE_BUFFER), plain(send_buffer));
+        let mut socket = tcp::Socket::new(receive, send);
         socket.set_timeout(Some(smoltcp::time::Duration::from_secs(SILENCE)));
         // the app's own writes are whole messages already, and an SSH keystroke must not wait for an answer
         socket.set_nagle_enabled(false);
@@ -214,7 +322,22 @@ impl<R: Road> Stack<R> {
         socket.connect(interface.context(), to, (*own.ip(), own.port())).ok()?;
         let mut sockets = SocketSet::new(Vec::with_capacity(1));
         let handle = sockets.add(socket);
-        Some(Self { road, quiet, started, wire, interface, sockets, handle, answers })
+        Some(Self {
+            road,
+            quiet,
+            started,
+            wire,
+            interface,
+            sockets,
+            handle,
+            answers,
+            holes: Holes::default(),
+            carried: 0,
+            #[cfg(unix)]
+            memory,
+            #[cfg(test)]
+            always: false,
+        })
     }
 
     fn now(&self) -> StackInstant {
@@ -225,11 +348,16 @@ impl<R: Road> Stack<R> {
         self.sockets.get_mut(self.handle)
     }
 
+    /// What arrived is taken in, and what there is to say is made.
+    fn poll(&mut self, now: StackInstant) {
+        self.interface.poll(now, &mut self.wire, &mut self.sockets);
+        self.wire.leaving.iter().for_each(|packet| self.holes.leave(packet));
+    }
+
     /// Everything the stack has to say now, on its way.
     pub(crate) async fn flush(&mut self) {
         loop {
-            let now = self.now();
-            self.interface.poll(now, &mut self.wire, &mut self.sockets);
+            self.poll(self.now());
             if self.wire.leaving.is_empty() {
                 return;
             }
@@ -258,9 +386,32 @@ impl<R: Road> Stack<R> {
     }
 
     fn arrive(&mut self, packet: Vec<u8>) {
-        self.wire.arrived.push_back(packet);
-        while let Ok(packet) = self.answers.try_recv() {
+        let mut next = Some(packet);
+        while let Some(packet) = next {
+            self.holes.arrive(&packet);
             self.wire.arrived.push_back(packet);
+            next = self.answers.try_recv().ok();
+        }
+    }
+
+    /// The buffers' memory goes back to the system when enough was carried and nothing is in them.
+    fn give_back(&mut self) {
+        let enough = self.carried >= GIVE_BACK;
+        #[cfg(test)]
+        let enough = enough || self.always;
+        let socket = self.sockets.get::<tcp::Socket>(self.handle);
+        let empty = socket.recv_queue() == 0 && socket.send_queue() == 0 && self.wire.arrived.is_empty();
+        if !enough || !empty || !self.holes.none() {
+            return;
+        }
+        self.carried = 0;
+        #[cfg(unix)]
+        if let Some(memory) = &self.memory {
+            memory.give_back();
+            #[cfg(test)]
+            if self.always {
+                memory.spoil();
+            }
         }
     }
 
@@ -295,14 +446,14 @@ impl<R: Road> Stack<R> {
             self.flush().await;
             // to the app
             let socket = self.socket();
-            let (mut stuck, mut moved) = (false, false);
+            let (mut stuck, mut moved) = (false, 0);
             while socket.can_recv() {
                 match socket.recv(|bytes| match local.try_write(bytes) {
                     Ok(written) => (written, Ok(written)),
                     Err(error) => (0, Err(error)),
                 }) {
                     Ok(Ok(0)) => return self.abort().await,
-                    Ok(Ok(_)) => moved = true,
+                    Ok(Ok(written)) => moved += written,
                     Ok(Err(error)) if error.kind() == ErrorKind::WouldBlock => {
                         stuck = true;
                         break;
@@ -338,7 +489,7 @@ impl<R: Road> Stack<R> {
                         }
                     }
                     Ok(Ok(read)) => {
-                        moved = true;
+                        moved += read;
                         pace.gave(read, Instant::now());
                     }
                     Ok(Err(error)) if error.kind() == ErrorKind::WouldBlock => break,
@@ -353,12 +504,14 @@ impl<R: Road> Stack<R> {
                 // the stack's own timer runs for an idle connection too: it is set only while bytes wait for the target's word
                 let owed = socket.send_queue() > 0;
                 socket.set_timeout(owed.then_some(smoltcp::time::Duration::from_secs(SILENCE)));
-                if (heard_out || said_all) && (moved || linger.is_none()) {
+                if (heard_out || said_all) && (moved > 0 || linger.is_none()) {
                     linger = Some(tokio::time::Instant::now() + after);
                 }
             }
             let more = !heard_out && !held && socket.can_send();
+            self.carried += moved;
             self.flush().await;
+            self.give_back();
             let end = linger.unwrap_or_else(tokio::time::Instant::now);
             let alive = tokio::select! {
                 alive = self.wait() => alive,
@@ -526,6 +679,254 @@ pub(crate) mod tests {
             let now = stack.now();
             assert_eq!(stack.interface.poll_delay(now, &stack.sockets).is_some(), timer);
         }
+    }
+
+    /// 1 MB each way touches every page of both buffers; none stays with a connection that is idle again, and what comes
+    /// after is whole.
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_idle_connection_holds_little_memory() {
+        let mut stack = connected(Quiet::Stays(Duration::from_secs(1))).await;
+        let (app, local) = pair().await;
+        let (mut reader, mut writer) = app.into_split();
+        let talk = tokio::spawn(async move {
+            reader.read_exact(&mut [0; 14]).await.unwrap();
+            for round in 0..3u8 {
+                let sent: Vec<u8> = (0..1_000_000u32).map(|i| (i.wrapping_mul(2_654_435_761) >> 24) as u8 ^ round).collect();
+                let mut back = vec![0; sent.len()];
+                let (wrote, read) = tokio::join!(writer.write_all(&sent), reader.read_exact(&mut back));
+                (wrote.unwrap(), read.unwrap());
+                assert!(back == sent, "round {round}");
+            }
+            (reader, writer)
+        });
+        let ends = tokio::select! {
+            _ = stack.carry(local) => panic!("it ended"),
+            ends = talk => ends.unwrap(),
+        };
+        let there = stack.memory.as_ref().unwrap().there();
+        assert!(there <= 2 * GIVE_BACK, "{there} bytes held of {}", RECEIVE_BUFFER + 65_536);
+        drop(ends);
+    }
+
+    /// Numbers that are the same in every run of a seed.
+    struct Dice(u64);
+
+    impl Dice {
+        fn below(&mut self, most: u64) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0 % most
+        }
+    }
+
+    /// The byte at `at` of a stream: no two places near each other look alike, and it is never what [Mapping::spoil] writes
+    /// for long.
+    fn byte(at: usize, way: u32) -> u8 {
+        ((at as u32 ^ way).wrapping_mul(2_654_435_761) >> 24) as u8
+    }
+
+    /// Adds `by` to a sequence number of the far end in a packet: its own (`own`), or the word to it.
+    fn shift(packet: &mut [u8], own: bool, by: u32) {
+        let at = if own { 24 } else { 28 };
+        if !own && packet[33] & 0x10 == 0 {
+            return;
+        }
+        let number = u32::from_be_bytes(packet[at..at + 4].try_into().unwrap()).wrapping_add(by);
+        packet[at..at + 4].copy_from_slice(&number.to_be_bytes());
+        packet[36..38].fill(0);
+        let address = |at: usize| Ipv4Addr::new(packet[at], packet[at + 1], packet[at + 2], packet[at + 3]);
+        let sum = crate::direct_relay::tcp_checksum_v4(address(12), address(16), &packet[20..]);
+        packet[36..38].copy_from_slice(&sum.to_be_bytes());
+    }
+
+    /// One connection over a link that loses, reorders and repeats, on a clock of its own: every byte is checked on both
+    /// sides, and the memory is given back, and spoiled, at every moment it may be. The far end's numbers begin just below
+    /// 2^32. Returns how often it was given back, and how often only a hole forbade it.
+    fn stream(seed: u64) -> (usize, usize) {
+        let mut dice = Dice(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
+        let (own, target): (SocketAddrV4, SocketAddrV4) =
+            ("10.66.67.2:2000".parse().unwrap(), format!("{TARGET}:22").parse().unwrap());
+        let (tap, _never) = mpsc::unbounded_channel();
+        let (_answers, receiver) = mpsc::channel(1);
+        let mut stack = Stack::new(Tap(tap), Quiet::Stays(HOUR), own, target, 32_768, receiver).unwrap();
+        stack.always = true;
+        let mut wire = Wire::default();
+        let mut config = Config::new(HardwareAddress::Ip);
+        config.random_seed = seed;
+        let mut interface = Interface::new(config, &mut wire, StackInstant::ZERO);
+        interface.update_ip_addrs(|a| a.push(IpCidr::new(IpAddress::Ipv4(*target.ip()), 32)).unwrap());
+        interface.routes_mut().add_default_ipv4_route(*target.ip()).unwrap();
+        let buffer = || tcp::SocketBuffer::new(vec![0; 65_536]);
+        let mut sockets = SocketSet::new(Vec::new());
+        let mut far = tcp::Socket::new(buffer(), buffer());
+        far.listen(22).unwrap();
+        let far = sockets.add(far);
+
+        let down = 20_000 + dice.below(400_000) as usize;
+        let up = dice.below(60_000) as usize;
+        let (loses, repeats, jitter) = (dice.below(8), dice.below(5), 1 + dice.below(30_000));
+        let (mut sent, mut heard) = ([0usize; 2], [0usize; 2]);
+        let (mut given, mut forbidden) = (0, 0);
+        let mut by = None;
+        // what is under way: when it arrives, in what order it left, whether to the stack
+        let mut link = std::collections::BTreeMap::<(i64, usize, bool), Vec<u8>>::new();
+        let (mut now, mut order) = (0i64, 0usize);
+        while heard != [down, up] {
+            assert!(now < 3_600_000_000, "seed {seed}: it stands still at {heard:?} of {down} and {up}");
+            let mut look = |stack: &mut Stack<Tap>| {
+                let socket = stack.sockets.get::<tcp::Socket>(stack.handle);
+                let empty = socket.recv_queue() == 0 && socket.send_queue() == 0 && stack.wire.arrived.is_empty();
+                given += usize::from(empty && stack.holes.none());
+                forbidden += usize::from(empty && !stack.holes.none());
+                stack.give_back();
+            };
+            while link.first_key_value().is_some_and(|(key, _)| key.0 <= now) {
+                let ((_, _, here), packet) = link.pop_first().unwrap();
+                if here { stack.arrive(packet) } else { wire.arrived.push_back(packet) }
+                look(&mut stack);
+            }
+            let at = StackInstant::from_micros(now);
+            stack.poll(at);
+            look(&mut stack);
+            interface.poll(at, &mut wire, &mut sockets);
+            let near = stack.socket();
+            while near.can_recv() && dice.below(4) != 0 {
+                let most = 1 + dice.below(5_000) as usize;
+                let from = heard[0];
+                heard[0] += near
+                    .recv(|bytes| {
+                        let taken = bytes.len().min(most);
+                        for (index, got) in bytes[..taken].iter().enumerate() {
+                            assert!(*got == byte(from + index, 1), "seed {seed}: byte {} of the download is wrong", from + index);
+                        }
+                        (taken, taken)
+                    })
+                    .unwrap();
+            }
+            look(&mut stack);
+            let near = stack.socket();
+            // as carry() has it: after a run of losses the far end waits a minute with a resend
+            let owed = near.send_queue() > 0;
+            near.set_timeout(owed.then_some(smoltcp::time::Duration::from_secs(SILENCE)));
+            if near.can_send() && sent[1] < up {
+                let end = up.min(sent[1] + 1 + dice.below(4_000) as usize);
+                sent[1] += near.send_slice(&(sent[1]..end).map(|at| byte(at, 2)).collect::<Vec<_>>()).unwrap();
+            }
+            look(&mut stack);
+            let there = sockets.get_mut::<tcp::Socket>(far);
+            if there.can_send() && sent[0] < down {
+                let end = down.min(sent[0] + 1 + dice.below(30_000) as usize);
+                sent[0] += there.send_slice(&(sent[0]..end).map(|at| byte(at, 1)).collect::<Vec<_>>()).unwrap();
+            }
+            while there.can_recv() {
+                let from = heard[1];
+                heard[1] += there
+                    .recv(|bytes| {
+                        let right = bytes.iter().enumerate().all(|(index, got)| *got == byte(from + index, 2));
+                        assert!(right, "seed {seed}: the upload is wrong after byte {from}");
+                        (bytes.len(), bytes.len())
+                    })
+                    .unwrap();
+            }
+            stack.poll(at);
+            interface.poll(at, &mut wire, &mut sockets);
+            look(&mut stack);
+            for (here, leaving) in [(false, &mut stack.wire.leaving), (true, &mut wire.leaving)] {
+                for mut packet in leaving.drain(..) {
+                    if here {
+                        let isn = || u32::from_be_bytes(packet[24..28].try_into().unwrap());
+                        let by = *by.get_or_insert_with(|| (u32::MAX - dice.below(down as u64) as u32).wrapping_sub(isn()));
+                        shift(&mut packet, true, by);
+                    } else {
+                        shift(&mut packet, false, by.unwrap_or(0).wrapping_neg());
+                    }
+                    for _ in 0..1 + usize::from(dice.below(100) < repeats) {
+                        order += 1;
+                        if dice.below(100) >= loses {
+                            link.insert((now + 10_000 + dice.below(jitter) as i64, order, here), packet.clone());
+                        }
+                    }
+                }
+            }
+            let mut delays = [stack.interface.poll_delay(at, &stack.sockets), interface.poll_delay(at, &sockets)]
+                .into_iter()
+                .flatten()
+                .map(|delay| now + delay.total_micros() as i64)
+                .chain(link.first_key_value().map(|(key, _)| key.0))
+                .min()
+                .unwrap_or(now);
+            if sent != [down, up] || stack.socket().can_recv() {
+                // the two ends go on by themselves
+                delays = delays.min(now + 5_000);
+            }
+            now = delays.max(now + 100);
+        }
+        (given, forbidden)
+    }
+
+    const HOUR: Duration = Duration::from_secs(3600);
+
+    /// The proof that nothing is in the buffers holds at every moment, over loss, reordering, repeats and the numbers' wrap.
+    #[test]
+    fn no_byte_is_lost_with_the_memory_given_back() {
+        let runs: u64 = std::env::var("CSQTT_STREAMS").ok().and_then(|runs| runs.parse().ok()).unwrap_or(400);
+        let next = std::sync::atomic::AtomicU64::new(1);
+        let sums = [const { std::sync::atomic::AtomicUsize::new(0) }; 2];
+        let relaxed = std::sync::atomic::Ordering::Relaxed;
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                scope.spawn(|| {
+                    loop {
+                        let seed = next.fetch_add(1, relaxed);
+                        if seed > runs {
+                            return;
+                        }
+                        let (given, forbidden) = stream(seed);
+                        sums[0].fetch_add(given, relaxed);
+                        sums[1].fetch_add(forbidden, relaxed);
+                    }
+                });
+            }
+        });
+        let [given, forbidden] = sums.map(|sum| sum.into_inner());
+        println!("{runs} streams: given back {given} times, {forbidden} times only a hole forbade it");
+        assert!(given > 50 * runs as usize && forbidden > 10 * runs as usize, "{given} and {forbidden}: too few to say anything");
+    }
+
+    /// Bytes ahead of a hole are in the buffer though the socket counts none: the pages stay until the hole is filled.
+    #[test]
+    fn bytes_ahead_of_a_hole_keep_the_memory() {
+        let (own, target) = ("10.66.67.2:2000".parse().unwrap(), format!("{TARGET}:22").parse().unwrap());
+        let arrives = |seq: u32, payload: &[u8]| {
+            let mut bytes = vec![0; HEADERS + payload.len()];
+            assert!(crate::direct_relay::craft_tcp_packet_into(target, own, seq, 1, 0x10, payload, &mut bytes));
+            bytes
+        };
+        let leaves = |ack: u32| {
+            let mut bytes = vec![0; HEADERS];
+            assert!(crate::direct_relay::craft_tcp_packet_into(own, target, 1, ack, 0x10, &[], &mut bytes));
+            bytes
+        };
+        // the numbers pass their end on the way
+        let start = u32::MAX - 150;
+        let mut holes = Holes::default();
+        assert!(!holes.none(), "nothing is known yet");
+        holes.arrive(&arrives(start, &[1; 100]));
+        assert!(!holes.none(), "arrived and not told of yet");
+        holes.leave(&leaves(start.wrapping_add(100)));
+        assert!(holes.none());
+        holes.arrive(&arrives(start.wrapping_add(200), &[3; 100]));
+        holes.leave(&leaves(start.wrapping_add(100)));
+        assert!(!holes.none(), "a hole of 100 bytes");
+        holes.arrive(&arrives(start.wrapping_add(100), &[2; 100]));
+        assert!(!holes.none());
+        holes.leave(&leaves(start.wrapping_add(300)));
+        assert!(holes.none());
+        // an old one again changes nothing
+        holes.arrive(&arrives(start, &[1; 100]));
+        assert!(holes.none());
     }
 
     /// One side has said all it had: the other's bytes still come, and with none the connection ends after its time.
