@@ -1,7 +1,9 @@
 package com.csqtt.client
 
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.asFlow
 import kotlinx.coroutines.flow.emptyFlow
+import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
@@ -142,16 +144,37 @@ class ShareStartTest {
             val among = all.min()..all.max()
             val seen = ShareAdb.Seen()
             assertEquals(debugging.localPort, ShareAdb.debuggingPort(emptyFlow(), seen, among))
-            assertTrue(seen.taken.get() >= 4)
+            assertTrue(seen.unannounced.get())
             // an announced one is asked too, and comes without a look at the others
             val quick = ShareAdb.Seen()
             assertEquals(debugging.localPort, ShareAdb.debuggingPort((others + debugging).map { it.localPort }.asFlow(), quick, among))
             assertEquals(0, quick.taken.get())
+            // announced while the look goes on: the log does not say that it was not
+            val late = ShareAdb.Seen()
+            val taken = others.map { it.localPort }
+            assertEquals(debugging.localPort, ShareAdb.debuggingPort(flow { delay(2_500); emit(debugging.localPort) }, late, among) { it in taken })
+            assertEquals(3, late.taken.get())
+            assertFalse(late.unannounced.get())
             // off: nothing answers as it does
             debugging.close()
             assertNull(ShareAdb.debuggingPort(others.map { it.localPort }.asFlow(), ShareAdb.Seen(), among))
         } finally {
             (others + debugging).forEach { it.close() }
+        }
+    }
+
+    @Test
+    fun aPhoneSlowToSayWhichPortsAreTaken() = runBlocking {
+        // the set-up on a Galaxy S20, behind the phone's settings: 8 s for all its ports, one by one
+        val debugging = listener("STLS")
+        try {
+            val port = debugging.localPort
+            assertEquals(port, ShareAdb.debuggingPort(emptyFlow(), ShareAdb.Seen(), port - 999..port) {
+                Thread.sleep(9)
+                it == port
+            })
+        } finally {
+            debugging.close()
         }
     }
 

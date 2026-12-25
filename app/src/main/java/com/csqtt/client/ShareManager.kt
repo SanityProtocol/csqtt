@@ -592,7 +592,7 @@ internal object ShareManager {
             val seen = ShareAdb.Seen()
             val port = ShareAdb.connectPort(app, seen)
             if (port == null) say("port", "Порт отладки не найден: $seen")
-            else if (seen.taken.get() > 0) say("port", "Телефон не объявил порт отладки, CSQTT нашёл его сам")
+            else if (seen.unannounced.get()) say("port", "Телефон не объявил порт отладки, CSQTT нашёл его сам")
             return port
         }
 

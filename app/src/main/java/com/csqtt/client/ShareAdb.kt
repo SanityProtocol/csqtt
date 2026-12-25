@@ -6,6 +6,7 @@ import android.net.nsd.NsdServiceInfo
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.channels.awaitClose
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
@@ -26,6 +27,7 @@ import java.net.Socket
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.coroutines.resume
 
@@ -110,8 +112,10 @@ internal object ShareAdb {
         /** Announced by this phone, and by another one of the network. */
         val ours = AtomicInteger()
         val foreign = AtomicInteger()
-        /** Taken by somebody on this phone, in the last look at each port. */
+        /** Taken by somebody on this phone: the most in one look at its ports. */
         val taken = AtomicInteger()
+        /** The port came of such a look and not of an announcement. */
+        val unannounced = AtomicBoolean()
 
         override fun toString() = "объявлений этого телефона ${ours.get()}, чужих ${foreign.get()}, занятых портов ${taken.get()}"
     }
@@ -119,23 +123,38 @@ internal object ShareAdb {
     /**
      * The port this phone's debugging takes csqtt at; null: none in [PORT_MS]. It is announced once, as the debugging is
      * switched on, and Android 13 drops what is announced 10 s after the last search by anyone: found no more, though it is
-     * open. So after [QUIET_MS] the phone's own ports are looked at as well. Either way a port is one that answers as it does.
+     * open. A debugging started over, as USB debugging's switch does on a Samsung, may not be announced anew either. So after
+     * [QUIET_MS] the phone's own ports are looked at as well. Either way a port is one that answers as it does.
      */
     suspend fun connectPort(context: Context, seen: Seen): Int? = debuggingPort(ports(context, CONNECT, seen), seen)
 
-    internal suspend fun debuggingPort(announced: Flow<Int>, seen: Seen, among: IntRange = OWN_PORTS): Int? = withTimeoutOrNull(PORT_MS) {
+    internal suspend fun debuggingPort(
+        announced: Flow<Int>, seen: Seen, among: IntRange = OWN_PORTS, isTaken: (Int) -> Boolean = ::taken,
+    ): Int? = withTimeoutOrNull(PORT_MS) {
         channelFlow {
-            fun ask(port: Int) = launch(Dispatchers.IO) { if (greets(port)) send(port) }
-            launch { announced.collect { ask(it) } }
+            fun ask(port: Int, announced: Boolean) = launch(Dispatchers.IO) {
+                if (!greets(port)) return@launch
+                if (!announced) seen.unannounced.set(true)
+                send(port)
+            }
+            launch { announced.collect { ask(it, announced = true) } }
             launch(Dispatchers.IO) {
                 while (true) {
                     delay(QUIET_MS)
-                    val taken = among.filter {
-                        ensureActive()
-                        taken(it)
+                    val count = AtomicInteger()
+                    // one by one it takes a Galaxy S20 8 s on the cores it gives an app behind another: too long for [PORT_MS]
+                    coroutineScope {
+                        repeat(LOOKERS) { first ->
+                            launch {
+                                for (port in among.first + first..among.last step LOOKERS) {
+                                    ensureActive()
+                                    if (!isTaken(port)) continue
+                                    seen.taken.accumulateAndGet(count.incrementAndGet()) { most, now -> maxOf(most, now) }
+                                    ask(port, announced = false)
+                                }
+                            }
+                        }
                     }
-                    seen.taken.set(taken.size)
-                    taken.forEach { ask(it) }
                 }
             }
         }.firstOrNull()
@@ -229,6 +248,7 @@ internal object ShareAdb {
     private const val JOB_MS = 25_000L
     private const val PORT_MS = 10_000L
     private const val QUIET_MS = 2_000L
+    private const val LOOKERS = 4
     private const val GREET_MS = 1_000
 }
 
