@@ -41,8 +41,9 @@ serde_json = "1.0.151"
 sha1 = "0.11.0"
 sha2 = "0.11.0"
 # the connections the core itself dials (dial.rs). Newer than the 0.12 netstack-smoltcp stands on: 0.12 sends a whole window
-# again whenever an answer is 5 ms later than usual
-smoltcp = { version = "0.14", default-features = false, features = ["std", "medium-ip", "proto-ipv4", "socket-tcp"] }
+# again whenever an answer is 5 ms later than usual. 32 holes: packets come out of order across the streams, and past the
+# default 4 the rest of a window is thrown away
+smoltcp = { version = "0.14", default-features = false, features = ["std", "medium-ip", "proto-ipv4", "socket-tcp", "assembler-max-segment-count-32"] }
 socket2 = "0.6.5"
 tokio = { version = "1.53.1", features = ["macros", "rt-multi-thread", "net", "signal", "sync", "time", "io-util", "io-std"] }
 tokio-util = "0.7.19"

@@ -707,6 +707,7 @@ impl Dispatcher {
             listen,
             tun_uds,
             None,
+            None,
             pool,
             stats,
             cancel,
@@ -720,6 +721,7 @@ impl Dispatcher {
         listen: &str,
         tun_uds: Option<String>,
         share_uds: Option<String>,
+        proxy: Option<Arc<crate::proxy::Proxy>>,
         pool: Arc<PacketPool>,
         stats: Arc<Stats>,
         cancel: CancellationToken,
@@ -801,7 +803,16 @@ impl Dispatcher {
         #[cfg(not(unix))]
         let _ = share_uds;
 
-        if let Some(name) = tun_uds {
+        if let Some(proxy) = proxy {
+            // card p3-proxy-core: the SOCKS5 port in the TUN's place
+            let start = |name, task: std::pin::Pin<Box<dyn Future<Output = ()> + Send>>| {
+                spawn_critical(name, dispatcher.cancel.clone(), dispatcher.termination.clone(), task)
+            };
+            let up = start("proxy uplink", Box::pin(proxy.clone().send_up(dispatcher.clone(), stats.clone())));
+            let down = start("proxy downlink", Box::pin(proxy.take_down(dispatcher.clone(), stats)));
+            dispatcher.tasks.lock().await.extend([up, down]);
+            Ok((dispatcher, "0".to_owned()))
+        } else if let Some(name) = tun_uds {
             crate::log_error!("[КЛИЕНТ] Запуск UDS-слушателя: {name} для получения TUN FD...");
             let bind_name = name.clone();
             let receiver = match tokio::task::spawn_blocking(move || {
@@ -964,6 +975,11 @@ impl Dispatcher {
         if let Some(packet) = channels.allocation.try_send_fast(packet) {
             let _ = channels.allocation.send(packet).await;
         }
+    }
+
+    /// Card p3-proxy-core: until something is in the inbound queue, for its one reader.
+    pub(crate) async fn inbound_ready(&self) {
+        self.tun_wake.notified().await;
     }
 
     #[inline(always)]
@@ -2413,6 +2429,7 @@ mod tests {
             "127.0.0.1:0",
             None,
             Some(name.clone()),
+            None,
             pool.clone(),
             Arc::new(Stats::default()),
             cancel.clone(),
@@ -2525,6 +2542,7 @@ mod tests {
                 "127.0.0.1:0",
                 Some(vpn_name.clone()),
                 Some(share_name.clone()),
+                None,
                 pool.clone(),
                 Arc::new(Stats::default()),
                 cancel.clone(),

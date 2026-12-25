@@ -38,6 +38,7 @@ mod ping;
 mod probe;
 mod profiles;
 mod protocol;
+mod proxy;
 mod repair;
 #[path = "../shared/rtp_shape.rs"]
 mod rtp_shape;
@@ -48,6 +49,7 @@ mod sni;
 #[path = "../shared/spsc_ring.rs"]
 mod spsc_ring;
 mod srtp_mode;
+mod stack;
 mod stats;
 mod stream_demand;
 mod stun_codec;
@@ -197,6 +199,9 @@ struct Arguments {
     /// Card p3-share-path («Раздать VPN»): the socket the app hands the share tun over, beside the VPN's (share.rs)
     #[arg(long, default_value = "")]
     share_uds: String,
+    /// Card p3-proxy-core («Только прокси»): a SOCKS5 port in the TUN's place (proxy.rs)
+    #[arg(long, default_value_t = false)]
+    proxy: bool,
     #[arg(long, default_value_t = false)]
     validate_vk_hashes: bool,
     /// Card p3-ping-light: one press of «Пинг» (ping.rs) — the rows on stdin, a `PING` event each, no session
@@ -389,6 +394,11 @@ async fn run(arguments: Arguments) -> Result<i32> {
         crate::log_error!(
             "[КЛИЕНТ] Ключ устройства не разобран (нужны 32 шестнадцатеричных знака): подключаемся без id устройства"
         );
+    }
+    let proxy_password = std::env::var(proxy::PASSWORD_ENV).unwrap_or_default();
+    if arguments.proxy && proxy_password.is_empty() {
+        // without one any app of the phone could use the tunnel
+        bail!("[КЛИЕНТ] Нужен пароль прокси в переменной {}", proxy::PASSWORD_ENV);
     }
     let mut stdin = spawn_stdin_reader();
     let cancel = CancellationToken::new();
@@ -685,10 +695,12 @@ async fn run(arguments: Arguments) -> Result<i32> {
         ip_is_whitelist: arguments.ip_whitelist,
         ip_rules: Arc::new(ip_rules),
     };
+    let proxy = arguments.proxy.then(|| proxy::Proxy::new(proxy_password, events.clone()));
     let dispatcher_result = Dispatcher::start_with_domain_routing(
         &arguments.listen,
         tun_uds,
         share_uds,
+        proxy.clone(),
         pool.clone(),
         stats.clone(),
         cancel.clone(),
@@ -720,6 +732,7 @@ async fn run(arguments: Arguments) -> Result<i32> {
         events.clone(),
         finish_js_calls.clone(),
         dispatcher.clone(),
+        proxy,
         stdin,
     );
     let local_port: Arc<str> = Arc::from(local_port);
@@ -1243,6 +1256,7 @@ fn normalize_cli_argument(argument: String) -> String {
         "salt",
         "tun-uds",
         "share-uds",
+        "proxy",
         "validate-vk-hashes",
         "ping",
         "adb",
@@ -1505,6 +1519,7 @@ fn start_control_input(
     events: Events,
     finish_js_calls: Arc<AtomicBool>,
     dispatcher: Arc<Dispatcher>,
+    proxy: Option<Arc<proxy::Proxy>>,
     mut stdin: tokio::sync::mpsc::Receiver<StdinLine>,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
@@ -1570,6 +1585,8 @@ fn start_control_input(
                         crate::probe::start(dispatcher.clone(), args, events.clone());
                     } else if let Some(args) = line.strip_prefix("DIAL|") {
                         crate::dial::start(dispatcher.clone(), args, events.clone());
+                    } else if let (Some(proxy), Some(args)) = (&proxy, line.strip_prefix("PROXY|")) {
+                        proxy.command(args, dispatcher.share.tunnel(), &cancel);
                     }
                 }
             }
@@ -2217,6 +2234,7 @@ mod worker_count_tests {
             Events::new(false),
             Arc::new(AtomicBool::new(false)),
             dispatcher,
+            None,
             receiver,
         );
         for command in ["RESUME", "WAKE"] {
@@ -2251,6 +2269,7 @@ mod worker_count_tests {
             Events::new(false),
             Arc::new(AtomicBool::new(false)),
             dispatcher,
+            None,
             receiver,
         );
         let mut rest = crate::call_traffic::words().rest;

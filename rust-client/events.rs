@@ -213,6 +213,11 @@ impl Events {
         self.emit("DIAL", || payload);
     }
 
+    /// Card p3-proxy-core: the proxy's port (proxy.rs)
+    pub fn proxy(&self, payload: serde_json::Value) {
+        self.emit("PROXY", || payload);
+    }
+
     /// Card p3-ping-light: one row's ping (ping.rs `Outcome`)
     pub fn ping(&self, payload: serde_json::Value) {
         self.emit("PING", || payload);
