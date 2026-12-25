@@ -1134,9 +1134,17 @@ fn set_kernel_parameter(path: &str, value: &str) {
     }
 }
 
+/// How many packets wait for this program on the way to the phones. Linux's own default for a TUN device: a short queue (48
+/// until 2.6.1) drops packets whenever the program does not get to run in time, and the site's sender slows down for each loss.
+const TUN_QUEUE_PACKETS: &str = "500";
+
+fn tun_queue_args(tun_iface: &str) -> [&str; 6] {
+    ["link", "set", "dev", tun_iface, "txqueuelen", TUN_QUEUE_PACKETS]
+}
+
 fn set_tun_txqueuelen(tun_iface: &str) {
     match std::process::Command::new("ip")
-        .args(["link", "set", "dev", tun_iface, "txqueuelen", "48"])
+        .args(tun_queue_args(tun_iface))
         .output()
     {
         Ok(output) if output.status.success() => {}
@@ -1641,6 +1649,12 @@ const _: () = {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_tun_queue_holds_five_hundred_packets() {
+        // card p3-last-fixes: with 48 the server dropped packets towards the phones and downloads were slower
+        assert_eq!(tun_queue_args("csqtt0"), ["link", "set", "dev", "csqtt0", "txqueuelen", "500"]);
+    }
 
     #[test]
     fn the_managed_rules_hold_no_mss_clamp_and_the_start_purges_the_last_pair() {

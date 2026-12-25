@@ -123,6 +123,26 @@ internal object StopCause {
 
     fun passwordRefused(coreLine: String): String? = PASSWORD_REFUSED.takeIf { coreLine.contains("неверный пароль") }
 
+    /** Card p3-last-fixes (the operator, 2026-12-25): the owner switched this key off. */
+    const val KEY_DISABLED = "Ваш ключ деактивирован"
+
+    /** Card p3-last-fixes: the key's days are over. */
+    const val KEY_EXPIRED = "Срок действия вашего ключа истёк"
+
+    const val PROTOCOL_DIFFERS = "Клиент и сервер используют разные версии протокола; выполните деплой из этой версии приложения"
+
+    /**
+     * The server's refusal in the app's words: [coreLine] is the core's own — its fatal event, a worker's line, or a cause an
+     * earlier version stored — and carries the core's mark («FATAL_AUTH: …»), which no screen shows. Null for any other line.
+     */
+    fun refused(coreLine: String): String? =
+        deviceLimit(coreLine) ?: deviceBound(coreLine) ?: passwordRefused(coreLine) ?: when {
+            coreLine.contains("аккаунт деактивирован") -> KEY_DISABLED
+            coreLine.contains("срок действия пароля истёк") -> KEY_EXPIRED
+            coreLine.contains("разные версии протокола") -> PROTOCOL_DIFFERS
+            else -> null
+        }
+
     fun startError(message: String?): String = "Ошибка запуска: ${message?.trim()?.takeIf { it.isNotEmpty() } ?: "неизвестная"}"
 
     /**
@@ -222,10 +242,12 @@ internal object StopCause {
 
     /**
      * At the app's start, a cause an earlier process stored is shown only while no run is on or starting and none is
-     * held: a system restart's restore that began meanwhile is the state, not the old stop.
+     * held: a system restart's restore that began meanwhile is the state, not the old stop. One stored before 2.6.1 can be
+     * the core's own line, mark and all: it is said in the app's words.
      */
     fun restored(stored: String?, running: Boolean, starting: Boolean, current: String?): String? =
         stored?.trim()?.takeIf { it.isNotEmpty() && !running && !starting && current == null }
+            ?.let { refused(it) ?: withoutCoreMarks(it) }
 }
 
 /** What a fatal word of the core comes to ([RunKeeps.onFatal]). */
@@ -333,7 +355,7 @@ internal object RunKeeps {
             ServerCallsWord.fallsBack(code) -> CoreFatal.ServerCalls(code, message)
             // the server's own refusals in the app's words: the event is the run's first cause, before any line of the log
             // (the review's F1 of p3-b4b2-pause: «Обновить с сервера» keys on PASSWORD_REFUSED)
-            refusal == null -> CoreFatal.Stop(StopCause.deviceLimit(message) ?: StopCause.deviceBound(message) ?: StopCause.passwordRefused(message) ?: message)
+            refusal == null -> CoreFatal.Stop(StopCause.refused(message) ?: message)
             else -> CoreFatal.Hold(refusal)
         }
     }

@@ -173,7 +173,16 @@ internal fun unreadLine(event: TunnelEventParser.Event.Unread): String = when (e
 /** A DNS pair by its provider's name ([DnsProviders], the one table); any other pair is the user's own. */
 internal fun dnsProfileName(dns: String): String = DnsProviders.of(dns)?.name ?: "Пользовательский DNS"
 
-internal fun withoutLogStickers(message: String): String = message
+/**
+ * The core's mark on a refusal («FATAL_AUTH: …», a worker's «AUTH_RETRY: …» copy of it): the core, this app's reading of its
+ * lines and csq-socks go by it, and no screen shows it (the operator, 2026-12-25).
+ */
+private val CORE_MARK = Regex("\\b(?:FATAL_[A-Z_]+|(?:AUTH|PROTOCOL)_RETRY):\\s*")
+
+internal fun withoutCoreMarks(text: String): String = text.replace(CORE_MARK, "")
+
+/** Every record of «Логи» and every cause of a stop passes here before it is kept: without stickers and the core's marks. */
+internal fun withoutLogStickers(message: String): String = withoutCoreMarks(message)
     .replace(LOG_STICKERS) { symbol ->
         symbol.value.takeIf { it == "✓" || it == "✗" }.orEmpty()
     }
@@ -2474,25 +2483,8 @@ object TunnelManager {
                         return@forEachLine
                     }
 
-                    if (lineTrim.contains("FATAL_AUTH") || lineTrim.contains("AUTH_RETRY")) {
-                        // (a refused password is StopCause.PASSWORD_REFUSED, the device limit DEVICE_LIMIT)
-                        val reason = when {
-                            lineTrim.contains("истёк") -> "Срок действия пароля истёк"
-                            lineTrim.contains("деактивирован") -> "Аккаунт деактивирован"
-                            else -> "Ошибка авторизации"
-                        }
-                        handleCriticalError(
-                            StopCause.deviceLimit(lineTrim) ?: StopCause.deviceBound(lineTrim) ?: StopCause.passwordRefused(lineTrim) ?: "\uD83D\uDD12 $reason. Воркеры остановлены.",
-                            identity,
-                        )
-                        return@forEachLine
-                    }
-
-                    if (lineTrim.contains("FATAL_PROTOCOL")) {
-                        handleCriticalError(
-                            "🔁 Клиент и сервер используют разные версии протокола. Выполните деплой из этой версии приложения. Воркеры остановлены.",
-                            identity,
-                        )
+                    if (lineTrim.contains("FATAL_AUTH") || lineTrim.contains("AUTH_RETRY") || lineTrim.contains("FATAL_PROTOCOL")) {
+                        handleCriticalError(StopCause.refused(lineTrim) ?: "Ошибка авторизации", identity)
                         return@forEachLine
                     }
 

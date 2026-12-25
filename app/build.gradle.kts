@@ -184,11 +184,11 @@ tasks.configureEach {
     }
 }
 
-// VkRefusalTest reads the core's list of VK account codes from the core's own source, so the unit tests depend on that
-// file. Declared, a change of it alone runs them again; undeclared, their result came from the build cache unrun
+// Several unit tests read the core's own sources (CoreRefusalWordsTest, VkRefusalTest, CoreLogLinesTest and others). Declared, a
+// change of those alone runs the tests again; undeclared, their result came from the build cache unrun
 tasks.withType<Test>().configureEach {
-    inputs.file(rootProject.file("rust-client/vk_js_calls.rs"))
-        .withPropertyName("vkAccountCodesOfTheCore")
+    inputs.files(rootProject.fileTree("rust-client") { include("*.rs") }, rootProject.fileTree("shared") { include("*.rs") })
+        .withPropertyName("sourcesOfTheCore")
         .withPathSensitivity(PathSensitivity.RELATIVE)
 }
 
