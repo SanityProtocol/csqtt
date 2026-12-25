@@ -42,13 +42,13 @@
     <string name="update_postponed">Обновление отложено на 24 часа</string>
 
     <!-- «Главная» (B1) -->
-    <string name="home_hint_start">Нажмите, чтобы подключиться</string>
+    <string name="home_hint_start">Нажмите С, чтобы подключиться</string>
     <string name="home_hint_resume">Нажмите С, чтобы возобновить</string>
-    <!-- the letter of home_hint_resume drawn in the title's colour: the C of the logo the user taps -->
-    <string name="home_hint_resume_letter">С</string>
-    <!-- what TalkBack says for home_hint_resume: a lone letter does not say it is the logo (the operator, 2026-12-09) -->
+    <!-- the letter of these two drawn in a colour of its own: the C of the logo the user taps -->
+    <string name="home_hint_letter">С</string>
+    <!-- what TalkBack says for them: a lone letter does not say it is the logo (the operator, 2026-12-09) -->
+    <string name="home_hint_start_spoken">Нажмите на логотип, чтобы подключиться</string>
     <string name="home_hint_resume_spoken">Нажмите на логотип, чтобы возобновить</string>
-    <string name="home_hint_captcha">VK просит проверку. Без неё подключение не продолжится.</string>
     <!-- card p3-server-gone: under «Ожидание сервера» — nothing to do, the tunnel comes back by itself (the notice says the same) -->
     <string name="home_hint_server_waiting">VPN вернётся, когда сервер ответит</string>
     <string name="home_stage_vk">Получение доступа VK…</string>
@@ -65,10 +65,6 @@
     <string name="home_no_ssh">Доступа по SSH к нему у приложения нет</string>
     <string name="home_captcha_solve">Решить капчу</string>
     <string name="home_streams">Потоки: %1$d / %2$d</string>
-    <string name="home_streams_label">Потоки:</string>
-    <string name="home_streams_figure">%1$d / %2$d</string>
-    <string name="home_rate">%1$s/с</string>
-    <string name="home_total">всего</string>
     <string name="home_notifications_off">Уведомления выключены — капча не появится</string>
     <string name="home_notifications_enable">Включить</string>
     <string name="home_stopped_itself">Туннель остановлен сам.</string>
@@ -109,7 +105,6 @@
     <string name="ping_button">Пинг</string>
     <string name="ping_cancel">Отменить</string>
     <string name="ping_checking">Идёт проверка</string>
-    <string name="ping_running_hint">Идёт пинг профилей…</string>
     <string name="ping_idle_note">Пинг идёт через звонок и сервер, без VPN.</string>
     <string name="ping_no_network">Нет сети: пинг не начат</string>
     <!-- card p3-ping-light (PL-5): no login could be made for the row's relays (a VK Teams guest, a Dion guest) -->

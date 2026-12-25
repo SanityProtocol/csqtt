@@ -105,6 +105,8 @@ internal class HomeView(
      * memory ([HomeMotion.wanted]).
      */
     val moves: Boolean,
+    /** The store has said whether a tap connects ([HomeStart.loaded]): before that nothing is said of it. */
+    val loaded: Boolean,
     /** Card p3-share-screens: room is kept for the icon of «Раздать VPN»; [shareIcon] once it is known to be offered. */
     val shareRoom: Boolean = false,
     val shareIcon: (@Composable (Modifier) -> Unit)? = null,
@@ -351,6 +353,7 @@ internal fun HomeTab(
             },
         ),
         moves = settled && motion,
+        loaded = start.loaded,
         shareRoom = ShareManager.supported && shareOffered != false,
         shareIcon = if (ShareManager.supported && shareOffered == true) { modifier -> HomeShareIcon(start, modifier) } else null,
     )

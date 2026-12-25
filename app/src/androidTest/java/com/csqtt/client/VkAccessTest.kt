@@ -228,7 +228,7 @@ class VkAccessTest {
                 // said before any tap, with «Токен» and «Войти в VK»; no hint that a tap connects
                 compose.waitUntil(10_000) { shown("Войдите в VK") && shown(needed) }
                 assertTrue(shown("Токен"))
-                assertFalse(shown("Нажмите, чтобы подключиться"))
+                assertFalse(shown("Нажмите С, чтобы подключиться"))
                 // the tap opens the sign-in: nothing starts, no stop is recorded
                 compose.onNode(hasContentDescription("Включить VPN")).performClick()
                 var route: String? = null
@@ -265,8 +265,7 @@ class VkAccessTest {
             for (layout in listOf(HomeLayout.List, HomeLayout.One)) {
                 runBlocking { store.saveHomeLayout(layout) }
                 ActivityScenario.launch(MainActivity::class.java).use {
-                    // «Список профилей» says a tap connects; «Одно подключение» has no such hint, only the state
-                    compose.waitUntil(10_000) { shown(if (layout == HomeLayout.List) "Нажмите, чтобы подключиться" else "Отключено") }
+                    compose.waitUntil(10_000) { shown("Нажмите С, чтобы подключиться") }
                     assertFalse("$layout", shown(refused) || shown(needed))
                     assertFalse("$layout", shown("Войдите в VK"))
                 }
@@ -285,7 +284,7 @@ class VkAccessTest {
                 compose.waitUntil(10_000) { shown("Выбрать аккаунт") && shown(StopCause.VK_CHOOSE_ACCOUNT) }
                 assertFalse(shown(SIGN_IN))
                 runBlocking { own.saveVkAccessToken(token('b'), "7700099") }
-                compose.waitUntil(10_000) { !shown(StopCause.VK_CHOOSE_ACCOUNT) && shown("Нажмите, чтобы подключиться") }
+                compose.waitUntil(10_000) { !shown(StopCause.VK_CHOOSE_ACCOUNT) && shown("Нажмите С, чтобы подключиться") }
             }
             // a stop that asks to choose an account, and then no account is left: it ends, and «Войдите в VK» says the
             // rest — never both cards (the review of 4b72f5a, F4)

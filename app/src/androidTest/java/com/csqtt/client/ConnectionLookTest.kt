@@ -310,7 +310,9 @@ class ConnectionLookTest {
             ActivityScenario.launch(MainActivity::class.java).use {
                 compose.waitUntil(10_000) { shown("Главная") }
                 runBlocking { store.saveActiveProfile(beta) }
-                compose.waitUntil(5_000) { onScreen() == beta && shown("Нажмите, чтобы подключиться") }
+                compose.waitUntil(5_000) { onScreen() == beta && shown("Нажмите С, чтобы подключиться") }
+                // TalkBack hears the logo named, not a lone letter
+                assertTrue(compose.onAllNodes(hasContentDescription("Нажмите на логотип, чтобы подключиться")).fetchSemanticsNodes().isNotEmpty())
                 compose.onNode(hasContentDescription("Включить VPN")).performClick()
                 compose.waitUntil(5_000) { started.isNotEmpty() }
                 assertEquals(SLOT, started.single().getIntExtra(CsqttConstants.General.EXTRA_RUN_PROFILE, -1))
@@ -339,7 +341,7 @@ class ConnectionLookTest {
                 // the connection is ready and the profile looked at is not: a tap on the C connects, and Home says so
                 runBlocking { store.saveActiveProfile(empty) }
                 compose.waitUntil(5_000) { onScreen() == empty }
-                compose.waitUntil(5_000) { shown("Нажмите, чтобы подключиться") }
+                compose.waitUntil(5_000) { shown("Нажмите С, чтобы подключиться") }
                 assertFalse(shown("Нужна ссылка csqtt://"))
 
                 // the other way round: the connection waits for its link, «Туннель» looks at a profile that is ready
@@ -348,7 +350,7 @@ class ConnectionLookTest {
                     store.saveActiveProfile(SLOT)
                 }
                 compose.waitUntil(5_000) { connection() == empty && onScreen() == SLOT && shown("Нужна ссылка csqtt://") }
-                assertFalse(shown("Нажмите, чтобы подключиться"))
+                assertFalse(shown("Нажмите С, чтобы подключиться"))
                 // the card's own way to «Туннель» shows the profile the card is about
                 last("Открыть «Туннель»").performScrollTo().performClick()
                 compose.waitUntil(5_000) { shown("Дополнительно") && onScreen() == empty }

@@ -1,10 +1,14 @@
 package com.csqtt.client
 
+import android.graphics.Color
 import android.os.SystemClock
 import androidx.compose.ui.geometry.Rect
+import androidx.compose.ui.graphics.asAndroidBitmap
 import androidx.compose.ui.test.SemanticsMatcher
+import androidx.compose.ui.test.captureToImage
 import androidx.compose.ui.test.hasContentDescription
 import androidx.compose.ui.test.hasText
+import androidx.compose.ui.test.isRoot
 import androidx.compose.ui.test.junit4.v2.createEmptyComposeRule
 import androidx.compose.ui.test.onFirst
 import androidx.test.core.app.ActivityScenario
@@ -23,6 +27,7 @@ import org.junit.BeforeClass
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
+import kotlin.math.abs
 
 /**
  * How Home moves when the tunnel connects and disconnects (the operator, 2026-11-27, on the first build with the new
@@ -58,7 +63,9 @@ class HomeMotionTest {
     private val slot by lazy { SettingsStore(context, ProfileScope.Fixed(SLOT)) }
     private lateinit var layoutBefore: HomeLayout
 
-    // a profile that can connect: one that cannot has its own card on Home while it is off, and no hint under the time
+    private val density get() = context.resources.displayMetrics.density
+
+    // a profile that can connect: one that cannot has its own card on Home while it is off, and no hint under the state
     @Before
     fun aProfileThatCanConnect() = runBlocking {
         layoutBefore = store.homeLayout.first()
@@ -210,15 +217,14 @@ class HomeMotionTest {
 
     /**
      * The list follows the last line that is said, at one distance in every state: no room is kept for a line that is not
-     * (the count of streams once it is no news; the hint of a profile that cannot start). Through a stop the line's
-     * place is kept for the hint that follows, so the list is where it was. And the block sits low in its place, more
-     * room above the button than under the last line.
+     * (the count of streams once it is no news, the speeds through a stop, the hint of a profile that cannot start). And the
+     * block sits low in its place, more room above the button than under the last line.
      */
     @Test
     fun theListFollowsTheLastLineSaidAndTheBlockSitsLowInItsPlace() {
         runBlocking { store.saveHomeLayout(HomeLayout.List) }
-        val hint = hasText("Нажмите, чтобы подключиться")
-        // the last line of the block in each state; none while a stop keeps the place empty
+        val hint = hasText("Нажмите С, чтобы подключиться")
+        // the last line of the block in each state
         val last = mapOf(
             "off" to hint,
             "connecting" to hasText("Потоки: 3 / 10"),
@@ -227,7 +233,9 @@ class HomeMotionTest {
             "off again" to hint,
         )
         ActivityScenario.launch(MainActivity::class.java).use {
-            compose.waitUntil(10_000) { shown("Профили") }
+            compose.waitUntil(10_000) { shown("Профили") && compose.onAllNodes(hint).fetchSemanticsNodes().isNotEmpty() }
+            // TalkBack hears the logo named, not a lone letter
+            assertTrue(compose.onAllNodes(hasContentDescription("Нажмите на логотип, чтобы подключиться")).fetchSemanticsNodes().isNotEmpty())
             class Seen(val list: Float, val under: Float?, val above: Float)
             val seen = throughAConnection { state ->
                 // the line first: the hint comes back a moment after «Отключено», and the list is read once it has
@@ -243,27 +251,83 @@ class HomeMotionTest {
                 )
             }
             val said = seen.filterValues { it.under != null }
-            assertEquals("room is kept under the last line in some state: ${said.mapValues { it.value.under }}", 1,
-                said.values.map { Math.round(it.under!!) }.toSet().size)
-            // one line under the time when off and when connected; the streams' line under it while their count is news
+            // the hint stands in the time's room, which is a little more than a line's own
+            val under = said.values.map { it.under!! }
+            assertTrue("room is kept under the last line in some state: ${said.mapValues { it.value.under }}", under.max() - under.min() <= 2 * density)
+            // the hint and the time are one place; the speeds are a line under it, the streams' line one more
             val places = seen.mapValues { Math.round(it.value.list) }
-            assertEquals("$places", places.getValue("off"), places.getValue("connected"))
-            assertEquals("$places", places.getValue("connected"), places.getValue("off again"))
-            assertEquals("$places", places.getValue("connecting"), places.getValue("connected, streams coming"))
+            assertEquals("$places", places.getValue("off"), places.getValue("off again"))
+            assertEquals("room is kept for the speeds through a stop: $places", places.getValue("off"), places.getValue("stopping"))
+            assertTrue("the speeds take no room: $places", places.getValue("connected") > places.getValue("off"))
+            // a pixel apart: the arrows of the speeds come from another font, a little higher
+            assertTrue("$places", abs(places.getValue("connecting") - places.getValue("connected, streams coming")) <= 1)
             assertTrue("the streams' line takes no room: $places", places.getValue("connected, streams coming") > places.getValue("connected"))
-            assertEquals("the list moved for a stop: $places", places.getValue("connected"), places.getValue("stopping"))
             for ((state, it) in said) {
                 assertTrue("in «$state» the block is nearer the top: ${it.above} above the button, ${it.under} under the last line", it.above > it.under!!)
             }
 
-            // a profile that cannot start has no hint to show: the list comes up to the time, at the same distance
+            // a profile that cannot start says nothing there, not the time either: what is under it comes up, the button stays
+            val place = middle(button)
             runBlocking { slot.saveVkHashesOnly("") }
             compose.waitUntil(5_000) { compose.onAllNodes(hint).fetchSemanticsNodes().isEmpty() }
             compose.waitForIdle()
-            val underTheTime = bounds(profiles).top - bounds(hasText("00:00:00")).bottom
-            assertTrue("no line is said and the list is not higher: ${bounds(profiles).top} against ${places.getValue("off")}", bounds(profiles).top < places.getValue("off"))
-            // the time's own box is not a line's, so its distance is told apart from a kept room by its size: under a line's height
-            assertTrue("room is kept under the time with no line said: $underTheTime, under a line ${said.values.first().under}", underTheTime < said.values.first().under!! + 4f)
+            assertFalse(shown("00:00:00"))
+            assertTrue("room is kept for a line that is not said: ${bounds(profiles).top} against ${places.getValue("off")}", bounds(profiles).top < places.getValue("off") - 20 * density)
+            assertEquals("the button moved for a line that went", place, middle(button), 1f)
+        }
+    }
+
+    /** What the screen shows at [dp] to the left of the button's middle. */
+    private fun colourLeftOfTheButton(dp: Float): Int {
+        val at = bounds(button)
+        val shot = compose.onAllNodes(isRoot()).onFirst().captureToImage().asAndroidBitmap()
+        return shot.getPixel(((at.left + at.right) / 2 - dp * density).toInt(), ((at.top + at.bottom) / 2).toInt())
+    }
+
+    /**
+     * «Glow means everything is fine» (the operator, 2026-12-18): there is light around the C while connected and in no other
+     * state — outside the ring of the list's button, and along the letter itself in «Одно подключение».
+     */
+    @Test
+    fun theCGlowsOnlyWhileConnectedInBothLayouts() {
+        // 8 dp outside the ring of 86 dp; 7 dp outside the letter, which is drawn 51 dp wide to that side
+        for ((layout, away) in listOf(HomeLayout.List to 94f, HomeLayout.One to 58f)) {
+            runBlocking { store.saveHomeLayout(layout) }
+            ActivityScenario.launch(MainActivity::class.java).use {
+                compose.waitUntil(10_000) { shown("Отключено") }
+                val seen = throughAConnection { Color.red(colourLeftOfTheButton(away)) to Color.blue(colourLeftOfTheButton(away)) }
+                fun apart(state: String) = seen.getValue("off").let { (r, b) -> abs(seen.getValue(state).first - r) + abs(seen.getValue(state).second - b) }
+                for (state in listOf("connected, streams coming", "connected")) assertTrue("$layout: no glow in «$state»: $seen", apart(state) >= 20)
+                for (state in listOf("connecting", "stopping", "off again")) assertTrue("$layout: a glow in «$state»: $seen", apart(state) <= 6)
+            }
+        }
+    }
+
+    /**
+     * Before the store has said whether a tap connects, the time's place is empty: «00:00:00» is not drawn there for the
+     * first frames each time «Главная» is opened.
+     */
+    @Test
+    fun noTimeIsDrawnOnTheFirstFramesOfADisconnectedHome() {
+        off()
+        for (layout in listOf(HomeLayout.List, HomeLayout.One)) {
+            runBlocking { store.saveHomeLayout(layout) }
+            compose.mainClock.autoAdvance = false
+            try {
+                ActivityScenario.launch(MainActivity::class.java).use {
+                    val seen = arrayListOf<String>()
+                    var frames = 0
+                    while (frames++ < 600 && !shown("Нажмите С, чтобы подключиться")) {
+                        if (shown("Отключено")) seen += if (shown("00:00:00")) "time" else "empty"
+                        Thread.sleep(2)
+                        compose.mainClock.advanceTimeByFrame()
+                    }
+                    assertTrue("$layout: the hint never came", shown("Нажмите С, чтобы подключиться"))
+                    assertFalse("$layout: the time was drawn first: $seen", "time" in seen)
+                }
+            } finally {
+                compose.mainClock.autoAdvance = true
+            }
         }
     }
 
@@ -328,11 +392,11 @@ class HomeMotionTest {
         ActivityScenario.launch(MainActivity::class.java).use {
             compose.waitUntil(10_000) { shown("Профили") }
             off()
-            compose.waitUntil(5_000) { shown("Нажмите, чтобы подключиться") }
-            // a start: its stage takes the hint's place, and the streams' line comes under it
+            compose.waitUntil(5_000) { shown("Нажмите С, чтобы подключиться") }
+            // a start: the time takes the hint's place, its stage and the streams' line come under it
             assertGlide("a line comes", listThrough { connecting() }, down = true)
             compose.waitUntil(5_000) { shown("Потоки: 3 / 10") }
-            // the start is given up: the streams' line goes
+            // the start is given up: both lines go
             assertGlide("a line goes", listThrough { off() }, down = false)
         }
     }

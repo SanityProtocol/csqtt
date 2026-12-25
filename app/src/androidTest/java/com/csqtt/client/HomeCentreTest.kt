@@ -118,8 +118,8 @@ class HomeCentreTest {
         ActivityScenario.launch(MainActivity::class.java).use {
             compose.waitUntil(10_000) { shown("Узел 3") && shown(ALL) }
             compose.waitForIdle()
-            // a profile that is ready: the hint stands under the time, as at any rest
-            assertTrue(shown("Нажмите, чтобы подключиться"))
+            // a profile that is ready: the hint stands in the time's place, as at any rest
+            assertTrue(shown("Нажмите С, чтобы подключиться"))
             val above = c().top - screen().top
             val under = screen().bottom - bounds(footer()).bottom
             // before this the C stood 30 dp under the screen's top and all the room left was under the card
@@ -149,7 +149,7 @@ class HomeCentreTest {
             val rest = c()
             val list = heading().top
 
-            // a start: what it is doing takes the hint's place under the time, and the streams' line opens under that
+            // a start: the time takes the hint's place, what the start is doing and the streams' line open under that
             TunnelManager.targetWorkers.value = 10
             TunnelManager.running.value = true
             TunnelManager.starting.value = true
@@ -206,6 +206,8 @@ class HomeCentreTest {
             compose.waitUntil(5_000) { shown(CAUSE) }
             compose.waitForIdle()
             assertEquals("the C moved when a card came", rest.top, c().top, 1f)
+            // a card of its own, and not a line under the state as well
+            assertEquals("the cause is said twice", 1, compose.onAllNodes(hasText(CAUSE, substring = true)).fetchSemanticsNodes().size)
             // the list's end is past the screen's: the screen scrolls to it, and the C goes up with the scroll
             footer().performScrollTo()
             compose.waitForIdle()

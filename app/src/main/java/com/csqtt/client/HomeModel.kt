@@ -38,8 +38,8 @@ internal fun homePick(entries: List<ProfileEntry>): HomePick = if (entries.size 
 internal object HomeRooms {
     /**
      * The room to leave above the content. [rest] is the height of what is there at rest — the C, the status, the
-     * time, the line under it, the profiles' card — with the least rooms the layout keeps above the first of them and
-     * under the card. While [rest] is shorter than the [screen], what is left over is split so that the rest stands as
+     * time's place, the profiles' card — with the least rooms the layout keeps above the first of them and under the
+     * card. While [rest] is shorter than the [screen], what is left over is split so that the rest stands as
      * far from the screen's top as the card's end from its bottom: [lead] is half of what the least room above has
      * over the least one under the card. Nothing that comes changes it — not a line, not a card (asked once more, with
      * what a card that does not fit would do, the operator chose «C never moves»): what does not fit under the card

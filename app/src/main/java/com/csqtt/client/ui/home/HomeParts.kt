@@ -95,8 +95,7 @@ internal object HomeMotion {
     /**
      * A phone Android marks as low on memory is the kind that drops frames: there Home changes at once, as it did
      * before it moved, and motion costs nothing (the operator, 2026-11-27: smooth and fast on the worst phones). Measured
-     * on the bench, a connect and a disconnect draw about 25 frames more in the list and 75 more in «Одно подключение»
-     * with motion than without.
+     * on the bench, a connect and a disconnect draw about 100 frames in either layout.
      */
     fun wanted(context: Context): Boolean = context.getSystemService(ActivityManager::class.java)?.isLowRamDevice != true
 }
@@ -245,36 +244,40 @@ internal fun rememberStreams(state: ConnectionState): Pair<Int, Int>? {
 }
 
 /**
- * What a tap on the C does, as «Главная» says it under the state. A paused tunnel's — both pauses, the Wi-Fi's and a
- * server's work — names the C: «Нажмите С, чтобы возобновить», the «С» bold in the pause's orange in both layouts, as the
- * paused C itself, the rest as the line's own (§0 item 25; the operator, 2026-12-08: «the "С" must be the colour the
- * "Пауза Wi-Fi" text»; 2026-12-09: the comma, the Cyrillic «С», «Orange in both»). TalkBack hears it as [hintSpoken] says.
+ * What a tap on the C does, as «Главная» says it under the state. Two of them name the C, the «С» bold in the colour the C
+ * has there and the rest as the line's own: a paused tunnel's — both pauses, the Wi-Fi's and a server's work — «Нажмите С,
+ * чтобы возобновить» in the pause's orange (§0 item 25; the operator, 2026-12-08: «the "С" must be the colour the "Пауза
+ * Wi-Fi" text»; 2026-12-09: the comma, the Cyrillic «С», «Orange in both»), and while disconnected «Нажмите С, чтобы
+ * подключиться» in a grey that is read as text is (the operator, 2026-12-18). TalkBack hears them as [hintSpoken] says.
  */
 @Composable
 internal fun hintText(hint: Int): AnnotatedString {
     val line = stringResource(hint)
-    if (hint != com.csqtt.client.R.string.home_hint_resume) return AnnotatedString(line)
-    val letter = stringResource(com.csqtt.client.R.string.home_hint_resume_letter)
+    val colors = com.csqtt.client.ui.design.Csq.colors
+    val ink = when (hint) {
+        R.string.home_hint_resume -> colors.warn
+        R.string.home_hint_start -> colors.faint
+        else -> return AnnotatedString(line)
+    }
+    val letter = stringResource(R.string.home_hint_letter)
     // the letter as a word of its own, never one inside another word
     val at = Regex("(?<!\\p{L})" + Regex.escape(letter) + "(?!\\p{L})").find(line)?.range?.first ?: return AnnotatedString(line)
     return buildAnnotatedString {
         append(line.substring(0, at))
-        withStyle(SpanStyle(color = com.csqtt.client.ui.design.Csq.colors.warn, fontWeight = FontWeight.Bold)) { append(letter) }
+        withStyle(SpanStyle(color = ink, fontWeight = FontWeight.Bold)) { append(letter) }
         append(line.substring(at + letter.length))
     }
 }
 
-/** What TalkBack says for the hint [hint]: the pause's names the logo, which a lone «С» does not (the operator, 2026-12-09). */
+/** What TalkBack says for the hint [hint]: one that names the C names the logo, which a lone «С» does not (the operator, 2026-12-09). */
 @Composable
 internal fun hintSpoken(hint: Int): Modifier {
-    if (hint != com.csqtt.client.R.string.home_hint_resume) return Modifier
-    val spoken = stringResource(com.csqtt.client.R.string.home_hint_resume_spoken)
+    val spoken = stringResource(
+        when (hint) {
+            R.string.home_hint_resume -> R.string.home_hint_resume_spoken
+            R.string.home_hint_start -> R.string.home_hint_start_spoken
+            else -> return Modifier
+        },
+    )
     return Modifier.semantics { contentDescription = spoken }
-}
-
-/** The paused C's gradient, light to the pause's own `warn`: «Одно подключение»'s logo and the list's C alike. */
-@Composable
-internal fun pauseLetterColors(): Pair<Color, Color> {
-    val colors = com.csqtt.client.ui.design.Csq.colors
-    return (if (colors.isDark) Color(0xFFFFD4A8) else Color(0xFFE8913F)) to colors.warn
 }

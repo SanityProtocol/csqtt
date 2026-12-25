@@ -52,7 +52,7 @@ class ListPickTest {
         private const val OPEN = "Открыть"
         private const val OVER_FORM = "Профиль не выбран: исправьте поля ниже"
         private const val CONNECTION = "Подключение: Альфа"
-        private const val READY = "Нажмите, чтобы подключиться"
+        private const val READY = "Нажмите С, чтобы подключиться"
         private val ACCOUNT_TOKEN = "vk1.a." + "g".repeat(40)
         private const val ZETA = "zeta.example.net"
         private val HASH = "E".repeat(20)

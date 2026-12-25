@@ -3,12 +3,12 @@ package com.csqtt.client
 import androidx.annotation.StringRes
 
 /**
- * How the C of Home's list is drawn (the boards' F-HomeStates): off, at work, on, waiting with nothing to do, asking, and
- * paused (P3 B4b-2: the asking disc's ground and ring, the C grey — the operator's own picture, 2026-12-03).
+ * How the round button of Home's list is drawn: off, at work, on, waiting with nothing to do, asking, and paused. On is
+ * the only one that glows, in both layouts (the operator, 2026-12-18: «glow means everything is fine»).
  */
 internal enum class Disc { Off, Busy, On, Dim, Warn, Paused }
 
-/** The colour of the status in «Одно подключение», the classic panel's own (P3-PLAN §1.3a). */
+/** The colour of the status in both layouts, the classic panel's own (P3-PLAN §1.3a). */
 internal enum class StatusTone { Accent, Warn, Danger, Muted }
 
 /** What a tap on the C does. [Resume]: a pause ends (P3 B4b-2: for every pause; «Отключить VPN» is a button under it). */
@@ -45,10 +45,12 @@ internal fun connectionVisuals(
             // so a disconnect shows one state on its way to «Отключено», not two in half a second
             ConnectionVisuals(ConnectionState.Stopping.label, Disc.Dim, StatusTone.Warn, null, start)
         } else {
-            // the hint only where a tap connects: with settings missing, the card under the button says what to do
+            // the hint only where a tap connects: with settings missing, what is said under the button tells what to do
             ConnectionVisuals(state.label, Disc.Off, StatusTone.Muted, R.string.home_hint_start.takeIf { configurationValid }, start)
         }
-        is ConnectionState.Failed -> ConnectionVisuals(state.label, Disc.Off, StatusTone.Danger, null, start)
+        // stopped by itself: a tap connects again. The hint stands through the short wait too, though no tap is taken in it:
+        // its place would close and open again within 0.3 s
+        is ConnectionState.Failed -> ConnectionVisuals(state.label, Disc.Off, StatusTone.Danger, R.string.home_hint_start.takeIf { configurationValid }, start)
         ConnectionState.Preparing, ConnectionState.Connecting ->
             ConnectionVisuals(state.label, Disc.Busy, StatusTone.Accent, null, Tap.Stop)
         is ConnectionState.Connected -> ConnectionVisuals(state.label, Disc.On, StatusTone.Accent, null, Tap.Stop)
@@ -65,7 +67,7 @@ internal fun connectionVisuals(
         ConnectionState.Stopping -> ConnectionVisuals(state.label, Disc.Dim, StatusTone.Warn, null, Tap.Nothing)
         // the C opens the captcha, it never stops the run that waits for it: «Отключить» is in the notification
         ConnectionState.CaptchaNeeded ->
-            ConnectionVisuals(state.label, Disc.Warn, StatusTone.Danger, R.string.home_hint_captcha, Tap.Captcha)
+            ConnectionVisuals(state.label, Disc.Warn, StatusTone.Danger, null, Tap.Captcha)
     }
 }
 

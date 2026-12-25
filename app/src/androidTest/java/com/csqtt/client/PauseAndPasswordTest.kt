@@ -279,9 +279,9 @@ class PauseAndPasswordTest {
             compose.waitUntil(5_000) { sent.size == 2 }
             assertEquals(layout.name, listOf(TunnelService.ACTION_RESUME, "STOP"), sent.toList())
             sent.clear()
-            // the pause over: the time is back, and no button
+            // the pause over: its lines are gone, and its button
             TunnelManager.leaveWifiAutoPause()
-            compose.waitUntil(5_000) { shown("00:00:00") }
+            compose.waitUntil(5_000) { shown("Отключено") && !shown(HINT) }
             assertFalse(layout.name, shown("Отключить VPN"))
         }
     }

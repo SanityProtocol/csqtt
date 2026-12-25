@@ -1,8 +1,6 @@
 package com.csqtt.client.ui.home
 
-import androidx.annotation.StringRes
 import androidx.annotation.VisibleForTesting
-import androidx.compose.animation.Crossfade
 import androidx.compose.animation.animateContentSize
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -19,12 +17,9 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.requiredHeight
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
@@ -37,42 +32,23 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
-import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.graphics.BlendMode
-import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.CompositingStrategy
-import androidx.compose.ui.graphics.drawscope.Stroke
-import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.Layout
 import androidx.compose.ui.layout.layoutId
 import androidx.compose.ui.layout.onSizeChanged
-import androidx.compose.ui.node.Ref
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.stringResource
-import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
-import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.selected
-import androidx.compose.ui.semantics.semantics
-import androidx.compose.ui.text.AnnotatedString
-import androidx.compose.ui.text.SpanStyle
-import androidx.compose.ui.text.buildAnnotatedString
-import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.rememberTextMeasurer
-import androidx.compose.ui.text.style.TextAlign
-import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.Constraints
-import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
-import com.csqtt.client.ConnectionState
-import com.csqtt.client.Disc
+import com.csqtt.client.HomeLayout
 import com.csqtt.client.HomeNotice
 import com.csqtt.client.PasswordFix
 import com.csqtt.client.ui.server.ServerQuestionCard
@@ -83,14 +59,10 @@ import com.csqtt.client.ProfileKind
 import com.csqtt.client.ProfileOrder
 import com.csqtt.client.ProfileSort
 import com.csqtt.client.R
-import com.csqtt.client.StartStage
-import com.csqtt.client.Tap
-import com.csqtt.client.TrafficSnapshot
 import com.csqtt.client.StopCause
 import com.csqtt.client.providerStopText
 import com.csqtt.client.TunnelManager
 import com.csqtt.client.WifiCopy
-import com.csqtt.client.formatBytes
 import com.csqtt.client.noticeTime
 import com.csqtt.client.ui.components.Btn
 import com.csqtt.client.ui.components.BtnKind
@@ -117,10 +89,12 @@ import kotlinx.coroutines.launch
 // The list's own distances; its text sizes are Home's (HomeText). More room above the C than under the last line: what
 // is tapped and read sits low in its place, nearer the thumb (the operator, 2026-11-27: «The content of that area must
 // always be closer to the bottom than to the top»).
-private val AboveDisc = 30.dp
-private val UnderDisc = 14.dp
-private val LineGap = 6.dp
+private val AboveC = 30.dp
 private val BesideCards = 12.dp
+
+// Between the state and «Профили»: more than between the state's own lines, so the two read as two (the operator,
+// 2026-12-18)
+private val AboveProfiles = 28.dp
 
 // The least room under the profiles' card, the room beside the content, and the widest the content is
 private val UnderCards = 16.dp
@@ -138,27 +112,26 @@ private val HeaderMargin = 20.dp
 internal var homeAboveProbe: ((Int) -> Unit)? = null
 
 /**
- * What a part of the list layout is to the content's place on the screen ([HomeRooms]): there at rest; the lines under
- * the state and the cards, which come and go; the profiles' card, whose room is kept on the first frames, before the
- * store has said which profiles there are.
+ * What a part of the list layout is to the content's place on the screen ([HomeRooms]): the notifications card over the
+ * C, there at rest; the C and the state, which count by their height at rest ([rememberStateRest]); the cards, which come
+ * and go; the profiles' card, whose room is kept on the first frames, before the store has said which profiles there are.
  */
-private enum class Part { Always, Comes, Profiles, Share }
+private enum class Part { Above, State, Comes, Profiles, Share }
 
 /**
- * «Список профилей», Home's other layout: the C in its disc, the status, the timer, the line of the moment under them,
- * what the app tells or asks as cards, and the profiles to pick from. Nothing has room kept for it: what comes and goes
- * opens and closes its own (HomeMotion), and the profiles glide with it.
+ * «Список профилей», Home's other layout: what «Одно подключение» has inside its card ([CardInside]) with no card around
+ * it and the C a round button (the operator, 2026-12-18), what the app tells or asks as cards, and the profiles to pick
+ * from. Nothing has room kept for it: what comes and goes opens and closes its own (HomeMotion), and the profiles glide
+ * with it.
  *
  * The whole stands in the middle of the screen's height while it is shorter than the screen (the operator, 2026-11-29:
  * «make the content centered vertically … If the list grows past the screen bottom - it's going to be displayed as it
- * is now») — by what is there at rest: the C, the status, the time, the line under it, the profiles' card. The two
- * lines count by the room they take when they are there, drawn at the moment or not: a profile that is ready has
- * «Нажмите, чтобы подключиться» under the time at rest, a start's line and the speeds take its place, and where there
- * is none — settings missing, the first frames — the C stands where it would with one. The streams' line and the cards
- * come and go: they take their room under the C and move it by nothing, and what then does not fit goes past the
- * screen's end, to be scrolled to (asked twice, the operator chose «C stays put» and «C never moves»). The bar of
- * changes that wait for a reconnect takes its height from the page as it comes and goes: the C's place is worked out
- * from the page's height without it ([FullHeight]). [HomeRooms] has the rule.
+ * is now») — by what is there at rest: the C, the status, the time or the line in its place, the profiles' card. That
+ * place counts whether something is said in it or not: with settings missing the C stands where it would with a line. The
+ * lines under it and the cards come and go: they take their room under the C and move it by nothing, and what then does
+ * not fit goes past the screen's end, to be scrolled to (asked twice, the operator chose «C stays put» and «C never
+ * moves»). The bar of changes that wait for a reconnect takes its height from the page as it comes and goes: the C's place
+ * is worked out from the page's height without it ([FullHeight]). [HomeRooms] has the rule.
  */
 @Composable
 internal fun HomeList(view: HomeView) {
@@ -174,28 +147,20 @@ internal fun HomeList(view: HomeView) {
     val firstFrame = remember(context) { FirstFrame(context) }
     val shape = "${LocalConfiguration.current.screenWidthDp}x${density.density}x${density.fontScale}"
     val kept = remember(shape) { firstFrame.homeListRoom(shape) }
-    // The time and the line under it are there at rest, and count by the room they take whether they are drawn at the
-    // moment or not. The line's box is its line height by its style; the time's is what its own font makes it
-    val measurer = rememberTextMeasurer()
-    val restLines = remember(measurer, density) {
-        with(density) { measurer.measure("00:00:00", HomeText.Timer).size.height + HomeText.Line.lineHeight.roundToPx() + 2 * LineGap.roundToPx() }
-    }
+    val stateRest = rememberStateRest()
     // what is lost without notifications is said before anything else, and stays until it is put right
     val (first, rest) = view.notices.partition { it is HomeNotice.NotificationsOff }
     // the room above the C: most of it is the notifications card's when that is there, and goes with that card's motion
-    val aboveDisc = turningDp(if (first.isEmpty()) AboveDisc else UnderNotice, view.moves, "above-disc")
+    val aboveC = turningDp(if (first.isEmpty()) AboveC else UnderNotice, view.moves, "above-c")
     val page = "$shape/${LocalConfiguration.current.screenHeightDp}"
 
     Layout(
         modifier = Modifier.fillMaxSize().verticalScroll(rememberScrollState()),
         content = {
-            Box(Modifier.layoutId(Part.Always)) { Notices(first, view, above = true) }
-            Box(Modifier.layoutId(Part.Always)) { StateTop(view, aboveDisc) }
-            Box(Modifier.layoutId(Part.Comes)) { StateLines(view) }
+            Box(Modifier.layoutId(Part.Above)) { Notices(first, view, above = true) }
+            Column(Modifier.layoutId(Part.State), horizontalAlignment = Alignment.CenterHorizontally) { CardInside(view, HomeLayout.List) }
             // the captcha's button and what a pause is for are drawn in the state's own block
-            Box(Modifier.layoutId(Part.Comes)) {
-                Notices(rest.filterNot { it is HomeNotice.Captcha || it is HomeNotice.PausedOn || it is HomeNotice.PausedFor }, view)
-            }
+            Box(Modifier.layoutId(Part.Comes)) { Notices(rest.filterNot { it.ofTheState }, view) }
             Box(
                 Modifier
                     .layoutId(Part.Profiles)
@@ -220,18 +185,21 @@ internal fun HomeList(view: HomeView) {
         // before the store has answered there are no rows yet: the room they had is theirs already
         val reserved = if (known) 0 else (kept - height(Part.Profiles)).coerceAtLeast(0)
         val under = UnderCards.roundToPx()
-        val total = parts.sumOf { it.second.height } + reserved + under
-        val atRest = height(Part.Always) + restLines + height(Part.Profiles) + reserved + under
+        val overC = aboveC.value.roundToPx()
+        val total = parts.sumOf { it.second.height } + overC + reserved + under
+        val atRest = height(Part.Above) + overC + stateRest + height(Part.Profiles) + reserved + under
         // The least room over the first thing of the rest: 30 dp over the C — none over the notifications card, which
         // stands at the content's very start — and between the two while that card opens or closes (the verify's N6:
         // with the card the content stood 15 dp over the middle)
-        val least = AboveDisc * ((aboveDisc.value - UnderNotice) / (AboveDisc - UnderNotice))
+        val least = AboveC * ((aboveC.value - UnderNotice) / (AboveC - UnderNotice))
         val above = HomeRooms.above(FullHeight.of(page, viewport), atRest, lead = ((least - UnderCards) / 2).roundToPx())
         layout(constraints.maxWidth, maxOf(viewport, above + total)) {
             homeAboveProbe?.invoke(above)
             var y = above
-            for ((_, placed) in parts) {
-                placed.place((constraints.maxWidth - width) / 2 + side, y)
+            for ((id, placed) in parts) {
+                if (id == Part.State) y += overC
+                // the C's glow reaches up to the notifications card: the card is drawn over it
+                placed.place((constraints.maxWidth - width) / 2 + side, y, zIndex = if (id == Part.Above) 1f else 0f)
                 y += placed.height
             }
             // under the header's gear; the notifications card, when it is there, is as wide as the screen
@@ -257,33 +225,6 @@ private fun Notices(notices: List<HomeNotice>, view: HomeView, above: Boolean = 
     }
 }
 
-/** What the line under the time says: one of these at a time, each fading into the other's place. */
-private sealed interface Moment {
-    val kind: Any
-
-    data object Speeds : Moment {
-        override val kind: Any get() = Speeds
-    }
-
-    /** What a start is doing: the next stage's words take the last one's place as they are. */
-    data class Stage(val stage: StartStage) : Moment {
-        override val kind: Any get() = Stage::class
-    }
-
-    data class Hint(@StringRes val text: Int) : Moment {
-        override val kind: Any get() = text
-    }
-
-    /**
-     * Through a stop — «Остановка…» and the short wait after it — the line's place is kept, empty, for the hint that
-     * follows: the list is not moved up and down again for the length of a stop, whatever that is. It is the state that
-     * keeps it, not a timer, so every other close is at once.
-     */
-    data object Held : Moment {
-        override val kind: Any get() = Held
-    }
-}
-
 /**
  * The height «Главная» has with nothing over the tab bar: the tallest it was handed on a screen of this shape. The bar
  * of changes that wait for a reconnect stands over the tab bar and takes its height from the page while it is there; the
@@ -302,234 +243,6 @@ private object FullHeight {
         }
         if (now > height) height = now
         return height
-    }
-}
-
-/** The C and the state under it: what the list layout always has, and what its place on the screen is worked out from. */
-@Composable
-private fun StateTop(view: HomeView, top: State<Dp>) {
-    val above by top
-    Column(Modifier.fillMaxWidth().padding(top = above), horizontalAlignment = Alignment.CenterHorizontally) {
-        CDisc(view.visuals.disc, tapDescription(view), enabled = view.visuals.tap != Tap.Nothing, moves = view.moves, onClick = view.actions.tap)
-        Text(
-            stateLabel(view), style = HomeText.Status, color = Csq.colors.text, textAlign = TextAlign.Center,
-            modifier = Modifier.padding(top = UnderDisc).semantics { liveRegion = LiveRegionMode.Polite },
-        )
-    }
-}
-
-/**
- * The lines under the state: the time, the line of the moment, the streams while their count is news, a captcha's
- * button. The first two are there at rest, and the content's place on the screen counts their room ([HomeList]).
- */
-@Composable
-private fun StateLines(view: HomeView) {
-    val colors = Csq.colors
-    val state = view.state
-    val streams = rememberStreams(state)
-    // what a pause is for: the Wi-Fi it is on, or the server's work (P3 B4b-2)
-    val pausedFor = view.notices.firstOrNull { it is HomeNotice.PausedOn || it is HomeNotice.PausedFor }
-    val captcha = state is ConnectionState.CaptchaNeeded
-    val line = with(LocalDensity.current) { HomeText.Line.lineHeight.toDp() }
-    Column(Modifier.fillMaxWidth(), horizontalAlignment = Alignment.CenterHorizontally) {
-        // The time, right under the state wherever there is one, so it never changes rows; what a pause is for (the Wi-Fi
-        // it is on, a server's work) takes its place, and a captcha's question has neither.
-        HomeLine(if (captcha) null else pausedFor ?: Unit, kind = { it::class }, moves = view.moves) { now ->
-            when (now) {
-                // a line of Home, the size it is in «Одно подключение»
-                is HomeNotice.PausedOn -> Text(
-                    stringResource(R.string.home_wifi_network, now.network), style = HomeText.Line, color = colors.muted,
-                    modifier = Modifier.padding(top = LineGap),
-                )
-                is HomeNotice.PausedFor -> Text(
-                    now.work.home, style = HomeText.Line, color = colors.muted, textAlign = TextAlign.Center,
-                    modifier = Modifier.padding(top = LineGap),
-                )
-                else -> Uptime(HomeText.Timer, colors.muted, Modifier.padding(top = LineGap))
-            }
-        }
-        // The line of the moment, one place for the three: the speeds while connected, else what a start is doing, else
-        // what a tap does. One takes the other's place, so nothing under it moves for that; and through a stop — when a
-        // tap does nothing — the place is kept for the hint that follows.
-        val stage = view.stage
-        val traffic = rememberShowsTraffic(state)
-        val stopping = view.visuals.tap == Tap.Nothing && (state is ConnectionState.Stopping || state is ConnectionState.Idle)
-        val pinging = PingOwner.state.collectAsStateWithLifecycle().value.running
-        val moment: Moment? = when {
-            traffic -> Moment.Speeds
-            stage != null -> Moment.Stage(stage)
-            stopping -> Moment.Held
-            // F-HomePing: a check of the profiles with the VPN off says so where a tap's hint stands
-            pinging && view.visuals.hint == R.string.home_hint_start -> Moment.Hint(R.string.ping_running_hint)
-            else -> view.visuals.hint?.let { Moment.Hint(it) }
-        }
-        HomeLine(moment, kind = { it.kind }, moves = view.moves) { now ->
-            when (now) {
-                Moment.Held -> Spacer(Modifier.padding(top = LineGap).height(line))
-                Moment.Speeds -> Figures(Modifier.padding(top = LineGap))
-                is Moment.Stage -> Text(
-                    stringResource(now.stage.text), style = HomeText.Line, color = colors.muted, textAlign = TextAlign.Center,
-                    modifier = Modifier.padding(top = LineGap),
-                )
-                // a pause's names the C, its «С» in the pause's orange (§0 item 25)
-                is Moment.Hint -> Text(
-                    hintText(now.text), style = HomeText.Line, color = colors.muted, textAlign = TextAlign.Center,
-                    modifier = Modifier.padding(top = LineGap).widthIn(max = 300.dp).then(hintSpoken(now.text)),
-                )
-            }
-        }
-        // The streams on a line of their own (the operator, 2026-11-27: «Move "Потоки" to next line, use capital "П"»),
-        // while their count is news: the room is theirs for that time only.
-        HomeLine(streams, moves = view.moves) { (up, running) ->
-            Text(streamsLine(up, running), style = HomeText.Line, color = colors.muted, textAlign = TextAlign.Center, modifier = Modifier.padding(top = LineGap))
-        }
-        HomeLine(Unit.takeIf { captcha }, moves = view.moves) {
-            Btn(
-                stringResource(R.string.home_captcha_solve), view.actions.openCaptcha, kind = BtnKind.Primary, icon = Icons.shield,
-                modifier = Modifier.padding(top = 16.dp).widthIn(min = 190.dp),
-            )
-        }
-        // a paused tunnel's second action, under its lines (the operator, 2026-12-03): the C resumes it, this stops it
-        HomeLine(Unit.takeIf { state.paused }, moves = view.moves) {
-            Btn(stringResource(R.string.home_vpn_off), view.actions.stop, icon = Icons.power, small = true, modifier = Modifier.padding(top = 14.dp))
-        }
-    }
-}
-
-/** «Потоки: 19 / 20», the count in the text's own colour. */
-@Composable
-private fun streamsLine(up: Int, running: Int): AnnotatedString {
-    val strong = SpanStyle(fontWeight = FontWeight.SemiBold, color = Csq.colors.text)
-    val label = stringResource(R.string.home_streams_label)
-    val figure = stringResource(R.string.home_streams_figure, up, running)
-    return buildAnnotatedString {
-        append(label)
-        append(' ')
-        withStyle(strong) { append(figure) }
-    }
-}
-
-/** The speeds and the total, read only while shown; in a layer of its own: it changes on every report while bytes move. */
-@OptIn(ExperimentalLayoutApi::class)
-@Composable
-private fun Figures(modifier: Modifier = Modifier) {
-    val traffic by TunnelManager.traffic.collectAsStateWithLifecycle()
-    // the last report stays while the line fades out of a run that ended
-    val last = remember { Ref<TrafficSnapshot>() }
-    traffic?.let { last.value = it }
-    val now = last.value ?: return
-    val strong = SpanStyle(fontWeight = FontWeight.SemiBold, color = Csq.colors.text)
-    fun part(label: String, value: String) = buildAnnotatedString {
-        append(label)
-        append(' ')
-        withStyle(strong) { append(value) }
-    }
-    val parts = buildList {
-        if (now.hasSpeed) {
-            add(part("↓", stringResource(R.string.home_rate, formatBytes(now.downBytesPerSecond))))
-            add(part("↑", stringResource(R.string.home_rate, formatBytes(now.upBytesPerSecond))))
-        }
-        add(part(stringResource(R.string.home_total), formatBytes(now.totalDown + now.totalUp)))
-    }
-    // Each part in a line's own height: an arrow reaches a pixel past its line, and Compose would make the row that much
-    // higher than the line it takes the place of — the list under it would move by it.
-    val line = with(LocalDensity.current) { HomeText.Line.lineHeight.toDp() }
-    FlowRow(
-        modifier.fillMaxWidth().graphicsLayer(),
-        horizontalArrangement = Arrangement.spacedBy(14.dp, Alignment.CenterHorizontally),
-    ) {
-        for (text in parts) Text(text, style = HomeText.Line, color = Csq.colors.muted, modifier = Modifier.requiredHeight(line))
-    }
-}
-
-/** The letter of the disc: white on the accent, faint while there is nothing to tap, else in the logo's own gradient. */
-private enum class Letter { White, Faint, Logo, Paused }
-
-/**
- * The C of the list, 168 dp: its ground and its ring say the state with its colour, the status under it in a word. The
- * colours of a state turn into the next one's (HomeMotion): the disc is the largest thing that changes on this screen.
- * They are read where they are drawn, so a frame of a turn repaints the disc and composes nothing again (the operator,
- * 2026-11-27: smooth and fast on the worst phones).
- */
-@Composable
-private fun CDisc(disc: Disc, description: String, enabled: Boolean, moves: Boolean, onClick: () -> Unit) {
-    val colors = Csq.colors
-    val ground = turningColor(
-        when (disc) {
-            Disc.On -> colors.accent
-            Disc.Busy -> colors.accentSoft
-            Disc.Warn, Disc.Paused -> colors.warnSoft
-            Disc.Off, Disc.Dim -> colors.raised
-        },
-        moves, "disc-ground",
-    )
-    // «on» has no ring: the accent's own is not seen on the accent ground
-    val ring = turningColor(
-        when (disc) {
-            Disc.On, Disc.Busy -> colors.accent
-            Disc.Warn, Disc.Paused -> colors.warn
-            Disc.Off, Disc.Dim -> colors.line
-        },
-        moves, "disc-ring",
-    )
-    val ringWidth = turningDp(if (disc == Disc.Off || disc == Disc.Dim) 1.dp else 2.dp, moves, "disc-ring-width")
-    val glow = turningDp(if (disc == Disc.On) 14.dp else 0.dp, moves, "disc-glow")
-    Box(
-        Modifier
-            .size(168.dp)
-            // the glow of «on» and the round edge, in one layer
-            .graphicsLayer {
-                shadowElevation = glow.value.toPx()
-                shape = CircleShape
-                clip = true
-                ambientShadowColor = colors.accent
-                spotShadowColor = colors.accent
-            }
-            .drawBehind {
-                drawRect(ground.value)
-                val width = ringWidth.value.toPx()
-                drawCircle(ring.value, radius = (size.minDimension - width) / 2, style = Stroke(width))
-            }
-            .clickable(enabled = enabled, role = Role.Button, onClick = onClick)
-            .semantics { contentDescription = description },
-        contentAlignment = Alignment.Center,
-    ) {
-        val letter = when (disc) {
-            Disc.On -> Letter.White
-            // a paused tunnel's C is grey in its orange disc (the operator's own picture, 2026-12-03)
-            Disc.Dim -> Letter.Faint
-            // a pause's C in the pause's orange, as «Одно подключение» draws it (the operator, 2026-12-09: «Make the logo also
-            // orange in both»)
-            Disc.Paused -> Letter.Paused
-            Disc.Off, Disc.Busy, Disc.Warn -> Letter.Logo
-        }
-        // where Home does not move the letter is the state's own in the frame it comes in, as the ground and the ring are
-        if (moves) Crossfade(letter, animationSpec = HomeMotion.spec(), label = "disc-letter") { DiscLetter(it) } else DiscLetter(letter)
-    }
-}
-
-@Composable
-private fun DiscLetter(letter: Letter) {
-    when (letter) {
-        Letter.White -> Icon(Icons.c, contentDescription = null, modifier = Modifier.size(118.dp), tint = Color.White)
-        Letter.Faint -> Icon(Icons.c, contentDescription = null, modifier = Modifier.size(118.dp), tint = Csq.colors.faint)
-        Letter.Logo, Letter.Paused -> {
-            val (from, to) = if (letter == Letter.Paused) pauseLetterColors() else Color(0xFF4FA3FF) to Color(0xFF0474FB)
-            Icon(
-                Icons.c, contentDescription = null, tint = Color.White,
-                modifier = Modifier.size(118.dp).graphicsLayer(compositingStrategy = CompositingStrategy.Offscreen).drawWithCache {
-                    val brush = Brush.linearGradient(
-                        listOf(from, to),
-                        start = Offset(size.width * 28f / 108f, size.height * 36f / 108f),
-                        end = Offset(size.width * 78f / 108f, size.height * 72f / 108f),
-                    )
-                    onDrawWithContent {
-                        drawContent()
-                        drawRect(brush, blendMode = BlendMode.SrcIn)
-                    }
-                },
-            )
-        }
     }
 }
 
@@ -716,7 +429,7 @@ private fun Profiles(entries: List<ProfileEntry>) {
     if (shown.isEmpty()) return
     val acts = profileActs()
 
-    Column(Modifier.padding(top = BesideCards), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+    Column(Modifier.padding(top = AboveProfiles), verticalArrangement = Arrangement.spacedBy(8.dp)) {
         Row(Modifier.fillMaxWidth().padding(start = 4.dp), verticalAlignment = Alignment.CenterVertically) {
             Text(stringResource(R.string.home_profiles), style = Type.section, color = colors.muted)
             SortMenu(sort) { picked -> TunnelManager.scope.launch { store.saveProfileSort(picked) } }
