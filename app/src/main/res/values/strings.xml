@@ -1678,7 +1678,7 @@
     <string name="share_net_copied">Имя сети скопировано</string>
     <string name="share_password_copied">Пароль скопирован</string>
     <string name="share_idle">Выключать без устройств</string>
-    <string name="share_idle_sub">через 5 минут, если никто не подключён</string>
+    <string name="share_idle_sub">через 5–10 минут, если никто не подключён</string>
     <string name="share_change">Изменить имя и пароль</string>
     <string name="share_change_sub">в настройках телефона</string>
     <string name="share_fix">Исправить имя и пароль</string>

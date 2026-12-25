@@ -1,8 +1,10 @@
 package com.csqtt.client
 
+import android.content.Context
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.asFlow
 import kotlinx.coroutines.flow.emptyFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.runTest
@@ -11,14 +13,55 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import org.mockito.Mockito.mock
 import java.io.DataInputStream
 import java.io.File
+import java.lang.reflect.Modifier
 import java.net.InetAddress
 import java.net.ServerSocket
 import kotlin.concurrent.thread
 
 /** The helper's start over the phone's own Wireless debugging (card p3-share-helper), against a phone of the test's. */
 class ShareStartTest {
+    /** The unit tests' Android has the number 0: a phone below 13, whose VPN's notification asks for the state as well. */
+    @Test
+    fun aPhoneThatCannotShareSaysSoAndNothingFails() {
+        val asked = mutableMapOf<String, String>()
+        fun ask(name: String, what: suspend () -> Unit) {
+            runCatching { runBlocking { what() } }.onFailure { asked[name] = it.toString() }.onSuccess { asked[name] = "" }
+        }
+        val context = mock(Context::class.java)
+        ask("getSupported") { assertFalse(ShareManager.supported) }
+        ask("begin") { ShareManager.begin(context) }
+        ask("getState") { assertEquals(ShareState.Off(), ShareManager.state.value) }
+        ask("getTrial") { assertNull(ShareManager.trial.value) }
+        ask("getOutside") { assertFalse(ShareManager.outside.first()) }
+        ask("getHoldsVpn") { assertFalse(ShareManager.holdsVpn) }
+        ask("getForgot") { assertFalse(ShareManager.forgot) }
+        ask("getUsbDebugging") { assertFalse(ShareManager.usbDebugging) }
+        ask("on") { ShareManager.on() }
+        ask("off") { ShareManager.off() }
+        ask("tryPhone") { ShareManager.tryPhone(); assertNull(ShareManager.trial.value) }
+        ask("forgetTrial") { ShareManager.forgetTrial() }
+        ask("facts") { assertFalse(ShareManager.facts().paired) }
+        ask("missing") { assertEquals(ShareStep.DeveloperOptions, ShareManager.missing()) }
+        ask("enable") { ShareManager.enable(true); ShareManager.enable(false) }
+        ask("pair") { assertEquals(AdbAnswer.Result.Failed, ShareManager.pair(1, "000000").result) }
+        ask("wakeHelper") { assertEquals(ShareEnd.NotSetUp, ShareManager.wakeHelper()) }
+        ask("wakeAfterBoot") { ShareManager.wakeAfterBoot() }
+        // writes a line of «Логи» and nothing else; the log's owner needs a real Android
+        asked["notWoken"] = ""
+        ask("helperArrived") { ShareManager.helperArrived(context, mock(IShareHelper::class.java)) }
+        ask("coreStarted") { assertNull(ShareManager.coreStarted()) }
+        ask("resolvers") { ShareManager.resolvers(listOf("192.0.2.1")) }
+        ask("startsAgain") { ShareManager.startsAgain(true, true, true, true, null) }
+        ask("wifiIsShared") { ShareManager.wifiIsShared(emptyList()) }
+        assertEquals(emptyMap<String, String>(), asked.filterValues { it.isNotEmpty() })
+        // a member that comes later is asked here too
+        val all = ShareManager::class.java.declaredMethods.filter { Modifier.isPublic(it.modifiers) && !it.isSynthetic }.map { it.name.substringBefore('$') }
+        assertEquals(emptySet<String>(), all.toSet() - asked.keys)
+    }
+
     @Test
     fun aWifiHotspotAmongWhatThePhoneShares() {
         for (name in listOf("wlan0", "wlan1", "wlan2", "swlan0", "ap0", "ap_br_wlan1", "softap0"))

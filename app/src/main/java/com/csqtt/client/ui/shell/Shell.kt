@@ -69,6 +69,7 @@ import com.csqtt.client.ui.components.BottomBar
 import com.csqtt.client.ui.components.Header
 import com.csqtt.client.ui.components.LocalSheetFoot
 import com.csqtt.client.ui.components.MessageHost
+import com.csqtt.client.ui.components.RUNNING_MARK
 import com.csqtt.client.ui.components.TabBadge
 import com.csqtt.client.ui.design.Csq
 import com.csqtt.client.ui.design.Icons
@@ -416,5 +417,4 @@ private fun tabBadges(): Map<Tab, TabBadge> {
 }
 
 private const val QUESTION_MARK = "!"
-private const val RUNNING_MARK = "…"
 private const val MANY = "99+"

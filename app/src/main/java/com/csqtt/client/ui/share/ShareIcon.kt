@@ -7,16 +7,12 @@ import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.offset
-import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material3.Icon
-import androidx.compose.material3.Text
 import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -38,7 +34,6 @@ import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
-import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.csqtt.client.R
@@ -50,11 +45,10 @@ import com.csqtt.client.Tap
 import com.csqtt.client.TunnelManager
 import com.csqtt.client.connectionVisuals
 import com.csqtt.client.shareLook
+import com.csqtt.client.ui.components.CountPill
 import com.csqtt.client.ui.components.LOADER_TURN_MS
 import com.csqtt.client.ui.design.Csq
 import com.csqtt.client.ui.design.Icons
-import com.csqtt.client.ui.design.Shape
-import com.csqtt.client.ui.design.Type
 import com.csqtt.client.ui.design.pluralText
 import com.csqtt.client.ui.home.HomeStart
 import com.csqtt.client.ui.shell.LocalNav
@@ -175,11 +169,9 @@ internal fun ShareIcon(look: ShareLook, onTap: () -> Unit, onLong: () -> Unit, m
         }
         // beside the clipped circle; the description has the number already
         if (look is ShareLook.On && look.devices > 0) {
-            Text(
-                look.devices.toString(), style = Type.badge, color = colors.accentText, textAlign = TextAlign.Center,
-                modifier = Modifier.align(Alignment.TopEnd).offset(x = 4.dp, y = (-3).dp).clearAndSetSemantics {}
-                    .defaultMinSize(minWidth = 20.dp, minHeight = 20.dp).background(colors.surface, Shape.pill)
-                    .border(1.5.dp, colors.accent, Shape.pill).padding(horizontal = 5.dp, vertical = 1.dp),
+            CountPill(
+                look.devices.toString(), ink = colors.accentText, ground = colors.surface, least = 20.dp, edge = colors.accent,
+                modifier = Modifier.align(Alignment.TopEnd).offset(x = 4.dp, y = (-3).dp).clearAndSetSemantics {},
             )
         }
     }

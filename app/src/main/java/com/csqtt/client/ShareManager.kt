@@ -89,25 +89,31 @@ internal object ShareManager {
     private lateinit var app: Context
     private val store by lazy { SettingsStore(app) }
     private val engine by lazy { ShareEngine(Phone()) }
+    private val never = MutableStateFlow<ShareState>(ShareState.Off())
 
-    val state: StateFlow<ShareState> get() = engine.state
+    /**
+     * Below Android 13 always off, as nothing here builds the engine there: [begin] gives it no phone, while the VPN's own
+     * notification asks for the state on every one.
+     */
+    val state: StateFlow<ShareState> get() = if (supported) engine.state else never
 
     /** The set-up's check: null until one is asked for. */
     val trial: StateFlow<ShareTrial?> = mutableTrial
 
     /** A hotspot is on that csqtt did not start: its guests go past the VPN. */
-    val outside: Flow<Boolean> by lazy { combine(hotspotOn, engine.state) { on, state -> on == true && state is ShareState.Off }.distinctUntilChanged() }
+    val outside: Flow<Boolean> by lazy { combine(hotspotOn, state) { on, state -> on == true && state is ShareState.Off }.distinctUntilChanged() }
 
     /** Sharing is asked for: the Wi-Fi pause does not act meanwhile. */
     val holdsVpn: Boolean get() = supported && ::app.isInitialized && engine.isWanted
 
     // ---- the commands ----
 
-    fun on() = engine.on()
-    fun off() = engine.off()
+    fun on() { if (supported) engine.on() }
+    fun off() { if (supported) engine.off() }
 
     /** The set-up's last step: the network, the hotspot, its way out, and off again. Needs no VPN. */
     fun tryPhone() {
+        if (!supported) return
         val before = mutableTrial.value
         mutableTrial.value = ShareTrial()
         if (!engine.trial()) mutableTrial.value = before
@@ -117,7 +123,7 @@ internal object ShareManager {
     fun forgetTrial() = mutableTrial.update { if (it?.over == true) null else it }
 
     /** What the set-up's screen looks at. */
-    suspend fun facts() = ShareFacts(
+    suspend fun facts() = if (!supported) ShareFacts(developer = false, wifi = false, wireless = false, paired = false, notifications = false, nearby = false) else ShareFacts(
         developer = global(Settings.Global.DEVELOPMENT_SETTINGS_ENABLED),
         wifi = onWifi(),
         wireless = global(WIRELESS) || helper.value?.alive?.value == true,
@@ -129,7 +135,7 @@ internal object ShareManager {
     )
 
     /** USB debugging was switched on for the helper and is still on. */
-    val usbDebugging: Boolean get() = global(Settings.Global.ADB_ENABLED)
+    val usbDebugging: Boolean get() = supported && global(Settings.Global.ADB_ENABLED)
 
     private fun nearbyGranted() = Build.VERSION.SDK_INT < LOCAL_NETWORK_SDK || granted(LOCAL_NETWORK)
 
@@ -148,7 +154,7 @@ internal object ShareManager {
 
     /** What of the set-up is missing; null: all done, as far as the phone tells. */
     suspend fun missing(): ShareStep? = when {
-        !global(Settings.Global.DEVELOPMENT_SETTINGS_ENABLED) -> ShareStep.DeveloperOptions
+        !supported || !global(Settings.Global.DEVELOPMENT_SETTINGS_ENABLED) -> ShareStep.DeveloperOptions
         !nearbyGranted() -> ShareStep.LocalNetwork
         store.shareKey() == null -> ShareStep.Pairing
         else -> null
@@ -159,6 +165,7 @@ internal object ShareManager {
      * a sharing, gives back what the helper changed and ends the helper.
      */
     suspend fun enable(enabled: Boolean) {
+        if (!supported) return
         store.saveShareEnabled(enabled)
         ShareBoot.enable(app, enabled && store.shareKey() != null)
         if (enabled) return
@@ -171,6 +178,7 @@ internal object ShareManager {
 
     /** The six digits for the window at [port]; the key a done pairing brings is kept, encrypted. */
     suspend fun pair(port: Int, code: String): AdbAnswer {
+        if (!supported) return AdbAnswer(AdbAnswer.Result.Failed, why = "Android ниже 13")
         val answer = ShareAdb.run(app, ShareAdb.pairJob(port, code))
         when (answer.result) {
             AdbAnswer.Result.Done -> say("pair", "Код принят")
@@ -189,7 +197,7 @@ internal object ShareManager {
     /** The helper lives, or is started; else what stands in the way. [attended]: somebody asked for it and is there. */
     suspend fun wakeHelper(attended: Boolean = true): ShareEnd? = starts.withLock {
         when {
-            !store.shareEnabled.first() -> ShareEnd.NotSetUp
+            !supported || !store.shareEnabled.first() -> ShareEnd.NotSetUp
             helper.value?.alive?.value == true -> null
             else -> startShareHelper(Start(attended))
         }
@@ -225,6 +233,7 @@ internal object ShareManager {
 
     /** After a restart of the phone ([ShareBoot]). */
     suspend fun wakeAfterBoot() {
+        if (!supported) return
         wakeHelper(attended = false)?.let { notWoken(it.log) }
     }
 
@@ -269,6 +278,7 @@ internal object ShareManager {
 
     /** From [ShareProvider], on the helper's word; perhaps before [begin]. */
     fun helperArrived(context: Context, ipc: IShareHelper) {
+        if (!supported) return
         if (!::app.isInitialized) app = context.applicationContext
         scope.launch(Dispatchers.IO) { runCatching { take(ipc) } }
     }

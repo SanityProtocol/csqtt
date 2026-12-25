@@ -43,13 +43,11 @@ import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
-import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.dp
 import com.csqtt.client.R
 import com.csqtt.client.ui.design.Csq
-import com.csqtt.client.ui.design.Shape
 import com.csqtt.client.ui.design.Type
 
 /**
@@ -83,6 +81,9 @@ internal fun Header(version: String, modifier: Modifier = Modifier, actions: @Co
 
 /** What a tab's badge shows and what TalkBack says for it («2 новые ошибки», «нужен ваш выбор»). */
 internal class TabBadge(val text: String, val warn: Boolean, val description: String)
+
+/** The badge of something that runs. */
+internal const val RUNNING_MARK = "…"
 
 internal class BarItem(val label: String, val icon: ImageVector, val badge: TabBadge? = null)
 
@@ -138,9 +139,11 @@ internal fun BottomBar(items: List<BarItem>, selected: Int, onSelect: (Int) -> U
                         }
                     }
                     item.badge?.let { badge ->
-                        Text(
-                            badge.text, style = Type.badge, color = if (badge.warn) colors.onWarn else colors.onAccent,
-                            textAlign = TextAlign.Center,
+                        CountPill(
+                            badge.text, ink = if (badge.warn) colors.onWarn else colors.onAccent,
+                            ground = if (badge.warn) colors.warn else colors.accent, least = 18.dp,
+                            // the dots stand on the line's foot, a digit's middle is 0.3 of the size over them
+                            raise = if (badge.text == RUNNING_MARK) 0.3f else 0f,
                             modifier = Modifier
                                 .align(Alignment.TopCenter)
                                 // its left edge 6 dp right of the tab's middle, over the icon's corner, and its right
@@ -152,10 +155,7 @@ internal fun BottomBar(items: List<BarItem>, selected: Int, onSelect: (Int) -> U
                                     layout(placed.width, placed.height) { placed.place(minOf(fromMiddle, toEdge), 0) }
                                 }
                                 // the tab says it already («Логи, 2 новые ошибки»)
-                                .clearAndSetSemantics {}
-                                .defaultMinSize(minWidth = 18.dp, minHeight = 18.dp)
-                                .background(if (badge.warn) colors.warn else colors.accent, Shape.pill)
-                                .padding(horizontal = 5.dp),
+                                .clearAndSetSemantics {},
                         )
                     }
                 }

@@ -35,8 +35,10 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
@@ -181,6 +183,11 @@ class TunnelService : Service() {
         createNotificationChannel()
         // the profiles' names, for the notice's header (F-Notifications' «Хельсинки»): read here, never at a post
         serviceScope.launch { SettingsStore(applicationContext).profileList.collect { list -> TunnelManager.profileNames = list.toMap() } }
+        // «Остановить раздачу» goes at its tap and comes with the sharing; the status loop would say it some seconds later.
+        // On Main, where that loop posts too: the last post is the newest
+        serviceScope.launch(Dispatchers.Main) {
+            ShareManager.state.map { it is ShareState.On }.distinctUntilChanged().drop(1).collect { postTunnelStatus() }
+        }
 
         connectivityManager = getSystemService(ConnectivityManager::class.java)
         registerAirplaneModeReceiver()
@@ -1579,10 +1586,10 @@ class TunnelService : Service() {
         }
         val state = TunnelManager.connectionState.value
         val parts = noticeParts(statusText(state), state)
-        // the state's word goes out at once; the stream count and the figures wait for the 5 s spacing; the notice is built
+        // the state's word and the sharing's button go out at once; the counts and the figures wait for the 5 s spacing; the notice is built
         // only when posted (M-48; the review's F4), its every word and the run's start in the comparison
         if (!notificationThrottle.shouldPost(
-                state = state.label,
+                state = parts.atOnce(state),
                 text = parts.said,
                 nowMs = SystemClock.elapsedRealtime(),
                 screenOn = true,
@@ -1903,6 +1910,9 @@ internal fun pauseColor(context: Context): Int = toneColor(context, Tone.NeedsYo
 /** What the tunnel's notice is made of; [said] is what tells two of them apart, [build] makes it (only when posted). */
 internal data class NoticeParts(val notice: TunnelNotice, val profileName: String?, val startedAtMs: Long?, val share: String? = null) {
     val said: String get() = listOf(notice.title, notice.text, profileName.orEmpty(), startedAtMs?.toString().orEmpty(), share.orEmpty()).joinToString("\n")
+
+    /** What of it waits for no spacing: the word of [state], and whether there is a sharing to stop. */
+    fun atOnce(state: ConnectionState): String = "${state.label} ${share != null}"
 
     fun build(context: Context): Notification = tunnelNotification(
         context, notice, profileName,
