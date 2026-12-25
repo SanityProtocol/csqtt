@@ -74,12 +74,12 @@ data class Image(val ref: String, val id: String, val runtime: String)
  * Docker (P2 B13a). [dockerFlags]: a live instance of ours in Docker, the flags its container runs with, known while Docker is
  * stopped and its container unseen (P2 B13a review F4). [clients]: the count of clients the store holds, where its server
  * writes it beside the store — ours from 2.6.0; a stock store's database is not read (no sqlite3 on the box, and the
- * inspection installs nothing), so it has none.
+ * inspection installs nothing), so it has none. [title]: the name its owner gave the server ([ServerTitle]); "" for none.
  */
 data class Store(val dir: String, val files: Set<String>, val lock: String, val schema: Set<String>, val envKeys: Set<String>,
     val publicIp: String, val domain: String, val keptFlags: ServerFlags? = null, val keptRelease: String = "",
     val linkTarget: String = "", val movedTo: String = "", val keptDocker: Boolean = false, val dockerFlags: ServerFlags? = null,
-    val clients: Int? = null) {
+    val clients: Int? = null, val title: String = "") {
     /** A live server holds this store's lock, whatever runs it. */
     val locked: Boolean get() = lock == "held"
 }
@@ -176,7 +176,8 @@ class Inventory(
                     "store" -> stores += Store(f["dir"], list(f["files"]).toSet(), f["lock"], list(f["schema"]).toSet(),
                         list(f["env_keys"]).toSet(), f["public_ip"], f["domain"],
                         f["kept_flags"].takeIf { it.isNotEmpty() }?.let { ServerFlags.parse(it) }, f["kept_release"], f["link"], f["moved"], f["kept_docker"] == "1",
-                        f["docker_flags"].takeIf { it.isNotEmpty() }?.let { ServerFlags.parse(it) }, int("clients")?.takeIf { it >= 0 })
+                        f["docker_flags"].takeIf { it.isNotEmpty() }?.let { ServerFlags.parse(it) }, int("clients")?.takeIf { it >= 0 },
+                        ServerTitle.decode(f["title"]))
                     "tun" -> tuns += Tun(f["name"], f["state"], f["persist"] == "on")
                     "addr" -> addrs += Addr(f["dev"], f["cidr"])
                     "route" -> routes += Route(f["dst"], f["dev"], f["table"])

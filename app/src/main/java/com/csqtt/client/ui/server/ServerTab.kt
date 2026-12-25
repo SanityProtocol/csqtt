@@ -679,7 +679,7 @@ private fun Found(entry: VpsEntry, box: ServerBox, profiles: List<ServerProfile>
                 when (shown.action) {
                     // what changes nothing on the server asks nothing first: the journal is read, the connection is read back
                     Action.JOURNAL -> runCatching { Maintenance.idOf(view.entry.installation) }.getOrNull()?.let { id ->
-                        owners.deploy.readJournal(entry.index, view.name, id)
+                        owners.deploy.readJournal(entry.index, view.label, id)
                         nav.open(Routes.journal())
                     }
                     // one handler, by the phone's state for this server, never by the button's words (§0 item 26)
@@ -698,6 +698,7 @@ private fun Found(entry: VpsEntry, box: ServerBox, profiles: List<ServerProfile>
                 }
             },
             onDetails = { nav.open(Routes.instanceDetails(entry.index, view.key)) },
+            onRename = if (view.renames) ({ nav.open(Routes.serverRename(entry.index, view.key)) }) else null,
         )
     }
     if (box.canCreate) {
@@ -736,6 +737,7 @@ internal fun Tone.chip(): ChipKind = when (this) {
 @Composable
 private fun Instance(
     view: InstanceView, slot: ConnectSlot?, look: TunnelLook, reading: RunProgress?, started: GoodEnd?, onAction: (ShownAction) -> Unit, onDetails: () -> Unit,
+    onRename: (() -> Unit)?,
 ) {
     var menu by rememberSaveable(view.key) { mutableStateOf(false) }
     val connecting = stringResource(R.string.server_card_connecting)
@@ -745,7 +747,8 @@ private fun Instance(
             title = view.title,
             sub = view.sub,
             state = view.state.first to view.state.second.chip(),
-            name = view.name,
+            // a named server's service is «Подробнее»'s and the questions' to show (the operator, 2026-12-25)
+            name = view.name.takeIf { view.ownTitle.isEmpty() },
             stateLive = view.live,
             qualifier = view.qualifier?.let { it.first to it.second.chip() },
             note = view.note,
@@ -760,7 +763,7 @@ private fun Instance(
                     else -> InstanceAction(action.text, action.primary, action.danger) { onAction(action) }
                 }
             },
-            onMore = if (view.more.isEmpty()) null else ({ menu = true }),
+            onMore = if (view.more.isEmpty() && onRename == null) null else ({ menu = true }),
             onDetails = onDetails,
             progress = when {
                 reading != null -> ({ Steps(RunTexts.connectRows(reading.written, reading.connects).map { it.step() }) })
@@ -775,6 +778,10 @@ private fun Instance(
         // the menu opens at the card's own ⋮, at its right edge
         Box(Modifier.align(Alignment.BottomEnd).padding(end = 16.dp, bottom = 56.dp)) {
             Menu(menu, { menu = false }) {
+                if (onRename != null) MenuRow(null, stringResource(R.string.server_title_rename), null) {
+                    menu = false
+                    onRename()
+                }
                 for (action in view.more) {
                     MenuRow(null, action.text, action.sub, danger = action.danger) {
                         menu = false

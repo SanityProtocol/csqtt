@@ -1,5 +1,6 @@
 package com.csqtt.client
 
+import com.csqtt.deploy.inspect.ServerTitle
 import com.csqtt.deploy.run.BackupSeal
 import org.json.JSONArray
 import org.json.JSONObject
@@ -35,6 +36,8 @@ internal class ServerCopy(
     val issued: Boolean = false,
     /** An export of 2.5 or 2.6.0. */
     val old: Boolean = false,
+    /** The name its server had ([ServerTitle]); "" for none. */
+    val serverTitle: String = "",
 ) {
     /** «Копия от 21 декабря, 09:12». */
     fun title(zone: ZoneId = ZoneId.systemDefault(), now: Instant = Instant.now()): String {
@@ -134,7 +137,7 @@ internal class ServerCopy(
                     text.toByteArray(), madeAt, store.optJSONObject("passwords")?.length() ?: 0, store.optJSONObject("groups")?.length() ?: 0,
                     store.optJSONObject("routing_rules")?.length() ?: 0, server.optString("host").trim(), server.optInt("port"), server.optInt("web_port"),
                     store.optString("main_password").isNotEmpty(), store.optBoolean("ice_lock_off"), store.optBoolean("dtls_only_off"),
-                    issued = server.optString("cert") == ISSUED,
+                    issued = server.optString("cert") == ISSUED, serverTitle = ServerTitle.clean(server.optString("title")),
                 ),
             )
         }

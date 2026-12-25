@@ -8,6 +8,7 @@
 package com.csqtt.deploy.run
 
 import com.csqtt.deploy.bundle.Bundle
+import com.csqtt.deploy.inspect.ServerTitle
 import com.csqtt.deploy.plan.Proposal
 import com.csqtt.deploy.ssh.RootRunner
 import com.csqtt.deploy.wire.LineCodec
@@ -105,10 +106,12 @@ object CreateRun {
      * [backup]: the copy the server starts from, everybody in it (card p3-backup). [fromBackup] alone, with [resumeOf]: the run
      * that was cut off had one, which the box still holds; without it that run fails, and never makes an empty server. [ownIp]:
      * the server's own address, for a copy of a server that was at it though clients dial a domain now.
+     *
+     * [title]: the name its owner gives the server, "" for none ([ServerTitle]: encoded, so the plan stays one line a key).
      */
     fun plan(p: Proposal, publicIp: String, core: Core, credentials: Credentials, resumeOf: String? = null,
         rootfs: RootfsChoice? = null, panelHost: String = publicIp, backup: BackupSeal.OnTheWay? = null,
-        fromBackup: Boolean = backup != null, ownIp: String = publicIp): RunPlan = RunPlan(
+        fromBackup: Boolean = backup != null, ownIp: String = publicIp, title: String = ""): RunPlan = RunPlan(
         action = "create",
         values = linkedMapOf(
             "id" to p.id, "iface" to p.iface, "subnet" to p.subnet, "udp" to p.udpPort.toString(), "web" to p.webPort.toString(),
@@ -118,6 +121,7 @@ object CreateRun {
             "ports" to "${p.udpPort} ${p.webPort}",
         ) + (if (resumeOf != null) mapOf("resume" to "1", "resume_of" to resumeOf) else emptyMap()) +
             (if (fromBackup) mapOf("backup" to "1", "own_ip" to plain(ownIp)) else emptyMap()) +
+            ServerTitle.encode(title).let { if (it.isEmpty()) emptyMap() else mapOf("title" to it) } +
             if (p.docker) dockerKeys(checkNotNull(rootfs) { "a Docker create needs its root filesystem" }) else emptyMap(),
         secrets = linkedMapOf("main_password" to credentials.mainPassword, "web_pass" to credentials.webPass,
             "secret_path" to credentials.secretPath) + (if (backup != null) mapOf("backup_key" to backup.key) else emptyMap()),
@@ -128,6 +132,9 @@ object CreateRun {
 
     /** A kept create plan («Продолжить») whose server was to start from a copy. */
     fun fromBackup(text: String): Boolean = text.lines().any { it == "backup=1" }
+
+    /** The name a kept create plan gives its server («Продолжить»); "" for none. */
+    fun titleOfKeptPlan(text: String): String = ServerTitle.decode(text.lines().firstOrNull { it.startsWith("title=") }.orEmpty().substringAfter('='))
 
     /** The two addresses land in the env file systemd and Docker read: an address's or a name's characters only. */
     private fun plain(address: String): String =
@@ -300,6 +307,14 @@ object Maintenance {
         return report.lines.filter { it.kind == "JOURNAL" }.map { it.fields.firstOrNull().orEmpty() }
     }
 
+    /** «Переименовать»: instance [id] is called [title] from now on ("" for none). A file, never a run: the server goes on as it was. */
+    fun rename(root: RootRunner, id: String, title: String) {
+        // (no empty argument through the login shells between: "-" is none, and no name's encoding)
+        val said = root.runScript(Bundle.bytes("lib/marker.sh") + Bundle.bytes("run.sh"), listOf("title", id, ServerTitle.encode(title).ifEmpty { "-" }), 60_000)
+        val line = (LineCodec.parse(said.stdoutText) as? Report.Complete)?.lines?.singleOrNull { it.kind == "TITLE" }
+        if (line?.fields?.firstOrNull() != "ok") throw RenameRefused(line?.fields?.getOrNull(1) ?: "run.sh title gave no report (exit ${said.exitStatus})")
+    }
+
     /**
      * The id of an instance of ours: its unit's or container's name, or, for a kept store (a leftover: nothing runs it), its
      * state dir (P3 plan §0 item 26b, InstanceId).
@@ -373,7 +388,9 @@ class Connection(val host: String, val udpPort: Int, val webPort: Int, val webBi
      */
     val vkCalls: String? = null,
     /** The server's main call provider (card p3-dion): `vk` or `dion`; null when the server is older and says nothing. */
-    val prov: String? = null) {
+    val prov: String? = null,
+    /** The name its owner gave the server ([ServerTitle]); "" for none. */
+    val title: String = "") {
     val panelPath: String get() = "/" + secretPath.trim('/').let { if (it.isEmpty()) "" else "$it/" }
     val panelUrl: String get() = "https://${if (':' in panelHost) "[$panelHost]" else panelHost}:$webPort$panelPath"
 
@@ -384,6 +401,9 @@ class Connection(val host: String, val udpPort: Int, val webPort: Int, val webBi
 }
 
 class ReadBackFailed(val reason: String) : Exception(reason)
+
+/** «Переименовать» changed nothing, in run.sh's words. */
+class RenameRefused(val reason: String) : Exception(reason)
 
 object ReadBack {
     /** The connection to instance `sqc-<id>`, read on the box as root; [fallbackHost] when the box names no public address. */
@@ -417,6 +437,7 @@ object ReadBack {
             certLe = f["cert_le"]?.takeIf { it.isNotEmpty() },
             vkCalls = f["vk_calls"]?.takeIf { it == "own" || it == "hashes" },
             prov = f["prov"]?.takeIf { it == "vk" || it == "dion" },
+            title = ServerTitle.decode(f["title"].orEmpty()),
         )
     }
 }

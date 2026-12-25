@@ -147,7 +147,7 @@ object Proposer {
         expect = Expect(setOf(p.udpPort, p.webPort), p.iface, p.subnet, unit = null, binarySha = null),
         will = listOf("Новый сервер ${p.instance}: UDP ${p.udpPort}, панель ${p.webPort}" +
             (if (p.webBind != null) " (только ${p.webBind})" else "") + ", интерфейс ${p.iface}, подсеть ${p.subnet}"),
-        unchanged = classification.installations.map { "${it.name} — без изменений" },
+        unchanged = classification.installations.map { "${it.listed} — без изменений" },
         confirm = null,
     )
 
@@ -161,7 +161,7 @@ object Proposer {
     fun offerPlan(entry: Entry, offer: Offer, classification: Classification, inv: Inventory, carried: Version,
         random: Random = Random.Default): Plan {
         val install = entry.installation
-        val others = classification.installations.filter { it !== install }.map { "${it.name} — без изменений" }
+        val others = classification.installations.filter { it !== install }.map { "${it.listed} — без изменений" }
         val unit = install.units.firstOrNull()
         val binary = unit?.exec?.takeIf { it.isNotEmpty() }?.let { path -> inv.exeAt(path)?.let { path to it.sha } }
         val move = install.owner != Owner.OURS && offer.action in setOf(Action.UPDATE, Action.REPAIR, Action.UPDATE_FROM_21)
@@ -174,39 +174,39 @@ object Proposer {
             com.csqtt.deploy.run.ForeignRemoval.listing(install, classification, inv, purge = offer.action == Action.REMOVE_LEFTOVERS)
         } else null
         val will = foreign?.will ?: when (offer.action) {
-            Action.CONNECT -> listOf("Чтение настроек подключения ${install.name} (на сервере ничего не меняется)")
+            Action.CONNECT -> listOf("Чтение настроек подключения ${install.label} (на сервере ничего не меняется)")
             // a server put in the app's folders by hand is tidied in place (P3 plan §0 item 26b, D3): said in one line; one the app
             // made gets the same steps only where its layout needs them, said as a condition (the card's verify 2, W5)
-            Action.REBUILD_MANIFEST -> if (handmade(install)) listOf("${install.name}: папка current станет выпуском приложения (её файлы " +
+            Action.REBUILD_MANIFEST -> if (handmade(install)) listOf("${install.label}: папка current станет выпуском приложения (её файлы " +
                 "останутся в нём), в службу добавится строка обновления, манифест будет записан по тому, что есть на сервере; " +
                 "сервер не перезапускается, клиенты не затрагиваются", openedElsewhere("при удалении "))
-            else listOf("${install.name}: его манифест будет собран заново по тому, что есть на сервере; сервер и клиенты не затрагиваются",
+            else listOf("${install.label}: его манифест будет собран заново по тому, что есть на сервере; сервер и клиенты не затрагиваются",
                 "Если сервер ставили не через приложение: папка current станет выпуском приложения (её файлы останутся в нём), " +
                     "в службу добавится строка обновления; сервер не перезапускается",
                 openedElsewhere("при удалении "))
             Action.UPDATE, Action.REPAIR -> if (install.owner == Owner.OURS) {
-                if (installed != null && carried > installed) listOf("${install.name}: тот же экземпляр, сборка $carried вместо $installed, клиенты сохранятся")
-                else listOf("${install.name}: тот же экземпляр, та же сборка заново, клиенты сохранятся")
-            } else listOf("${install.name} переедет в наш формат как ${proposal?.instance}: клиенты, пароли, панель и порты сохранятся, " +
+                if (installed != null && carried > installed) listOf("${install.label}: тот же экземпляр, сборка $carried вместо $installed, клиенты сохранятся")
+                else listOf("${install.label}: тот же экземпляр, та же сборка заново, клиенты сохранятся")
+            } else listOf("${install.label} переедет в наш формат как ${proposal?.instance}: клиенты, пароли, панель и порты сохранятся, " +
                 "старая установка будет удалена после проверки")
-            Action.UPDATE_FROM_21 -> listOf("${install.name} переедет на $carried как ${proposal?.instance}: клиенты 2.1 перестанут подключаться")
-            Action.REMOVE -> listOf("${install.name} будет удалён" + (db?.let { "; база $it останется" + if (install.owner == Owner.OURS) " — «Восстановить» вернёт клиентов" else "" } ?: "")) +
+            Action.UPDATE_FROM_21 -> listOf("${install.label} переедет на $carried как ${proposal?.instance}: клиенты 2.1 перестанут подключаться")
+            Action.REMOVE -> listOf("${install.label} будет удалён" + (db?.let { "; база $it останется" + if (install.owner == Owner.OURS) " — «Восстановить» вернёт клиентов" else "" } ?: "")) +
                 // its manifest lost, or a server the app did not make: what its removal cannot find by name stays open (the card's
                 // whole-card review R6: a tidied hand-made server's own ufw rules)
                 if (Manager.manifestLost(install) || handmade(install)) listOf(openedElsewhere()) else emptyList()
-            Action.REMOVE_WITH_STORE, Action.REMOVE_LEFTOVERS -> listOf("${install.name} будет удалён" +
+            Action.REMOVE_WITH_STORE, Action.REMOVE_LEFTOVERS -> listOf("${install.label} будет удалён" +
                 if (install.stores.isNotEmpty()) " вместе с клиентами и настройками" else "") +
                 // a server the app did not make: its own ufw rules stay, as for «Удалить» (the card's verify 2, W2)
                 if (handmade(install)) listOf(openedElsewhere()) else emptyList()
-            Action.RESTART -> listOf("${install.name} будет перезапущен: клиенты переподключатся")
-            Action.START -> listOf("${install.name} будет запущен")
+            Action.RESTART -> listOf("${install.label} будет перезапущен: клиенты переподключатся")
+            Action.START -> listOf("${install.label} будет запущен")
             Action.INTO_DOCKER, Action.OUT_OF_DOCKER -> listOf(
-                "${install.name} будет работать " + (if (offer.action == Action.INTO_DOCKER) "в Docker" else "без Docker, как обычная служба") +
+                "${install.label} будет работать " + (if (offer.action == Action.INTO_DOCKER) "в Docker" else "без Docker, как обычная служба") +
                     ": пользователи, пароли, ссылки, адрес и порты останутся прежними",
                 "Подключения прервутся на несколько секунд и восстановятся сами",
                 "Если на новом месте сервер не заработает, он вернётся обратно сам")
-            Action.JOURNAL -> listOf("Журнал ${install.name} (на сервере ничего не меняется)")
-            Action.RESTORE -> listOf("${install.name} вернётся под тем же именем, с сохранённой базой клиентов")
+            Action.JOURNAL -> listOf("Журнал ${install.label} (на сервере ничего не меняется)")
+            Action.RESTORE -> listOf("${install.label} вернётся под тем же именем, с сохранённой базой клиентов")
             Action.CREATE -> listOf("Новый сервер")
         }
         // a run that tidies or starts an instance of ours takes the main password out of its env, its store keeping it (card

@@ -1104,6 +1104,14 @@ dk_run() {
 		-v "$dn_state:$dn_state" --label "net.sanityprotocol.csqtt.instance=$dn_c" "$dn_img" /opt/sanityprotocol/csqtt-server "$@"
 }
 
+# the name the owner gave a server (card p3-server-title): the file `title` of its state dir, base64url of the name's UTF-8 as the
+# app encodes it (ServerTitle.kt), so no shell and no line here ever holds what was typed. None: no file
+title_ok() { case $1 in *[!A-Za-z0-9_-]*) return 1 ;; esac; [ ${#1} -le 400 ]; }
+title_put() {  # title_put <state dir> <encoded name, or ''>
+	if [ -z "$2" ]; then rm -f "$1/title"; return; fi
+	printf '%s\n' "$2" >"$1/title.new" && mv -f "$1/title.new" "$1/title" || { rm -f "$1/title.new"; return 1; }
+}
+
 action_create() {
 	cr_id=$(plan id) cr_iface=$(plan iface) cr_subnet=$(plan subnet) cr_udp=$(plan udp) cr_web=$(plan web)
 	cr_slot=$(plan slot) cr_bind=$(plan web_bind) cr_version=$(plan version) cr_sha=$(plan core_sha)
@@ -1111,6 +1119,7 @@ action_create() {
 	# the two addresses («Адрес подключения», «Адрес панели»: CREATE-NEW-PLAN §1.3) are typed by the user and land in the env
 	# file systemd and Docker read: an address or a name's characters only
 	case "$(plan public_ip)$(plan panel_host)$(plan own_ip)" in *[!A-Za-z0-9.:_-]*) run_result failed-cleaned "the plan's address is no address" "update the app" ;; esac
+	title_ok "$(plan title)" || run_result failed-cleaned "the plan's title is not encoded" "update the app"
 	cr_root=/opt/sanityprotocol/csqtt/$cr_id cr_state=/var/lib/sanityprotocol/csqtt/$cr_id
 	cr_unit=sanity-csqtt-$cr_id.service
 	cr_release=$cr_root/releases/$cr_version-$(printf '%.8s' "$cr_sha")
@@ -1263,6 +1272,7 @@ action_create() {
 	mf_add dir "$cr_state"
 	mkdir -m 700 "$cr_state" || cr_fail "cannot make $cr_state"
 	mf_write
+	title_put "$cr_state" "$(plan title)" || cr_fail "cannot write $cr_state/title"
 	# from a copy (card p3-backup): it stays here until the run ends well, for a «Продолжить» after a reboot. Without it nothing
 	# is made: an empty server in place of the one asked for would look like clients lost
 	if [ "$(plan backup)" = 1 ]; then
@@ -3455,6 +3465,17 @@ EOF
 	csqtt_end
 }
 
+# title <instance id> <encoded name, or ->: «Переименовать». One small file: nothing is restarted, and the server need not run
+cmd_title() {
+	tt_state=/var/lib/sanityprotocol/csqtt/$1 tt_name=$2
+	[ "$tt_name" != - ] || tt_name=''
+	if ! inst_id_ok "$1" || ! title_ok "$tt_name"; then csqtt_emit TITLE error "bad instance id or title"
+	elif [ ! -d "$tt_state" ]; then csqtt_emit TITLE error "sqc-$1 is not installed"
+	elif title_put "$tt_state" "$tt_name" 2>/dev/null; then csqtt_emit TITLE ok
+	else csqtt_emit TITLE error "cannot write $tt_state/title"; fi
+	csqtt_end
+}
+
 # readback <instance id>: the connection to an instance of ours, for the engine alone (stdout; never a log): the ports and
 # the panel's bind from its unit, the panel's login and the two addresses (what clients dial, what the panel is opened at:
 # empty in an instance made before it had one) from its env, the main password from a copy of its store read by its
@@ -3491,6 +3512,7 @@ cmd_readback() {
 		csqtt_emit RB cert_not_after "$(openssl x509 -noout -enddate -in "$rb_state/web_cert.pem" 2>/dev/null | sed 's/^notAfter=//')"
 	fi
 	csqtt_emit RB cert_le "$(cat "$rb_state/le" 2>/dev/null)"
+	csqtt_emit RB title "$(head -n 1 "$rb_state/title" 2>/dev/null | tr -cd 'A-Za-z0-9_-' | cut -c1-400)"
 	# (the server's line is escaped already; a copy that could not be made reads as a store that could not be read)
 	rb_store=$(inst_store_read "$rb_state" "$rb_bin")
 	rb_main=$(printf '%s\n' "$rb_store" | grep '^CSQTT_RB|main_password|' | head -n 1)
@@ -3577,6 +3599,7 @@ settle) cmd_settle "${2:?run id}" ;;
 readback) cmd_readback "${2:?instance id}" ;;
 journal) cmd_journal "${2:?instance id}" "${3:-200}" ;;
 names) shift; cmd_names "$@" ;;
+title) cmd_title "${2:?instance id}" "${3:?title}" ;;
 swg-code) cmd_swg_code ;;
 swg-api) cmd_swg_api ;;
 fw-open) cmd_fw_open "${2:-}" "${3:-}" ;;

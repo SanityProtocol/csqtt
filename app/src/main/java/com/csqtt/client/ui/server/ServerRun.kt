@@ -511,8 +511,10 @@ private fun SwgServerConfirm(vps: Int, iface: String, removes: Boolean, close: (
         return
     }
     val mine = SwgRows.profiles(vps, iface, profiles.map { it.first }, profiles.associate { it.first.index to it.second })
+    val nodes by deploy.swgNodes.collectAsStateWithLifecycle()
+    val title = SwgRows.title(nodes[vps], iface)
     if (!removes) {
-        RunQuestion(vps, Confirmations.swgRestart(iface, mine), close)
+        RunQuestion(vps, Confirmations.swgRestart(iface, mine, title), close)
         return
     }
     val read by produceState<Pair<SwgNodeView?, String>?>(null, vps, iface) { value = deploy.swgNode(vps) }
@@ -531,7 +533,7 @@ private fun SwgServerConfirm(vps: Int, iface: String, removes: Boolean, close: (
             }
         }
     }
-    RunQuestion(vps, Confirmations.swgRemove(iface, devices, mine), close, waiting)
+    RunQuestion(vps, Confirmations.swgRemove(iface, devices, mine, title), close, waiting)
 }
 
 /**
@@ -575,6 +577,7 @@ internal fun RunQuestion(vps: Int, confirmation: Confirmation, close: () -> Unit
     val running = stringResource(R.string.profile_delete_running)
     DialogFrame(
         title = confirmation.title,
+        subtitle = confirmation.subtitle,
         onDismiss = close,
         actions = {
             TextBtn(stringResource(R.string.action_cancel), close)

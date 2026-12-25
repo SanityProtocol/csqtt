@@ -1,6 +1,7 @@
 package com.csqtt.client
 
 import com.csqtt.deploy.run.SwgBox
+import com.csqtt.deploy.inspect.ServerTitle
 import com.csqtt.deploy.inspect.SwgHost
 import com.csqtt.deploy.run.SwgRelayed
 import android.content.Context
@@ -22,6 +23,7 @@ import com.csqtt.deploy.run.Outside
 import com.csqtt.deploy.run.OutsideCheck
 import com.csqtt.deploy.run.ReadBack
 import com.csqtt.deploy.run.ReadBackFailed
+import com.csqtt.deploy.run.RenameRefused
 import com.csqtt.deploy.run.RunEvent
 import com.csqtt.deploy.run.RunInfo
 import com.csqtt.deploy.run.RunPlan
@@ -48,6 +50,7 @@ import com.csqtt.deploy.ssh.asRemote
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
@@ -147,6 +150,9 @@ internal interface Box : Closeable {
 
     fun journal(id: String): List<String>
 
+    /** Instance `sqc-<id>` called [title] ("" for none), nothing restarted; throws RenameRefused. */
+    fun rename(id: String, title: String): Unit = throw UnsupportedOperationException("no rename here")
+
     /** What the box says of [names] (Addresses.lookup, as the login user; nothing changes there): «Создать новый»'s typed names. */
     fun names(names: List<String>): NameFacts = NameFacts(false, emptySet(), emptyMap())
 
@@ -217,6 +223,7 @@ internal object EngineOpener : Opener {
             override fun keptPlan(runId: String): String? = runner.keptPlan(runId)
             override fun readBack(id: String, fallbackHost: String): Connection = ReadBack.read(root, id, fallbackHost)
             override fun journal(id: String): List<String> = Maintenance.journal(root, id)
+            override fun rename(id: String, title: String) = Maintenance.rename(root, id, title)
             override fun names(names: List<String>): NameFacts = Addresses.lookup(remote, names)
             override val reachedAt: String? get() = session.reachedAt
             override val root: Boolean get() = privilege is Privilege.Root
@@ -240,6 +247,9 @@ internal interface RunWrites {
 
     /** «Удалить и профили»: the names of those that went (one a tunnel runs on stays). */
     suspend fun dropProfiles(profiles: List<Int>): List<String>
+
+    /** A server of VPS [vps] renamed from [was] to [title]: those of its [profiles] the app named itself are renamed with it. */
+    suspend fun followTitle(vps: Int, profiles: List<Int>, was: String, title: String) {}
 
     /** «Вход без пароля» (P3 B4b-2): the key made for VPS [vps], kept BEFORE it is installed (P2 B2). False: not kept. */
     suspend fun pendingKey(vps: Int, key: LoginKey): Boolean = true
@@ -1121,11 +1131,12 @@ internal class DeployOwner(
             swgUnsettled -= index
             val before = shown.value[index]
             val name = when (request.work) {
-                Work.Create -> boxOf(before)?.draft?.instance.orEmpty()
+                Work.Create -> shownName(request.create?.title.orEmpty(), boxOf(before)?.draft?.instance.orEmpty())
                 Work.FixBox, Work.Resume -> ""
                 Work.SwgInstall, Work.SwgUninstall -> "swgPanel"
-                Work.SwgCreate -> request.swg?.server?.iface.orEmpty()
-                else -> request.target
+                Work.SwgCreate -> request.swg?.server?.let { shownName(it.title, it.iface) }.orEmpty()
+                Work.SwgConnect, Work.SwgRestart, Work.SwgRemove -> shownName(SwgRows.title(swgNodes.value[index], request.target), request.target)
+                else -> boxOf(before)?.entries?.firstOrNull { it.installation.name == request.target }?.installation?.label ?: request.target
             }
             begin(index, RunProgress(request, name, now()).step(RunTexts.SIGN_IN), before, credentials,
                 connects = connects && (request.work == Work.Connect || request.work == Work.SwgConnect),
@@ -1243,10 +1254,12 @@ internal class DeployOwner(
                 notStarted(run, refused.reason, now, at, fields = (refused as? FieldsRefused)?.fields.orEmpty())
                 return
             }
-            update(run) { it.copy(name = planned.name) }
+            // (a panel's server is called as the panel calls it, which its plan does not know: the name stays as it began)
+            val name = if (request.work.viaPanel) run.view.name.ifEmpty { planned.name } else planned.name
+            update(run) { it.copy(name = name) }
             synchronized(lock) { planned.notes.forEach { run.note(it) } }
             val record = RunRecord(
-                request, planned.name, run.view.startedAtMs, readBack = planned.readBack.orEmpty(), certificate = planned.certificate,
+                request, name, run.view.startedAtMs, readBack = planned.readBack.orEmpty(), certificate = planned.certificate,
                 fresh = planned.fresh, version = planned.version, action = planned.plan?.action.orEmpty(),
             )
             // a core the box reached on its release is fetched there first (2.6.1 item 13)
@@ -1258,7 +1271,7 @@ internal class DeployOwner(
                 swgCreate(run, box, access, record, fresh.swg)
             } else if (plan == null) {
                 // nothing runs on the server: its connection is read, no more
-                finish(run, box, access, record, RunEnd(request, planned.name, "ok"))
+                finish(run, box, access, record, RunEnd(request, name, "ok"))
             } else {
                 chain(run, access, start(run, box, record, plan) ?: return)
             }
@@ -1653,6 +1666,7 @@ internal class DeployOwner(
                         vkCalls = connection.vkCalls,
                         prov = connection.prov,
                         takesWay = request.work == Work.Create || request.work == Work.Resume || request.work == Work.Restore,
+                        title = connection.title,
                     ),
                     record.fresh,
                 )
@@ -1947,14 +1961,17 @@ internal class DeployOwner(
     // ── «Вход без пароля» (P3 B4b-2; APP-PLAN §6.3, P2 B2; the operator, 2026-12-03) ─────────────────────────────────
 
     /** «Вход без пароля» or its undoing goes on for VPS [index]: no check or run starts beside it. */
-    private fun keyBusy(index: Int): Boolean = keyWork.value.let { it != null && it.busy && it.vps == index }
+    private fun keyBusy(index: Int): Boolean = index in renaming || keyWork.value.let { it != null && it.busy && it.vps == index }
+
+    /** VPSes a server of which is being renamed ([rename]), under [lock]: no check, run or key's work meanwhile. */
+    private val renaming = HashSet<Int>()
 
     /**
      * One sign-in at a time on a VPS: not beside its check, its run, or another key's work. When free, [work] is marked
      * as going on, under the same lock, so no check or run starts in between.
      */
     private fun keyStarts(work: KeyWork): Boolean = synchronized(lock) {
-        val free = work.vps !in runs && live?.index != work.vps && keyWork.value?.busy != true
+        val free = work.vps !in runs && live?.index != work.vps && work.vps !in renaming && keyWork.value?.busy != true
         if (free) keyWork.value = work
         free
     }
@@ -2139,6 +2156,88 @@ internal class DeployOwner(
         }
     }
 
+    /**
+     * «Переименовать» of a server (card p3-server-title): [target] of VPS [index] is called [title] from now on, "" for none —
+     * one of ours by a file beside its store, one of its swgPanel node ([onPanel]) by the panel. Nothing is restarted. Those
+     * of its [profiles] the app named itself follow, and the list shows it with no new check. Null: done; else why not, in the
+     * screen's words. On the owner's scope: a dialog closed meanwhile stops nothing halfway.
+     */
+    suspend fun rename(index: Int, target: String, onPanel: Boolean, title: String, profiles: List<Int>): String? {
+        val free = synchronized(lock) { (index !in runs && live?.index != index && !keyBusy(index)).also { if (it) renaming += index } }
+        if (!free) return RENAME_BUSY
+        return scope.async {
+            try {
+                val (was, refused) = if (onPanel) renameOnPanel(index, target, title) else renameOurs(index, target, title)
+                if (refused == null) {
+                    writes.followTitle(index, profiles, was, title)
+                    log.ok("Сервер ${shownName(was, target)} теперь называется ${shownName(title, target)}")
+                }
+                refused
+            } finally {
+                synchronized(lock) { renaming -= index }
+            }
+        }.await()
+    }
+
+    /** What it was called, and why it was not renamed (null: it was). */
+    private suspend fun renameOurs(index: Int, target: String, title: String): Pair<String, String?> {
+        val list = boxOf(shown.value[index]) ?: return "" to SWG_CHECK_AGAIN
+        val install = list.entries.firstOrNull { it.installation.name == target }?.installation ?: return "" to SWG_CHECK_AGAIN
+        val id = runCatching { Maintenance.idOf(install) }.getOrNull() ?: return "" to SWG_CHECK_AGAIN
+        var access: VpsAccess? = null
+        try {
+            val with = access(index) ?: return "" to "Доступ к этому VPS не найден"
+            access = with
+            opener.open(with, pins) { _, _ -> }.use { it.rename(id, title) }
+        } catch (refused: RenameRefused) {
+            val gone = refused.reason.endsWith("is not installed")
+            val said = if (gone) "Этого сервера на VPS больше нет. $SWG_CHECK_AGAIN" else "Имя не записалось на сервер — подробности ${RunCauses.IN_LOGS}"
+            return "" to logged(Words(said, refused.reason), "Переименовать ${install.label}")
+        } catch (error: Exception) {
+            if (error is kotlinx.coroutines.CancellationException) throw error
+            return "" to logged(words(error, access, RunCauses.IN_LOGS), "Переименовать ${install.label}")
+        }
+        // the list as a check would read it now, on the screen and as it is kept for the next process
+        synchronized(lock) {
+            val state = shown.value[index]
+            if (boxOf(state) !== list) return@synchronized
+            val report = ServerTitle.inReport(list.report, id, title)
+            val now = (if (list.draft != null) ServerBox.from(report, carried(), list.checkedAt, list.draft) else ServerBox.checked(report, carried(), list.checkedAt))
+                ?: return@synchronized
+            when (val at = coordinator(index).state) {
+                is DeployState.Choosing -> coordinator(index).move(at.copy(report = report))
+                is DeployState.Finished -> kept(index)?.let { keep(index, it.copy(report = report)) }
+                else -> {}
+            }
+            when (state) {
+                is VpsState.Checked -> set(index, state.copy(box = now))
+                is VpsState.Ended -> set(index, state.copy(box = now))
+                else -> {}
+            }
+        }
+        return install.title to null
+    }
+
+    /** [renameOurs], of a server the node's panel keeps. */
+    private suspend fun renameOnPanel(index: Int, iface: String, title: String): Pair<String, String?> {
+        val host = boxOf(shown.value[index])?.swg ?: return "" to SWG_CHECK_AGAIN
+        val node = swgNodes.value[index] ?: return "" to SWG_CHECK_AGAIN
+        val panel = swgPanelOf(index, host) ?: return "" to SWG_NEED_CODE
+        val answer = try {
+            swgReach(panel) { way -> SwgApi.renameServer(way, panel.token, node.id, iface, title) } ?: return "" to SWG_NO_SSH
+        } catch (error: Exception) {
+            if (error is kotlinx.coroutines.CancellationException) throw error
+            return "" to logged(words(error, null, RunCauses.IN_LOGS), "Переименовать $iface")
+        }
+        if (answer !is SwgAnswer.Ok) return "" to if (answer is SwgAnswer.Refused) SwgWords.refusal(answer) else SwgWords.answer(answer, panel.url)
+        val was = SwgRows.title(node, iface)
+        swgNodes.update { all ->
+            val now = all[index] ?: return@update all
+            all + (index to now.copy(servers = now.servers.map { if (it.iface == iface) it.copy(title = title) else it }))
+        }
+        return was to null
+    }
+
     // ================================================================================================================
     // «На swgPanel» (card p3-create-swg; CREATE-NEW-PLAN §1.4–§1.7, §2; plan docs/CSQTT-CREATE-SWG-PLAN.md §3.2)
     // ================================================================================================================
@@ -2225,6 +2324,22 @@ internal class DeployOwner(
         }
     }
 
+    /** The panel of VPS [index]'s node, of those the app has access to. */
+    private suspend fun swgPanelOf(index: Int, host: SwgHost): SwgPanel? = writes.swgPanels().firstOrNull {
+        if (host.role == SwgHost.Role.MASTER) it.vps == index else sameUrl(it.url, host.nodePanelUrl)
+    }
+
+    /** One call of [panel]: from the phone, or through its VPS, opened for it; null where that one's access is gone. */
+    private suspend fun swgReach(panel: SwgPanel, call: suspend (SwgWay) -> SwgAnswer): SwgAnswer? {
+        val vps = panel.vps ?: return call(SwgWay.Https(panel.url, panel.pin))
+        val box = opener.open(access(vps) ?: return null, pins) { _, _ -> }
+        try {
+            return call(SwgWay.OnBox(vps, box::swgApi))
+        } finally {
+            runCatching { box.close() }
+        }
+    }
+
     /**
      * VPS [index]'s node as its panel lists it now, or null and why not. Through a panel the app has access to already: a
      * look never pairs. What it read is kept for the rows while the list it was read for stands.
@@ -2232,20 +2347,9 @@ internal class DeployOwner(
     suspend fun swgNode(index: Int): Pair<SwgNodeView?, String> = kotlinx.coroutines.withContext(Dispatchers.IO) {
         val list = boxOf(shown.value[index])
         val host = list?.swg?.takeIf { it.node != null && it.nodeKey.isNotEmpty() } ?: return@withContext null to SWG_CHECK_AGAIN
-        val panel = writes.swgPanels().firstOrNull {
-            if (host.role == SwgHost.Role.MASTER) it.vps == index else sameUrl(it.url, host.nodePanelUrl)
-        } ?: return@withContext null to SWG_NEED_CODE
+        val panel = swgPanelOf(index, host) ?: return@withContext null to SWG_NEED_CODE
         val answer = try {
-            val vps = panel.vps
-            if (vps == null) SwgApi.nodeByKey(SwgWay.Https(panel.url, panel.pin), panel.token, host.nodeKey)
-            else {
-                val box = opener.open(access(vps) ?: return@withContext null to "Доступ к VPS панели по SSH не найден", pins) { _, _ -> }
-                try {
-                    SwgApi.nodeByKey(SwgWay.OnBox(vps, box::swgApi), panel.token, host.nodeKey)
-                } finally {
-                    runCatching { box.close() }
-                }
-            }
+            swgReach(panel) { way -> SwgApi.nodeByKey(way, panel.token, host.nodeKey) } ?: return@withContext null to SWG_NO_SSH
         } catch (error: Exception) {
             if (error is kotlinx.coroutines.CancellationException) throw error
             if (SshFailures.classify(error) == SshFailure.AUTH) synchronized(lock) { swgRefused[index] = list }
@@ -2363,7 +2467,7 @@ internal class DeployOwner(
         else writes.swgPanels().firstOrNull { sameUrl(it.url, h.nodePanelUrl) } ?: return SwgFound(null, null, null, SWG_NEED_CODE)
         val way = swgWayFor(panel, index, box, opened)
         val node = when (val found = SwgApi.nodeByKey(way, panel.token, h.nodeKey)) {
-            is SwgAnswer.Ok -> found.data.optString("id").ifEmpty { return SwgFound(null, null, null, SWG_NODE_UNKNOWN) }
+            is SwgAnswer.Ok -> SwgNodeView.of(found.data).also { if (it.id.isEmpty()) return SwgFound(null, null, null, SWG_NODE_UNKNOWN) }
             is SwgAnswer.Refused -> return SwgFound(null, null, null, when {
                 found.status == 401 -> SWG_REVOKED
                 found.code == "not_found" -> SWG_NODE_UNKNOWN
@@ -2371,7 +2475,7 @@ internal class DeployOwner(
             })
             else -> return SwgFound(null, null, null, SwgWords.answer(found, panel.url))
         }
-        return SwgFound(panel, SwgServerAsk(panel.id, node, iface, "", 0, ""), way)
+        return SwgFound(panel, SwgServerAsk(panel.id, node.id, iface, "", 0, "", SwgRows.title(node, iface)), way)
     }
 
     /**
@@ -2554,7 +2658,7 @@ internal class DeployOwner(
             val ask = found.ask!!
             val way = found.way!!
             if (!deviceOnly) update(run) { it.step(RunTexts.phase(RunTexts.SWG_SERVER)!!) }
-            if (!deviceOnly) when (val made = SwgApi.createServer(way, panel.token, ask.node, ask.iface, ask.host, ask.port, ask.subnet)) {
+            if (!deviceOnly) when (val made = SwgApi.createServer(way, panel.token, ask.node, ask.iface, ask.host, ask.port, ask.subnet, ask.title)) {
                 is SwgAnswer.Ok -> {}
                 // made before this one (a return after a death, or the same server asked twice): the device is asked as it stands
                 is SwgAnswer.Refused -> if (made.code != "exists") {
@@ -2577,7 +2681,10 @@ internal class DeployOwner(
             // (a device-only run rewrites the profile the row shows — this VPS's for this server — also after the node was enrolled
             // again under a new id: the review's F4)
             val into = writes.swgRefs().entries.firstOrNull { it.value == ref }?.key ?: if (deviceOnly) writes.swgProfileFor(index, ask.iface) else null
-            val name = records[index]?.title?.ifEmpty { null } ?: access.host.trim()
+            // a profile made now is called by the server, else by the VPS; one that is there follows a server made now, unless the
+            // user named it, and «Подключиться» leaves its name alone (card p3-server-title)
+            val name = if (into != null) ask.title.takeUnless { deviceOnly }.orEmpty()
+                else ask.title.ifEmpty { records[index]?.title?.ifEmpty { null } ?: access.host.trim() }
             val written = writes.swgProfile(index, into, device.link(name), name, ref)
             if (written == null) {
                 // «Подключиться» makes nothing but the profile: none written is nothing done (as Work.Connect; the review's O18)
@@ -2743,6 +2850,8 @@ internal class DeployOwner(
         const val SWG_WAIT_MS = 180_000L
         const val SWG_LOOK_MS = 10_000L
         const val SWG_CHECK_AGAIN = "Проверьте сервер снова"
+        const val SWG_NO_SSH = "Доступ к VPS панели по SSH не найден"
+        const val RENAME_BUSY = "С этим VPS сейчас идёт другая работа: повторите, когда она закончится"
         const val SWG_HOST_ONLY = "На этом сервере панель swgPanel без ноды: добавьте ноду в самой панели"
         const val SWG_NO_CODE = "Приложение не подключилось к панели на этом сервере: она ни разу не запускалась или не отвечает"
         const val SWG_NOT_A_CODE = "Это не код из панели"
@@ -2773,6 +2882,8 @@ internal class DeployOwner(
                 // a profile under a running tunnel is never deleted from under its run
                 override suspend fun dropProfiles(profiles: List<Int>): List<String> =
                     store.deleteProfilesOfServer(profiles, TunnelManager.runTargetProfile().takeIf { TunnelManager.connectionState.value.powerIsOn })
+
+                override suspend fun followTitle(vps: Int, profiles: List<Int>, was: String, title: String) = store.followTitle(vps, profiles, was, title)
 
                 override suspend fun pendingKey(vps: Int, key: LoginKey): Boolean = store.saveLoginKeyPending(vps, key.privateKey, key.publicBlob)
                 override suspend fun useKey(vps: Int, key: LoginKey, dropPassword: Boolean) = store.useLoginKey(vps, key.privateKey, key.publicBlob, dropPassword)

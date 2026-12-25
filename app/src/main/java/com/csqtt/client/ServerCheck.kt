@@ -510,6 +510,16 @@ internal class InstanceView(
     /** The profile the check proved out of date against this server («профиль устарел»), if one. */
     val stale: ServerProfile? = null,
 ) {
+    /** The name its owner gave it; "" for none. With one the card is called by it, and [name] is «Подробнее»'s to show. */
+    val ownTitle: String get() = entry.installation.title
+
+    /** What a line or a log calls it. */
+    val label: String get() = entry.installation.label
+
+    /** «Переименовать»: a server of ours that is there. */
+    val renames: Boolean get() = entry.installation.let { it.owner == Owner.OURS && it.state != InstallState.LEFTOVER } &&
+        runCatching { com.csqtt.deploy.run.Maintenance.idOf(entry.installation) }.getOrNull() != null
+
     /**
      * The profile a read-back of this server is written into (D2): the one proved out of date, else the first that
      * connects to it, else the one that holds its panel's sign-in; null: a new profile is added.
@@ -646,7 +656,7 @@ internal object InstanceViews {
         }
         return InstanceView(
             key = install.name,
-            title = title(install),
+            title = install.title.ifEmpty { title(install) },
             sub = sub(install, ServerTexts.ageNow(install.uptimeSeconds, box.checkedAt, nowSeconds)),
             name = install.name,
             state = state(install.state),
@@ -682,8 +692,10 @@ internal object InstanceViews {
 
     /** [age]: how long the installation runs by now ([ServerTexts.ageNow]); null where the inspection read no age. */
     private fun sub(install: Installation, age: Long?): String {
+        // a named server's first line is its name: what it is comes before how it runs
+        val named = install.title.isNotEmpty()
         if (install.state == InstallState.LEFTOVER) {
-            return if (Manager.hasDatabase(install)) "служба удалена · база клиентов сохранена"
+            return (if (named) title(install) + " · " else "") + if (Manager.hasDatabase(install)) "служба удалена · база клиентов сохранена"
             else "файлы в ${install.stores.firstOrNull()?.dir ?: install.name} · службы нет"
         }
         val runs = when (install.runtime) {
@@ -703,7 +715,7 @@ internal object InstanceViews {
         }
         val swg = "на swgPanel".takeIf { install.owner == Owner.SWG_BARE || install.owner == Owner.SWG_DOCKER }
         return listOfNotNull(
-            swg, runs, how, install.claims.udpPort?.let { "UDP $it" }, install.claims.webPort?.let { "панель $it" },
+            title(install).substringBefore(" · ").takeIf { named }, swg, runs, how, install.claims.udpPort?.let { "UDP $it" }, install.claims.webPort?.let { "панель $it" },
         ).joinToString(" · ")
     }
 

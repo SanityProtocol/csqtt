@@ -83,6 +83,10 @@ class DeployOwnerRunTest {
         }
 
 
+        /** What a server's «Переименовать» told the profiles. */
+        val renamed = java.util.concurrent.CopyOnWriteArrayList<List<Any>>()
+        override suspend fun followTitle(vps: Int, profiles: List<Int>, was: String, title: String) { renamed += listOf(vps, profiles, was, title) }
+
         /** «Вход без пароля»'s writes, in the order made (with the box's own steps in [order]). */
         val keys = java.util.concurrent.CopyOnWriteArrayList<String>()
         var order: MutableList<String>? = null
@@ -148,6 +152,7 @@ class DeployOwnerRunTest {
             Connection("203.0.113.5", 41111, 41222, null, "MainPass16chars00", "admin", "WebPass20characters0", "abcdef123456", "ab".repeat(32), panelHost = "203.0.113.5")
         }
         var journal: List<String> = listOf("line one", "line two")
+        var rename: (String, String) -> Unit = { _, _ -> error("nothing is renamed") }
         var names: (List<String>) -> com.csqtt.deploy.run.NameFacts = { error("no name is asked: $it") }
         var root = true
         /** Every sign-in, by key or by password, and what it was refused with (null: let in). */
@@ -213,6 +218,7 @@ class DeployOwnerRunTest {
                 override fun keptPlan(runId: String): String? = keptPlan
                 override fun readBack(id: String, fallbackHost: String): Connection = connection().also { readBacks += id }
                 override fun journal(id: String): List<String> = journal
+                override fun rename(id: String, title: String) = this@Server.rename(id, title)
                 override fun swgCode(): Result<String> = Result.success("swga1_" + java.util.Base64.getUrlEncoder().withoutPadding()
                     .encodeToString("""{"u":"","k":"","t":"n.s"}""".toByteArray()))
                 override fun swgApi(token: String, method: String, path: String, body: String): com.csqtt.deploy.run.SwgRelayed =
@@ -580,6 +586,35 @@ class DeployOwnerRunTest {
         assertEquals(RunEnd.NOT_STARTED to DeployOwner.CONNECT_NO_SERVER, ended(owner).end.let { it.kind to it.cause })
         assertTrue(server.readBacks.isEmpty())
         assertEquals(2, ended(owner).box!!.entries.size)
+    }
+
+    @Test
+    fun `a rename writes the name, changes the list with no new check, and is there after the process died`() {
+        val owner = checked(Reports.report(more = Reports.ours("0a1b2c", 1, title = "Дом")))
+        fun card(of: DeployOwner) = (of.states.value[3] as VpsState.Checked).box.entries.single { it.installation.name == ours }.installation
+        fun rename(title: String) = kotlinx.coroutines.runBlocking { owner.rename(3, ours, onPanel = false, title, listOf(7)) }
+        val draft = (owner.states.value[3] as VpsState.Checked).box.draft
+        val name = "\"Дача\" $(id)"
+        val calls = ArrayList<Pair<String, String>>()
+        server.rename = { id, title -> calls += id to title }
+        assertNull(rename(name))
+        assertEquals(listOf("0a1b2c" to name), calls)
+        assertEquals(name, card(owner).title)
+        assertEquals(draft, (owner.states.value[3] as VpsState.Checked).box.draft)
+        assertEquals(listOf(listOf<Any>(3, listOf(7), "Дом", name)), writes.renamed.toList())
+        assertTrue("nothing ran on the server", server.started.isEmpty())
+        assertEquals(name, card(owner()).title)
+
+        // refused, or the link lost: the name stays, no profile follows, and it can be asked again
+        for (failure in listOf<Exception>(com.csqtt.deploy.run.RenameRefused("sqc-0a1b2c is not installed"), SshError(SshFailure.TIMEOUT, "x"))) {
+            server.rename = { _, _ -> throw failure }
+            val said = rename("x")
+            assertTrue("$said", !said.isNullOrBlank() && "installed" !in said)
+            assertEquals(name, card(owner).title)
+        }
+        assertEquals(1, writes.renamed.size)
+        // the VPS is free again for a run
+        assertTrue(owner.run(3, RunRequest(Work.Restart, ours)))
     }
 
     @Test

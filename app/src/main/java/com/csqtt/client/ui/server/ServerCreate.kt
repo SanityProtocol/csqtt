@@ -65,6 +65,8 @@ import com.csqtt.client.ui.shell.LocalOwners
 import com.csqtt.client.ui.shell.LocalStore
 import com.csqtt.client.ui.shell.Routes
 import com.csqtt.client.ui.shell.SecretDrafts
+import com.csqtt.deploy.inspect.ServerTitle
+import com.csqtt.deploy.inspect.SwgHost
 import com.csqtt.deploy.plan.Proposal
 import com.csqtt.deploy.plan.Proposer
 import com.csqtt.deploy.run.Addresses
@@ -196,24 +198,36 @@ internal fun CreateForm(arg: String, close: () -> Unit) {
     // not end well, since its «Повторить» is that again (card p3-alone-stays: it led to the swgPanel form on alb-onyx)
     var how by rememberSaveable(vps) { mutableStateOf(if (draft != null && (retry != null || box.swg?.role == null)) HOW_ALONE else HOW_SWG) }
     val forms = rememberSaveableStateHolder()
+    // one name for both ways of installing: typed once, it stays while the other is looked at
+    val before = (state as? VpsState.Ended)?.end?.takeIf { !it.ok }?.request
+    var title by rememberSaveable(vps) { mutableStateOf(before?.create?.title ?: before?.swg?.server?.title.orEmpty()) }
     if (how == HOW_SWG || draft == null) {
         Sheet(
             onDismiss = leave, title = stringResource(R.string.server_create),
             subtitle = if (box.entries.isEmpty()) stringResource(R.string.server_create_sub_empty) else stringResource(R.string.server_create_sub_beside),
         ) {
+            // (a new node is named by its own field; a server is named here)
+            if (box.swg?.role == SwgHost.Role.MASTER || box.swg?.role == SwgHost.Role.NODE) TitleField(title) { title = it }
             HowChoice(how, { how = it }, box.swg, aloneRefused = if (draft == null) box.noDraft.orEmpty() else null)
-            SwgCreateBody(vps, entry, box, leave)
+            SwgCreateBody(vps, entry, box, title, leave)
         }
         return
     }
     // what the form holds stays while «На swgPanel» is looked at, a phone turned meanwhile included
-    forms.SaveableStateProvider(HOW_ALONE) { AloneForm(vps, entry, box, draft, failed, how, { how = it }, leave, close) }
+    forms.SaveableStateProvider(HOW_ALONE) { AloneForm(vps, entry, box, draft, failed, how, { how = it }, title, { title = it }, leave, close) }
 }
+
+/** «Название сервера» (card p3-server-title), first in the forms and never asked for. */
+@Composable
+private fun TitleField(title: String, onTitle: (String) -> Unit) = Field(
+    stringResource(R.string.server_title_field), title, { onTitle(ServerTitle.typed(it)) },
+    placeholder = stringResource(R.string.server_title_placeholder), hint = stringResource(R.string.server_title_hint),
+)
 
 /** «Отдельно»: the form of a server of our own on VPS [vps], from the check's proposal [draft] or the create that [failed]. */
 @Composable
-private fun AloneForm(vps: Int, entry: VpsEntry, box: ServerBox, draft: Proposal, failed: RunEnd?, how: String, choose: (String) -> Unit, leave: () -> Unit,
-    close: () -> Unit) {
+private fun AloneForm(vps: Int, entry: VpsEntry, box: ServerBox, draft: Proposal, failed: RunEnd?, how: String, choose: (String) -> Unit,
+    title: String, onTitle: (String) -> Unit, leave: () -> Unit, close: () -> Unit) {
     val owners = LocalOwners.current
     val deploy = owners.deploy
     val store = LocalStore.current
@@ -236,7 +250,7 @@ private fun AloneForm(vps: Int, entry: VpsEntry, box: ServerBox, draft: Proposal
     var refused by remember(vps) { mutableStateOf(failed?.fields.orEmpty()) }
     var folded by rememberSaveable(vps) { mutableStateOf(true) }
     remember(vps) { CreateDrafts.ensure(vps) }
-    val profileName by produceState("", vps) { value = store.newServerProfileName(vps) }
+    val profileName by produceState("", vps, title) { value = store.newServerProfileName(vps, ServerTitle.clean(title)) }
     val dockerRefusal = DockerMode.refusal(box.preflight)
     fun typed(text: String) = text.trim().takeIf { it.isNotEmpty() && it != own }
     // «Из резервной копии» (card p3-backup): asked for, and here in memory; one asked again after the app was closed is not
@@ -244,6 +258,7 @@ private fun AloneForm(vps: Int, entry: VpsEntry, box: ServerBox, draft: Proposal
     val copy = CreateCopies[vps]
     /** The copy's ports, and its domain, where its links can lead to this server; an old export names its port alone. */
     fun fill(c: ServerCopy) {
+        if (title.isBlank()) onTitle(c.serverTitle)
         val name = c.host.takeIf(Addresses::isName)
         if (name != null) {
             connect = name
@@ -264,7 +279,7 @@ private fun AloneForm(vps: Int, entry: VpsEntry, box: ServerBox, draft: Proposal
         udp.toIntOrNull() ?: 0, web.toIntOrNull() ?: 0, iface.trim(), subnet.trim(),
         // a panel only the user's own proxy reaches has no address of its own: one typed before the switch is not sent
         connect = typed(connect), panel = if (local) null else typed(panel), docker = docker && dockerRefusal == null, localPanel = local, le = le,
-        backup = fromCopy || copy != null,
+        backup = fromCopy || copy != null, title = ServerTitle.clean(title),
     )
     // what the phone can hold the form to: the addresses' shape, and the engine's own rules against the list it has
     val local0 = buildMap {
@@ -301,10 +316,12 @@ private fun AloneForm(vps: Int, entry: VpsEntry, box: ServerBox, draft: Proposal
         title = stringResource(R.string.server_create),
         subtitle = if (box.entries.isEmpty()) stringResource(R.string.server_create_sub_empty) else stringResource(R.string.server_create_sub_beside),
     ) {
+        TitleField(title, onTitle)
         HowChoice(how, choose, box.swg, aloneRefused = null)
         CopyRow(
             vps, missing = fromCopy && copy == null,
             onDropped = {
+                if (copy != null && title == copy.serverTitle) onTitle("")
                 CreateCopies.clear(vps)
                 fromCopy = false
                 refused = emptyMap()

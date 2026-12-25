@@ -694,8 +694,8 @@ class CreateSwgTest {
             compose.waitUntil(10_000) { shown("Установить отдельно") }
             assertFalse(shown("Установить на swgPanel"))
             iface?.let { name ->
-                // the form's fields: the connection's address, its UDP port, the subnet, the interface…
-                val field = compose.onAllNodes(hasSetTextAction())[3]
+                // the form's fields: the server's name, the connection's address, its UDP port, the subnet, the interface…
+                val field = compose.onAllNodes(hasSetTextAction())[4]
                 field.performScrollTo()
                 field.performTextClearance()
                 field.performTextInput(name)

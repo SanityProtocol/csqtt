@@ -110,7 +110,7 @@ fn model_set() -> crate::owner_controls::ClientSet {
 }
 
 fn content(store: Database) -> Content {
-    let server = Facts { host: "203.0.113.7".into(), port: 46000, web_port: 46002, cert: String::new() };
+    let server = Facts { host: "203.0.113.7".into(), port: 46000, web_port: 46002, ..Default::default() };
     Content { made_at: 1_766_000_000, made_by: "2.6.1".into(), server, store, secrets: None, left_out: Vec::new() }
 }
 
@@ -283,8 +283,8 @@ fn the_list_says_what_goes_comes_and_changes_by_name() {
     here.dns = "1.1.1.1,1.0.0.1".into();
     here.groups.insert("g2".into(), ClientGroup { id: "g2".into(), name: "Работа".into(), ..Default::default() });
     here.local_proxy = Default::default();
-    let facts = Facts { host: "198.51.100.20".into(), port: 41234, web_port: 41235, cert: "mine".into() };
-    let file = Facts { host: "203.0.113.5".into(), port: 46000, web_port: 46002, cert: "theirs".into() };
+    let facts = Facts { host: "198.51.100.20".into(), port: 41234, web_port: 41235, cert: "mine".into(), ..Default::default() };
+    let file = Facts { host: "203.0.113.5".into(), port: 46000, web_port: 46002, cert: "theirs".into(), ..Default::default() };
     let bring = Bring { secrets: Secrets { dion: Some(serde_json::json!({})), ..Default::default() }, other_cert: true };
     let around = Around { here: &facts, file: &file, accounts_missing: vec!["VK"], bring: &bring, old_apps_cut: false, main_password_stays: true, fresh: false, old: false, own: "", panel: "", now: 1_800_000_000 };
     let mut next = full();
@@ -648,6 +648,24 @@ async fn a_file_of_2_5_or_2_6_0_restores_what_it_has_and_names_what_it_has_not()
     let file = open(settings.as_bytes(), None).unwrap_or_else(|refusal| panic!("{refusal:?}"));
     assert_eq!(shown(&file, &Changes::default(), &[])["restore"], false);
     assert_eq!(refusal(r#"{"version":3,"exported_at":5}"#.as_bytes(), None), Refusal::Newer(String::new()));
+    gone(app);
+}
+
+#[tokio::test]
+async fn a_copy_carries_the_name_the_owner_gave_the_server() {
+    let app = router_app("");
+    *app.db.write().await = full();
+    let plain = serde_json::to_value(content_now(&app).await.unwrap()).unwrap();
+    assert!(plain["server"].get("title").is_none(), "a server without a name says nothing of it");
+    let path = app.config_dir.join(TITLE_FILE);
+    let name = "\"Дом\" $(id)";
+    std::fs::write(&path, format!("{}\n", URL_SAFE_NO_PAD.encode(name))).unwrap();
+    assert_eq!(content_now(&app).await.unwrap().server.title, name);
+    let long = "a".repeat(401);
+    for odd in ["Дом", "a b", "_w", long.as_str()] {
+        std::fs::write(&path, odd).unwrap();
+        assert_eq!(content_now(&app).await.unwrap().server.title, "", "{odd}");
+    }
     gone(app);
 }
 

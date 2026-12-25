@@ -169,7 +169,7 @@ class CreateFormAndLoginKeyTest {
 
             // the panel's address typed as a name: only the server can say where it leads — the run's first step asks, the form
             // closed at once (card p3-alone-stays, the operator: the install screen at once)
-            val panel = compose.onAllNodes(hasSetTextAction())[4]
+            val panel = compose.onAllNodes(hasSetTextAction())[5]
             panel.performScrollTo()
             panel.performTextClearance()
             panel.performTextInput(PANEL_NAME)

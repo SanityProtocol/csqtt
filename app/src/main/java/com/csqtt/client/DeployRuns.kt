@@ -3,6 +3,7 @@ package com.csqtt.client
 import com.csqtt.deploy.inspect.InstallState
 import com.csqtt.deploy.inspect.Installation
 import com.csqtt.deploy.inspect.Owner
+import com.csqtt.deploy.inspect.ServerTitle
 import com.csqtt.deploy.plan.Action
 import com.csqtt.deploy.plan.Proposal
 import com.csqtt.deploy.plan.ProposalRefused
@@ -141,8 +142,9 @@ internal data class SwgSpec(
 /** A node's install: the panel it joins ([SwgPanel.id]), its name there, Docker or not, the address its clients dial. */
 internal data class SwgNodeAsk(val panel: String, val name: String, val docker: Boolean, val endpoint: String)
 
-/** A server asked of panel [panel] on its node [node]: the four values of the panel's own create sheet. */
-internal data class SwgServerAsk(val panel: String, val node: String, val iface: String, val host: String, val port: Int, val subnet: String)
+/** A server asked of panel [panel] on its node [node]: the four values of the panel's own create sheet, and its name ("" for none). */
+internal data class SwgServerAsk(val panel: String, val node: String, val iface: String, val host: String, val port: Int, val subnet: String,
+    val title: String = "")
 
 /**
  * «Создать новый»'s form (F-CreateNewP3; P3 B4b-2): the ports, the interface and the subnet as the form holds them (the
@@ -150,7 +152,8 @@ internal data class SwgServerAsk(val panel: String, val node: String, val iface:
  * server's own address, which the run finds on the box as it is then (card 4a: only a TYPED address is held to the
  * form's rules and asked on the box); [docker] the server in our Docker mode; [localPanel] the panel on 127.0.0.1 alone
  * («Панель только для своего прокси»: no certificate, no panel port in the firewall); [le] the certificate's run after
- * the install; [backup] the server starts from a copy (card p3-backup), which the form holds in memory and no record does.
+ * the install; [backup] the server starts from a copy (card p3-backup), which the form holds in memory and no record does;
+ * [title] the name its owner gives it ([ServerTitle]), "" for none.
  */
 internal data class CreateSpec(
     val udpPort: Int,
@@ -163,6 +166,7 @@ internal data class CreateSpec(
     val localPanel: Boolean = false,
     val le: Boolean = true,
     val backup: Boolean = false,
+    val title: String = "",
 ) {
     /** The engine's proposal with the form's changes: the id and the slot stay the engine's. */
     fun applied(to: Proposal): Proposal = to.copy(
@@ -366,8 +370,8 @@ internal object DeployPlans {
                 val connect = spec?.connect ?: own
                 // (never an empty server in place of the one asked for)
                 val backup = if (spec?.backup != true) null else BackupSeal.forTheWay(copy() ?: refuse(CreateTexts.COPY_GONE))
-                val plan = CreateRun.plan(proposal, connect, using, credentials(), rootfs = rootfs, panelHost = spec?.panel ?: own, backup = backup, ownIp = own)
-                return Planned(plan, proposal.id, certificate = spec?.certificate ?: true, fresh = true, name = proposal.instance, version = using.version, notes = notes)
+                val plan = CreateRun.plan(proposal, connect, using, credentials(), rootfs = rootfs, panelHost = spec?.panel ?: own, backup = backup, ownIp = own, title = spec?.title.orEmpty())
+                return Planned(plan, proposal.id, certificate = spec?.certificate ?: true, fresh = true, name = shownName(spec?.title.orEmpty(), proposal.instance), version = using.version, notes = notes)
             }
             Work.SwgInstall -> {
                 val spec = request.swg ?: refuse("Нечего устанавливать")
@@ -397,7 +401,7 @@ internal object DeployPlans {
                 return Planned(SwgInstall.uninstallPlan(request.swg?.keepData == true), null, certificate = false, fresh = false, name = "swgPanel")
             }
             // the panel makes it: nothing runs here, the owner drives the panel's calls (DeployOwner.swgCreate)
-            Work.SwgCreate -> return Planned(null, null, certificate = false, fresh = false, name = request.swg?.server?.iface.orEmpty())
+            Work.SwgCreate -> return Planned(null, null, certificate = false, fresh = false, name = request.swg?.server?.let { shownName(it.title, it.iface) }.orEmpty())
             // this phone's device on a server the node has (card p3-swg-connect): the owner asks the panel, nothing runs here
             Work.SwgConnect, Work.SwgRestart, Work.SwgRemove -> return Planned(null, null, certificate = false, fresh = false, name = request.target)
             Work.FixBox -> {
@@ -420,48 +424,48 @@ internal object DeployPlans {
                 val plan = MoveRun.resumePlan(kept, info.id, using, credentials(), choice) ?: CreateRun.addressesOfKeptPlan(text).let { (connect, panel) ->
                     CreateRun.plan(proposal, connect.ifEmpty { CreateRun.publicAddress(box.preflight, sshHost) }, using, credentials(), info.id, choice,
                         panelHost = panel.ifEmpty { CreateRun.publicAddress(box.preflight, sshHost) }, fromBackup = CreateRun.fromBackup(text),
-                        ownIp = CreateRun.publicAddress(box.preflight, sshHost))
+                        ownIp = CreateRun.publicAddress(box.preflight, sshHost), title = CreateRun.titleOfKeptPlan(text))
                 }
                 // (the form's «Сертификат Let's Encrypt» rides with the request: a create it switched off continues without one)
-                return Planned(plan, proposal.id, certificate = request.create?.certificate ?: true, fresh = true, name = proposal.instance, version = using.version)
+                return Planned(plan, proposal.id, certificate = request.create?.certificate ?: true, fresh = true, name = shownName(CreateRun.titleOfKeptPlan(text), proposal.instance), version = using.version)
             }
             else -> {}
         }
         val entry = box.entries.firstOrNull { it.installation.name == request.target } ?: refuse("$CHANGED: ${request.target} на нём больше нет")
         val install = entry.installation
         val offer = entry.offers.firstOrNull { it.action == request.work.action }
-            ?: refuse("$CHANGED: для ${install.name} это действие больше не предлагается" + (entry.note?.let { " ($it)" } ?: ""))
+            ?: refuse("$CHANGED: для ${install.label} это действие больше не предлагается" + (entry.note?.let { " ($it)" } ?: ""))
         val ours = install.owner == Owner.OURS
-        fun id(): String = runCatching { Maintenance.idOf(install) }.getOrNull() ?: refuse("${install.name} — не наш сервер")
+        fun id(): String = runCatching { Maintenance.idOf(install) }.getOrNull() ?: refuse("${install.label} — не наш сервер")
         return when (request.work) {
-            Work.Connect -> Planned(null, id(), certificate = false, fresh = false, name = install.name)
+            Work.Connect -> Planned(null, id(), certificate = false, fresh = false, name = install.label)
             Work.Update, Work.Repair, Work.UpdateFrom21 -> {
                 coreStops()
                 val using = theCore()
                 if (ours) {
                     val choice = if (UpdateRun.inDocker(install)) rootfs(using.version) else null
-                    Planned(UpdateRun.plan(install, box.inventory, using, choice), id(), certificate = false, fresh = true, name = install.name, version = using.version)
+                    Planned(UpdateRun.plan(install, box.inventory, using, choice), id(), certificate = false, fresh = true, name = install.label, version = using.version)
                 } else {
                     // a stock install moves into our layout: the instance the confirmation named, drawn again by its seed
                     val proposal = try {
                         Proposer.offerPlan(entry, offer, box.classification, box.inventory, box.carried, Random(request.seed)).proposal
                     } catch (refused: ProposalRefused) {
                         refuse("Перенос невозможен: ${refused.reason}")
-                    } ?: refuse("${install.name} перенести нельзя")
+                    } ?: refuse("${install.label} перенести нельзя")
                     // a stock Docker install goes into our Docker mode where the box allows one, else into a unit
                     val choice = if (MoveRun.inDocker(install) && DockerMode.refusal(box.preflight) == null) rootfs(using.version) else null
                     val plan = MoveRun.plan(install, box.classification, box.inventory, proposal, CreateRun.publicAddress(box.preflight, sshHost), using, credentials(), choice)
-                        ?: refuse("${install.name} перенести нельзя")
-                    Planned(plan, proposal.id, certificate = true, fresh = true, name = install.name, version = using.version)
+                        ?: refuse("${install.label} перенести нельзя")
+                    Planned(plan, proposal.id, certificate = true, fresh = true, name = install.label, version = using.version)
                 }
             }
-            Work.Restart, Work.Start -> Planned(Maintenance.restart(install), id(), certificate = false, fresh = false, name = install.name)
+            Work.Restart, Work.Start -> Planned(Maintenance.restart(install), id(), certificate = false, fresh = false, name = install.label)
             Work.IntoDocker, Work.OutOfDocker -> {
                 coreStops()
                 val choice = if (request.work == Work.IntoDocker) rootfs(box.carried.toString()) else null
-                Planned(UpdateRun.convert(install, box.inventory, choice), id(), certificate = false, fresh = false, name = install.name)
+                Planned(UpdateRun.convert(install, box.inventory, choice), id(), certificate = false, fresh = false, name = install.label)
             }
-            Work.RebuildManifest -> Planned(Maintenance.rebuildManifest(install, box.inventory), null, certificate = false, fresh = false, name = install.name)
+            Work.RebuildManifest -> Planned(Maintenance.rebuildManifest(install, box.inventory), null, certificate = false, fresh = false, name = install.label)
             Work.Remove, Work.RemoveWithStore, Work.RemoveLeftovers -> {
                 // what is left of ours goes whole, as «Удалить вместе с базой» does: there is no server to keep a store for
                 val purge = request.work != Work.Remove
@@ -469,7 +473,7 @@ internal object DeployPlans {
                     val listing = ForeignRemoval.listing(install, box.classification, box.inventory, purge) ?: refuse("${install.name}: такую установку удалять не умеем")
                     ForeignRemoval.plan(install, box.inventory, listing)
                 }
-                Planned(plan, null, certificate = false, fresh = false, name = install.name)
+                Planned(plan, null, certificate = false, fresh = false, name = install.label)
             }
             Work.Restore -> {
                 coreStops()
@@ -478,7 +482,7 @@ internal object DeployPlans {
                     DockerMode.refusal(box.preflight)?.let { refuse("Docker: $it") }
                     rootfs(using.version)
                 } else null
-                Planned(Maintenance.restore(install, using, choice), id(), certificate = true, fresh = true, name = install.name, version = using.version)
+                Planned(Maintenance.restore(install, using, choice), id(), certificate = true, fresh = true, name = install.label, version = using.version)
             }
             // (answered above, before an installation is looked for)
             Work.Create, Work.FixBox, Work.Resume, Work.SwgInstall, Work.SwgUninstall, Work.SwgCreate, Work.SwgConnect,
@@ -690,7 +694,7 @@ internal data class RunRecord(
                 node?.let { n -> put("node", JSONObject().put("panel", n.panel).put("name", n.name).put("docker", n.docker).put("endpoint", n.endpoint)) }
                 server?.let { v ->
                     put("server", JSONObject().put("panel", v.panel).put("node", v.node).put("iface", v.iface).put("host", v.host)
-                        .put("port", v.port).put("subnet", v.subnet))
+                        .put("port", v.port).put("subnet", v.subnet).put("title", v.title))
                 }
             }
 
@@ -701,7 +705,8 @@ internal data class RunRecord(
             },
             o.optJSONObject("node")?.let { n -> SwgNodeAsk(n.getString("panel"), n.getString("name"), n.optBoolean("docker"), n.optString("endpoint")) },
             o.optJSONObject("server")?.let { v ->
-                SwgServerAsk(v.getString("panel"), v.getString("node"), v.getString("iface"), v.getString("host"), v.getInt("port"), v.getString("subnet"))
+                SwgServerAsk(v.getString("panel"), v.getString("node"), v.getString("iface"), v.getString("host"), v.getInt("port"), v.getString("subnet"),
+                    v.optString("title"))
             },
             o.optBoolean("keep_data"),
             o.optBoolean("again"),
@@ -709,12 +714,12 @@ internal data class RunRecord(
 
         private fun CreateSpec.json() = JSONObject().put("udp", udpPort).put("web", webPort).put("iface", iface).put("subnet", subnet)
             .put("connect", connect ?: JSONObject.NULL).put("panel", panel ?: JSONObject.NULL)
-            .put("docker", docker).put("local_panel", localPanel).put("le", le).put("backup", backup)
+            .put("docker", docker).put("local_panel", localPanel).put("le", le).put("backup", backup).put("title", title)
 
         private fun spec(o: JSONObject) = CreateSpec(
             o.getInt("udp"), o.getInt("web"), o.getString("iface"), o.getString("subnet"),
             if (o.isNull("connect")) null else o.optString("connect"), if (o.isNull("panel")) null else o.optString("panel"),
-            o.optBoolean("docker"), o.optBoolean("local_panel"), o.optBoolean("le", true), o.optBoolean("backup"),
+            o.optBoolean("docker"), o.optBoolean("local_panel"), o.optBoolean("le", true), o.optBoolean("backup"), o.optString("title"),
         )
 
         private fun JSONArray?.ints(): List<Int> = if (this == null) emptyList() else (0 until length()).map { getInt(it) }
@@ -792,13 +797,16 @@ internal object CreateTexts {
     fun points(n: Int): String = "$n ${ServerTexts.plural(n, "пункт", "пункта", "пунктов")}"
 }
 
+/** What a run's lines call a server: «Дом», or [name] where its owner gave it none. */
+internal fun shownName(title: String, name: String): String = ServerTitle.clean(title).let { if (it.isEmpty()) name else "«$it»" }
+
 /** The words of the form's «Будет», from the proposal as the form holds it. */
 internal object CreateSummary {
     fun will(spec: CreateSpec, id: String, connect: String, panel: String, profile: String): String {
         val panelLine = if (spec.localPanel) "панель слушает ${CreateSpec.LOCAL_PANEL}:${spec.webPort} — откройте её через свой прокси"
         else "панель https://$panel:${spec.webPort}"
         val made = if (profile.isEmpty()) "" else " Профиль «$profile» создастся после установки."
-        return "Новый сервер sqc-$id: подключение $connect, UDP ${spec.udpPort}; $panelLine.$made"
+        return "Новый сервер ${shownName(spec.title, "sqc-$id")}: подключение $connect, UDP ${spec.udpPort}; $panelLine.$made"
     }
 
     /** What the run changes on the host, in the engine's words: what «Что изменится на сервере» unfolds. */
@@ -1299,7 +1307,8 @@ internal object Confirmations {
             // the runs that put this build on the server: what it turns on that the old one did not keep
             val puts = work == Work.Update || work == Work.UpdateFrom21 || work == Work.Repair || work == Work.Restore
             return Confirmation(
-                request, shown.text + (if (work == Work.IntoDocker || work == Work.OutOfDocker) ": " else " ") + install.name, if (move || work == Work.Update) installed?.let { "$it → ${box.carried}" } else null,
+                request, shown.text + (if (work == Work.IntoDocker || work == Work.OutOfDocker) ": " else " ") + install.label,
+                under(install, if (move || work == Work.Update) installed?.let { "$it → ${box.carried}" } else null),
                 plan.will + host + listOfNotNull(if (puts) DeployPlans.coreWill(box.carried) else null), unchanged(plan.unchanged), offer.warning, null, emptyList(), null, emptyList(), false, shown.text, danger = false,
                 onServer = view.profiles, warn = if (puts) ProtectionLines.of(install.build) else emptyList(),
             )
@@ -1323,16 +1332,20 @@ internal object Confirmations {
             if (!serves && losesBase) "База клиентов удалится: вернуть её будет нельзя." else null,
         ).firstOrNull()
         return Confirmation(
-            request, "Удалить ${install.name}" + (if (work == Work.RemoveWithStore) " вместе с базой" else "") + "?", null, emptyList(), emptyList(),
+            request, "Удалить ${install.label}" + (if (work == Work.RemoveWithStore) " вместе с базой" else "") + "?", under(install, null), emptyList(), emptyList(),
             offer.warning, lead, facts, plan.confirm, view.profiles, dropByDefault = work != Work.Remove, button = "Удалить", danger = true,
             onServer = view.profiles,
         )
     }
 
-    /** «Перезапустить» of a server of a swgPanel node (card p3-swg-actions), in a standalone restart's words. */
-    fun swgRestart(iface: String, mine: List<ServerProfile>) = Confirmation(
-        RunRequest(Work.SwgRestart, iface, tunnelProfiles = mine.map { it.index }), "Перезапустить $iface", null,
-        listOf("$iface будет перезапущен: клиенты переподключатся"), listOf("Настройки сервера, пользователи и их ссылки."), null, null, emptyList(), null,
+    /** The line under a question's title: a named server's own service (two may be called the same), and [version]. */
+    private fun under(install: Installation, version: String?): String? =
+        listOfNotNull(install.name.takeIf { install.title.isNotEmpty() }, version).joinToString(" · ").ifEmpty { null }
+
+    /** «Перезапустить» of a server of a swgPanel node (card p3-swg-actions), in a standalone restart's words; [title]: its name, "" for none. */
+    fun swgRestart(iface: String, mine: List<ServerProfile>, title: String = "") = Confirmation(
+        RunRequest(Work.SwgRestart, iface, tunnelProfiles = mine.map { it.index }), "Перезапустить ${shownName(title, iface)}", iface.takeIf { title.isNotEmpty() },
+        listOf("${shownName(title, iface)} будет перезапущен: клиенты переподключатся"), listOf("Настройки сервера, пользователи и их ссылки."), null, null, emptyList(), null,
         emptyList(), false, "Перезапустить", danger = false, onServer = mine,
     )
 
@@ -1340,10 +1353,10 @@ internal object Confirmations {
      * «Удалить» of one: [devices] lose it, as the panel counts them when the question opens (null: not read yet). A device that
      * is on another server too keeps that one, and the panel keeps the users (API.md).
      */
-    fun swgRemove(iface: String, devices: Int?, mine: List<ServerProfile>): Confirmation {
+    fun swgRemove(iface: String, devices: Int?, mine: List<ServerProfile>, title: String = ""): Confirmation {
         val some = devices != null && devices > 0
         return Confirmation(
-            RunRequest(Work.SwgRemove, iface, tunnelProfiles = mine.map { it.index }), "Удалить $iface?", null, emptyList(), emptyList(), null,
+            RunRequest(Work.SwgRemove, iface, tunnelProfiles = mine.map { it.index }), "Удалить ${shownName(title, iface)}?", iface.takeIf { title.isNotEmpty() }, emptyList(), emptyList(), null,
             when {
                 devices == null -> null
                 some -> "Этот сервер ${ServerTexts.plural(devices, "потеряет", "потеряют", "потеряют")} $devices " +

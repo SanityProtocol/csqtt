@@ -156,6 +156,8 @@ internal class ServerRecord(
     val prov: String? = null,
     /** The run writes the server's way into a profile it did not make («Создать новый», «Восстановить»). */
     val takesWay: Boolean = false,
+    /** The name its owner gave the server; "" for none: a profile made for it is called by the VPS then. */
+    val title: String = "",
 ) {
     override fun toString(): String = "ServerRecord($host, UDP $udpPort, panel $webPort)"
 }
@@ -2316,6 +2318,33 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
         private fun holdsNothing(prefs: Preferences, profile: Int): Boolean = linkedVps(prefs, profile) == null &&
             listOf(PEER, CSQTT_LINK, SUBSCRIPTION_URL).all { prefs[getProfileKey(it, profile)].isNullOrBlank() }
 
+        /** VPS [vps]'s own name, else its address. */
+        private fun vpsNameOf(prefs: Preferences, vps: Int): String =
+            prefs[getProfileKey(DEPLOY_SERVER_NAME, vps)]?.trim().orEmpty().ifEmpty { prefs[getProfileKey(DEPLOY_IP, vps)].orEmpty().trim() }
+
+        /**
+         * Which of a server's [profiles] go by a name the app gave them — the server's until now ([was]), VPS [vps]'s, its address,
+         * each with a number or without, or «Профиль N» — and so follow its «Переименовать» (the operator, 2026-12-25: «unless you
+         * named it»). Never one renamed in the app, a subscription's node, nor a participant's link, which has its own title.
+         */
+        internal fun titleFollowers(prefs: Preferences, vps: Int, profiles: List<Int>, was: String): List<Int> {
+            val given = listOf(was, vpsNameOf(prefs, vps), prefs[getProfileKey(DEPLOY_IP, vps)].orEmpty().trim()).filter { it.isNotEmpty() }
+            return profiles.filter { p ->
+                val link = prefs[getProfileKey(CSQTT_LINK_MODE, p)] == true && !prefs[getProfileKey(CSQTT_LINK, p)].isNullOrBlank()
+                val shown = storedProfileName(prefs, p)
+                p in profileIndices && profileInUse(prefs, p) && prefs[getProfileKey(PROFILE_NAME_OVERRIDE, p)].isNullOrBlank() &&
+                    prefs[getProfileKey(SUBSCRIPTION_URL, p)].isNullOrBlank() && (!link || prefs[getProfileKey(SWG_REF, p)] != null) &&
+                    (shown == defaultProfileName(p) || given.any { shown == it || shown.startsWith("$it ") && (shown.drop(it.length + 1).toIntOrNull() ?: 0) > 1 })
+            }
+        }
+
+        /** The profiles that follow ([titleFollowers]) called [title], or by the VPS where the server has no name any more. */
+        internal fun followTitleKeys(prefs: MutablePreferences, vps: Int, profiles: List<Int>, was: String, title: String) {
+            for (profile in titleFollowers(prefs, vps, profiles, was)) {
+                prefs[getProfileKey(PROFILE_NAME, profile)] = freeProfileName(prefs, title.ifEmpty { vpsNameOf(prefs, vps) }, profile)
+            }
+        }
+
         /** [wanted], else «[wanted] 2», «[wanted] 3»…: the first no profile but [but] is shown by. */
         private fun freeProfileName(prefs: Preferences, wanted: String, but: Int): String {
             val taken = profileIndices.filter { it != but && profileInUse(prefs, it) }.mapTo(HashSet()) { profileDisplayName(prefs, it) }
@@ -2327,7 +2356,7 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
          * connection password, its panel's address, port, sign-in and path, the leaf its panel shows as the box itself
          * holds it — and its address, for a profile that dials none yet (one that dials an address keeps it, as it
          * did through every deploy of 2.5.3: the user may dial the box by a name of their own). [into] is the profile that is for that server (the one the list showed on it),
-         * taken while it is still a profile of the user's own server; else a new profile is added, named by the VPS —
+         * taken while it is still a profile of the user's own server; else a new profile is added, named by the server's own name or the VPS —
          * «Хельсинки», then «Хельсинки 2» — and never shown or connected by itself (I15), but for a connection that
          * holds nothing: a new install's first server is what «Главная» connects. The profile links record [vps].
          * [fresh]: the server was installed again, so what the profile recorded of its pool's hand-over starts over.
@@ -2364,11 +2393,12 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
                 stampAdded(prefs, profile, now)
                 prefs[getProfileKey(PROFILE_ADDED, profile)] = true
                 if (prefs[getProfileKey(PROFILE_NAME, profile)].isNullOrBlank() && prefs[getProfileKey(PROFILE_NAME_OVERRIDE, profile)].isNullOrBlank()) {
-                    val vpsName = prefs[getProfileKey(DEPLOY_SERVER_NAME, vps)]?.trim().orEmpty().ifEmpty { prefs[getProfileKey(DEPLOY_IP, vps)].orEmpty().trim() }
-                    prefs[getProfileKey(PROFILE_NAME, profile)] = freeProfileName(prefs, vpsName, profile)
+                    prefs[getProfileKey(PROFILE_NAME, profile)] = freeProfileName(prefs, record.title.ifEmpty { vpsNameOf(prefs, vps) }, profile)
                 }
             }
             prefs[getProfileKey(VPS_REF, profile)] = vps
+            // a server made now was given a name: the profile there was for it follows, unless the user named it
+            if (kept != null && record.takesWay && record.title.isNotEmpty()) followTitleKeys(prefs, vps, listOf(profile), "", record.title)
             // «Звонки» of the server (plan VK-ACCOUNT-ENTRY §4a.5, D10): a profile made for it takes the server's way, and a
             // read-back that says it is followed unless the user picked; one older than the setting says none, «Свой звонок»
             if (kept == null || record.takesWay) {
@@ -3586,15 +3616,18 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
 
     /**
      * A profile from a device a swgPanel gave this phone ([link], built from the panel's answer), into [target] (the profile
-     * already made from that server, or a new one), tied to VPS [vps] and to [ref]. Its name: [name]. Null with no room.
+     * already made from that server, or a new one), tied to VPS [vps] and to [ref]. A new one is called [name]; [target] keeps
+     * its own where the user gave it or [name] is empty. Null with no room.
      */
     internal suspend fun saveSwgProfile(link: String, target: Int?, name: String, vps: Int, ref: SwgRef): Pair<Int, String>? {
         var written: Pair<Int, String>? = null
         dataStore.edit { prefs ->
             // a new profile's name made free among the profiles, as a read-back's is: a second server of one VPS (the review's O19)
-            val profile = importLinkKeys(prefs, link, target, if (target == null) freeProfileName(prefs, name, -1) else name) ?: return@edit
+            val profile = importLinkKeys(prefs, link, target, if (target == null) freeProfileName(prefs, name, -1) else "") ?: return@edit
             prefs[getProfileKey(SWG_REF, profile)] = ref.encode()
             prefs[getProfileKey(VPS_REF, profile)] = vps
+            // (by [name] too: the link it was just written from has it as its title, not yet made free among the profiles)
+            if (target != null && name.isNotEmpty()) followTitleKeys(prefs, vps, listOf(profile), name, name)
             written = profile to profileDisplayName(prefs, profile)
         }
         return written
@@ -3673,13 +3706,23 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
     }
 
     /**
-     * The name a new profile for a server of VPS [vps] is given ([recordFromReadBack]: the VPS's own name, else its address,
+     * The name a new profile for a server of VPS [vps] is given ([recordFromReadBack]: the server's [title], else the VPS's own name, else its address,
      * made free among the profiles — «Хельсинки», «Хельсинки 2»): what «Создать новый»'s «Будет» names.
      */
-    internal suspend fun newServerProfileName(vps: Int): String = withContext(Dispatchers.IO) {
+    internal suspend fun newServerProfileName(vps: Int, title: String = ""): String = withContext(Dispatchers.IO) {
         val prefs = dataStore.data.first()
-        val vpsName = prefs[getProfileKey(DEPLOY_SERVER_NAME, vps)]?.trim().orEmpty().ifEmpty { prefs[getProfileKey(DEPLOY_IP, vps)].orEmpty().trim() }
-        if (vpsName.isEmpty()) "" else freeProfileName(prefs, vpsName, -1)
+        val name = title.ifEmpty { vpsNameOf(prefs, vps) }
+        if (name.isEmpty()) "" else freeProfileName(prefs, name, -1)
+    }
+
+    /** What the profiles that will follow a server's «Переименовать» are called now ([titleFollowers]). */
+    internal suspend fun titleFollowerNames(vps: Int, profiles: List<Int>, was: String): List<String> = withContext(Dispatchers.IO) {
+        val prefs = dataStore.data.first()
+        titleFollowers(prefs, vps, profiles, was).map { profileDisplayName(prefs, it) }
+    }
+
+    internal suspend fun followTitle(vps: Int, profiles: List<Int>, was: String, title: String) {
+        dataStore.edit { prefs -> followTitleKeys(prefs, vps, profiles, was, title) }
     }
 
     /** A server's connection read back from VPS [vps] into a profile ([recordFromReadBack]). */

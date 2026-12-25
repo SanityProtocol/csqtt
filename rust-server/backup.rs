@@ -14,7 +14,7 @@ use super::*;
 use crate::model::{Database, Restored};
 use crate::vk_server::Store;
 use anyhow::Context as _;
-use base64::engine::general_purpose::STANDARD;
+use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 
 const PRODUCT: &str = "csqttPanel";
 /// Rises with every field a restore must understand: a file with a greater number is refused as newer.
@@ -57,6 +57,9 @@ struct Facts {
     pub web_port: u16,
     /// the panel's certificate: the SHA-256 of the one the server made itself, [CERT_ISSUED] for another, empty: not said
     pub cert: String,
+    /// the name its owner gave the server in the app, empty: none. For a new server made from the copy: a restore here changes none
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub title: String,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -359,7 +362,21 @@ fn own_certificate(dir: &std::path::Path) -> Option<(String, String)> {
 
 fn facts(app: &App, detected: &str) -> Facts {
     let host = if app.configured_public_ip.trim().is_empty() { detected } else { app.configured_public_ip.as_str() };
-    Facts { host: host.trim().to_owned(), port: app.listen.port(), web_port: app.web_port, cert: String::new() }
+    Facts { host: host.trim().to_owned(), port: app.listen.port(), web_port: app.web_port, ..Default::default() }
+}
+
+/// The app's file beside the store (deploy-bundle/run.sh title_put): one line, base64url of the name's UTF-8. Anything else is none.
+const TITLE_FILE: &str = "title";
+const TITLE_LIMIT_BYTES: usize = 400;
+
+fn server_title(dir: &std::path::Path) -> String {
+    use std::io::Read as _;
+    let mut kept = String::new();
+    let read = std::fs::File::open(dir.join(TITLE_FILE)).and_then(|file| file.take(TITLE_LIMIT_BYTES as u64 + 1).read_to_string(&mut kept));
+    if read.is_err() {
+        return String::new();
+    }
+    URL_SAFE_NO_PAD.decode(kept.trim_end()).ok().and_then(|name| String::from_utf8(name).ok()).unwrap_or_default()
 }
 
 /// A sealed account of the server; one that cannot be read is none, as it is for the server itself.
@@ -382,8 +399,8 @@ async fn content_now(app: &Arc<App>) -> anyhow::Result<Content> {
     let mut server = facts(app, &app.public_ip.read().await.clone());
     scrub(&mut store);
     let dir = app.config_dir.clone();
-    let (secrets, cert) = tokio::task::spawn_blocking(move || (read_secrets(&dir), certificate_mark(&dir))).await?;
-    server.cert = cert;
+    let (secrets, cert, title) = tokio::task::spawn_blocking(move || (read_secrets(&dir), certificate_mark(&dir), server_title(&dir))).await?;
+    (server.cert, server.title) = (cert, title);
     Ok(Content { made_at: now(), made_by: env!("CARGO_PKG_VERSION").to_owned(), server, store, secrets: Some(secrets), left_out: Vec::new() })
 }
 
@@ -1093,7 +1110,7 @@ pub(crate) async fn restore_in(dir: &std::path::Path, host: &str, own: &str, pan
     let file = std::fs::read(dir.join(RESTORE_IN)).context(RESTORE_IN)?;
     let key = std::fs::read_to_string(dir.join(RESTORE_KEY)).context(RESTORE_KEY)?;
     let opened = open(&file, Some(key.trim())).map_err(|refusal| anyhow::anyhow!(refusal.text()))?;
-    let server = Facts { host: host.trim().to_owned(), port, web_port, cert: String::new() };
+    let server = Facts { host: host.trim().to_owned(), port, web_port, ..Default::default() };
     // («С сервера» of an old file stays: VK's guests may do without an account, and that there is none is said)
     let place = Place { server, dir, vk_works: true, fresh: true, own: own.trim(), panel: if panel.trim().is_empty() { host.trim() } else { panel.trim() } };
     let bring = to_bring(&place, &opened).await;

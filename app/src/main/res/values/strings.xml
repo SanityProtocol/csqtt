@@ -1415,6 +1415,14 @@
     <string name="server_list_note">VPS и профили — разные записи: удаление VPS из приложения профили не трогает</string>
     <string name="server_rename_description">Переименовать «%1$s»</string>
     <string name="server_rename_title">Переименовать VPS</string>
+    <string name="server_title_field">Название сервера</string>
+    <string name="server_title_placeholder">например, Дом</string>
+    <string name="server_title_hint">необязательно: так будет называться и подключение</string>
+    <string name="server_title_rename">Переименовать</string>
+    <string name="server_title_rename_title">Переименовать сервер</string>
+    <string name="server_title_rename_hint">Сервер не перезапускается.</string>
+    <string name="server_title_rename_follow">Сервер не перезапускается. Профиль «%1$s» на этом телефоне переименуется тоже.</string>
+    <string name="server_title_rename_follow_many">Сервер не перезапускается. Профили %1$s на этом телефоне переименуются тоже.</string>
     <string name="server_delete_title">Удалить «%1$s» из приложения?</string>
     <string name="server_delete_title_address">Удалить %1$s из приложения?</string>
     <string name="server_delete_text">Телефон забудет вход на этот сервер по SSH. На сервере ничего не изменится.</string>
@@ -1516,7 +1524,6 @@
     <string name="swg_le">Сертификат Let\'s Encrypt</string>
     <string name="swg_le_sub">Панель откроется без предупреждений</string>
     <string name="swg_docker">Установить в Docker</string>
-    <string name="swg_node_row">Название и адрес ноды</string>
     <string name="swg_endpoint_row">Адрес подключения</string>
     <string name="swg_endpoint_auto">%1$s · авто</string>
     <string name="swg_node_name">Название ноды</string>

@@ -195,6 +195,7 @@ internal object RunCauses {
         // ── a create, a restore, an update: the instance and its core ──
         row("""bad instance id ?(.*)""", UPDATE) { "Сервер не принял номер установки" + it[1].takeIf { id -> id.isNotEmpty() }?.let { id -> " $id" }.orEmpty() },
         row("""the plan's address is no address""", UPDATE) { "Адрес в плане не похож на адрес" },
+        row("""the plan's title is not encoded""", UPDATE) { "Сервер не принял своё название" },
         row("""sqc-(\S+) is not what run \S+ left: it was finished or made again since \(run \S+\)""", "$AGAIN; чтобы работать с ней — «Подключиться»") {
             "Установка sqc-${it[1]} уже не та, что оставила прерванная работа: её завершили или создали заново"
         },

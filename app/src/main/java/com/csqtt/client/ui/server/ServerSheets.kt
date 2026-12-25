@@ -22,6 +22,7 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -40,6 +41,7 @@ import com.csqtt.client.InstanceViews
 import com.csqtt.client.PanelAccess
 import com.csqtt.client.PanelRead
 import com.csqtt.client.R
+import com.csqtt.client.SwgRows
 import com.csqtt.client.TunnelManager
 import com.csqtt.client.VpsAccess
 import com.csqtt.client.VpsDeletePreview
@@ -74,6 +76,7 @@ import com.csqtt.client.ui.shell.Routes
 import com.csqtt.client.ui.shell.SecretDrafts
 import com.csqtt.client.ui.tunnel.Hairline
 import com.csqtt.client.vpsLine
+import com.csqtt.deploy.inspect.ServerTitle
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -179,6 +182,79 @@ internal fun VpsRenameDialog(arg: String, close: () -> Unit) {
         },
     ) {
         Field(stringResource(R.string.server_field_name), typed ?: entry.name, { typed = it }, hint = stringResource(R.string.server_field_name_hint))
+    }
+}
+
+/**
+ * «Переименовать» of a server (card p3-server-title): the name is the server's own, kept on it, so another phone sees it too;
+ * left empty, the server is called as one that never had a name. The dialog stays until it is written: a server that did not
+ * answer leaves what was typed.
+ */
+@Composable
+internal fun ServerRenameDialog(arg: String, close: () -> Unit) {
+    val owners = LocalOwners.current
+    val store = LocalStore.current
+    val (vps, kind, key) = arg.split('|', limit = 3).let { Triple(it[0], it.getOrNull(1), it.getOrNull(2).orEmpty()) }
+    val onPanel = kind == "swg"
+    val entry = rememberVps(vps, close) ?: return
+    val states by owners.deploy.states.collectAsStateWithLifecycle()
+    val nodes by owners.deploy.swgNodes.collectAsStateWithLifecycle()
+    val phone by store.serverProfiles.collectAsStateWithLifecycle(initialValue = null)
+    val swg by store.swgServerProfiles.collectAsStateWithLifecycle(initialValue = null)
+    val own = phone ?: return
+    val onSwg = swg ?: return
+    val box = when (val state = states[entry.index]) {
+        is VpsState.Checked -> state.box
+        is VpsState.Ended -> state.box
+        else -> null
+    }
+    val view = if (onPanel || box == null) null else InstanceViews.of(box, entry.index, entry.host, own).firstOrNull { it.key == key }
+    val listed = if (onPanel) nodes[entry.index]?.servers?.firstOrNull { it.iface == key } else null
+    if (view == null && listed == null) {
+        LaunchedEffect(Unit) { close() }
+        return
+    }
+    val was = view?.ownTitle ?: listed?.title.orEmpty()
+    val profiles = view?.profiles?.map { it.index }
+        ?: SwgRows.profiles(entry.index, key, onSwg.map { it.first }, onSwg.associate { it.first.index to it.second }).map { it.index }
+    val follow by produceState(emptyList<String>(), profiles, was) { value = store.titleFollowerNames(entry.index, profiles, was) }
+    var typed by rememberSaveable { mutableStateOf<String?>(null) }
+    var busy by remember { mutableStateOf(false) }
+    var failure by remember { mutableStateOf<String?>(null) }
+    val scope = rememberCoroutineScope()
+    DialogFrame(
+        title = stringResource(R.string.server_title_rename_title),
+        subtitle = view?.name ?: key,
+        onDismiss = close,
+        actions = {
+            TextBtn(stringResource(R.string.action_cancel), close)
+            Btn(
+                stringResource(R.string.action_save),
+                {
+                    val title = ServerTitle.clean(typed ?: was)
+                    if (title == was) close() else {
+                        busy = true
+                        failure = null
+                        scope.launch {
+                            failure = owners.deploy.rename(entry.index, key, onPanel, title, profiles)
+                            busy = false
+                            if (failure == null) close()
+                        }
+                    }
+                },
+                kind = BtnKind.Primary, busy = busy, enabled = !busy,
+            )
+        },
+    ) {
+        val hint = when (follow.size) {
+            0 -> stringResource(R.string.server_title_rename_hint)
+            1 -> stringResource(R.string.server_title_rename_follow, follow.single())
+            else -> stringResource(R.string.server_title_rename_follow_many, follow.joinToString(", ") { "«$it»" })
+        }
+        Field(
+            stringResource(R.string.server_title_field), typed ?: was, { typed = ServerTitle.typed(it); failure = null },
+            placeholder = stringResource(R.string.server_title_placeholder), error = failure, hint = hint, enabled = !busy,
+        )
     }
 }
 
@@ -464,7 +540,7 @@ internal fun InstanceDetailsSheet(arg: String, close: () -> Unit) {
     }
     val holder = view.panelHolder?.index
     val readId = view.panelReadId
-    val name = view.name
+    val name = view.label
     val local = view.entry.installation.claims.panelLocal
     var attempt by remember { mutableIntStateOf(0) }
     val panel by produceState<PanelRead?>(null, holder, readId, attempt) {

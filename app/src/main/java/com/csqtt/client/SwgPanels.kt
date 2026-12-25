@@ -1,5 +1,6 @@
 package com.csqtt.client
 
+import com.csqtt.deploy.inspect.ServerTitle
 import com.csqtt.deploy.inspect.SwgHost
 import com.csqtt.deploy.inspect.SwgServer
 import com.csqtt.deploy.run.SwgRelayed
@@ -203,9 +204,14 @@ internal object SwgApi {
 
     fun defaults(way: SwgWay, token: String, node: String): SwgAnswer = call(way, token, "GET", "nodes/${seg(node)}/csqtt/defaults")
 
-    fun createServer(way: SwgWay, token: String, node: String, iface: String, host: String, port: Int, subnet: String): SwgAnswer =
+    /** [title]: the server's name; sent where there is one, as a panel before 1.8.14 knows none. */
+    fun createServer(way: SwgWay, token: String, node: String, iface: String, host: String, port: Int, subnet: String, title: String = ""): SwgAnswer =
         call(way, token, "POST", "nodes/${seg(node)}/csqtt",
-            JSONObject().put("iface", iface).put("host", host).put("port", port).put("subnet", subnet))
+            JSONObject().put("iface", iface).put("host", host).put("port", port).put("subnet", subnet).apply { if (title.isNotEmpty()) put("title", title) })
+
+    /** swgPanel 1.8.14 (card p3-server-title): the server called [title] ("" for none), never restarted; the answer has it as it was kept. */
+    fun renameServer(way: SwgWay, token: String, node: String, iface: String, title: String): SwgAnswer =
+        call(way, token, "POST", "nodes/${seg(node)}/csqtt/${seg(iface)}/title", JSONObject().put("title", title))
 
     fun device(way: SwgWay, token: String, node: String, iface: String, label: String, hashes: List<String>): SwgAnswer =
         call(way, token, "POST", "nodes/${seg(node)}/csqtt/${seg(iface)}/device",
@@ -250,13 +256,15 @@ internal data class SwgNodeView(val id: String, val name: String, val kind: Stri
 
 /**
  * One csqtt server of a node: `state` stopped, failed (with [reason]), running or starting. [devices]: how many devices lose
- * it when it is deleted; null from a panel before 1.8.14, which has neither a restart nor a delete for the app.
+ * it when it is deleted; null from a panel before 1.8.14, which has neither a restart nor a delete for the app. [title]: its
+ * name, "" for none; null from a panel that keeps no names.
  */
 internal data class SwgServerView(val iface: String, val port: Int, val line: String, val build: String, val state: String, val reason: String,
-    val devices: Int? = null) {
+    val devices: Int? = null, val title: String? = null) {
     companion object {
         fun of(o: JSONObject) = SwgServerView(o.optString("iface"), o.optInt("port"), o.optString("line"), o.optString("build"),
-            o.optString("state"), o.optString("reason"), if (o.has("devices")) o.optInt("devices") else null)
+            o.optString("state"), o.optString("reason"), if (o.has("devices")) o.optInt("devices") else null,
+            if (!o.has("title")) null else if (o.isNull("title")) "" else ServerTitle.clean(o.optString("title")))
     }
 }
 
@@ -336,15 +344,18 @@ internal object SwgRows {
      * What a row can do through its panel (card p3-swg-actions), by the node as the panel lists it ([node]; null: not read).
      * [leaving]: the panel has no such server and the box's list still does — deleted, and not checked since.
      */
-    data class Acts(val restart: Boolean = false, val remove: Boolean = false, val leaving: Boolean = false)
+    data class Acts(val restart: Boolean = false, val remove: Boolean = false, val leaving: Boolean = false, val rename: Boolean = false)
 
     fun acts(node: SwgNodeView?, server: SwgServer): Acts {
         // (a failover node is the panel's own copy: nothing of it is changed from here)
         if (node == null || node.failoverOf.isNotEmpty()) return Acts()
         val listed = node.servers.firstOrNull { it.iface == server.iface } ?: return Acts(leaving = true)
         val can = listed.devices != null
-        return Acts(restart = can && server.running && listed.state != "stopped", remove = can)
+        return Acts(restart = can && server.running && listed.state != "stopped", remove = can, rename = listed.title != null)
     }
+
+    /** What the panel calls the node's server [iface]; "" for none, and where the panel was not read or keeps no names. */
+    fun title(node: SwgNodeView?, iface: String): String = node?.servers?.firstOrNull { it.iface == iface }?.title.orEmpty()
 
     /** Where «В панели» leads: the server's own page once its node is known, else the panel's main page; null with no address. */
     fun page(host: SwgHost, node: SwgNodeView?, iface: String): String? {

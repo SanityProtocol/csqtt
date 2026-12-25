@@ -74,6 +74,15 @@ data class Installation(
      */
     val clients: Int? get() = if (owner == Owner.OURS) stores.firstNotNullOfOrNull { it.clients } else null
 
+    /** The name its owner gave it ([ServerTitle]), a server of ours alone; "" for none. */
+    val title: String get() = if (owner == Owner.OURS) stores.firstOrNull { it.title.isNotEmpty() }?.title.orEmpty() else ""
+
+    /** What a sentence calls it: «Дом», else its unit's name. */
+    val label: String get() = if (title.isEmpty()) name else "«$title»"
+
+    /** [label] in a list of several, where two may be called the same: «Дом» (sanity-csqtt-3f2a1c.service). */
+    val listed: String get() = if (title.isEmpty()) name else "$label ($name)"
+
     /** What the list calls it: its unit or container, else its config dir. */
     val name: String
         get() = units.firstOrNull()?.id ?: containers.firstOrNull()?.name ?: stores.firstOrNull()?.dir ?: procs.firstOrNull()?.exe ?: "?"
