@@ -55,6 +55,8 @@ mod turn;
 mod turn_core;
 mod turn_endpoint;
 mod turn_ip_pool;
+#[path = "../shared/dns_question.rs"]
+mod dns_question;
 #[path = "../shared/turn_logins.rs"]
 mod turn_logins;
 mod server_logins;

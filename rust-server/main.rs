@@ -50,6 +50,8 @@ mod teams_links;
 mod tokio_io;
 mod tproxy;
 mod tun_device;
+#[path = "../shared/dns_question.rs"]
+mod dns_question;
 #[path = "../shared/turn_logins.rs"]
 mod turn_logins;
 #[path = "../shared/vk_calls.rs"]
