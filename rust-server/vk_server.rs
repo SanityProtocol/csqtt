@@ -599,9 +599,18 @@ struct Direct {
     in_flight: HashSet<turn_logins::Ask>,
 }
 
+/// Where a direct request came from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Source {
+    Address(std::net::IpAddr),
+    /// A DNS question (card p3-dns-question): the resolver's address says nothing of who asks, and one ask comes through
+    /// several.
+    Dns,
+}
+
 struct Answered {
     at: u64,
-    source: std::net::IpAddr,
+    source: Source,
     password: String,
     logins: Logins,
 }
@@ -1501,11 +1510,13 @@ impl VkServer {
     /// The first look at an admitted direct request (no VK yet), one its password's key opened within its window (the
     /// dataplane's trial, F22): a resend of an ask already answered, of one still being made, one too soon after its
     /// password's last.
-    pub fn take_direct(&self, password: &str, request: &turn_logins::Request, source: std::net::IpAddr, now: u64) -> DirectStep {
+    pub fn take_direct(&self, password: &str, request: &turn_logins::Request, source: Source, now: u64) -> DirectStep {
         let mut direct = crate::lock_unpoison(&self.direct);
         direct.answered.retain(|_, answered| answered.at + ANSWERED_KEEP_SECS > now);
         if let Some(answered) = direct.answered.get(&request.ask) {
-            return if answered.source == source && answered.password == password {
+            // through DNS an answered ask is answered to whoever asks it again: a resolver asks twice, another one asks the
+            // same, and the answer it brings opens under the password only
+            return if (answered.source == source || source == Source::Dns) && answered.password == password {
                 DirectStep::Again(answered.logins.clone())
             } else {
                 DirectStep::Ignore
@@ -1523,7 +1534,7 @@ impl VkServer {
     }
 
     /// A fresh ask's answer, kept for the ask's resends.
-    pub fn answered(&self, password: &str, request: &turn_logins::Request, source: std::net::IpAddr, logins: &Logins, now: u64) {
+    pub fn answered(&self, password: &str, request: &turn_logins::Request, source: Source, logins: &Logins, now: u64) {
         let mut direct = crate::lock_unpoison(&self.direct);
         direct.in_flight.remove(&request.ask);
         direct.answered.insert(request.ask, Answered { at: now, source, password: password.to_owned(), logins: logins.clone() });
@@ -2107,7 +2118,7 @@ pub(crate) mod tests {
         let first = opened("pw", [1; 8], now);
         // a resend is a request of its own of the same ask (the review's F2)
         let resend = opened("pw", [1; 8], now + 2);
-        let source: std::net::IpAddr = "198.51.100.7".parse().unwrap();
+        let source = Source::Address("198.51.100.7".parse().unwrap());
         let DirectStep::Fresh { password, request } = vk.take_direct("pw", &first, source, now) else { panic!() };
         assert_eq!((password.as_str(), &request), ("pw", &first));
         assert_eq!(vk.take_direct("pw", &resend, source, now + 2), DirectStep::Ignore, "a resend while it is made");
@@ -2117,8 +2128,10 @@ pub(crate) mod tests {
         let logins = Logins { version: turn_logins::VERSION, refused: refusal::BUSY.into(), ..Default::default() };
         vk.answered(&password, &request, source, &logins, now + 7);
         assert_eq!(vk.take_direct("pw", &resend, source, now + 8), DirectStep::Again(logins.clone()), "a resend after");
-        let other: std::net::IpAddr = "203.0.113.99".parse().unwrap();
+        let other = Source::Address("203.0.113.99".parse().unwrap());
         assert_eq!(vk.take_direct("pw", &first, other, now + 8), DirectStep::Ignore, "never reflected to another address");
+        assert_eq!(vk.take_direct("pw", &resend, Source::Dns, now + 8), DirectStep::Again(logins.clone()), "the same ask through DNS");
+        assert_eq!(vk.take_direct("new", &first, Source::Dns, now + 8), DirectStep::Ignore, "through DNS, another password's");
         assert_eq!(vk.take_direct("new", &opened("new", [1; 8], now + 8), source, now + 8), DirectStep::Ignore, "another password's");
         assert!(matches!(vk.take_direct("pw", &opened("pw", [2; 8], now + 9), source, now + 9), DirectStep::Fresh { .. }), "a new ask");
         // another password's request is its own
@@ -2137,6 +2150,21 @@ pub(crate) mod tests {
         assert!(!vk.admit(flood, now), "a flooding source");
         assert!(vk.admit("198.51.100.9".parse().unwrap(), now));
         assert!(vk.admit(flood, now + 61), "the next minute");
+    }
+
+    #[test]
+    fn an_ask_through_dns_is_made_once_and_never_answered_to_an_address() {
+        let dir = dir("dns-ask");
+        let vk = server(&dir, &Arc::new(Script::default()));
+        let now = 1_000_000;
+        let request = turn_logins::Request { ask: [1; 8], at: now, streams: 10, device: Some(7) };
+        assert!(matches!(vk.take_direct("pw", &request, Source::Dns, now), DirectStep::Fresh { .. }));
+        assert_eq!(vk.take_direct("pw", &request, Source::Dns, now + 1), DirectStep::Ignore, "another resolver, while it is made");
+        let logins = Logins { version: turn_logins::VERSION, refused: refusal::BUSY.into(), ..Default::default() };
+        vk.answered("pw", &request, Source::Dns, &logins, now + 2);
+        assert_eq!(vk.take_direct("pw", &request, Source::Dns, now + 3), DirectStep::Again(logins));
+        let address = Source::Address("198.51.100.7".parse().unwrap());
+        assert_eq!(vk.take_direct("pw", &request, address, now + 3), DirectStep::Ignore, "a replay from an address");
     }
 
     #[tokio::test(start_paused = true)]

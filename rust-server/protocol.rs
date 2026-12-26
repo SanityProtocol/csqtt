@@ -1802,6 +1802,8 @@ enum ControlEvent {
         local_ip: Option<IpAddr>,
         password: Arc<str>,
         request: crate::turn_logins::Request,
+        /// It came in the short form, through a DNS question (card p3-dns-question): so does its answer go.
+        short: bool,
     },
 }
 
@@ -2587,6 +2589,14 @@ impl ProtocolEngine {
     fn open_turn_request(&self, packet: &[u8]) -> Option<(Arc<str>, crate::turn_logins::Request)> {
         self.credentials.entries.iter().find_map(|credential| {
             crate::turn_logins::open_request(packet, &credential.turn, self.wall_now)
+                .map(|request| (credential.password.clone(), request))
+        })
+    }
+
+    /// [`Self::open_turn_request`] of the short form.
+    fn open_short_turn_request(&self, packet: &[u8]) -> Option<(Arc<str>, crate::turn_logins::Request)> {
+        self.credentials.entries.iter().find_map(|credential| {
+            crate::turn_logins::open_short_request(packet, &credential.turn, self.wall_now)
                 .map(|request| (credential.password.clone(), request))
         })
     }
@@ -4149,6 +4159,26 @@ impl DataplaneLogic for ProtocolEngine {
                     local_ip,
                     password,
                     request,
+                    short: false,
+                });
+                return;
+            }
+        }
+        // the same request out of a DNS name (card p3-dns-question), handed on by port 53's listener: only from an address
+        // of this machine, which no datagram from outside carries. Every such request comes from that one address, so there
+        // is no «one a source» here: the listener's own share a second bounds them
+        if crate::turn_logins::may_be_short_request(packet)
+            && self.turn_budget > 0
+            && local_ip == Some(peer.ip())
+        {
+            self.turn_budget -= 1;
+            if let Some((password, request)) = self.open_short_turn_request(packet) {
+                let _ = self.control_tx.try_send(ControlEvent::TurnRequest {
+                    peer,
+                    local_ip,
+                    password,
+                    request,
+                    short: true,
                 });
                 return;
             }
@@ -5074,11 +5104,11 @@ async fn control_loop(app: Arc<App>, mut receiver: mpsc::Receiver<ControlEvent>)
                     app.db_persistence.submit(db.clone());
                 }
             }
-            ControlEvent::TurnRequest { peer, local_ip, password, request } => {
+            ControlEvent::TurnRequest { peer, local_ip, password, request, short } => {
                 // not under the job permits: an answer may wait on VK for seconds, and vk_server's limits (a source,
                 // a password, one in flight a request) bound what a flood costs before VK is asked
                 let app = app.clone();
-                tokio::spawn(async move { answer_turn_request(app, peer, local_ip, password, request).await });
+                tokio::spawn(async move { answer_turn_request(app, peer, local_ip, password, request, short).await });
             }
         }
     }
@@ -5121,12 +5151,15 @@ async fn answer_turn_request(
     local_ip: Option<IpAddr>,
     password: Arc<str>,
     request: crate::turn_logins::Request,
+    short: bool,
 ) {
-    // a source past its share is dropped before anything else is looked at
-    if !app.vk.admit(peer.ip(), crate::vk_server::now_secs()) {
+    // a source past its share is dropped before anything else is looked at; through DNS every request has one source, and
+    // the listener has counted them
+    if !short && !app.vk.admit(peer.ip(), crate::vk_server::now_secs()) {
         return;
     }
-    let logins = match app.vk.take_direct(&password, &request, peer.ip(), crate::vk_server::now_secs()) {
+    let source = if short { crate::vk_server::Source::Dns } else { crate::vk_server::Source::Address(peer.ip()) };
+    let logins = match app.vk.take_direct(&password, &request, source, crate::vk_server::now_secs()) {
         crate::vk_server::DirectStep::Ignore => return,
         crate::vk_server::DirectStep::Again(logins) => logins,
         crate::vk_server::DirectStep::Fresh { password, request } => {
@@ -5151,17 +5184,31 @@ async fn answer_turn_request(
                 "INFO",
                 "VK",
                 &format!(
-                    "Логины TURN напрямую: pass={}{} групп {}{}",
+                    "Логины TURN {}: pass={}{} групп {}{}",
+                    if short { "через DNS" } else { "напрямую" },
                     secret_tag(&password),
                     device.log_tag(),
                     logins.groups.len(),
                     if logins.refused.is_empty() { String::new() } else { format!(", отказ {}", logins.refused) }
                 ),
             );
-            app.vk.answered(&password, &request, peer.ip(), &logins, crate::vk_server::now_secs());
+            app.vk.answered(&password, &request, source, &logins, crate::vk_server::now_secs());
             logins
         }
     };
+    if short {
+        let keys = crate::turn_logins::Keys::of(&password);
+        let sealed = crate::turn_logins::seal_short_answer(&keys, request.ask, &logins).or_else(|| {
+            log_event(&app, "WARN", "VK", "Логин TURN не уместился в ответ DNS");
+            let refused = crate::turn_logins::refusal::BUSY.to_owned();
+            let busy = crate::turn_logins::Logins { version: crate::turn_logins::VERSION, refused, ..Default::default() };
+            crate::turn_logins::seal_short_answer(&keys, request.ask, &busy)
+        });
+        if let Some(payload) = sealed {
+            let _ = command(&app, ProtocolCommand::SendRaw { peer, local_ip, payload });
+        }
+        return;
+    }
     // sealed anew for each request answered, a resend's too: no two answers alike (the review's F2)
     for payload in crate::turn_logins::seal_answer(&crate::turn_logins::Keys::of(&password), request.ask, &logins) {
         let _ = command(&app, ProtocolCommand::SendRaw { peer, local_ip, payload });
@@ -7822,6 +7869,40 @@ mod tests {
         engine.on_tick(&mut NoSink);
         engine.on_udp(source(1), None, &mut again, &mut NoSink);
         assert_eq!(taken(&mut events).len(), 1, "the next tick");
+    }
+
+    #[test]
+    fn a_short_request_is_taken_from_the_servers_own_machine_only() {
+        use crate::turn_logins::{Keys, new_ask, short_request};
+        let (mut engine, mut events) = fixture_engine_of(&["pass-1", "pass-2"]);
+        let now = engine.wall_now;
+        let own: IpAddr = "203.0.113.7".parse().unwrap();
+        let mine = new_ask().unwrap();
+        let ask = |ask| short_request(&Keys::of("pass-2"), ask, now, 20, Some(5)).unwrap();
+        let mut taken = move || match events.try_recv().ok()? {
+            ControlEvent::TurnRequest { password, request, short, .. } => Some((password.to_string(), request.ask, short)),
+            _ => None,
+        };
+        let from_here = |port| SocketAddr::new(own, port);
+        // from anywhere else, or to an address not known, it is any unknown datagram
+        for (peer, to) in [("198.51.100.1:53", Some(own)), ("203.0.113.8:53", Some(own)), ("203.0.113.7:53", None)] {
+            let setups = engine.setup_budget;
+            engine.on_udp(peer.parse().unwrap(), to, &mut ask(mine), &mut NoSink);
+            assert!(taken().is_none(), "{peer}");
+            assert_eq!(setups - engine.setup_budget, 1, "{peer}");
+        }
+        engine.on_udp(from_here(40000), Some(own), &mut ask(mine), &mut NoSink);
+        assert_eq!(taken(), Some(("pass-2".to_owned(), mine, true)));
+        // several in one tick from the one address, up to the tick's budget
+        for port in 0..20 {
+            engine.on_udp(from_here(41000 + port), Some(own), &mut ask(new_ask().unwrap()), &mut NoSink);
+        }
+        assert_eq!(std::iter::from_fn(&mut taken).count(), TURN_REQUESTS_PER_TICK - 1);
+        // the direct form from there is the direct form still
+        engine.on_tick(&mut NoSink);
+        let mut direct = crate::turn_logins::request(&Keys::of("pass-1"), mine, now, 20, None).unwrap();
+        engine.on_udp(from_here(42000), Some(own), &mut direct, &mut NoSink);
+        assert_eq!(taken(), Some(("pass-1".to_owned(), mine, false)));
     }
 
     #[test]

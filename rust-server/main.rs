@@ -50,6 +50,7 @@ mod teams_links;
 mod tokio_io;
 mod tproxy;
 mod tun_device;
+mod dns_listener;
 #[path = "../shared/dns_question.rs"]
 mod dns_question;
 #[path = "../shared/turn_logins.rs"]
@@ -1613,6 +1614,7 @@ async fn async_main() -> Result<()> {
     tokio::spawn(protocol::session_janitor(app.clone()));
     tokio::spawn(protocol::turn_logins_sweep(app.clone()));
     tokio::spawn(teams_links::keeper(app.clone()));
+    tokio::spawn(dns_listener::keeper(app.clone()));
     // swg-panel: under --desired the panel owns expiry (it rewrites desired.json), so csqtt's own expiry
     // janitor is disabled to avoid two writers pruning the same set. Without --desired it runs as stock.
     if let Some(desired) = swgpanel::desired_path().cloned() {
