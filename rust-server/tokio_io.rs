@@ -1156,7 +1156,15 @@ fn set_tun_txqueuelen(tun_iface: &str) {
     }
 }
 
-struct FirewallRule {
+/// Port 53 of `own` let in (card p3-dns-question): the listener's, for as long as it holds the port. The instance's tag is on it,
+/// so its removal sweeps one a killed server left. Neither under `--no-nat`: the firewall is the node's there.
+pub(crate) fn dns_opening(own: Ipv4Addr) -> Option<FirewallRule> {
+    let own = own.to_string();
+    (!crate::swgpanel::no_nat())
+        .then(|| FirewallRule::new("iptables", None, "INPUT", &["-d", &own, "-p", "udp", "--dport", "53"], &["-j", "ACCEPT"]))
+}
+
+pub(crate) struct FirewallRule {
     program: &'static str,
     table: Option<&'static str>,
     chain: &'static str,
@@ -1205,7 +1213,7 @@ impl FirewallRule {
             .is_ok_and(|output| output.status.success())
     }
 
-    fn install(&self) -> Result<()> {
+    pub(crate) fn install(&self) -> Result<()> {
         if self.is_present() {
             return Ok(());
         }
@@ -1223,7 +1231,7 @@ impl FirewallRule {
         Ok(())
     }
 
-    fn remove(&self) {
+    pub(crate) fn remove(&self) {
         for _ in 0..FIREWALL_REMOVE_PASSES {
             if !self.is_present() {
                 return;

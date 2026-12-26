@@ -2,7 +2,7 @@
 //! ([`crate::server_logins::request`]) has brought no answer for [`AFTER`], the same ask goes as a DNS name to the network's
 //! own resolvers, which work where nothing else does. The first answer of either way starts the run.
 
-use crate::dns_question::{automatic_zone, name_of, query, texts};
+use crate::dns_question::{automatic_zone, name_of, over_udp, query, texts};
 use crate::turn_logins::{Ask, Keys, Logins, open_short_answer, short_request};
 use base64::Engine as _;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
@@ -122,23 +122,8 @@ fn gap() -> Duration {
 async fn one_question(resolver: SocketAddr, tcp: bool, name: &str) -> Vec<String> {
     let id = rand::random::<u16>();
     let Some(packet) = query(name, id) else { return Vec::new() };
-    let said = if tcp { over_tcp(resolver, &packet, id).await } else { over_udp(resolver, &packet, id).await };
+    let said = if tcp { over_tcp(resolver, &packet, id).await } else { over_udp(resolver, &packet, id).await.map(|response| texts(&response, id)) };
     said.unwrap_or_default()
-}
-
-async fn over_udp(resolver: SocketAddr, packet: &[u8], id: u16) -> std::io::Result<Vec<String>> {
-    let any: IpAddr = if resolver.is_ipv4() { Ipv4Addr::UNSPECIFIED.into() } else { std::net::Ipv6Addr::UNSPECIFIED.into() };
-    let socket = tokio::net::UdpSocket::bind((any, 0)).await?;
-    socket.connect(resolver).await?;
-    socket.send(packet).await?;
-    let mut buffer = [0u8; 2048];
-    loop {
-        let read = socket.recv(&mut buffer).await?;
-        // another answer than this question's: keep listening
-        if buffer[..read].starts_with(&id.to_be_bytes()) {
-            return Ok(texts(&buffer[..read], id));
-        }
-    }
 }
 
 async fn over_tcp(resolver: SocketAddr, packet: &[u8], id: u16) -> std::io::Result<Vec<String>> {

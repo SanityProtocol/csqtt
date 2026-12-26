@@ -559,10 +559,42 @@ mod tests {
         });
         let peer = silent.local_addr().unwrap();
         assert_eq!(request_by(peer, Some(way(100)), "pw", None, 30, Duration::from_secs(5)).await.unwrap(), through);
-        // neither way: the request still ends in its time
-        let from = std::time::Instant::now();
-        assert!(request_by(peer, Some(way(100)), "pw", None, 30, Duration::from_millis(600)).await.is_err());
-        assert!(from.elapsed() < Duration::from_secs(2));
+        // neither way: a DNS that stays silent adds nothing to the time the direct request has alone
+        for dns in [Some(way(100)), None] {
+            let from = std::time::Instant::now();
+            assert!(request_by(peer, dns, "pw", None, 30, Duration::from_millis(2_600)).await.is_err());
+            assert!((2_600..3_100).contains(&from.elapsed().as_millis()), "{:?}", from.elapsed());
+        }
+    }
+
+    /// A network that lets only some direct messages out: the direct tries go on beside the questions, and the way that gets
+    /// through first starts the run.
+    #[tokio::test]
+    async fn direct_tries_go_on_beside_a_silent_dns() {
+        let server = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let peer = server.local_addr().unwrap();
+        let resolver = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let way = crate::dns_ask::Way {
+            zone: crate::dns_question::automatic_zone(std::net::Ipv4Addr::new(203, 0, 113, 7)),
+            own: vec![resolver.local_addr().unwrap()],
+            public: Vec::new(),
+            after: Duration::from_millis(100),
+        };
+        let answer = logins(vec![vec![login("a", now_secs() + 3600)]]);
+        let sent = answer.clone();
+        tokio::spawn(async move {
+            let mut buffer = vec![0u8; 2048];
+            for _ in 0..3 {
+                server.recv_from(&mut buffer).await.unwrap();
+            }
+            let (read, from) = server.recv_from(&mut buffer).await.unwrap();
+            let ask = turn_logins::open_request(&buffer[..read], &Keys::of("pw").request, now_secs()).unwrap().ask;
+            for part in turn_logins::seal_answer(&Keys::of("pw"), ask, &sent) {
+                server.send_to(&part, from).await.unwrap();
+            }
+        });
+        assert_eq!(request_by(peer, Some(way), "pw", None, 30, Duration::from_secs(20)).await.unwrap(), answer);
+        assert!(resolver.try_recv(&mut [0u8; 2048]).is_ok(), "the DNS was asked meanwhile");
     }
 
     #[test]

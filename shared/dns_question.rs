@@ -216,6 +216,27 @@ pub fn query(name: &str, id: u16) -> Option<Vec<u8>> {
     Some(packet)
 }
 
+/// `packet` sent to `resolver` and its response to the question `id`; waits for as long as it is let.
+pub async fn over_udp(resolver: std::net::SocketAddr, packet: &[u8], id: u16) -> std::io::Result<Vec<u8>> {
+    let any: std::net::IpAddr = if resolver.is_ipv4() { Ipv4Addr::UNSPECIFIED.into() } else { std::net::Ipv6Addr::UNSPECIFIED.into() };
+    let socket = tokio::net::UdpSocket::bind((any, 0)).await?;
+    socket.connect(resolver).await?;
+    socket.send(packet).await?;
+    let mut buffer = [0u8; 2048];
+    loop {
+        let read = socket.recv(&mut buffer).await?;
+        // another answer than this question's: keep listening
+        if buffer[..read].starts_with(&id.to_be_bytes()) {
+            return Ok(buffer[..read].to_vec());
+        }
+    }
+}
+
+/// Whether a response says the name's owner was reached: no error, with a record or without one.
+pub fn is_found(response: &[u8]) -> bool {
+    response.get(2..4).is_some_and(|flags| flags[0] & 0x80 != 0 && flags[1] & 15 == 0)
+}
+
 /// The texts of the TXT records in a response to the question `id`; empty for an error, another question's or a cut one.
 /// Whose texts they are is not looked at: what is ours opens under the password's key.
 pub fn texts(response: &[u8], id: u16) -> Vec<String> {

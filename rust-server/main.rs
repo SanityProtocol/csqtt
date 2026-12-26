@@ -1667,6 +1667,7 @@ async fn async_main() -> Result<()> {
     }
 
     log_event(&app, "INFO", "SHUTDOWN", "Stopping server...");
+    let _ = tokio::time::timeout(Duration::from_secs(3), dns_listener::stop()).await;
 
     let proxy_cleanup = async {
         let _proxy_operation = app.proxy_operation.lock().await;

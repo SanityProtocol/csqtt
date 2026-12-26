@@ -113,6 +113,52 @@ async fn a_flood_of_right_names_is_cut_and_the_port_still_answers() {
     assert_eq!(sealed(&text_of(listener.at, 1).await[0]), b"mine", "the next second");
 }
 
+/// A public resolver before the listener at `server`: hands the question on, or responds with the error `code`.
+async fn resolver(server: Option<SocketAddr>, code: u8) -> SocketAddr {
+    let socket = UdpSocket::bind((OWN, 0)).await.unwrap();
+    let at = socket.local_addr().unwrap();
+    tokio::spawn(async move {
+        let mut buffer = [0u8; 2048];
+        loop {
+            let (read, from) = socket.recv_from(&mut buffer).await.unwrap();
+            let mut response = buffer[..read].to_vec();
+            (response[2], response[3]) = (0x81, 0x80 | code);
+            let ours = matches!(dns_question::asked(&dns_question::question_in(&buffer[..read]).unwrap().name, &[zone()]), Asked::Request(_));
+            if let (true, Some(server)) = (ours, server) {
+                response = ask(server, &buffer[..read], Duration::from_secs(3)).await.unwrap();
+            } else if ours {
+                response[3] = 0x82;
+            }
+            socket.send_to(&response, from).await.unwrap();
+        }
+    });
+    at
+}
+
+#[tokio::test]
+async fn the_check_tells_the_causes_apart() {
+    let address = Ipv4Addr::new(203, 0, 113, 7);
+    let listener = listener(server(1, b"x", Duration::ZERO).await).await;
+    let through = resolver(Some(listener.at), 0).await;
+    assert_eq!(check(address, &[through]).await, Found::Works);
+    let (blocked, down) = (resolver(None, 0).await, resolver(None, 2).await);
+    assert_eq!(check(address, &[blocked, through]).await, Found::Works, "one resolver is enough");
+    assert_eq!(check(address, &[blocked]).await, Found::NotArriving);
+    assert_eq!(check(address, &[down]).await, Found::NoZone);
+    assert_eq!(check(address, &[]).await, Found::Unknown);
+}
+
+#[test]
+fn the_holder_of_the_port_is_named_by_the_one_in_the_way() {
+    let resolved = "UNCONN 0 0 127.0.0.53%lo:53 0.0.0.0:* users:((\"systemd-resolve\",pid=9,fd=1))\n";
+    let other = "UNCONN 0 0 0.0.0.0:53 0.0.0.0:* users:((\"dnsmasq\",pid=7,fd=4))\n";
+    assert_eq!(holder_in(&format!("{resolved}{other}")), "dnsmasq");
+    assert_eq!(holder_in(resolved), "systemd-resolve");
+    assert_eq!(holder_in("UNCONN 0 0 0.0.0.0:53 0.0.0.0:*\n"), "");
+    assert_eq!(holder_in(""), "");
+    assert!(Found::Taken("dnsmasq".into()).words().contains("dnsmasq"));
+}
+
 #[tokio::test]
 async fn servers_say_they_are_here_and_a_listener_gone_is_seen() {
     let listener = listener(1).await;

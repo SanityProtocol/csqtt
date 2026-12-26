@@ -8,6 +8,9 @@
 //! Several servers on one machine share its one port 53. The first to take it listens for all; the others say every
 //! [`HERE_EVERY`] on which tunnel port they are, and one of them takes the port when the listener is gone. A port another
 //! program holds is left to it: it is looked at again every [`TRY_AGAIN`], never snatched while that program restarts.
+//!
+//! The firewall lets port 53 in only while the listener holds it: a standing opening would show whatever other DNS server
+//! the machine runs, or will run, to everybody.
 
 use crate::App;
 use crate::dns_question::{self, Asked, NOTHING, Question, TYPE_TXT};
@@ -39,24 +42,80 @@ const REQUESTS_A_SECOND: u32 = 20;
 const REQUESTS_AT_ONCE: usize = 64;
 /// Answers of any kind a second; past it the port is silent.
 const ANSWERS_A_SECOND: u32 = 200;
+/// The server's own check asks these, from outside its machine as a phone's network would.
+const RESOLVERS: [SocketAddr; 2] = [
+    SocketAddr::new(IpAddr::V4(Ipv4Addr::new(77, 88, 8, 8)), DNS_PORT),
+    SocketAddr::new(IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8)), DNS_PORT),
+];
+const RESOLVER_ANSWERS_WITHIN: Duration = Duration::from_secs(5);
+
+/// How the way through DNS stands, as the server's own check found it last.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Found {
+    /// A question of a public resolver came to port 53 of this machine and its answer went back.
+    Works,
+    /// Another program holds port 53 (its name, empty when it cannot be seen).
+    Taken(String),
+    /// The public resolvers answer, but the zone's service does not.
+    NoZone,
+    /// The zone leads here and nothing arrives.
+    NotArriving,
+    /// The server has no IPv4 address the zone could lead to.
+    NoAddress,
+    /// No public resolver answers this machine: nothing is known.
+    Unknown,
+}
+
+impl Found {
+    pub fn words(&self) -> String {
+        match self {
+            Self::Works => "Работает".to_owned(),
+            Self::Taken(by) if by.is_empty() => "Порт 53 на сервере занят другой программой".to_owned(),
+            Self::Taken(by) => format!("Порт 53 на сервере занят программой {by}"),
+            Self::NoZone => "Служба sslip.io сейчас не отвечает".to_owned(),
+            Self::NotArriving => "Вопросы не доходят: откройте порт 53 (UDP) у хостера".to_owned(),
+            Self::NoAddress => "Нужен адрес IPv4".to_owned(),
+            Self::Unknown => "Не удалось проверить: сервер не получает ответов DNS".to_owned(),
+        }
+    }
+}
+
+static FOUND: Mutex<Option<Found>> = Mutex::new(None);
+/// The address whose port 53 the firewall lets in for this server.
+static OPENED: Mutex<Option<Ipv4Addr>> = Mutex::new(None);
 
 /// Holds port 53 while the server hands out logins, or says to its holder that this server is here.
 pub async fn keeper(app: Arc<App>) {
+    // under swg-panel the way never opens: nothing to keep, nothing to clean up after
+    if crate::swgpanel::run_by_swg() {
+        return;
+    }
     tokio::time::sleep(FIRST_TRY).await;
+    // what a killed server left open
+    if let Some(own) = own_address(&app).await {
+        firewall(own, false).await;
+    }
     let mut listening: Option<Listening> = None;
     let mut elsewhere: Option<Elsewhere> = None;
     let mut tried: Option<Instant> = None;
+    let mut checked: Option<Instant> = None;
     loop {
-        let own = if wanted(&app).await { own_address(&app).await } else { None };
+        let wanted = app.db.read().await.vk_calls() == crate::model::VK_CALLS_SERVER;
+        let own = if wanted { own_address(&app).await } else { None };
+        if listening.as_ref().is_some_and(|now| Some(now.own) != own || now.task.is_finished()) {
+            stop().await;
+            (listening, tried, checked) = (None, None, None);
+        }
         let Some(own) = own else {
-            (listening, elsewhere, tried) = (None, None, None);
+            (elsewhere, tried, checked) = (None, None, None);
+            say(&app, wanted.then_some(Found::NoAddress));
             tokio::time::sleep(HERE_EVERY).await;
             continue;
         };
-        if listening.as_ref().is_some_and(|now| now.own != own || now.task.is_finished()) {
-            (listening, tried) = (None, None);
-        }
-        if listening.is_none() {
+        if let Some(now) = &listening {
+            // the address the clients dial may come later than the port (it is looked up at the start), or change
+            *crate::lock_unpoison(&now.zones) = zones(&app, own).await;
+        } else {
             let there = match elsewhere.take().filter(|there| there.own == own) {
                 Some(there) => Some(there),
                 None => Elsewhere::at(own).await,
@@ -70,8 +129,11 @@ pub async fn keeper(app: Arc<App>) {
                 // nobody there, or a listener that answered until now and is gone
                 if speaks && !there.answers {
                     tried = Some(Instant::now());
+                    checked = None;
                     match Listening::start(own, DNS_PORT, app.listen.port(), zones(&app, own).await).await {
                         Ok(now) => {
+                            *crate::lock_unpoison(&OPENED) = Some(own);
+                            firewall(own, true).await;
                             crate::log_event(&app, "INFO", "DNS", &format!("Логины TURN через DNS: порт 53 на {own}"));
                             listening = Some(now);
                         }
@@ -80,23 +142,123 @@ pub async fn keeper(app: Arc<App>) {
                             there.answers = there.say_here(app.listen.port()).await;
                             if !there.answers {
                                 crate::log_event(&app, "WARN", "DNS", &format!("Логины TURN через DNS: порт 53 на {own} не открыт ({error})"));
+                                say(&app, Some(Found::Taken(holder().await)));
                             }
                         }
                     }
                 }
                 elsewhere = listening.is_none().then_some(there);
             }
-        } else if let Some(now) = &listening {
-            // the address the clients dial may come later than the port (it is looked up at the start), or change
-            *crate::lock_unpoison(&now.zones) = zones(&app, own).await;
+        }
+        let open = listening.is_some() || elsewhere.as_ref().is_some_and(|there| there.answers);
+        if open && checked.is_none_or(|at| at.elapsed() >= TRY_AGAIN) {
+            checked = Some(Instant::now());
+            if listening.is_some() {
+                // a reload of the firewall drops what was let in
+                firewall(own, true).await;
+            }
+            let address = dialled_address(&app).await.unwrap_or(own);
+            say(&app, Some(check(address, &RESOLVERS).await));
         }
         tokio::time::sleep(HERE_EVERY).await;
     }
 }
 
-/// Only a server that hands out logins, and not under swg-panel: there port 53 is the node's to share out.
-async fn wanted(app: &App) -> bool {
-    !crate::swgpanel::run_by_swg() && app.db.read().await.vk_calls() == crate::model::VK_CALLS_SERVER
+/// The server stops, or lets the port go: the firewall is closed again.
+pub async fn stop() {
+    let opened = crate::lock_unpoison(&OPENED).take();
+    if let Some(own) = opened {
+        firewall(own, false).await;
+    }
+}
+
+/// What the check found, into the log when it changed.
+fn say(app: &Arc<App>, found: Option<Found>) {
+    let mut last = crate::lock_unpoison(&FOUND);
+    if *last != found {
+        if let Some(found) = &found {
+            crate::log_event(app, "INFO", "DNS", &format!("Логины TURN через DNS: {}", found.words()));
+        }
+        *last = found;
+    }
+}
+
+/// Lets port 53 of `own` in, or closes it again: an iptables rule of the instance's (ufw's own rules come after it), and
+/// firewalld's until its next reload where it runs, since an accept of iptables' does not count there. In Docker the
+/// server cannot speak to the host's firewalld: the check then says the questions do not arrive.
+async fn firewall(own: Ipv4Addr, open: bool) {
+    let _ = tokio::task::spawn_blocking(move || {
+        let Some(rule) = crate::tokio_io::dns_opening(own) else { return };
+        if open {
+            if let Err(error) = rule.install() {
+                eprintln!("[NET] {error:#}");
+            }
+        } else {
+            rule.remove();
+        }
+        let firewalld = |argument: &str| std::process::Command::new("firewall-cmd").args(["-q", argument]).output().is_ok_and(|output| output.status.success());
+        if firewalld("--state") {
+            let rule = format!("rule family=\"ipv4\" destination address=\"{own}\" port port=\"53\" protocol=\"udp\" accept");
+            let held = firewalld(&format!("--query-rich-rule={rule}"));
+            if held != open {
+                firewalld(&format!("--{}-rich-rule={rule}", if open { "add" } else { "remove" }));
+            }
+        }
+    })
+    .await;
+}
+
+/// The program that holds port 53; empty when it cannot be seen (from inside a container).
+async fn holder() -> String {
+    let listed = tokio::process::Command::new("ss").args(["-H", "-lunp", "sport = :53"]).output().await;
+    listed.map(|output| holder_in(&String::from_utf8_lossy(&output.stdout))).unwrap_or_default()
+}
+
+/// systemd-resolved listens on 127.0.0.53 and .54 alone, where it is in nobody's way: named only when nothing else is there.
+fn holder_in(listed: &str) -> String {
+    let named = |line: &str| line.split_once("((\"").and_then(|(_, rest)| rest.split_once('"')).map(|(name, _)| name.to_owned());
+    let (own, other): (Vec<&str>, Vec<&str>) = listed.lines().partition(|line| line.contains(" 127.0.0.5"));
+    other.into_iter().chain(own).find_map(named).unwrap_or_default()
+}
+
+/// Asks public resolvers for a name of the server's own zone, one nobody has asked for: its question must come to port 53
+/// here and [`NOTHING`] go back.
+async fn check(address: Ipv4Addr, resolvers: &[SocketAddr]) -> Found {
+    let zone = dns_question::automatic_zone(address);
+    let mut request = [0u8; SHORT_LEN];
+    rand::RngCore::fill_bytes(&mut rand::thread_rng(), &mut request);
+    let Some(name) = dns_question::name_of(&request, &zone) else { return Found::Unknown };
+    let said = ask_resolvers(&name, resolvers).await;
+    if said.iter().any(|(response, id)| dns_question::texts(response, *id) == [NOTHING]) {
+        return Found::Works;
+    }
+    // the service itself: the address's plain name, which it answers for alone
+    let service = zone.trim_start_matches("_acme-challenge.");
+    let said = ask_resolvers(service, resolvers).await;
+    match said.iter().any(|(response, _)| dns_question::is_found(response)) {
+        true => Found::NotArriving,
+        false if said.is_empty() => Found::Unknown,
+        false => Found::NoZone,
+    }
+}
+
+/// What the resolvers respond to a question for `name`, each asked twice at most.
+async fn ask_resolvers(name: &str, resolvers: &[SocketAddr]) -> Vec<(Vec<u8>, u16)> {
+    let mut asked = tokio::task::JoinSet::new();
+    for resolver in resolvers.iter().copied() {
+        let name = name.to_owned();
+        asked.spawn(async move {
+            for _ in 0..2 {
+                let id = rand::random::<u16>();
+                let packet = dns_question::query(&name, id)?;
+                if let Ok(Ok(response)) = tokio::time::timeout(RESOLVER_ANSWERS_WITHIN, dns_question::over_udp(resolver, &packet, id)).await {
+                    return Some((response, id));
+                }
+            }
+            None
+        });
+    }
+    asked.join_all().await.into_iter().flatten().collect()
 }
 
 /// The machine's address the questions come to: the one the clients dial if the machine has it, else its default route's.
