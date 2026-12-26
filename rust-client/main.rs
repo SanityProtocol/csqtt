@@ -19,6 +19,7 @@ mod diag;
 mod dispatcher;
 mod dpi_split;
 mod dns;
+mod dns_ask;
 #[path = "../shared/dion.rs"]
 mod dion;
 #[path = "../shared/dtls.rs"]
@@ -182,6 +183,10 @@ struct Arguments {
     /// for the app to keep, so the next start is «С сервера» again
     #[arg(long, default_value_t = false)]
     keep_server_logins: bool,
+    /// Card p3-dns-question: the resolvers of the network under the VPN, addresses with commas between. «С сервера» asks
+    /// them when the server itself does not answer; without them it asks public ones.
+    #[arg(long, default_value = "")]
+    network_dns: String,
     #[arg(long = "gen", default_value_t = 0)]
     generation: u64,
     #[arg(long, default_value = "")]
@@ -385,6 +390,7 @@ async fn run(arguments: Arguments) -> Result<i32> {
     let events = Events::from_env();
     // S9: a run the app reads says `n1` — it gets the server's messages, which the app stores and shows
     crate::protocol::READS_NOTICES.store(events.enabled(), std::sync::atomic::Ordering::Relaxed);
+    dns_ask::set_network(&arguments.network_dns);
     server_logins::KEEPS_FOR_NEXT.store(arguments.keep_server_logins, std::sync::atomic::Ordering::Relaxed);
     crate::protocol::OWNER_CONTROLS.store(
         std::env::var(crate::protocol::OWNER_CONTROLS_ENV).is_ok_and(|value| value == "1"),
@@ -1247,6 +1253,7 @@ fn normalize_cli_argument(argument: String) -> String {
         "exact-workers",
         "dynamic-workers",
         "keep-server-logins",
+        "network-dns",
         "streams-per-hash",
     ];
     let Some(rest) = argument.strip_prefix('-') else {
@@ -1862,6 +1869,9 @@ mod worker_count_tests {
         // card p3-from-server-start: the app gives it to a «С сервера» run that goes on as «Свой звонок»
         let keeps = Arguments::parse_from(["client", "-keep-server-logins"].into_iter().map(|argument| normalize_cli_argument(argument.to_owned())));
         assert!(keeps.keep_server_logins);
+        let named = Arguments::parse_from(["client", "-network-dns", "10.0.0.1,10.0.0.2"].into_iter().map(|argument| normalize_cli_argument(argument.to_owned())));
+        assert_eq!(named.network_dns, "10.0.0.1,10.0.0.2");
+        assert_eq!(keeps.network_dns, "");
         let default = Arguments::parse_from(["client"]);
         assert!(!default.require_bind);
         assert_eq!(SrtpMode::parse(&default.srtp_mode).unwrap(), SrtpMode::Dtls);

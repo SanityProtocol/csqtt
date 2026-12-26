@@ -286,7 +286,20 @@ async fn answer_on(socket: tokio::net::UdpSocket, ask: turn_logins::Ask, keys: A
 /// Card p3-from-server-start: every try leaves from a NEW socket and all of them are listened on to the end — on a network
 /// that lets single exchanges through, the repeats of one socket are what it cuts. The server knows an ask by its address,
 /// not its port (`vk_server::take_direct`).
+/// Card p3-dns-question: when no answer has come for a few seconds the same ask goes through the network's DNS too
+/// ([`crate::dns_ask`]), until `timeout`.
 pub async fn request(peer: SocketAddr, password: &str, device: Option<u128>, streams: u32, timeout: Duration) -> Result<Logins> {
+    request_by(peer, crate::dns_ask::Way::to(peer), password, device, streams, timeout).await
+}
+
+async fn request_by(
+    peer: SocketAddr,
+    dns: Option<crate::dns_ask::Way>,
+    password: &str,
+    device: Option<u128>,
+    streams: u32,
+    timeout: Duration,
+) -> Result<Logins> {
     // no way to the server at all is said at once; a later try's socket that fails is only that try's
     let mut socket = Some(try_socket(peer).await?);
     let keys = Arc::new(Keys::of(password));
@@ -294,6 +307,9 @@ pub async fn request(peer: SocketAddr, password: &str, device: Option<u128>, str
     let streams = streams.min(u32::from(u16::MAX)) as u16;
     // dropped with the function: the tries that got nothing end with it
     let mut tries = tokio::task::JoinSet::new();
+    if let Some(way) = dns {
+        tries.spawn(crate::dns_ask::ask(way, keys.clone(), ask, streams, device));
+    }
     let deadline = tokio::time::Instant::now() + timeout;
     crate::log_error!("[С СЕРВЕРА] Запрос логинов напрямую к серверу");
     loop {
@@ -506,6 +522,47 @@ mod tests {
         });
         assert_eq!(request(peer, "pw", None, 30, Duration::from_secs(10)).await.unwrap(), answer);
         assert_eq!(ports.await.unwrap(), 3, "three tries, three ports");
+    }
+
+    /// Card p3-dns-question: a server out of reach, a resolver that brings its answer.
+    #[tokio::test]
+    async fn a_server_out_of_reach_answers_through_dns_and_one_in_reach_is_never_asked_for_there() {
+        use crate::dns_question::{Asked, asked, question_in};
+        use base64::Engine as _;
+        let zone = crate::dns_question::automatic_zone(std::net::Ipv4Addr::new(203, 0, 113, 7));
+        let resolver = Arc::new(tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let way = |after: u64| crate::dns_ask::Way {
+            zone: zone.clone(),
+            own: vec![resolver.local_addr().unwrap()],
+            public: Vec::new(),
+            after: Duration::from_millis(after),
+        };
+        // in reach: its answer comes first, no name is asked for
+        let direct = logins(vec![vec![login("direct", now_secs() + 3600)]]);
+        let peer = answering(direct.clone()).await;
+        assert_eq!(request_by(peer, Some(way(1_000)), "pw", None, 30, Duration::from_secs(5)).await.unwrap(), direct);
+        assert!(resolver.try_recv(&mut [0u8; 2048]).is_err());
+        // out of reach
+        let silent = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let through = logins(vec![vec![login("dns", now_secs() + 3600)]]);
+        let (said, there, zones) = (through.clone(), resolver.clone(), [zone.clone()]);
+        tokio::spawn(async move {
+            let mut buffer = [0u8; 2048];
+            let (read, from) = there.recv_from(&mut buffer).await.unwrap();
+            let question = question_in(&buffer[..read]).unwrap();
+            let Asked::Request(request) = asked(&question.name, &zones) else { panic!() };
+            let keys = Keys::of("pw");
+            let ask = turn_logins::open_short_request(&request, &keys.request, now_secs()).unwrap().ask;
+            let sealed = turn_logins::seal_short_answer(&keys, ask, &said).unwrap();
+            let text = base64::engine::general_purpose::STANDARD_NO_PAD.encode(sealed);
+            there.send_to(&question.text(&text).unwrap(), from).await.unwrap();
+        });
+        let peer = silent.local_addr().unwrap();
+        assert_eq!(request_by(peer, Some(way(100)), "pw", None, 30, Duration::from_secs(5)).await.unwrap(), through);
+        // neither way: the request still ends in its time
+        let from = std::time::Instant::now();
+        assert!(request_by(peer, Some(way(100)), "pw", None, 30, Duration::from_millis(600)).await.is_err());
+        assert!(from.elapsed() < Duration::from_secs(2));
     }
 
     #[test]
