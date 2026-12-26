@@ -132,6 +132,16 @@ internal fun serverWordKey(lineTrim: String): String? = when {
     else -> null
 }
 
+/**
+ * «Логи»'s key of the core's two lines on «С сервера» through the network's DNS (card p3-dns-question; dns_ask.rs): that it is
+ * asked ([LogFilter]'s heartbeat, «Подробные» alone), and that the server's answer came that way; null for any other line.
+ */
+internal fun serverDnsKey(lineTrim: String): String? = when {
+    lineTrim.startsWith("[С СЕРВЕРА] Прямого ответа нет") -> "server_dns_ask"
+    lineTrim.startsWith("[С СЕРВЕРА] Ответ сервера пришёл через DNS") -> "server_dns"
+    else -> null
+}
+
 /** How the core's two lines on packets its downlink queue let go begin (item 24 of 2.6.1; dispatcher.rs, eviction_line). */
 internal const val CORE_DOWNLINK_BURST = "[ПРИЁМ] Данные пришли быстрее"
 internal const val CORE_DOWNLINK_COUNT = "[ПРИЁМ] Вытеснено пакетов из очереди"
@@ -2213,6 +2223,8 @@ object TunnelManager {
         val cmd = coreBaseCommand(
             binaryPath, params, totalWorkers, effectiveAuthMode, ShareLink.SOCKET.takeIf { ShareManager.supported },
         ).toMutableList()
+        // card p3-dns-question: whom the core asks when the server does not answer directly
+        if (serverRun) NetworkDns.now(context)?.let { cmd.addAll(listOf("-network-dns", it)) }
         val isDomainRoutingActive = params.domainRoutingEnabled || params.templateDomains || params.directDomains.isNotBlank()
         if (isDomainRoutingActive) {
             cmd.add("--domain-routing")
@@ -2414,6 +2426,13 @@ object TunnelManager {
                     val serverWord = serverWordKey(lineTrim)
                     if (serverWord != null) {
                         updateProcessLog(identity, serverWord, lineTrim, 27, false, LogLevel.NET)
+                        return@forEachLine
+                    }
+
+                    // card p3-dns-question: the first login asked for, and got, through the network's DNS
+                    val serverDns = serverDnsKey(lineTrim)
+                    if (serverDns != null) {
+                        updateProcessLog(identity, serverDns, lineTrim, 27, false, LogLevel.NET)
                         return@forEachLine
                     }
 

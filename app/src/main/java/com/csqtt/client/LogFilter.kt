@@ -26,6 +26,8 @@ internal object LogFilter {
         // the curtain's tile shown again at every change of the state (card p3-samsung-tile); a tap on it is news
         "tile_state",
         "downlink_evicted",
+        // «С сервера» asked through the network's DNS (card p3-dns-question): that the answer came that way is news
+        "server_dns_ask",
     )
     private val heartbeatPrefixes =
         listOf("turn_permission", "turn_channel", "turn_ready", "turn_refresh", "captcha_wv_", HandshakeRetries.DETAIL_KEY)
