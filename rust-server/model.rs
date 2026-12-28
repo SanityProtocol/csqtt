@@ -522,6 +522,10 @@ pub struct Database {
     /// Card p3-swg-server: the same for the Dion account — meta row `dion_account`
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub swg_dion_account: String,
+    /// Card p3-links-server: the last link the swg panel asked this server for — meta row `made_link`, a JSON object
+    /// (swgpanel_desired.rs `Asked`); written only under `--desired`
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub swg_made_link: String,
     /// Card p3-ice-in-channel (plan §3b): «Проверка по DTLS» of «Защита от сканеров» — a DTLS hello is answered only from
     /// an address a fresh ICE check opened. Card p3-server-panel-fixes: ON unless switched off (the operator, 2026-12-13:
     /// «Everywhere, swg too») — so the field says «off», and a store, a legacy JSON or a `Database::default()` with nothing
@@ -2043,6 +2047,7 @@ fn write_database_snapshot(connection: &mut Connection, db: &Database) -> Result
         // card p3-swg-server: the accounts' state for the swg panel, only under --desired (empty otherwise: no row)
         ("vk_account", (!db.swg_vk_account.is_empty()).then(|| db.swg_vk_account.clone())),
         ("dion_account", (!db.swg_dion_account.is_empty()).then(|| db.swg_dion_account.clone())),
+        ("made_link", (!db.swg_made_link.is_empty()).then(|| db.swg_made_link.clone())),
         ("restored", db.restored.as_ref().and_then(|restored| serde_json::to_string(restored).ok())),
     ] {
         match value {
@@ -2391,6 +2396,7 @@ fn read_database_snapshot(config_dir: &Path) -> Result<Database> {
                 "dion_room" => db.dion_room = value,
                 "vk_account" => db.swg_vk_account = value,
                 "dion_account" => db.swg_dion_account = value,
+                "made_link" => db.swg_made_link = value,
                 "main_workers" => {
                     db.main_workers = value
                         .parse::<u32>()
@@ -3296,7 +3302,7 @@ mod tests {
         let rows = |directory: &std::path::Path| -> Vec<(String, String)> {
             rusqlite::Connection::open(directory.join(super::DATABASE_FILE))
                 .unwrap()
-                .prepare("SELECT key, value FROM meta WHERE key IN ('vk_account', 'dion_account') ORDER BY key")
+                .prepare("SELECT key, value FROM meta WHERE key IN ('vk_account', 'dion_account', 'made_link') ORDER BY key")
                 .unwrap()
                 .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
                 .unwrap()
@@ -3308,13 +3314,15 @@ mod tests {
         assert!(rows(&directory).is_empty(), "a stand-alone store gains no row");
         database.swg_vk_account = r#"{"guests":"ok","state":"none"}"#.to_owned();
         database.swg_dion_account = r#"{"given":"a1","guests":"ok","state":"ok"}"#.to_owned();
+        database.swg_made_link = r#"{"id":"m1"}"#.to_owned();
         save_database(&directory, &database).expect("save database");
         let loaded = load_database(&directory).expect("load database");
         assert_eq!((loaded.swg_vk_account.as_str(), loaded.swg_dion_account.as_str()), (database.swg_vk_account.as_str(), database.swg_dion_account.as_str()));
-        assert_eq!(rows(&directory).iter().map(|(key, _)| key.as_str()).collect::<Vec<_>>(), ["dion_account", "vk_account"]);
+        assert_eq!(loaded.swg_made_link, database.swg_made_link);
+        assert_eq!(rows(&directory).iter().map(|(key, _)| key.as_str()).collect::<Vec<_>>(), ["dion_account", "made_link", "vk_account"]);
         database.swg_vk_account.clear();
         save_database(&directory, &database).expect("save database");
-        assert_eq!(rows(&directory).len(), 1, "an emptied row goes");
+        assert_eq!(rows(&directory).len(), 2, "an emptied row goes");
         let _ = std::fs::remove_dir_all(&directory);
     }
 

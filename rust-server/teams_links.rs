@@ -18,6 +18,10 @@ use std::time::Duration;
 pub const CHECK_EVERY: Duration = Duration::from_secs(3600);
 /// How many links the server keeps: one a phone uses, one ready (a backup, D19 / M-T12).
 pub const KEEP: usize = 2;
+/// The most it holds, the owner's «Создать» included (card p3-links-server): what a phone's link and its core take.
+pub const MOST: usize = 6;
+/// A press does not wait out a pause of the guest gate longer than this: it says so instead.
+const PRESS_WAITS: Duration = Duration::from_secs(5);
 
 /// The store's links, whole, in order.
 pub fn stored(value: &str) -> Vec<String> {
@@ -51,31 +55,50 @@ pub fn link_calls(db: &crate::model::Database) -> LinkCalls {
     }
 }
 
+/// What one pass learned (card p3-links-server): the links no guest can join any more, and the new ones. Never the list to
+/// keep: the owner makes and removes links while a pass joins them, so [Pass::over] puts it on the list as it is by then.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Pass {
+    pub dead: Vec<String>,
+    pub made: Vec<String>,
+}
+
+impl Pass {
+    /// The store's `links` less the dead, then the new ones, [MOST] at most.
+    pub fn over(&self, links: &str) -> String {
+        let mut links = stored(links);
+        links.retain(|link| !self.dead.contains(link));
+        links.extend(self.made.iter().cloned());
+        links.truncate(MOST);
+        links.join(",")
+    }
+}
+
 /// One pass over `kept`: each joined once — kept if it took the guest, or if the check failed for any reason but the
 /// link's own (guests closed, a limit, no answer say nothing of it) — then new ones made up to [KEEP], until one cannot
-/// be made. Returns the links to keep and whether they changed.
-pub async fn refresh(vk: &VkServer, kept: Vec<String>) -> (Vec<String>, bool) {
-    let mut links = Vec::new();
-    let mut changed = false;
+/// be made.
+pub async fn pass(vk: &VkServer, kept: &[String]) -> Pass {
+    let mut pass = Pass::default();
+    let mut links = kept.len();
     for link in kept {
-        match vk.teams_link_joins(&link).await {
-            Ok(()) => links.push(link),
+        match vk.teams_link_joins(link).await {
+            Ok(()) => {}
             Err(GuestFail::Refused(Refusal::DeadLink(code, message))) => {
                 eprintln!("[VK TEAMS] Ссылка сервера не работает ({code} {message}): её заменит новая");
-                changed = true;
+                pass.dead.push(link.clone());
+                links -= 1;
             }
             Err(fail) => {
                 eprintln!("[VK TEAMS] Проверка ссылки сервера не прошла ({fail}): ссылка остаётся, следующая проверка через час");
-                links.push(link);
             }
         }
     }
-    while links.len() < KEEP {
+    while links < KEEP {
         match vk.teams_link_made().await {
             Ok(link) => {
-                eprintln!("[VK TEAMS] Новая ссылка сервера: их {}", links.len() + 1);
-                links.push(link);
-                changed = true;
+                links += 1;
+                eprintln!("[VK TEAMS] Новая ссылка сервера: их {links}");
+                pass.made.push(link);
             }
             Err(fail) => {
                 eprintln!("[VK TEAMS] Ссылка сервера не создана ({fail}): следующая попытка через час");
@@ -83,7 +106,7 @@ pub async fn refresh(vk: &VkServer, kept: Vec<String>) -> (Vec<String>, bool) {
             }
         }
     }
-    (links, changed)
+    pass
 }
 
 /// The Dion pass (card p3-dion, plan CALL-PROVIDERS §15.4 S3): one guest joins the server's room (its check, D20's hour);
@@ -118,45 +141,178 @@ pub async fn dion_pass(dion: &Dion, room: &str) -> Option<String> {
     }
 }
 
+/// The keeper's look at the server's VK Teams links.
+async fn teams_look(app: &Arc<crate::App>) {
+    let kept = stored(&app.db.read().await.teams_links);
+    let pass = pass(&app.vk, &kept).await;
+    if pass != Pass::default() {
+        let revision = {
+            let mut db = app.db.write().await;
+            db.teams_links = pass.over(&db.teams_links);
+            // the pass had enough and the list has not: the owner took one out meanwhile. Another look, once; never when the
+            // pass could not make one, or it would ask again without an end
+            if kept.len() - pass.dead.len() + pass.made.len() >= KEEP && stored(&db.teams_links).len() < KEEP {
+                app.vk.teams_wake.notify_one();
+            }
+            app.db_persistence.submit(db.clone())
+        };
+        if let Err(error) = app.db_persistence.wait(revision).await {
+            eprintln!("[VK TEAMS] Ссылки сервера не записаны: {error:#}");
+        }
+    }
+}
+
+/// The keeper's look at the server's Dion room. One hand on the room at a time ([Dion::rooms]): a room the owner makes meanwhile
+/// waits for the look, and the look reads the room only once it has its turn.
+async fn dion_look(app: &Arc<crate::App>) {
+    let _one = app.vk.dion.rooms.lock().await;
+    let room = app.db.read().await.dion_room.clone();
+    if let Some(room) = dion_pass(&app.vk.dion, &room).await
+        && let Err(error) = room_kept(app, room).await
+    {
+        eprintln!("[DION] Комната Dion сервера не записана: {error:#}");
+    }
+}
+
+async fn room_kept(app: &Arc<crate::App>, room: String) -> anyhow::Result<()> {
+    let revision = {
+        let mut db = app.db.write().await;
+        db.dion_room = room;
+        app.db_persistence.submit(db.clone())
+    };
+    app.db_persistence.wait(revision).await
+}
+
+// ------------------------------------------------------------ the owner's presses (card p3-links-server)
+
+/// A link the owner's press asks for (csqttPanel). One press, one link; nothing here repeats by itself.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize)]
+#[serde(tag = "kind", rename_all = "lowercase")]
+pub enum Wanted {
+    Teams,
+    /// `instead_of`: the room the page showed (its link, empty for none). Another one is there by now: the keeper or another
+    /// page made it, and it is the answer — no second room.
+    Dion {
+        #[serde(default)]
+        instead_of: String,
+    },
+}
+
+/// Makes the link and keeps it: its whole URL, or the words of why not.
+pub async fn made(app: &Arc<crate::App>, wanted: &Wanted) -> Result<String, String> {
+    if app.db.read().await.vk_calls != crate::model::VK_CALLS_HASHES {
+        return Err("Ссылки нужны, только пока «Звонки» — «По ссылкам».".to_owned());
+    }
+    match wanted {
+        Wanted::Teams => teams_made(app).await,
+        Wanted::Dion { instead_of } => dion_made(app, instead_of).await,
+    }
+}
+
+async fn teams_made(app: &Arc<crate::App>) -> Result<String, String> {
+    let full = || format!("У сервера уже {MOST} ссылок VK Teams: сначала уберите одну.");
+    if stored(&app.db.read().await.teams_links).len() >= MOST {
+        return Err(full());
+    }
+    let wait = app.vk.guests_wait();
+    if wait > PRESS_WAITS {
+        return Err(format!("Ссылка не создана: VK Teams просит подождать. Попробуйте через {} мин.", wait.as_secs().div_ceil(60)));
+    }
+    let link = app.vk.teams_link_made().await.map_err(|fail| {
+        eprintln!("[VK TEAMS] Ссылка по кнопке не создана: {fail}");
+        match fail {
+            GuestFail::NoAnswer(_) => "Ссылка не создана: VK Teams не ответил. Попробуйте ещё раз.",
+            GuestFail::Refused(Refusal::RateLimited(_) | Refusal::Captcha) => "Ссылка не создана: VK Teams просит подождать. Попробуйте через минуту.",
+            GuestFail::Refused(_) => "Ссылка не создана: VK Teams отказал. Попробуйте позже.",
+        }
+        .to_owned()
+    })?;
+    let revision = {
+        let mut db = app.db.write().await;
+        let mut links = stored(&db.teams_links);
+        if links.len() >= MOST {
+            return Err(full());
+        }
+        links.push(link.clone());
+        db.teams_links = links.join(",");
+        app.db_persistence.submit(db.clone())
+    };
+    written(app.db_persistence.wait(revision).await)?;
+    Ok(link)
+}
+
+async fn dion_made(app: &Arc<crate::App>, instead_of: &str) -> Result<String, String> {
+    let dion = &app.vk.dion;
+    let _one = dion.rooms.lock().await;
+    let now = app.db.read().await.dion_room.clone();
+    if !now.is_empty() && crate::dion::link_of(&now) != instead_of {
+        return Ok(crate::dion::link_of(&now));
+    }
+    if dion.status().state == "none" {
+        return Err("Для комнаты Dion нужен аккаунт Dion сервера.".to_owned());
+    }
+    let room = dion.room_made().await.map_err(|fail| {
+        eprintln!("[DION] Комната по кнопке не создана: {fail}");
+        match fail.why() {
+            "no_answer" => "Комната не создана: Dion не ответил. Попробуйте ещё раз.",
+            "wait" => "Комната не создана: Dion просит подождать. Попробуйте через минуту.",
+            "sign_in" => "Комната не создана: вход в Dion закончился. Задайте аккаунт Dion сервера заново.",
+            _ => "Комната не создана: Dion отказал. Попробуйте позже.",
+        }
+        .to_owned()
+    })?;
+    let link = crate::dion::link_of(&room);
+    written(room_kept(app, room).await)?;
+    Ok(link)
+}
+
+/// «Убрать»: the link is no longer handed out (it works on for a phone that holds it). Below [KEEP] the keeper makes another at
+/// once. A link that is not there any more is removed already.
+pub async fn removed(app: &Arc<crate::App>, link: &str) -> Result<(), String> {
+    let (revision, left) = {
+        let mut db = app.db.write().await;
+        let mut links = stored(&db.teams_links);
+        let before = links.len();
+        links.retain(|kept| kept != link);
+        if links.len() == before {
+            return Ok(());
+        }
+        db.teams_links = links.join(",");
+        (app.db_persistence.submit(db.clone()), links.len())
+    };
+    if left < KEEP {
+        app.vk.teams_wake.notify_one();
+    }
+    written(app.db_persistence.wait(revision).await)
+}
+
+fn written(result: anyhow::Result<()>) -> Result<(), String> {
+    result.map_err(|error| {
+        eprintln!("[SETTINGS] Ссылки сервера не записаны: {error:#}");
+        "Не записано на диск сервера: после его перезапуска изменение пропадёт.".to_owned()
+    })
+}
+
 /// The keeper: a pass at start, then every hour, or at once when woken (`VkServer::teams_wake`: the way or the provider
 /// changed, a Dion account was given). Card p3-dion adds the Dion account's keep-alive (whenever one is set) and the
 /// room (while the way is «С сервера» or «По ссылкам», the ways a room serves — either provider is the other's reserve,
 /// D37).
 pub async fn keeper(app: Arc<crate::App>) {
     loop {
-        let (wanted, kept, dion_way, room) = {
+        let (wanted, dion_way) = {
             let db = app.db.read().await;
             let way = db.vk_calls();
             (
                 db.vk_calls == crate::model::VK_CALLS_HASHES,
-                stored(&db.teams_links),
                 way == crate::model::VK_CALLS_HASHES || way == crate::model::VK_CALLS_SERVER,
-                db.dion_room.clone(),
             )
         };
         if wanted {
-            let (links, changed) = refresh(&app.vk, kept).await;
-            if changed {
-                let revision = {
-                    let mut db = app.db.write().await;
-                    db.teams_links = links.join(",");
-                    app.db_persistence.submit(db.clone())
-                };
-                if let Err(error) = app.db_persistence.wait(revision).await {
-                    eprintln!("[VK TEAMS] Ссылки сервера не записаны: {error:#}");
-                }
-            }
+            teams_look(&app).await;
         }
         app.vk.dion.keep_alive().await;
-        if dion_way && let Some(room) = dion_pass(&app.vk.dion, &room).await {
-            let revision = {
-                let mut db = app.db.write().await;
-                db.dion_room = room;
-                app.db_persistence.submit(db.clone())
-            };
-            if let Err(error) = app.db_persistence.wait(revision).await {
-                eprintln!("[DION] Комната Dion сервера не записана: {error:#}");
-            }
+        if dion_way {
+            dion_look(&app).await;
         }
         tokio::select! {
             _ = tokio::time::sleep(CHECK_EVERY) => {}
@@ -166,10 +322,16 @@ pub async fn keeper(app: Arc<crate::App>) {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::vk_server::tests::{Script, dir, guest_server};
     use serde_json::json;
+
+    /// One pass, put on the list it began with: the links then, and whether they changed.
+    async fn refresh(vk: &VkServer, kept: Vec<String>) -> (Vec<String>, bool) {
+        let pass = pass(vk, &kept).await;
+        (stored(&pass.over(&kept.join(","))), pass != Pass::default())
+    }
 
     fn joined_codes(script: &Script) -> Vec<String> {
         (0..script.guest_steps("vchat.joinConversationByLink"))
@@ -223,6 +385,119 @@ mod tests {
         assert_eq!(again, links);
         assert_eq!(joined_codes(&script), links.iter().map(|link| crate::vk_teams::link_code(link).unwrap().to_owned()).collect::<Vec<_>>());
         assert_eq!(script.guest_field("vchat.hangupConversation", KEEP, "conversationId").as_deref(), Some("j"));
+    }
+
+    /// The server's app on scripted VK Teams and Dion.
+    pub(crate) fn app_on(script: &Arc<Script>) -> Arc<crate::App> {
+        let mut app = crate::web_panel::tests::router_app("");
+        let dir = app.config_dir.clone();
+        Arc::get_mut(&mut app).unwrap().vk = guest_server(&dir, script);
+        app
+    }
+
+    /// Card p3-links-server: the owner makes one link and removes another while the hourly look joins them (it takes a guest
+    /// a link, 400 ms apart): the made one stays, the removed one does not come back, and the dead one goes.
+    #[tokio::test(start_paused = true)]
+    async fn a_link_made_or_removed_during_the_look_is_as_the_owner_left_it() {
+        let link = |n: u8| crate::vk_teams::link_of(&format!("abcdefghijklmnopqrstuvwxyz01234{n}"));
+        let script = Arc::new(Script::default());
+        let app = app_on(&script);
+        app.db.write().await.teams_links = [link(1), link(2), link(3)].join(",");
+        // the first one the look joins is dead, so the look has something to write
+        script.guest_answer("vchat.joinConversationByLink", Some((200, json!({"error_code": 1107, "error_msg": "EXTERNAL_API_ERROR : 9000:Call not found"}))));
+        let owner = async {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            app.db.write().await.teams_links = [link(1), link(3), link(4)].join(",");
+        };
+        tokio::join!(teams_look(&app), owner);
+        assert_eq!(script.guest_steps("vchat.joinConversationByLink"), 3, "the look joined what it found at its start");
+        assert_eq!(stored(&app.db.read().await.teams_links), [link(3), link(4)]);
+        let woken = async || tokio::time::timeout(Duration::from_millis(1), app.vk.teams_wake.notified()).await.is_ok();
+        assert!(!woken().await, "two are left");
+        // one found dead while the owner takes out another of three: one is left, so the keeper looks again at once
+        app.db.write().await.teams_links = [link(1), link(2), link(3)].join(",");
+        script.guest_answer("vchat.joinConversationByLink", Some((200, json!({"error_code": 1107, "error_msg": "EXTERNAL_API_ERROR : 9000:Call not found"}))));
+        let owner = async {
+            tokio::time::sleep(Duration::from_millis(600)).await;
+            removed(&app, &link(2)).await.unwrap();
+        };
+        tokio::join!(teams_look(&app), owner);
+        assert_eq!(stored(&app.db.read().await.teams_links), [link(3)]);
+        assert!(woken().await, "one is left");
+        // a dead one that no other could be made for: no look again before its hour
+        script.guest_answer("vchat.joinConversationByLink", Some((200, json!({"error_code": 1107, "error_msg": "EXTERNAL_API_ERROR : 9000:Call not found"}))));
+        script.guest_answer("rapi/auth/guest", Some((200, json!({"status": {"code": 20000}, "results": {"token": "gt", "sn": "g", "ts": 1}}))));
+        script.guest_answer("rapi/auth/guest", Some((200, json!({"status": {"code": 40300, "reason": "guests are disabled"}}))));
+        teams_look(&app).await;
+        assert!(!woken().await, "nothing could be made");
+        let _ = std::fs::remove_dir_all(&app.config_dir);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_press_makes_one_link_up_to_six_and_a_removal_below_two_wakes_the_keeper() {
+        let script = Arc::new(Script::default());
+        let app = app_on(&script);
+        let started = || script.guest_steps("vchat.startConversation");
+        assert!(made(&app, &Wanted::Teams).await.unwrap_err().contains("По ссылкам"), "only while phones get them");
+        assert_eq!(started(), 0);
+        app.db.write().await.vk_calls = crate::model::VK_CALLS_HASHES.into();
+        for n in 1..=MOST {
+            let link = made(&app, &Wanted::Teams).await.unwrap();
+            assert_eq!(stored(&app.db.read().await.teams_links).last(), Some(&link));
+            assert_eq!(started(), n);
+        }
+        assert!(made(&app, &Wanted::Teams).await.unwrap_err().contains("уже 6"));
+        assert_eq!(started(), MOST, "nothing is asked of VK for a seventh");
+        let links = stored(&app.db.read().await.teams_links);
+        for link in &links[..4] {
+            removed(&app, link).await.unwrap();
+        }
+        assert_eq!(stored(&app.db.read().await.teams_links), links[4..]);
+        assert!(tokio::time::timeout(Duration::from_millis(1), app.vk.teams_wake.notified()).await.is_err(), "two are left");
+        removed(&app, &links[4]).await.unwrap();
+        assert!(tokio::time::timeout(Duration::from_millis(1), app.vk.teams_wake.notified()).await.is_ok(), "one is left");
+        removed(&app, &links[4]).await.unwrap();
+        assert_eq!(stored(&app.db.read().await.teams_links), links[5..]);
+        // VK's limit: said, and the next press asks nothing while the pause lasts
+        script.guest_answer("vchat.startConversation", Some((200, json!({"error_code": 9, "error_msg": "flood control"}))));
+        assert!(made(&app, &Wanted::Teams).await.unwrap_err().contains("просит подождать"));
+        let before = started();
+        assert!(made(&app, &Wanted::Teams).await.unwrap_err().contains("Попробуйте через 1 мин"));
+        assert_eq!((started(), stored(&app.db.read().await.teams_links).len()), (before, 1));
+        let _ = std::fs::remove_dir_all(&app.config_dir);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_press_makes_one_new_room_and_a_page_that_is_behind_gets_the_one_there_is() {
+        let script = Arc::new(Script::default());
+        let app = app_on(&script);
+        app.db.write().await.vk_calls = crate::model::VK_CALLS_HASHES.into();
+        let press = |instead_of: &str| Wanted::Dion { instead_of: instead_of.to_owned() };
+        let rooms = || script.dion_steps("/conference/v1/events");
+        assert!(made(&app, &press("")).await.unwrap_err().contains("нужен аккаунт Dion"));
+        with_dion_account(&app.vk).await;
+        // the keeper makes the first room while the owner presses for it: one room, and it is the answer
+        let (_, first) = tokio::join!(dion_look(&app), async { made(&app, &press("")).await });
+        assert_eq!((first.as_deref(), rooms()), (Ok("https://dion.vc/event/made-slug1"), 1));
+        // «Новая комната», pressed on two pages at once: one new room
+        let (one, two) = (press("https://dion.vc/event/made-slug1"), press("https://dion.vc/event/made-slug1"));
+        let (one, two) = tokio::join!(made(&app, &one), made(&app, &two));
+        assert_eq!((one.as_deref(), two.as_deref(), rooms()), (Ok("https://dion.vc/event/made-slug2"), Ok("https://dion.vc/event/made-slug2"), 2));
+        assert_eq!(app.db.read().await.dion_room, "made-slug2");
+        // a lost answer: asked once, the room before it stays
+        script.dion_answer("/conference/v1/events", None);
+        assert!(made(&app, &press("https://dion.vc/event/made-slug2")).await.unwrap_err().contains("не ответил"));
+        assert_eq!((rooms(), app.db.read().await.dion_room.as_str()), (3, "made-slug2"));
+        let _ = std::fs::remove_dir_all(&app.config_dir);
+    }
+
+    #[test]
+    fn a_page_asks_by_kind() {
+        let wanted = |value: serde_json::Value| serde_json::from_value::<Wanted>(value).ok();
+        assert_eq!(wanted(json!({"kind": "teams"})), Some(Wanted::Teams));
+        assert_eq!(wanted(json!({"kind": "dion"})), Some(Wanted::Dion { instead_of: String::new() }));
+        assert_eq!(wanted(json!({"kind": "dion", "instead_of": "x"})), Some(Wanted::Dion { instead_of: "x".into() }));
+        assert_eq!(wanted(json!({"kind": "vk"})), None);
     }
 
     #[tokio::test(start_paused = true)]

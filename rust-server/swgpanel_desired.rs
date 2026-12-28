@@ -7,6 +7,8 @@
 //   - The server's VK and Dion accounts: a give (`vk_account` / `dion_account`: `{id, cookies | token | remove}`) is applied
 //     once per `id`, as the web panel's «Аккаунт VK/Dion сервера» applies one — checked with VK or Dion first, a refusal
 //     keeping the account before it — by one task of its own, never in the reconcile (a check takes seconds).
+//   - A link the panel asks for (card p3-links-server): `make_link: {id, kind}`, made once per `id` with the server's own account
+//     by the same task; answered in the meta row `made_link` ([Asked]).
 //   - The accounts' state: one meta row a kind (`vk_account` / `dion_account`), rewritten only when it changes.
 //   - The live streams: `<config dir>/streams.json`, `{password: live streams}` (swg's ONLINE-STREAMS-PLAN §2).
 // Card p3-address-rest: and what the node says of its rules, `<config dir>/rules-at` (`rules_at`).
@@ -60,13 +62,54 @@ pub struct Give {
 pub struct Gives {
     pub vk: Option<Give>,
     pub dion: Option<Give>,
+    pub make: Option<Make>,
+}
+
+/// Card p3-links-server: a link the panel asks this server to make with its own account. `kind`: `dion`, a new room — for the
+/// panel to hand out, never the server's own room.
+#[derive(Clone, Default, serde::Deserialize)]
+pub struct Make {
+    pub id: String,
+    #[serde(default)]
+    pub kind: String,
+}
+
+/// desired.json's `make_link`, a wrong shape ignored as a give's is.
+pub fn make_of(value: Option<&serde_json::Value>) -> Option<Make> {
+    let value = value.filter(|value| !value.is_null())?;
+    match serde_json::from_value::<Make>(value.clone()) {
+        Ok(make) if !make.id.is_empty() && make.id.chars().count() <= ID_MAX => Some(make),
+        _ => {
+            eprintln!("[DESIRED] make_link: not a wish (an id of 1–{ID_MAX} characters and a kind), ignored");
+            None
+        }
+    }
+}
+
+/// The row `made_link`: the last wish and its answer. Without `url` and `err` it is asked and not answered yet; it is on the
+/// disk before Dion is asked, so a restart in between finds it and answers `restarted` — a room may exist then, and a second
+/// one is never asked for by itself. `err` is a word for the panel to put in its own language: `no_answer`, `wait`, `sign_in`,
+/// `refused`, `restarted`, `no_disk`, `kind` (this server cannot make such a link).
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Asked {
+    pub id: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub url: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub err: String,
+}
+
+impl Asked {
+    fn answered(&self) -> bool {
+        !self.url.is_empty() || !self.err.is_empty()
+    }
 }
 
 impl Gives {
     /// desired.json's `vk_account` and `dion_account`, each read on its own: a key of a wrong shape, or with an `id` that is
     /// empty or longer than [ID_MAX], is that key ignored — never the whole file, so a bad give holds back no password.
     pub fn of(vk: Option<&serde_json::Value>, dion: Option<&serde_json::Value>) -> Self {
-        Self { vk: give_of("vk_account", vk), dion: give_of("dion_account", dion) }
+        Self { vk: give_of("vk_account", vk), dion: give_of("dion_account", dion), make: None }
     }
 
     fn get(&self, kind: Kind) -> Option<&Give> {
@@ -180,6 +223,7 @@ pub async fn accounts_loop(app: Arc<App>, mut wanted: tokio::sync::watch::Receiv
 pub struct Held {
     taken: [Taken; 2],
     rows: [String; 2],
+    asked: Asked,
 }
 
 impl Held {
@@ -188,7 +232,54 @@ impl Held {
         Self {
             taken: [Taken::of_row(&db.swg_vk_account), Taken::of_row(&db.swg_dion_account)],
             rows: [db.swg_vk_account.clone(), db.swg_dion_account.clone()],
+            asked: serde_json::from_str(&db.swg_made_link).unwrap_or_default(),
         }
+    }
+
+    /// Makes the link `make` asks for, unless its id has its answer already. One look at a time runs, so a wish of this id with
+    /// no answer is one an earlier run of the server left.
+    async fn make(&mut self, app: &Arc<App>, make: &Make) {
+        if self.asked.id == make.id {
+            if !self.asked.answered() {
+                self.answer(app, Asked { id: make.id.clone(), err: "restarted".into(), ..Asked::default() }).await;
+            }
+            return;
+        }
+        if make.kind != "dion" {
+            return self.answer(app, Asked { id: make.id.clone(), err: "kind".into(), ..Asked::default() }).await;
+        }
+        if !self.keep(app, Asked { id: make.id.clone(), ..Asked::default() }).await {
+            return self.answer(app, Asked { id: make.id.clone(), err: "no_disk".into(), ..Asked::default() }).await;
+        }
+        let answer = match app.vk.dion.room_made().await {
+            Ok(room) => Asked { id: make.id.clone(), url: crate::dion::link_of(&room), err: String::new() },
+            Err(fail) => {
+                eprintln!("[DION] Комната для swg не создана: {fail}");
+                Asked { id: make.id.clone(), url: String::new(), err: fail.why().into() }
+            }
+        };
+        self.answer(app, answer).await;
+    }
+
+    async fn answer(&mut self, app: &Arc<App>, answer: Asked) {
+        let (level, message) = if answer.err.is_empty() {
+            ("INFO", "Комната Dion создана (swg)".to_owned())
+        } else {
+            ("WARNING", format!("Ссылка для swg не создана: {}", answer.err))
+        };
+        crate::log_event(app, level, "DION", &message);
+        self.keep(app, answer).await;
+    }
+
+    /// The row in the store; whether it is on the disk.
+    async fn keep(&mut self, app: &Arc<App>, asked: Asked) -> bool {
+        let revision = {
+            let mut db = app.db.write().await;
+            db.swg_made_link = serde_json::to_string(&asked).unwrap_or_default();
+            app.db_persistence.submit(db.clone())
+        };
+        self.asked = asked;
+        app.db_persistence.wait(revision).await.is_ok()
     }
 
     /// One look: each kind in turn (so a give and a removal never race, and the latest one wins) takes a give whose id is
@@ -225,6 +316,10 @@ impl Held {
             db.swg_dion_account.clone_from(&rows[1]);
             app.db_persistence.submit(db.clone());
             self.rows = rows;
+        }
+        // after a give, so that an account given together with the wish makes it
+        if let Some(make) = &gives.make {
+            self.make(app, make).await;
         }
     }
 }
@@ -463,19 +558,66 @@ mod tests {
         let mut held = Held::of(&app).await;
         held.look(&app, &Gives::default()).await;
         assert_eq!(app.db.read().await.swg_vk_account, r#"{"guests":"ok","state":"none"}"#, "the state with no give");
-        held.look(&app, &Gives { vk: Some(removal("r1")), dion: None }).await;
+        held.look(&app, &Gives { vk: Some(removal("r1")), ..Gives::default() }).await;
         assert_eq!(app.db.read().await.swg_vk_account, r#"{"given":"r1","guests":"ok","state":"none"}"#);
         // the same id with a sign-in now: not taken again (it would reach VK and be refused, and say so in the row)
-        held.look(&app, &Gives { vk: Some(give("r1", "remixsid=s")), dion: None }).await;
+        held.look(&app, &Gives { vk: Some(give("r1", "remixsid=s")), ..Gives::default() }).await;
         assert_eq!(app.db.read().await.swg_vk_account, r#"{"given":"r1","guests":"ok","state":"none"}"#);
         // a restart reads the last id back from the store
         let mut again = Held::of(&app).await;
-        again.look(&app, &Gives { vk: Some(give("r1", "remixsid=s")), dion: None }).await;
+        again.look(&app, &Gives { vk: Some(give("r1", "remixsid=s")), ..Gives::default() }).await;
         assert_eq!(app.db.read().await.swg_vk_account, r#"{"given":"r1","guests":"ok","state":"none"}"#);
         // nothing changed: no store write (the row in memory is the store's)
         app.db.write().await.swg_vk_account = "untouched".into();
         again.look(&app, &Gives::default()).await;
         assert_eq!(app.db.read().await.swg_vk_account, "untouched");
+        let _ = std::fs::remove_dir_all(&app.config_dir);
+    }
+
+    /// Card p3-links-server: one room per id, whatever comes again; the server's own room is not it; and the wish is on the disk
+    /// before Dion is asked, so that a restart in between never asks for a second room.
+    #[tokio::test]
+    async fn a_wish_for_a_room_is_made_once_and_never_again_after_a_restart() {
+        let script = Arc::new(Script::default());
+        let app = crate::teams_links::tests::app_on(&script);
+        let (access, refresh) = crate::dion_server::tests::tokens(50 * 3600, 600 * 3600);
+        let rooms = || script.dion_steps("/conference/v1/events");
+        let wish = |id: &str| Gives { make: make_of(Some(&serde_json::json!({"id": id, "kind": "dion"}))), ..Gives::default() };
+        let mut held = Held::of(&app).await;
+        // no account: said, and not tried again while the panel still holds the wish
+        held.look(&app, &wish("m1")).await;
+        assert_eq!(app.db.read().await.swg_made_link, r#"{"id":"m1","err":"sign_in"}"#);
+        // an account given together with the wish makes it
+        let given = Gives { dion: Some(give("d1", &format!("vc-access-token={access}; vc-refresh-token={refresh}"))), ..wish("m2") };
+        let on_disk = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (seen, dir) = (on_disk.clone(), app.config_dir.clone());
+        *script.dion_watch.lock().unwrap() = Some(Box::new(move |path| {
+            if path == "/conference/v1/events" {
+                seen.lock().unwrap().push(crate::model::load_database(&dir).unwrap().swg_made_link);
+            }
+        }));
+        held.look(&app, &given).await;
+        held.look(&app, &given).await;
+        assert_eq!(app.db.read().await.swg_made_link, r#"{"id":"m2","url":"https://dion.vc/event/made-slug1"}"#);
+        assert_eq!((rooms(), app.db.read().await.dion_room.as_str()), (1, ""), "one room, and not the server's own");
+        assert_eq!(*on_disk.lock().unwrap(), [r#"{"id":"m2"}"#], "the wish is on the disk as Dion is asked");
+        *script.dion_watch.lock().unwrap() = None;
+        // an answer of Dion's that is lost: said; the same id asks for nothing more, also after a restart
+        script.dion_answer("/conference/v1/events", None);
+        held.look(&app, &wish("m3")).await;
+        assert_eq!(app.db.read().await.swg_made_link, r#"{"id":"m3","err":"no_answer"}"#);
+        Held::of(&app).await.look(&app, &wish("m3")).await;
+        assert_eq!(rooms(), 2);
+        // the server went down between the wish and Dion's answer
+        app.db.write().await.swg_made_link = r#"{"id":"m4"}"#.into();
+        Held::of(&app).await.look(&app, &wish("m4")).await;
+        assert_eq!(app.db.read().await.swg_made_link, r#"{"id":"m4","err":"restarted"}"#);
+        assert_eq!(rooms(), 2, "nothing asked again");
+        held.look(&app, &Gives { make: make_of(Some(&serde_json::json!({"id": "m5", "kind": "vk"}))), ..Gives::default() }).await;
+        assert_eq!(app.db.read().await.swg_made_link, r#"{"id":"m5","err":"kind"}"#);
+        for bad in [serde_json::json!("dion"), serde_json::json!({"kind": "dion"}), serde_json::json!({"id": "", "kind": "dion"}), serde_json::Value::Null] {
+            assert!(make_of(Some(&bad)).is_none(), "{bad}");
+        }
         let _ = std::fs::remove_dir_all(&app.config_dir);
     }
 

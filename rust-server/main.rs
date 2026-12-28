@@ -1740,6 +1740,9 @@ struct SwgDesiredFile {
     vk_account: Option<serde_json::Value>,
     #[serde(default)]
     dion_account: Option<serde_json::Value>,
+    // card p3-links-server: a link the swg panel asks this server to make with its own account, once per `id`; read as a give
+    #[serde(default)]
+    make_link: Option<serde_json::Value>,
     // S9 (card p3-b8-notices): the messages to the clients — the file is the whole set (absent or empty: none). Read raw and
     // parsed one by one (swgpanel_notices), so a malformed message, or a `notices` that is no list, never refuses the file
     // and with it every password's reconcile
@@ -2202,7 +2205,10 @@ async fn swgpanel_reconcile_desired(app: &Arc<App>, path: &std::path::Path) -> O
     if notices_changed {
         protocol::push_notices(app);
     }
-    Some(swgpanel_desired::Gives::of(desired.vk_account.as_ref(), desired.dion_account.as_ref()))
+    Some(swgpanel_desired::Gives {
+        make: swgpanel_desired::make_of(desired.make_link.as_ref()),
+        ..swgpanel_desired::Gives::of(desired.vk_account.as_ref(), desired.dion_account.as_ref())
+    })
 }
 
 async fn run_tproxy_child(
@@ -2696,7 +2702,7 @@ mod swg_app_routing_tests {
             vk_calls: None,
             prov: None,
             vk_account: None,
-            dion_account: None, notices: serde_json::Value::Null,
+            dion_account: None, make_link: None, notices: serde_json::Value::Null,
         };
         assert!(swgpanel_apply_routing(&mut db, &desired, "owner"));
         let id = |p: &str| db.passwords[p].routing_rule_id.clone();
@@ -2708,7 +2714,7 @@ mod swg_app_routing_tests {
         // the same desired again changes nothing (stable ids, no churn)
         assert!(!swgpanel_apply_routing(&mut db, &desired, "owner"));
         // the server rule and the overrides gone: every swg rule dropped, every password cleared
-        let bare = SwgDesiredFile { app_routing: None, ice_lock: None, dtls_only: None, strict_apps: None, bind_devices: None, client_set: Default::default(), vk_calls: None, prov: None, vk_account: None, dion_account: None, notices: serde_json::Value::Null, passwords: vec![pw("a", None), pw("b", None), pw("c", None), pw("d", None)] };
+        let bare = SwgDesiredFile { app_routing: None, ice_lock: None, dtls_only: None, strict_apps: None, bind_devices: None, client_set: Default::default(), vk_calls: None, prov: None, vk_account: None, dion_account: None, make_link: None, notices: serde_json::Value::Null, passwords: vec![pw("a", None), pw("b", None), pw("c", None), pw("d", None)] };
         assert!(swgpanel_apply_routing(&mut db, &bare, "owner"));
         assert!(db.routing_rules.is_empty());
         assert!(db.passwords.values().all(|e| e.routing_rule_id.is_empty()));
@@ -2824,10 +2830,10 @@ mod swg_app_routing_tests {
     fn a_rule_nobody_uses_any_more_is_dropped_and_others_are_kept() {
         let mut db = db_with(&["a"]);
         db.routing_rules.insert("user-made".into(), model::RoutingRule { id: "user-made".into(), ..Default::default() });
-        let one = SwgDesiredFile { app_routing: None, ice_lock: None, dtls_only: None, strict_apps: None, bind_devices: None, client_set: Default::default(), vk_calls: None, prov: None, vk_account: None, dion_account: None, notices: serde_json::Value::Null, passwords: vec![pw("a", Some(r("only", &["com.x"], "direct", &[], false, "direct", &[])))] };
+        let one = SwgDesiredFile { app_routing: None, ice_lock: None, dtls_only: None, strict_apps: None, bind_devices: None, client_set: Default::default(), vk_calls: None, prov: None, vk_account: None, dion_account: None, make_link: None, notices: serde_json::Value::Null, passwords: vec![pw("a", Some(r("only", &["com.x"], "direct", &[], false, "direct", &[])))] };
         swgpanel_apply_routing(&mut db, &one, "owner");
         let first = db.passwords["a"].routing_rule_id.clone();
-        let two = SwgDesiredFile { app_routing: None, ice_lock: None, dtls_only: None, strict_apps: None, bind_devices: None, client_set: Default::default(), vk_calls: None, prov: None, vk_account: None, dion_account: None, notices: serde_json::Value::Null, passwords: vec![pw("a", Some(r("only", &["com.y"], "direct", &[], false, "direct", &[])))] };
+        let two = SwgDesiredFile { app_routing: None, ice_lock: None, dtls_only: None, strict_apps: None, bind_devices: None, client_set: Default::default(), vk_calls: None, prov: None, vk_account: None, dion_account: None, make_link: None, notices: serde_json::Value::Null, passwords: vec![pw("a", Some(r("only", &["com.y"], "direct", &[], false, "direct", &[])))] };
         swgpanel_apply_routing(&mut db, &two, "owner");
         assert!(!db.routing_rules.contains_key(&first), "the old override's rule is gone");
         assert!(db.routing_rules.contains_key("user-made"), "a rule the panel did not make is never touched");

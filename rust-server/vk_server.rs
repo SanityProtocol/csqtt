@@ -1180,6 +1180,11 @@ impl VkServer {
         Ok(link)
     }
 
+    /// How long the next guest waits at the gate now.
+    pub(crate) fn guests_wait(&self) -> std::time::Duration {
+        self.guest_gate.wait()
+    }
+
     /// The check of one of the server's links (D20, hourly): a fresh guest joins it and hangs up the call the answer
     /// names. `DeadLink`: no guest can join it any more — the keeper replaces it; any other failure says nothing of the link.
     pub(crate) async fn teams_link_joins(&self, link: &str) -> Result<(), GuestFail> {
@@ -1678,6 +1683,8 @@ pub(crate) mod tests {
         dion_frames: StdMutex<VecDeque<Value>>,
         dion_joins: std::sync::atomic::AtomicUsize,
         dion_slugs: std::sync::atomic::AtomicUsize,
+        /// Called with each Dion request's path as it is sent
+        pub(crate) dion_watch: StdMutex<Option<Box<dyn Fn(&str) + Send>>>,
     }
 
     type DionAnswer = (u16, Value, Vec<String>);
@@ -1830,6 +1837,9 @@ pub(crate) mod tests {
             Box::pin(async move {
                 let path = call.url.strip_prefix(crate::dion::API).unwrap_or(&call.url).to_owned();
                 self.0.dion_sent.lock().unwrap().push((path.clone(), call.cookie.clone(), call.bearer.clone()));
+                if let Some(watch) = &*self.0.dion_watch.lock().unwrap() {
+                    watch(&path);
+                }
                 let queued = {
                     let mut answers = self.0.dion_answers.lock().unwrap();
                     answers.iter().position(|(name, _)| *name == path).map(|at| answers.remove(at).unwrap().1)

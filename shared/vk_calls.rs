@@ -129,6 +129,11 @@ impl Gate {
         pause
     }
 
+    /// How long a fetch that came now would wait (a pause, or the 400 ms), those already waiting aside.
+    pub fn wait(&self) -> std::time::Duration {
+        self.lock().next_at.map_or(std::time::Duration::ZERO, |at| at.saturating_duration_since(tokio::time::Instant::now()))
+    }
+
     pub fn succeeded(&self) {
         self.lock().pause = LIMIT_PAUSE_FIRST;
     }

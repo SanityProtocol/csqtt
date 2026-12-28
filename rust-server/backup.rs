@@ -291,6 +291,7 @@ fn scrub(store: &mut Database) {
     store.web_sessions.clear();
     store.swg_vk_account.clear();
     store.swg_dion_account.clear();
+    store.swg_made_link.clear();
     store.ice_unknown.clear();
     store.restored = None;
     store.forget_vk_tokens();

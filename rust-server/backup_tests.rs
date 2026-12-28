@@ -163,7 +163,7 @@ fn gone(app: Arc<App>) {
 fn every_part_of_the_store_is_in_the_test_file() {
     let (store, empty) = (serde_json::to_value(full()).unwrap(), serde_json::to_value(Database::default()).unwrap());
     // of one run, of swgPanel, or dead: [scrub] takes them out of every copy; the count of [plan] starts anew
-    let never = ["admin_id", "bot_token", "web_sessions", "swg_vk_account", "swg_dion_account", "vk_access_token", "ice_unknown", "words_since", "main_vk_token_enabled"];
+    let never = ["admin_id", "bot_token", "web_sessions", "swg_vk_account", "swg_dion_account", "swg_made_link", "vk_access_token", "ice_unknown", "words_since", "main_vk_token_enabled"];
     for (part, value) in store.as_object().unwrap() {
         assert!(never.contains(&part.as_str()) || empty.get(part) != Some(value), "{part} is empty");
     }
@@ -171,6 +171,20 @@ fn every_part_of_the_store_is_in_the_test_file() {
     for (part, value) in anna.as_object().unwrap() {
         assert!(part == "wg_port" || nobody.get(part) != Some(value), "a client's {part} is empty");
     }
+}
+
+/// What this server tells swgPanel is of this server alone: not in a copy it makes, and not taken from a file that has it.
+#[tokio::test]
+async fn the_rows_for_swg_panel_are_in_no_copy() {
+    let app = router_app("");
+    let rows = |db: &Database| [db.swg_vk_account.clone(), db.swg_dion_account.clone(), db.swg_made_link.clone()];
+    let row = r#"{"id":"m1"}"#.to_owned();
+    let theirs = Database { swg_vk_account: row.clone(), swg_dion_account: row.clone(), swg_made_link: row, ..app.db.read().await.clone() };
+    *app.db.write().await = theirs.clone();
+    let nothing = [const { String::new() }; 3];
+    assert_eq!(rows(&content_now(&app).await.unwrap().store), nothing);
+    assert_eq!(rows(&opened(&pack(content(theirs), None).unwrap(), None).store), nothing);
+    gone(app);
 }
 
 #[test]

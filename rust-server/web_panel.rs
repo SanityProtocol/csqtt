@@ -1644,6 +1644,30 @@ async fn vk_account_delete(State(state): State<WebState>) -> Response {
     Json(status).into_response()
 }
 
+/// Card p3-links-server: the owner's press makes one VK Teams link or a new Dion room; 422 says why not. In a task of its own: a
+/// page closed meanwhile never leaves a link that is made and not kept.
+async fn call_link_make(State(state): State<WebState>, Json(wanted): Json<crate::teams_links::Wanted>) -> Response {
+    let made = tokio::spawn(async move { crate::teams_links::made(&state.app, &wanted).await }).await;
+    match made {
+        Ok(Ok(url)) => Json(serde_json::json!({ "url": url })).into_response(),
+        Ok(Err(why)) => (StatusCode::UNPROCESSABLE_ENTITY, why).into_response(),
+        Err(error) => (StatusCode::INTERNAL_SERVER_ERROR, format!("{error}")).into_response(),
+    }
+}
+
+/// «Убрать» at one of the server's VK Teams links.
+#[derive(Deserialize)]
+struct CallLinkRemoved {
+    url: String,
+}
+
+async fn call_link_remove(State(state): State<WebState>, Json(removed): Json<CallLinkRemoved>) -> Response {
+    match crate::teams_links::removed(&state.app, &removed.url).await {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(why) => (StatusCode::INTERNAL_SERVER_ERROR, why).into_response(),
+    }
+}
+
 /// «Аккаунт Dion сервера» (card p3-dion, D29): its state — never a token.
 async fn dion_account_get(State(state): State<WebState>) -> Response {
     Json(state.app.vk.dion.status()).into_response()
@@ -6351,6 +6375,7 @@ fn web_router(app: &Arc<App>) -> Router {
         .route("/api/settings/link-title-preview", post(link_title_preview))
         .route("/api/vk-account", get(vk_account_get).post(vk_account_post).delete(vk_account_delete))
         .route("/api/dion-account", get(dion_account_get).post(dion_account_post).delete(dion_account_delete))
+        .route("/api/call-links", post(call_link_make).delete(call_link_remove))
         .route("/api/clients", get(clients_get).post(clients_create))
         .route(
             "/api/clients/{password}",
@@ -9421,7 +9446,7 @@ const PANEL_HTML: &str = concat!(
                 <span class="s" id="dionAccountNote"></span>
             </div>
             <div class="card">
-                <h3>Ссылки VK Teams и комната Dion — создаются сервером</h3>
+                <h3>Ссылки VK Teams и комната Dion</h3>
                 <div id="teamsLinksBody"><span class="s">Идут на телефоны, только пока «Звонки» — «По ссылкам».</span></div>
             </div>
             <div class="card">
@@ -10500,7 +10525,7 @@ const PANEL_HTML: &str = concat!(
         // a rule and a copy of the store have limits of their own (card p3-panel-rule-size); a body over its limit is not sent:
         // the server would answer in the middle of it, and the browser would show a broken connection
         const RULE_BODY_LIMIT = 4194304;
-        const longSignal = () => typeof AbortSignal !== 'undefined' && AbortSignal.timeout ? AbortSignal.timeout(120000) : undefined;
+        const longSignal = (ms = 120000) => typeof AbortSignal !== 'undefined' && AbortSignal.timeout ? AbortSignal.timeout(ms) : undefined;
 
         async function api(u, o = {}) {
             try {
@@ -12584,38 +12609,86 @@ const PANEL_HTML: &str = concat!(
             }
         }
 
-        // «Ссылки VK Teams — создаются сервером» (card p3-teams-links, plan CALL-PROVIDERS §13 S4, D26): read only — the
-        // server makes and checks them while «Звонки» is «По ссылкам» (D20, D21); each with «Копировать» and when it was
-        // last joined; none: why
-        function renderTeamsLinks(links, vkAccount, dionRoom) {
+        // «Ссылки VK Teams и комната Dion» (card p3-teams-links, plan CALL-PROVIDERS §13 S4, D26; card p3-links-server): the
+        // server makes and checks them while «Звонки» is «По ссылкам» (D20, D21); each with «Копировать» and when it was last
+        // joined; none: why. The owner makes one more VK Teams link or a new room by a press, and takes a VK Teams link out
+        const MOST_TEAMS_LINKS = 6; // teams_links.rs MOST
+        let linkMaking = ''; // the kind being made: the buttons wait
+        let linkWhy = '';    // why the last press made nothing: until the links change or an account is given
+        function renderTeamsLinks() {
             const body = document.getElementById('teamsLinksBody');
-            if (!body) return;
-            // card p3-dion: the server's Dion room goes to phones beside its Teams links, under «По ссылкам» alone
-            const list = (Array.isArray(links) ? links : []).concat(dionRoom && dionRoom.url ? [dionRoom] : []);
+            if (!body || !lastCalls) return;
+            const { teams_links: links, vk_account: vkAccount, dion_room: dionRoom, dion_account: dionAccount } = lastCalls;
             if (savedVkCalls !== 'hashes') {
                 body.innerHTML = '<span class="s">Идут на телефоны, только пока «Звонки» — «По ссылкам».</span>';
                 return;
             }
-            if (!list.length) {
-                const closed = vkAccount && vkAccount.guests === 'closed';
-                body.innerHTML = closed
-                    ? '<span class="s" style="color: var(--warn);">Пока нет: VK не пускает гостей. Сервер попробует снова через час.</span>'
-                    : '<span class="s">Пока нет: сервер создаёт их.</span>';
-                return;
-            }
+            const teams = Array.isArray(links) ? links : [];
+            // card p3-dion: the server's Dion room goes to phones beside its Teams links, under «По ссылкам» alone
+            const room = dionRoom && dionRoom.url ? dionRoom : null;
+            const list = room ? teams.concat(room) : teams;
             const now = Date.now() / 1000;
             const ago = (at) => {
                 if (!at) return 'ещё не проверена';
                 const minutes = Math.max(0, Math.round((now - at) / 60));
                 return minutes < 1 ? 'проверена только что' : minutes < 60 ? `проверена ${minutes} мин назад` : `проверена ${Math.round(minutes / 60)} ч назад`;
             };
-            body.innerHTML = '<span class="s">В них телефоны входят гостем, без аккаунта. Сервер проверяет их раз в час и заменяет ту, '
-                + 'в которую больше не войти; новые приходят на телефоны при подключении и в подписке.</span>'
-                + list.map((link, i) => `<div style="display: flex; align-items: center; gap: 8px; margin-top: 8px;">`
-                    + `<span class="mono" style="flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;">${esc(link.url)}</span>`
-                    + `<button class="btn btn-sm" onclick="copyTeamsLink(${i})">Копировать</button></div>`
-                    + `<span class="s">${ago(link.checked)}</span>`).join('');
+            const row = (link, i) => `<div style="display: flex; align-items: center; gap: 8px; margin-top: 8px;">`
+                + `<span class="mono" style="flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;">${esc(link.url)}</span>`
+                + `<button class="ib sm" type="button" onclick="copyTeamsLink(${i})" title="Копировать" aria-label="Копировать"><svg class="ic" aria-hidden="true"><use href="#i-copy"></use></svg></button>`
+                + (link === room ? '' : `<button class="btn btn-sm" type="button" onclick="removeTeamsLink(${i})">Убрать</button>`)
+                + `</div><span class="s">${ago(link.checked)}</span>`;
+            const none = vkAccount && vkAccount.guests === 'closed'
+                ? '<span class="s" style="color: var(--warn);">Пока нет: VK не пускает гостей. Сервер попробует снова через час.</span>'
+                : '<span class="s">Пока нет: сервер создаёт их.</span>';
+            const full = teams.length >= MOST_TEAMS_LINKS;
+            const plus = '<svg class="ic" aria-hidden="true"><use href="#i-plus"></use></svg>';
+            const button = (kind, look, text, off) => `<button class="btn ${look} btn-sm" type="button" onclick="makeCallLink('${kind}')"${off || linkMaking ? ' disabled' : ''}>`
+                + (linkMaking === kind ? 'Создаём…' : text) + '</button>';
+            const note = (text, color) => `<span class="s" style="display: block; margin-top: 8px;${color ? ` color: var(--${color});` : ''}">${esc(text)}</span>`;
+            body.innerHTML = (list.length
+                ? '<span class="s">В них телефоны входят гостем, без аккаунта. Сервер держит две ссылки VK Teams и заменяет неработающие.</span>'
+                    + list.map(row).join('')
+                : none)
+                + '<div class="btns" style="margin-top: 8px;">'
+                + button('teams', 'btn-tonal', plus + 'Ссылка VK Teams', full)
+                + button('dion', '', room ? 'Новая комната Dion' : plus + 'Комната Dion', !dionWorksNow)
+                + '</div>'
+                + (linkWhy ? note(linkWhy, 'danger') : '')
+                + (full ? note('Больше шести ссылок VK Teams телефон не берёт. Чтобы создать новую, уберите одну.') : '')
+                + (dionWorksNow ? '' : note(dionAccount && dionAccount.state === 'broken'
+                    ? 'Вход в Dion закончился: для новой комнаты задайте аккаунт Dion сервера заново.'
+                    : 'Для комнаты Dion нужен аккаунт Dion сервера.'));
             teamsLinksShown = list.map((link) => link.url);
+        }
+        // one press, one link; nothing here is sent again by itself. The server goes on when the page stops waiting
+        async function makeCallLink(kind) {
+            if (linkMaking) return;
+            const room = lastCalls && lastCalls.dion_room;
+            linkMaking = kind;
+            linkWhy = '';
+            renderTeamsLinks();
+            try {
+                const wanted = kind === 'dion' ? { kind, instead_of: (room && room.url) || '' } : { kind };
+                const r = await api('/api/call-links', { method: 'POST', body: JSON.stringify(wanted), signal: longSignal(60000) });
+                if (!r.ok) linkWhy = (await r.text()) || 'Ссылка не создана.';
+                // the reason stays over this read, whatever else it brings: linkMaking is still set
+                await refreshTeamsLinks().catch(() => {});
+            } catch (e) {
+                linkWhy = 'Сервер не ответил. Если ссылка создана, она появится здесь.';
+                for (const later of [0, 10000, 40000]) setTimeout(refreshTeamsLinks, later);
+            }
+            linkMaking = '';
+            renderTeamsLinks();
+        }
+        async function removeTeamsLink(i) {
+            const url = teamsLinksShown[i];
+            if (!url) return;
+            const r = await api('/api/call-links', { method: 'DELETE', body: JSON.stringify({ url }) });
+            showToast(r.ok ? 'Ссылка убрана' : (await r.text()) || 'Не удалось убрать ссылку', r.ok ? undefined : 'error');
+            await refreshTeamsLinks();
+            // below two the server makes another at once: two guests, a few seconds
+            if (r.ok) for (const later of [5000, 20000]) setTimeout(refreshTeamsLinks, later);
         }
         let teamsLinksShown = [];
         function copyTeamsLink(i) {
@@ -12634,13 +12707,15 @@ const PANEL_HTML: &str = concat!(
         let lastCalls = null;
         let savedProv = 'vk';
         let dionWorksNow = false;
+        const linksIn = (x) => (x.teams_links || []).concat(x.dion_room || []).map((link) => link.url).join();
         function renderCalls(x) {
+            if (lastCalls && !linkMaking && linksIn(x) !== linksIn(lastCalls)) linkWhy = '';
             lastCalls = x;
             savedProv = x.prov === 'dion' ? 'dion' : 'vk';
             renderDionAccount(x.dion_account, x.dion_room);
             renderVkAccount(x.vk_account);
             renderProv(x);
-            renderTeamsLinks(x.teams_links, x.vk_account, x.dion_room);
+            renderTeamsLinks();
         }
 
         // «Провайдер» (card p3-dion, D35–D37): VK or Dion, the other the reserve — under every way (card p3-dion-account,
@@ -12758,6 +12833,7 @@ const PANEL_HTML: &str = concat!(
             if (button) button.disabled = false;
             if (r.ok) {
                 if (input) input.value = '';
+                linkWhy = '';
                 showToast('Аккаунт Dion сервера задан');
                 await refreshTeamsLinks();
                 // the server makes its room at once (a few seconds): the cards read it again by themselves
@@ -15424,6 +15500,7 @@ pub(crate) mod tests {
             panel,
             set(&[
                 "/api/backup",
+                "/api/call-links",
                 "/api/clients",
                 "/api/clients/{}",
                 "/api/clients/{}/toggle",
@@ -15748,6 +15825,7 @@ pub(crate) mod tests {
                 "linkTitleChanged",
                 "listRestore",
                 "logout",
+                "makeCallLink",
                 "nameEmptyLimits",
                 "noticeGroupHint",
                 "noticeTextChanged",
@@ -15775,6 +15853,7 @@ pub(crate) mod tests {
                 "pickRestore",
                 "promptBatchAction",
                 "removeDionAccount",
+                "removeTeamsLink",
                 "renderBackupDlg",
                 "renderNoticePick",
                 "removeVkAccount",

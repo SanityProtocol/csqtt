@@ -79,6 +79,18 @@ impl std::fmt::Display for Fail {
     }
 }
 
+impl Fail {
+    /// The reason as one word, for whoever words it himself (the swg panel's `made_link`, csqttPanel's button).
+    pub fn why(&self) -> &'static str {
+        match self {
+            Self::NoAnswer(_) => "no_answer",
+            Self::Refused(Refusal::Limited(_)) => "wait",
+            Self::Refused(Refusal::SessionLost(_)) => "sign_in",
+            Self::Refused(_) => "refused",
+        }
+    }
+}
+
 impl From<Refusal> for Fail {
     fn from(refusal: Refusal) -> Self {
         Self::Refused(refusal)
@@ -91,6 +103,8 @@ pub struct Dion {
     account: StdMutex<Option<Account>>,
     /// One refresh at a time (the refresh token rotates)
     refreshing: tokio::sync::Mutex<()>,
+    /// One hand at a time on the server's room (the store's `dion_room`): the keeper's look, the owner's «Новая комната Dion»
+    pub(crate) rooms: tokio::sync::Mutex<()>,
     unwritten: StdMutex<bool>,
     gate: Gate,
     /// When Dion last refused one of the server's guests (None: guests work, or none was tried)
@@ -117,6 +131,7 @@ impl Dion {
             http,
             account: StdMutex::new(account),
             refreshing: tokio::sync::Mutex::new(()),
+            rooms: tokio::sync::Mutex::new(()),
             unwritten: StdMutex::new(false),
             gate: Gate::default(),
             guests_closed: StdMutex::new(None),
@@ -269,7 +284,7 @@ impl Dion {
         }
     }
 
-    /// A new regular room (the keeper's: one writer of the room): a generated slug, then the room on it. The creation is
+    /// A new regular room (whoever keeps it as the server's holds [Self::rooms]): a generated slug, then the room on it. The creation is
     /// sent once, with no retry inside it (VBridge's rule too); a lost answer leaves that room unknown, and the next pass
     /// makes another — one more empty room in the account's list (the review's F12, rare: the request reached Dion).
     pub async fn room_made(&self) -> Result<String, Fail> {
