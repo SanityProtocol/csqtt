@@ -174,6 +174,15 @@ class ClassifierBoxesTest {
             "listen|proto=udp|addr=0.0.0.0|port=46000|comm=my-server|pid=40",
         )
         assertEquals(listOf(BoxProblem("B9", "UDP 46000: csqtt(20), my-server(40)")), clash.problems.filter { it.code == "B9" })
+        // the server's port 53 for «С сервера» through DNS, beside a program that has the IPv6 one
+        val dns = classify(
+            proc(20, "/usr/local/bin/csqtt", unit = "csqtt.service", tun = "csqtt1"), unit("csqtt.service", "/usr/local/bin/csqtt", pid = 20),
+            store("/etc/csqtt"),
+            "listen|proto=udp|addr=0.0.0.0|port=46000|comm=csqtt|pid=20",
+            "listen|proto=udp|addr=203.0.113.7|port=53|comm=csqtt|pid=20",
+            "listen|proto=udp|addr=::|port=53|comm=dnsmasq|pid=600",
+        )
+        assertTrue(dns.problems.none { it.code == "B9" })
     }
 
     @Test

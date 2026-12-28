@@ -11,8 +11,8 @@ use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::task::JoinSet;
 
-/// The direct request has had two or three tries by then; where the server is in reach no name is ever asked for, and so
-/// its address is not said to anybody's DNS.
+/// The direct request has had two or three tries by then. A server in reach has mostly answered, and its address is said to
+/// nobody's DNS; one that makes a login for longer than this (another phone's comes first) is asked for by name too.
 const AFTER: Duration = Duration::from_secs(4);
 /// The gap between two rounds, each with a name of its own: the server needs 1–12 s to make a login.
 const ROUND_MS: std::ops::RangeInclusive<u64> = 1200..=1800;
@@ -80,7 +80,7 @@ impl Way {
 /// Asks round after round until the server's answer comes; never returns without one, and ends when it is dropped.
 pub async fn ask(way: Way, keys: Arc<Keys>, ask: Ask, streams: u16, device: Option<u128>) -> Logins {
     tokio::time::sleep(way.after).await;
-    crate::log_error!("[С СЕРВЕРА] Прямого ответа нет, запрос через DNS сети");
+    crate::log_error!("[С СЕРВЕРА] Прямого ответа нет, запрос через DNS");
     let mut questions: JoinSet<Option<Logins>> = JoinSet::new();
     let mut round = 0;
     loop {
@@ -104,7 +104,7 @@ pub async fn ask(way: Way, keys: Arc<Keys>, ask: Ask, streams: u16, device: Opti
         loop {
             tokio::select! {
                 Some(said) = questions.join_next() => if let Ok(Some(logins)) = said {
-                    crate::log_error!("[С СЕРВЕРА] Ответ сервера пришёл через DNS сети");
+                    crate::log_error!("[С СЕРВЕРА] Ответ сервера пришёл через DNS");
                     return logins;
                 },
                 () = &mut next => break,

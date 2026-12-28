@@ -392,10 +392,11 @@ object Classifier {
         // only (a claim, or a family server's listener): Docker's proxy per address family and dnsmasq beside resolved are no
         // conflict of ours; each holder once, and only where their addresses overlap (B5 review F8)
         val serverPids = installs.flatMap { it.procs }.map { it.pid }.toSet()
+        // port 53 is no server's own: it listens there on one address, beside whatever else does (card p3-dns-question)
         // claims of what can start (a unit or a container), and what runs (F12: a leftover store runs nothing)
         val live = installs.filter { it.units.isNotEmpty() || it.containers.isNotEmpty() || it.procs.isNotEmpty() }
         val familyPorts = live.mapNotNull { it.claims.udpPort }.toSet() +
-            inv.listens.filter { it.proto == "udp" && it.pid in serverPids }.mapNotNull { it.port }
+            inv.listens.filter { it.proto == "udp" && it.pid in serverPids && it.port != 53 }.mapNotNull { it.port }
         inv.listens.filter { it.proto == "udp" && it.pid != null && it.port in familyPorts }.groupBy { it.port }.forEach { (port, all) ->
             val holders = all.distinctBy { it.pid }
             val clash = holders.indices.any { i -> (i + 1 until holders.size).any { j -> overlap(holders[i].addr, holders[j].addr) } }

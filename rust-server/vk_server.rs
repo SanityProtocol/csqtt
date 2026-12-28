@@ -1513,9 +1513,13 @@ impl VkServer {
     pub fn take_direct(&self, password: &str, request: &turn_logins::Request, source: Source, now: u64) -> DirectStep {
         let mut direct = crate::lock_unpoison(&self.direct);
         direct.answered.retain(|_, answered| answered.at + ANSWERED_KEEP_SECS > now);
-        if let Some(answered) = direct.answered.get(&request.ask) {
+        if let Some(answered) = direct.answered.get_mut(&request.ask) {
             // through DNS an answered ask is answered to whoever asks it again: a resolver asks twice, another one asks the
-            // same, and the answer it brings opens under the password only
+            // same, and the answer it brings opens under the password only. One that came through DNS is the first address's
+            // that asks it directly, and no other's: the phone's own way may open while the DNS answer does not get back
+            if answered.source == Source::Dns && answered.password == password {
+                answered.source = source;
+            }
             return if (answered.source == source || source == Source::Dns) && answered.password == password {
                 DirectStep::Again(answered.logins.clone())
             } else {
@@ -2153,7 +2157,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn an_ask_through_dns_is_made_once_and_never_answered_to_an_address() {
+    fn an_ask_through_dns_is_made_once_and_is_then_the_first_addresss_that_asks_it_directly() {
         let dir = dir("dns-ask");
         let vk = server(&dir, &Arc::new(Script::default()));
         let now = 1_000_000;
@@ -2162,9 +2166,13 @@ pub(crate) mod tests {
         assert_eq!(vk.take_direct("pw", &request, Source::Dns, now + 1), DirectStep::Ignore, "another resolver, while it is made");
         let logins = Logins { version: turn_logins::VERSION, refused: refusal::BUSY.into(), ..Default::default() };
         vk.answered("pw", &request, Source::Dns, &logins, now + 2);
-        assert_eq!(vk.take_direct("pw", &request, Source::Dns, now + 3), DirectStep::Again(logins));
-        let address = Source::Address("198.51.100.7".parse().unwrap());
-        assert_eq!(vk.take_direct("pw", &request, address, now + 3), DirectStep::Ignore, "a replay from an address");
+        assert_eq!(vk.take_direct("pw", &request, Source::Dns, now + 3), DirectStep::Again(logins.clone()));
+        let [phone, other] = ["198.51.100.7", "203.0.113.99"].map(|at| Source::Address(at.parse().unwrap()));
+        assert_eq!(vk.take_direct("new", &request, phone, now + 3), DirectStep::Ignore, "another password's");
+        assert_eq!(vk.take_direct("pw", &request, phone, now + 4), DirectStep::Again(logins.clone()), "the direct way opened");
+        assert_eq!(vk.take_direct("pw", &request, phone, now + 5), DirectStep::Again(logins.clone()), "its resend");
+        assert_eq!(vk.take_direct("pw", &request, other, now + 5), DirectStep::Ignore, "a replay from another address");
+        assert_eq!(vk.take_direct("pw", &request, Source::Dns, now + 6), DirectStep::Again(logins), "and still through DNS");
     }
 
     #[tokio::test(start_paused = true)]

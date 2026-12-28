@@ -71,6 +71,10 @@ older apps. On an «Отдельно» server both its switches, «Провер�
 are on — on a new one and after an update from the app; to let older apps connect, switch both off in the server's web
 panel. On swgPanel they are on for new servers and are switched in swgPanel itself.
 
+The exception is port 53 (UDP). While «С сервера» (from the server) is chosen in «Настройка ссылок» (Link settings) and
+«Запасной путь через DNS» (backup way through DNS) is on, the server answers DNS questions about its own name there,
+whoever asks. It gives a call only to someone who has a password.
+
 ### Backup
 
 In the server's web panel: «Настройки» (Settings) → «Резервная копия» (Backup) → «Сохранить копию» (Save a copy). The file

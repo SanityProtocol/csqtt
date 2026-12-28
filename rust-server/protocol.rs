@@ -5158,8 +5158,14 @@ async fn answer_turn_request(
     if !short && !app.vk.admit(peer.ip(), crate::vk_server::now_secs()) {
         return;
     }
+    // the owner switched the way off; another server's listener on this machine may still hand its questions on
+    if short && app.db.read().await.net_dns_off {
+        return;
+    }
     let source = if short { crate::vk_server::Source::Dns } else { crate::vk_server::Source::Address(peer.ip()) };
-    let logins = match app.vk.take_direct(&password, &request, source, crate::vk_server::now_secs()) {
+    let step = app.vk.take_direct(&password, &request, source, crate::vk_server::now_secs());
+    let fresh = matches!(step, crate::vk_server::DirectStep::Fresh { .. });
+    let logins = match step {
         crate::vk_server::DirectStep::Ignore => return,
         crate::vk_server::DirectStep::Again(logins) => logins,
         crate::vk_server::DirectStep::Fresh { password, request } => {
@@ -5198,14 +5204,13 @@ async fn answer_turn_request(
     };
     if short {
         let keys = crate::turn_logins::Keys::of(&password);
-        let sealed = crate::turn_logins::seal_short_answer(&keys, request.ask, &logins).or_else(|| {
-            log_event(&app, "WARN", "VK", "Логин TURN не уместился в ответ DNS");
-            let refused = crate::turn_logins::refusal::BUSY.to_owned();
-            let busy = crate::turn_logins::Logins { version: crate::turn_logins::VERSION, refused, ..Default::default() };
-            crate::turn_logins::seal_short_answer(&keys, request.ask, &busy)
-        });
-        if let Some(payload) = sealed {
-            let _ = command(&app, ProtocolCommand::SendRaw { peer, local_ip, payload });
+        // one that does not fit is not answered: a refusal would end the phone's direct tries too
+        match crate::turn_logins::seal_short_answer(&keys, request.ask, &logins) {
+            Some(payload) => {
+                let _ = command(&app, ProtocolCommand::SendRaw { peer, local_ip, payload });
+            }
+            None if fresh => log_event(&app, "WARN", "VK", "Логин TURN не уместился в ответ DNS"),
+            None => {}
         }
         return;
     }
@@ -5278,8 +5283,10 @@ async fn turn_logins_for(
         {
             return refused(if why == crate::owner_controls::DENIED_DEACTIVATED { refusal::DENIED } else { refusal::DEVICES });
         }
+        // under swg-panel nothing listens on port 53: a phone would name the server's address for nothing
+        let no_dns = db.net_dns_off || crate::swgpanel::run_by_swg();
         // the provider order and the Dion room (card p3-dion) from this snapshot: the server keeps no copy of either
-        (resolve_worker_limit_access(&db, &access).unwrap_or(u32::from(MAX_STREAM_WORKERS_U16)), device, asker, db.call_order(), db.net_dns_off)
+        (resolve_worker_limit_access(&db, &access).unwrap_or(u32::from(MAX_STREAM_WORKERS_U16)), device, asker, db.call_order(), no_dns)
     };
     let (now, limit) = turn_logins_streams(streams, limit, direct);
     match app.vk.issue_in(password, device, now, asker, &order).await {

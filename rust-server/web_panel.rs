@@ -1765,6 +1765,13 @@ async fn link_title_preview(
     Json(serde_json::json!({ "title": title })).into_response()
 }
 
+/// `POST /api/settings/net-dns-look` (card p3-dns-question): the owner looks at «Запасной путь через DNS» — the server checks
+/// it now; what it finds is in the settings some seconds later.
+async fn net_dns_look() -> StatusCode {
+    crate::dns_listener::look();
+    StatusCode::NO_CONTENT
+}
+
 async fn settings_post(
     State(state): State<WebState>,
     Json(request): Json<SettingsRequest>,
@@ -1960,7 +1967,7 @@ async fn settings_post(
     }
     // card p3-dns-question: port 53 is taken or let go now, and looked at
     if request.vk_calls.is_some() || request.net_dns.is_some() {
-        crate::dns_listener::look_again();
+        crate::dns_listener::look();
     }
     if let Some(on) = request.net_dns {
         log_event(&state.app, "INFO", "DNS", if on { "Запасной путь через DNS включён" } else { "Запасной путь через DNS выключен" });
@@ -3405,7 +3412,7 @@ async fn api_import_post(
     if let Err(response) = wait_for_persistence(&state, revision).await {
         return response;
     }
-    crate::dns_listener::look_again();
+    crate::dns_listener::look();
     if let Some(dns) = applied_dns {
         *state.app.dns.write().await = dns;
         let _ = crate::protocol::broadcast_tunnel_configuration(&state.app).await;
@@ -6401,6 +6408,7 @@ fn web_router(app: &Arc<App>) -> Router {
         .route("/api/memory/trim", post(memory_trim))
         .route("/api/settings", get(settings_get).post(settings_post))
         .route("/api/settings/link-title-preview", post(link_title_preview))
+        .route("/api/settings/net-dns-look", post(net_dns_look))
         .route("/api/vk-account", get(vk_account_get).post(vk_account_post).delete(vk_account_delete))
         .route("/api/dion-account", get(dion_account_get).post(dion_account_post).delete(dion_account_delete))
         .route("/api/call-links", post(call_link_make).delete(call_link_remove))
@@ -10302,7 +10310,7 @@ const PANEL_HTML: &str = concat!(
                 </div>
                 <div class="api-card-body">
                     <p style="font-size: 12px; color: var(--text-muted);">
-                        Получение и сохранение настроек: главный пароль, DNS, интервал автоперезапуска, ссылки VK сервера (<code>vk_hashes</code>), звонки (<code>vk_calls</code>: own, hashes, server), провайдер (<code>prov</code>: vk, dion), защита от сканеров (<code>ice_lock</code> — проверка по DTLS, <code>dtls_only</code> — только DTLS), запасной путь через DNS сети (<code>net_dns</code>), подключений одновременно у ключей без своего значения (<code>device_limit</code>: 1–100), только новые приложения, которые соблюдают ограничения (<code>strict_apps</code>), привязка к устройству (<code>bind_devices</code>), настройки клиентов, заданные сервером (<code>client_set</code>: <code>{ "calls": true, "prov": true, "streams": 0, "dns": true, "lan": false }</code>, только заданные), название подключения (<code>link_title</code>: шаблон с <code>{client}</code>, <code>{group}</code>, <code>{server}</code>; <code>{client}</code> — имя клиента, по умолчанию; пустой — без названия). GET также отдаёт ссылки VK Teams и комнату Dion сервера. <code>POST /api/settings/link-title-preview</code> с <code>{"link_title": …}</code> возвращает пример названия, не сохраняя шаблон.
+                        Получение и сохранение настроек: главный пароль, DNS, интервал автоперезапуска, ссылки VK сервера (<code>vk_hashes</code>), звонки (<code>vk_calls</code>: own, hashes, server), провайдер (<code>prov</code>: vk, dion), защита от сканеров (<code>ice_lock</code> — проверка по DTLS, <code>dtls_only</code> — только DTLS), запасной путь через DNS (<code>net_dns</code>), подключений одновременно у ключей без своего значения (<code>device_limit</code>: 1–100), только новые приложения, которые соблюдают ограничения (<code>strict_apps</code>), привязка к устройству (<code>bind_devices</code>), настройки клиентов, заданные сервером (<code>client_set</code>: <code>{ "calls": true, "prov": true, "streams": 0, "dns": true, "lan": false }</code>, только заданные), название подключения (<code>link_title</code>: шаблон с <code>{client}</code>, <code>{group}</code>, <code>{server}</code>; <code>{client}</code> — имя клиента, по умолчанию; пустой — без названия). GET также отдаёт ссылки VK Teams и комнату Dion сервера. <code>POST /api/settings/link-title-preview</code> с <code>{"link_title": …}</code> возвращает пример названия, не сохраняя шаблон. <code>POST /api/settings/net-dns-look</code> проверяет запасной путь через DNS; что нашлось, через несколько секунд отдаёт GET.
                     </p>
                 </div>
             </div>
@@ -12553,6 +12561,7 @@ const PANEL_HTML: &str = concat!(
             // an edit not saved is dropped as the other fields' are; the example is read again — names may have changed
             renderLinkTitle(null);
             document.getElementById('linksAndTokensDlg').showModal();
+            refreshTeamsLinks().catch(() => {}).then(lookNetDns);
         }
 
         // «Название подключения» (card p3-link-titles, S11): the template — `{client}` is «Имя клиента», any other the owner's
@@ -12643,8 +12652,7 @@ const PANEL_HTML: &str = concat!(
                 // reads them again by itself, nothing else of the page
                 refreshTeamsLinks();
                 if (value === 'hashes') setTimeout(refreshTeamsLinks, 10000);
-                // the server takes port 53 and looks at the way through DNS
-                if (value === 'server') for (const wait of [5000, 30000]) setTimeout(refreshTeamsLinks, wait);
+                if (value === 'server') lookNetDns();
             } else {
                 if (select) select.value = savedVkCalls;
                 const why = r.status === 409 ? await r.text() : '';
@@ -12763,7 +12771,22 @@ const PANEL_HTML: &str = concat!(
         }
 
         // «Запасной путь через DNS» (card p3-dns-question): shown while «Звонки» is «С сервера»; what the server's own check found
-        // is under it. The server needs some seconds to look after a change, so the line is read again
+        // is under it. It looks when this dialog opens or the way changes, never by itself: its question carries its address
+        let netDnsTurn = 0;
+        async function lookNetDns() {
+            const turn = ++netDnsTurn;
+            // the port may have to be taken first: a minute after the server's start, or after another program let it go
+            for (let n = 0; n < 36; n++) {
+                if (savedVkCalls !== 'server') return;
+                const now = lastCalls?.net_dns;
+                if (now && !now.on) return;
+                if (n === 0 || !now?.found) await api('/api/settings/net-dns-look', { method: 'POST' }).catch(() => {});
+                else if (n > 3) return;
+                await new Promise((later) => setTimeout(later, 5000));
+                if (turn !== netDnsTurn || !document.getElementById('linksAndTokensDlg').open) return;
+                await refreshTeamsLinks().catch(() => {});
+            }
+        }
         function renderNetDns(x) {
             const group = document.getElementById('netDnsGroup');
             if (!group || !x.net_dns) return;
@@ -12776,15 +12799,16 @@ const PANEL_HTML: &str = concat!(
         }
         async function saveNetDns() {
             const toggle = document.getElementById('netDnsToggle'), on = toggle.checked;
-            const r = await api('/api/settings', { method: 'POST', body: JSON.stringify({ net_dns: on }) });
-            if (!r.ok) {
+            const r = await api('/api/settings', { method: 'POST', body: JSON.stringify({ net_dns: on }) }).catch(() => null);
+            if (!r || !r.ok) {
                 toggle.checked = !on;
                 showToast('Не удалось сохранить «Запасной путь через DNS»', 'error');
+                refreshTeamsLinks().catch(() => {});
                 return;
             }
             showToast(on ? 'Запасной путь через DNS включён' : 'Запасной путь через DNS выключен');
-            await refreshTeamsLinks();
-            if (on) for (const wait of [5000, 30000]) setTimeout(refreshTeamsLinks, wait);
+            await refreshTeamsLinks().catch(() => {});
+            lookNetDns();
         }
 
         // «Провайдер» (card p3-dion, D35–D37): VK or Dion, the other the reserve — under every way (card p3-dion-account,
@@ -15598,6 +15622,7 @@ pub(crate) mod tests {
                 "/api/routing-rules/{}",
                 "/api/settings",
                 "/api/settings/link-title-preview",
+                "/api/settings/net-dns-look",
                 "/api/stats",
                 "/api/template-domains",
                 "/api/third-party",

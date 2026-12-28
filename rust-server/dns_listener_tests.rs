@@ -152,10 +152,14 @@ async fn the_check_tells_the_causes_apart() {
 fn the_holder_of_the_port_is_named_by_the_one_in_the_way() {
     let resolved = "UNCONN 0 0 127.0.0.53%lo:53 0.0.0.0:* users:((\"systemd-resolve\",pid=9,fd=1))\n";
     let other = "UNCONN 0 0 0.0.0.0:53 0.0.0.0:* users:((\"dnsmasq\",pid=7,fd=4))\n";
-    assert_eq!(holder_in(&format!("{resolved}{other}")), "dnsmasq");
-    assert_eq!(holder_in(resolved), "systemd-resolve");
-    assert_eq!(holder_in("UNCONN 0 0 0.0.0.0:53 0.0.0.0:*\n"), "");
-    assert_eq!(holder_in(""), "");
+    let own = Ipv4Addr::new(203, 0, 113, 7);
+    let bridge = "UNCONN 0 0 10.0.3.1:53 0.0.0.0:* users:((\"lxc-dnsmasq\",pid=5,fd=4))\n";
+    let here = "UNCONN 0 0 203.0.113.7:53 0.0.0.0:* users:((\"named\",pid=8,fd=4))\n";
+    assert_eq!(holder_in(&format!("{resolved}{bridge}{other}"), own), "dnsmasq");
+    assert_eq!(holder_in(&format!("{resolved}{bridge}{here}"), own), "named");
+    assert_eq!(holder_in(&format!("{resolved}{bridge}"), own), "", "not in the way");
+    assert_eq!(holder_in("UNCONN 0 0 0.0.0.0:53 0.0.0.0:*\n", own), "");
+    assert_eq!(holder_in("", own), "");
     assert!(Found::Taken("dnsmasq".into()).words().contains("dnsmasq"));
 }
 
@@ -183,7 +187,44 @@ async fn servers_say_they_are_here_and_a_listener_gone_is_seen() {
     });
     assert!(!there.say_here(2).await);
     assert_eq!(tunnel_in(&here(55261)), Some(55261));
-    for word in [&b"csqtt here"[..], b"csqtt here1", b"csqtt here\0\0", b"csqtt here123", b"csqtt"] {
+    for word in [&b"csqtt here"[..], b"csqtt here1", b"csqtt here123", b"csqtt"] {
         assert_eq!(tunnel_in(word), None);
     }
+}
+
+#[tokio::test]
+async fn a_server_that_only_asks_is_told_and_gets_no_questions() {
+    let (mine, asker) = (server(1, b"mine", Duration::ZERO).await, server(2, b"the asker's", Duration::ZERO).await);
+    let listener = listener(mine).await;
+    let there = Elsewhere::on(OWN, listener.at.port()).await.unwrap();
+    assert!(there.say_here(0).await);
+    assert_eq!(text_of(listener.at, 2).await, [NOTHING]);
+    assert!(there.say_here(asker).await);
+    assert_eq!(sealed(&text_of(listener.at, 2).await[0]), b"the asker's", "one that says its port is asked");
+}
+
+#[tokio::test]
+async fn what_no_phone_sends_is_not_handed_to_a_server() {
+    // 22 opens a DTLS record: the dataplane would count it among the unknown
+    let listener = listener(server(22, b"never", Duration::ZERO).await).await;
+    assert!(!may_be_short_request(&[22; SHORT_LEN]));
+    assert_eq!(text_of(listener.at, 22).await, [NOTHING]);
+}
+
+#[test]
+fn every_check_asks_a_name_of_its_own_that_is_handed_on() {
+    let asked: std::collections::HashSet<_> = (0..500).map(|_| strangers_request()).collect();
+    assert_eq!(asked.len(), 500);
+    assert!(asked.iter().all(|request| may_be_short_request(request)));
+}
+
+#[test]
+fn a_name_that_does_not_resolve_now_keeps_its_last_address() {
+    let (one, two) = (Ipv4Addr::new(203, 0, 113, 7), Ipv4Addr::new(203, 0, 113, 8));
+    let mut last = None;
+    assert_eq!(kept(&mut last, "vps.example".into(), None), None);
+    assert_eq!(kept(&mut last, "vps.example".into(), Some(one)), Some(one));
+    assert_eq!(kept(&mut last, "vps.example".into(), None), Some(one));
+    assert_eq!(kept(&mut last, "vps.example".into(), Some(two)), Some(two), "it moved");
+    assert_eq!(kept(&mut last, "other.example".into(), None), None, "another name's is not its");
 }

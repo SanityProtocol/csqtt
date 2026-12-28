@@ -393,7 +393,10 @@ async fn a_restore_that_cannot_be_written_or_was_not_looked_at_changes_nothing()
     // a stale list: the new one comes back
     let file = Opened::New(Box::new(with_accounts(full())));
     match apply(&app, &file, "another list").await.unwrap() {
-        Applied::Changed(list, _) => assert_eq!(list.gone, ["Здешний"]),
+        Applied::Changed(list, _) => {
+            assert_eq!(list.gone, ["Здешний"]);
+            assert!(list.settings.contains(&"Запасной путь через DNS: выкл.".to_owned()), "{:?}", list.settings);
+        }
         Applied::Done { .. } => panic!("restored unseen"),
     }
     assert!(!app.config_dir.join(copy_file(BEFORE)).exists() && !app.config_dir.join(FILES).exists());
@@ -647,7 +650,7 @@ async fn a_file_of_2_5_or_2_6_0_restores_what_it_has_and_names_what_it_has_not()
     assert_eq!((now.main_password.as_str(), now.dns_provider.as_str(), now.auto_restart_interval_hours()), ("old-main", "cloudflare", 12));
     // what it lacks stays: the bindings, the switches, the proxy, the messages; a 3 of version 1 is nobody's own number; no VK token
     assert_eq!((now.passwords["key-anna"].bound.len(), now.passwords["key-anna"].device_limit, now.passwords["key-old"].device_limit), (1, None, Some(7)));
-    assert!(now.strict_apps && now.ice_lock_off && now.notices.len() == 1 && now.local_proxy.active_profile().is_some());
+    assert!(now.strict_apps && now.ice_lock_off && now.net_dns_off && now.notices.len() == 1 && now.local_proxy.active_profile().is_some());
     assert!(now.routing_rules.is_empty() && now.vk_access_token.is_empty() && now.groups["g9"].vk_token.is_none());
     assert_eq!(now.passwords["key-anna"].sub_uuid, "sub-Анна", "a subscription link goes on working");
 

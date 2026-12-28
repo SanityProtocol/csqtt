@@ -34,8 +34,8 @@ class NetworkDnsTest {
 
     @Test
     fun theCoresTwoLinesReachTheLog() {
-        assertEquals("server_dns_ask", serverDnsKey("[С СЕРВЕРА] Прямого ответа нет, запрос через DNS сети"))
-        assertEquals("server_dns", serverDnsKey("[С СЕРВЕРА] Ответ сервера пришёл через DNS сети"))
+        assertEquals("server_dns_ask", serverDnsKey("[С СЕРВЕРА] Прямого ответа нет, запрос через DNS"))
+        assertEquals("server_dns", serverDnsKey("[С СЕРВЕРА] Ответ сервера пришёл через DNS"))
         assertNull(serverDnsKey("[С СЕРВЕРА] Запрос логинов напрямую к серверу"))
         val asked = LogEntry(id = 1, timeMs = 0, key = "server_dns_ask", message = "")
         assertTrue("the question alone is for «Подробные»", LogFilter.heartbeat(asked))

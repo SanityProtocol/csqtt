@@ -564,13 +564,12 @@ async fn the_servers_own_logins_follow_the_limit() {
         {
             let mut db = app.db.write().await;
             db.vk_calls = "server".into();
-            db.net_dns_off = limit == 1;
             let entry = PasswordEntry { ip: pool(3), device_limit: Some(limit), ..Default::default() };
             db.passwords.insert("alice".into(), entry);
         }
         let first = turn_logins_for(&app, "alice", DeviceKey::Id(1), 10, LoginsFor::Direct).await;
         assert_eq!((first.refused.as_str(), first.groups.len()), ("", 1), "limit {limit}");
-        assert_eq!(first.no_dns, limit == 1, "the owner's switch goes with the logins");
+        assert!(first.no_dns, "under swg-panel nothing listens on port 53");
         let made = script.methods().len();
         let second = turn_logins_for(&app, "alice", DeviceKey::Id(2), 10, LoginsFor::Direct).await;
         assert_eq!(second.refused, "", "limit {limit}");
@@ -581,6 +580,13 @@ async fn the_servers_own_logins_follow_the_limit() {
         } else {
             assert!(script.methods().len() > made, "a set of its own");
             assert_eq!(third.refused, crate::turn_logins::refusal::DEVICES);
+            // standalone it is the owner's switch that goes with the logins
+            crate::swgpanel::TEST_RUN_BY_SWG.with(|word| word.set(Some(false)));
+            for off in [true, false] {
+                app.db.write().await.net_dns_off = off;
+                let again = turn_logins_for(&app, "alice", DeviceKey::Id(1), 10, LoginsFor::Direct).await;
+                assert_eq!((again.refused.as_str(), again.no_dns), ("", off));
+            }
         }
     }
 }
