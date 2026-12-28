@@ -1471,6 +1471,32 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
 
         internal fun epochOf(prefs: Preferences): Int = prefs[PROFILE_EPOCH] ?: 0
 
+        private fun callLinks(prefs: Preferences, profile: Int): List<String> =
+            prefs[getProfileKey(VK_HASHES, profile)].orEmpty().split(Regex("[,\\s]+")).filter(String::isNotEmpty)
+
+        /**
+         * A link made for [profile] under [epoch], after its own ones; false, and nothing written, when a profile was deleted
+         * or added since: the slot may hold another connection by now, or none — and a write into an emptied one would refuse
+         * its «Вернуть» (restoreRemovedKeys).
+         */
+        internal fun addCallLinkKeys(prefs: MutablePreferences, profile: Int, link: String, epoch: Int): Boolean {
+            if (epochOf(prefs) != epoch) return false
+            val held = callLinks(prefs, profile)
+            if (link !in held) prefs[getProfileKey(VK_HASHES, profile)] = (held + link).joinToString(",")
+            return true
+        }
+
+        /**
+         * The sheet's [links] stored for [profile] — and, after them, a link stored since that the sheet never showed ([seen]:
+         * those it did): one made while the sheet was not looking is not lost to a save of older fields. The same links of each
+         * kind in the same order are left as they are stored ([LinkTabs.sameByKind]).
+         */
+        internal fun saveCallLinksKeys(prefs: MutablePreferences, profile: Int, links: List<String>, seen: Set<String>) {
+            val held = callLinks(prefs, profile)
+            val next = links + held.filter { it !in seen && it !in links }
+            if (!LinkTabs.sameByKind(held, next)) prefs[getProfileKey(VK_HASHES, profile)] = next.joinToString(",")
+        }
+
         /**
          * Deletes [profile]: every connection key, its VPS link with them; the VPS record stays (M-41). When it was the
          * connection, the row that stood before it on the main screen takes its place (connectionAfter; [gone] are the
@@ -4567,6 +4593,18 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
             val profile = selectedProfile(prefs)
             prefs[getProfileKey(VK_HASHES, profile)] = vkHashes
         }
+    }
+
+    /** Card p3-create-links: a link «Создать ссылку» made, into the connection it was asked for ([addCallLinkKeys]). */
+    internal suspend fun addCallLink(link: String, epoch: Int): Boolean {
+        var kept = false
+        dataStore.edit { prefs -> kept = addCallLinkKeys(prefs, selectedProfile(prefs), link, epoch) }
+        return kept
+    }
+
+    /** «Ссылки на звонки» saved: [saveCallLinksKeys]. */
+    internal suspend fun saveCallLinks(links: List<String>, seen: Set<String>) {
+        dataStore.edit { prefs -> saveCallLinksKeys(prefs, selectedProfile(prefs), links, seen) }
     }
 
     suspend fun saveExcludedApps(packages: String) {

@@ -597,7 +597,13 @@ private fun StreamsPerHash(view: TunnelView) {
     }
     val hashes = PerHashStreams.hashes(view.startHashes)
     val waiting = view.now(RunKey.STREAMS) { it.streams }
-    if (dynamic) {
+    if (hashes == 0) {
+        // no VK link a start would open streams on: said, never «× 3 = 0» (card p3-create-links)
+        Text(
+            stringResource(if (view.vkLinks > 0) R.string.tunnel_streams_links_dead else R.string.tunnel_streams_links_none),
+            style = Type.sub, color = if (view.vkLinks > 0) colors.warn else colors.muted,
+        )
+    } else if (dynamic) {
         if (waiting == null) {
             DynamicLine(
                 view,

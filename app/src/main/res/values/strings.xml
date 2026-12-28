@@ -841,6 +841,9 @@
     <!-- card p3-dynamic-old-server-line (the operator, 2026-12-11: «Всегда 20 — сервер не обновлён», no colon): a
          «Динамически» run on a server older than 2.6.0 holds its top for good -->
     <string name="tunnel_streams_held">Всегда %1$d — сервер не обновлён</string>
+    <!-- card p3-create-links: in place of «× 3 = 0», where a start has no VK link to open streams on -->
+    <string name="tunnel_streams_links_dead">Ссылки VK не работают: проверьте их.</string>
+    <string name="tunnel_streams_links_none">Ссылок VK нет.</string>
     <!-- «6 ссылок × 3 = 18 потоков»: the links a start uses, the streams on each, the total -->
     <string name="tunnel_streams_total">%1$s × %2$d = %3$s</string>
     <string name="tunnel_srtp_wrap_says">Без DTLS туннель меньше похож на звонок, а сервер с «Только DTLS» (так по умолчанию) его не примет. Выбирайте, только если с DTLS-SRTP он не подключается.</string>
@@ -881,6 +884,16 @@
     <string name="hashes_duplicate">Такая ссылка уже есть выше</string>
     <string name="hashes_clear">Очистить ссылку %1$d</string>
     <string name="hashes_paste">Вставить в ссылку %1$d</string>
+    <!-- card p3-create-links (the operator, 2026-12-26: «+» in every empty field) -->
+    <string name="hashes_make">Создать ссылку %1$d</string>
+    <string name="hashes_making">Создаём…</string>
+    <string name="hashes_make_teams_no_answer">Ссылка не создана: VK Teams не ответил. Попробуйте ещё раз.</string>
+    <string name="hashes_make_teams_wait">Ссылка не создана: VK Teams просит подождать. Попробуйте через минуту.</string>
+    <string name="hashes_make_teams_refused">Ссылка не создана: VK Teams отказал. Попробуйте позже.</string>
+    <string name="hashes_make_dion_no_answer">Комната не создана: Dion не ответил. Попробуйте ещё раз.</string>
+    <string name="hashes_make_dion_refused">Комната не создана: Dion отказал. Попробуйте позже.</string>
+    <string name="hashes_make_changed">Ссылка не сохранена: список подключений изменился. Попробуйте ещё раз.</string>
+    <string name="hashes_make_dion_sign_in">Комната не создана: вход в Dion закончился. Нажмите «+», чтобы войти.</string>
     <string name="hashes_unchecked">Не удалось проверить: %1$d. Эти поля остались без статуса.</string>
     <string name="hashes_check">Проверить актив</string>
     <string name="hashes_check_count">Проверить актив (%1$d)</string>

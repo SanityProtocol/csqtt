@@ -481,25 +481,56 @@ internal object DionSession {
         Moved.Done
     }
 
-    /** A room for [key]: its access token (refreshed first when it has under an hour), a slug, the room. The slug, or "". */
+    /** What asking Dion for a room became. */
+    sealed class Room {
+        data class Made(val slug: String) : Room() {
+            override fun toString(): String = "Made"
+        }
+
+        /** No answer: a room asked for may be there, and is not asked for again. */
+        data object NoAnswer : Room()
+
+        /** Dion answered with no room. */
+        data object Refused : Room()
+
+        /** No session to ask with: none held, or Dion refused it. */
+        data object Lost : Room()
+    }
+
+    /**
+     * «Создать ссылку» on the Dion tab (card p3-create-links): one more room in the selected account, for the link the user
+     * keeps. The account's own room («Свой звонок») stays what it is, and is never this one.
+     */
+    suspend fun extraRoom(store: DionKeep): Room = detached { store.dionSelectedAccount()?.let { newRoomLocked(store, it) } ?: Room.Lost }
+
+    /** [key]'s own room («Свой звонок»), made and kept as its room. The slug, or "". */
     private suspend fun makeRoomLocked(store: DionKeep, key: String): String {
-        val tokens = store.dionTokens(key) ?: return ""
-        val access = if ((DionApi.expiry(tokens.access) ?: 0L) - nowS() < REFRESH_UNDER_S) refreshLocked(store, key) ?: return "" else tokens.access
-        val slugAnswer = runCatching { transport.send(DionApi.slugGenerate(access)) }.getOrNull() ?: return ""
-        if (DionApi.lost(slugAnswer)) {
-            strike(store, key, tokens.sealedRefresh)
-            return ""
-        }
-        val slug = DionApi.slugOf(slugAnswer) ?: return ""
-        val made = runCatching { transport.send(DionApi.roomCreate(slug, access)) }.getOrNull() ?: return ""
-        if (DionApi.lost(made)) {
-            strike(store, key, tokens.sealedRefresh)
-            return ""
-        }
-        if (!DionApi.created(made, slug)) return ""
+        val slug = (newRoomLocked(store, key) as? Room.Made)?.slug ?: return ""
         store.dionRoomMade(key, slug)
         log("dion_room_made", "[DION] Комната Dion создана", false)
         return slug
+    }
+
+    /** A new room with [key]'s access token (refreshed first when it has under an hour): a slug, then the room, each asked for once. */
+    private suspend fun newRoomLocked(store: DionKeep, key: String): Room {
+        val tokens = store.dionTokens(key) ?: return Room.Lost
+        val access = if ((DionApi.expiry(tokens.access) ?: 0L) - nowS() < REFRESH_UNDER_S) {
+            refreshLocked(store, key) ?: return if (store.dionTokens(key) == null) Room.Lost else Room.NoAnswer
+        } else {
+            tokens.access
+        }
+        val slugAnswer = runCatching { transport.send(DionApi.slugGenerate(access)) }.getOrNull() ?: return Room.NoAnswer
+        if (DionApi.lost(slugAnswer)) {
+            strike(store, key, tokens.sealedRefresh)
+            return Room.Lost
+        }
+        val slug = DionApi.slugOf(slugAnswer) ?: return Room.Refused
+        val made = runCatching { transport.send(DionApi.roomCreate(slug, access)) }.getOrNull() ?: return Room.NoAnswer
+        if (DionApi.lost(made)) {
+            strike(store, key, tokens.sealedRefresh)
+            return Room.Lost
+        }
+        return if (DionApi.created(made, slug)) Room.Made(slug) else Room.Refused
     }
 
     /** One refresh of [key]: the new access token once the rotated pair is written; null otherwise. */

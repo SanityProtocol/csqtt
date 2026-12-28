@@ -203,6 +203,8 @@ internal class TunnelView(
     /** How many hashes a start would connect with ([hashesAStartUses]): what the «Потоки» zones are counted over. */
     val startHashes: Int,
     val results: Map<String, VkHashValidationStatus>,
+    /** The VK links the profile has in use, the ones a check found dead too: tells «none» from «none works» at a [startHashes] of 0. */
+    val vkLinks: Int,
     val running: Boolean,
     /**
      * The run, when the tunnel is on for this profile, and null when it is not (card p3-apply-bar). What is changed
@@ -391,6 +393,7 @@ internal fun TunnelTab(
         removedOwner = removedOwner, ownCount = ownCount,
         // «Потоки на ссылку»'s total: the VK links the account joins, never the guests' VK Teams links (the review's F9)
         startHashes = hashesAStartUses(ownerHashes.filterNot { it in removedOwner } + own, results).count(CallLinks::isVk), results = results,
+        vkLinks = hashesAStartUses(ownerHashes.filterNot { it in removedOwner } + own, emptyMap()).count(CallLinks::isVk),
         running = running, run = run,
         issues = issues,
         linkCalls = storedLink?.calls,

@@ -411,6 +411,33 @@ class DionAccountTest {
     }
 
     @Test
+    fun `a room for a link is one more room, never the account's own, and says why there is none`() = runBlocking {
+        val keep = FakeKeep()
+        assertEquals("no account", DionSession.Room.Lost, DionSession.extraRoom(keep))
+        keep.saveDionAccount("u1", access(60), refresh(30), NOW + 30 * 86400, "")
+        keep.dionRoomMade("u1", "own-room")
+        assertEquals(DionSession.Room.Made("new-room-1"), DionSession.extraRoom(keep))
+        assertEquals("the own room stays", "own-room", keep.dionRoomOf("u1"))
+        assertEquals(listOf("/conference/v1/events/slug/generate", "/conference/v1/events"), dion.paths())
+        // refused: asked for once, the session kept
+        dion.sent.clear()
+        dion.answer("/conference/v1/events", DionApi.Answer(500, ""))
+        assertEquals(DionSession.Room.Refused, DionSession.extraRoom(keep))
+        assertEquals("the room is asked for once", 1, dion.paths().count { it == "/conference/v1/events" })
+        // no answer to the creation: not asked again
+        dion.sent.clear()
+        DionSession.transport = DionApi.Transport { call -> if (call.url.endsWith("/events")) { dion.sent += call; error("timeout") } else dion.send(call) }
+        assertEquals(DionSession.Room.NoAnswer, DionSession.extraRoom(keep))
+        assertEquals(1, dion.paths().count { it == "/conference/v1/events" })
+        DionSession.transport = dion
+        // the session refused: struck, the own room kept
+        dion.answer("/conference/v1/events/slug/generate", DionApi.Answer(401, ""))
+        assertEquals(DionSession.Room.Lost, DionSession.extraRoom(keep))
+        assertNull(keep.dionTokens("u1"))
+        assertEquals("own-room", keep.dionRoomOf("u1"))
+    }
+
+    @Test
     fun `a twice-dead room leaves its account`() = runBlocking {
         // the review's F6: no third room in the run, and the next start does not take the dead one again
         val keep = FakeKeep()

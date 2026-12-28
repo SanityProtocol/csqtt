@@ -197,6 +197,10 @@ struct Arguments {
     /// Card p3-share-pairing: one job with the phone's own Wireless debugging (adb.rs) — on stdin, an `ADB` event back
     #[arg(long, default_value_t = false)]
     adb: bool,
+    /// Card p3-create-links: «Создать ссылку» on the VK Teams tab — a guest makes one call with a join link and hangs up; a
+    /// `TEAMS_LINK` event, no session
+    #[arg(long = "make-teams-link", default_value_t = false)]
+    make_teams_link: bool,
     #[arg(long = "domain-routing", default_value_t = false)]
     domain_routing: bool,
     #[arg(long = "template-domains", default_value_t = false)]
@@ -317,6 +321,9 @@ async fn run(arguments: Arguments) -> Result<i32> {
         let ended = ping::run(profiles::profile(&arguments.fingerprint, &device_key), Events::from_env(), cancel).await;
         parent.abort();
         return ended;
+    }
+    if arguments.make_teams_link {
+        return run_make_teams_link(&arguments).await;
     }
     if arguments.adb {
         let cancel = CancellationToken::new();
@@ -1224,6 +1231,7 @@ fn normalize_cli_argument(argument: String) -> String {
         "validate-vk-hashes",
         "ping",
         "adb",
+        "make-teams-link",
         "domain-routing",
         "template-domains",
         "domain-whitelist",
@@ -1380,6 +1388,26 @@ fn route_token_answers(
         }
     });
     receiver
+}
+
+/// «Создать ссылку» on the VK Teams tab (card p3-create-links): one guest's call with a join link, hung up at once.
+async fn run_make_teams_link(arguments: &Arguments) -> Result<i32> {
+    // the install's browser version, as on its runs
+    let device_key = std::env::var(crate::protocol::DEVICE_KEY_ENV).unwrap_or_default();
+    let transport = vk_account::HttpTransport::new(&profiles::profile(&arguments.fingerprint, &device_key))?;
+    let cancel = CancellationToken::new();
+    let parent = start_parent_monitor(cancel.clone());
+    let guests = vk_guest::Guests::new(Box::new(transport));
+    let made = tokio::select! {
+        _ = cancel.cancelled() => return Ok(EXIT_NORMAL),
+        made = guests.make_link() => made,
+    };
+    parent.abort();
+    Events::from_env().teams_link(match made {
+        Ok(link) => serde_json::json!({"link": link}),
+        Err(error) => serde_json::json!({"why": error.link_reason(), "detail": error.to_string()}),
+    });
+    Ok(EXIT_NORMAL)
 }
 
 /// The «Хеши» sheet's «Проверить» (§3.8): each hash's call asked with the account's token (`getCallPreview`, which
