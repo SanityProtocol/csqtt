@@ -116,6 +116,7 @@ struct Held {
     groups: Vec<Vec<Login>>,
     /// per group, how many fetches it has had: the next takes login `taken % len`
     taken: Vec<usize>,
+    no_dns: bool,
 }
 
 /// The logins this run holds, and how to ask the server for more.
@@ -157,6 +158,7 @@ impl ServerLogins {
         let mut held = self.held.lock().unwrap_or_else(|error| error.into_inner());
         held.taken = vec![0; groups.len()];
         held.groups = groups;
+        held.no_dns = logins.no_dns;
     }
 
     /// The run's target workers and its scale signal: a push that brings more groups raises the target to them.
@@ -187,7 +189,7 @@ impl ServerLogins {
     fn take(&self, group: usize) -> Option<Login> {
         let now = now_secs();
         let mut held = self.held.lock().unwrap_or_else(|error| error.into_inner());
-        let Held { groups, taken } = &mut *held;
+        let Held { groups, taken, .. } = &mut *held;
         let logins: Vec<&Login> = groups.get(group)?.iter().filter(|login| login.until > now).collect();
         if logins.is_empty() {
             return None;
@@ -213,7 +215,8 @@ impl ServerLogins {
             if self.take_peek(group) {
                 // another group's fetch brought them meanwhile
             } else {
-                let logins = request(self.peer, &self.password, self.device, self.streams, self.direct_timeout)
+                let no_dns = self.held.lock().unwrap_or_else(|error| error.into_inner()).no_dns;
+                let logins = request(self.peer, no_dns, &self.password, self.device, self.streams, self.direct_timeout)
                     .await
                     .context("логины с сервера")?;
                 if !logins.refused.is_empty() {
@@ -287,9 +290,13 @@ async fn answer_on(socket: tokio::net::UdpSocket, ask: turn_logins::Ask, keys: A
 /// that lets single exchanges through, the repeats of one socket are what it cuts. The server knows an ask by its address,
 /// not its port (`vk_server::take_direct`).
 /// Card p3-dns-question: when no answer has come for a few seconds the same ask goes through the network's DNS too
-/// ([`crate::dns_ask`]), until `timeout`.
-pub async fn request(peer: SocketAddr, password: &str, device: Option<u128>, streams: u32, timeout: Duration) -> Result<Logins> {
-    request_by(peer, crate::dns_ask::Way::to(peer), password, device, streams, timeout).await
+/// ([`crate::dns_ask`]), until `timeout` — never with `no_dns`, the owner's word in the logins last held.
+pub async fn request(peer: SocketAddr, no_dns: bool, password: &str, device: Option<u128>, streams: u32, timeout: Duration) -> Result<Logins> {
+    request_by(peer, dns_way(peer, no_dns), password, device, streams, timeout).await
+}
+
+fn dns_way(peer: SocketAddr, no_dns: bool) -> Option<crate::dns_ask::Way> {
+    if no_dns { None } else { crate::dns_ask::Way::to(peer) }
 }
 
 async fn request_by(
@@ -358,7 +365,8 @@ pub async fn for_start(
         crate::log_error!("[С СЕРВЕРА] Логины из памяти приложения: групп {}", usable.len());
         return Ok((cached.expect("usable came from it"), false));
     }
-    match request(peer, password, device, streams, timeout).await {
+    let no_dns = cached.as_ref().is_some_and(|logins| logins.no_dns);
+    match request(peer, no_dns, password, device, streams, timeout).await {
         Ok(logins) if logins.refused.is_empty() && !logins.groups.is_empty() => Ok((logins, true)),
         // the server said no for now, but kept logins still run: they do (D6 is for none usable; the review's F12) —
         // not for a refused password or the device limit, where no way to the server works
@@ -407,7 +415,7 @@ mod tests {
     }
 
     fn logins(groups: Vec<Vec<Login>>) -> Logins {
-        Logins { version: turn_logins::VERSION, streams: (groups.len() * 10) as u32, groups, refused: String::new() }
+        Logins { version: turn_logins::VERSION, streams: (groups.len() * 10) as u32, groups, ..Default::default() }
     }
 
     fn held(groups: Vec<Vec<Login>>) -> Arc<ServerLogins> {
@@ -520,7 +528,7 @@ mod tests {
             }
             from.iter().map(|address| address.port()).collect::<std::collections::HashSet<_>>().len()
         });
-        assert_eq!(request(peer, "pw", None, 30, Duration::from_secs(10)).await.unwrap(), answer);
+        assert_eq!(request(peer, false, "pw", None, 30, Duration::from_secs(10)).await.unwrap(), answer);
         assert_eq!(ports.await.unwrap(), 3, "three tries, three ports");
     }
 
@@ -598,6 +606,25 @@ mod tests {
     }
 
     #[test]
+    fn the_owners_word_against_the_dns_way_comes_with_the_logins_and_goes_with_them() {
+        let peer: SocketAddr = "203.0.113.7:46000".parse().unwrap();
+        assert!(dns_way(peer, false).is_some() && dns_way(peer, true).is_none());
+        let open = logins(vec![vec![login("a", now_secs() + 3600)]]);
+        let closed = serde_json::to_string(&Logins { no_dns: true, ..open.clone() }).unwrap();
+        let run = held(open.groups.clone());
+        let said = |run: &Arc<ServerLogins>| run.held.lock().unwrap().no_dns;
+        assert!(!said(&run));
+        let events = Events::new(true);
+        take_push(&closed, &events, Some(&run));
+        assert!(said(&run));
+        // an older server says nothing of it
+        let open = serde_json::to_string(&open).unwrap();
+        assert!(!open.contains("no_dns"));
+        take_push(&open, &events, Some(&run));
+        assert!(!said(&run));
+    }
+
+    #[test]
     fn a_run_that_only_keeps_the_servers_logins_tells_the_app_of_them_and_never_of_a_refusal() {
         let kinds = |events: &Events| events.captured().into_iter().map(|(kind, _)| kind).collect::<Vec<_>>();
         let good = serde_json::to_string(&logins(vec![vec![login("a", now_secs() + 3600)]])).unwrap();
@@ -658,7 +685,7 @@ mod tests {
                 server.send_to(&part, from).await.unwrap();
             }
         });
-        let got = request(peer, "pw", Some(5), 30, Duration::from_secs(5)).await.unwrap();
+        let got = request(peer, false, "pw", Some(5), 30, Duration::from_secs(5)).await.unwrap();
         assert_eq!(got, answer);
         served.await.unwrap();
         // a refusal for now (busy) with kept logins still usable: the run goes on them (the review's F12); a refused

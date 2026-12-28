@@ -5247,7 +5247,7 @@ async fn turn_logins_for(
     let refused = |why: &str| Logins { version: VERSION, refused: why.to_owned(), ..Default::default() };
     let asked_as = device.id();
     let direct = way == LoginsFor::Direct;
-    let (limit, device, asker, order) = {
+    let (limit, device, asker, order, no_dns) = {
         let db = app.db.read().await;
         let Ok(access) = getconf_credential_access(&db, password) else {
             return refused(refusal::DENIED);
@@ -5279,12 +5279,13 @@ async fn turn_logins_for(
             return refused(if why == crate::owner_controls::DENIED_DEACTIVATED { refusal::DENIED } else { refusal::DEVICES });
         }
         // the provider order and the Dion room (card p3-dion) from this snapshot: the server keeps no copy of either
-        (resolve_worker_limit_access(&db, &access).unwrap_or(u32::from(MAX_STREAM_WORKERS_U16)), device, asker, db.call_order())
+        (resolve_worker_limit_access(&db, &access).unwrap_or(u32::from(MAX_STREAM_WORKERS_U16)), device, asker, db.call_order(), db.net_dns_off)
     };
     let (now, limit) = turn_logins_streams(streams, limit, direct);
     match app.vk.issue_in(password, device, now, asker, &order).await {
         Ok(mut logins) => {
             logins.streams = limit;
+            logins.no_dns = no_dns;
             logins
         }
         Err(why) => {

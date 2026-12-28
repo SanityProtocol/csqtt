@@ -35,6 +35,7 @@ fn full() -> Database {
         link_title: Some("{client} на {server}".into()),
         ice_lock_off: true,
         dtls_only_off: true,
+        net_dns_off: true,
         ice_count_since: 21,
         ice_count_seen: 22,
         main_old_app_at: Some(23),
@@ -214,7 +215,8 @@ fn the_kept_files_of_this_version_still_open() {
     for (file, password) in [(&include_bytes!("testdata/backup-1-open.json")[..], None), (&include_bytes!("testdata/backup-1-locked.json")[..], Some(PASSWORD))] {
         let back = opened(file, password);
         assert_eq!((back.store.passwords.len(), back.store.groups["g9"].name.as_str(), back.server.port), (2, "Друзья", 46000));
-        assert_eq!(json(&back.store), json(&full()));
+        // older than the switch of the way through DNS, which is on where a file says nothing of it
+        assert_eq!(json(&back.store), json(&Database { net_dns_off: false, ..full() }));
         assert_eq!(back.secrets, password.and(with_accounts(full()).secrets));
     }
 }
@@ -638,7 +640,7 @@ async fn a_file_of_2_5_or_2_6_0_restores_what_it_has_and_names_what_it_has_not()
     let plan_of = list_of(&app, &file).await;
     assert_eq!((plan_of.changes.gone.as_slice(), plan_of.changes.back.as_slice()), (&["Борис".to_owned()][..], &["Старый".to_owned()][..]));
     assert_eq!(plan_of.missing, ["звонки и провайдер", "название подключения", "подключений одновременно", "настройки клиентов", "«Только новые приложения»", "«Привязка к устройству»",
-        "защита от сканеров", "локальный прокси", "сообщения", "логи", "настройки владельца", "входы VK и Dion", "сертификат панели"]);
+        "запасной путь через DNS", "защита от сканеров", "локальный прокси", "сообщения", "логи", "настройки владельца", "входы VK и Dion", "сертификат панели"]);
     done(&app, &file).await;
     let now = load_database(&app.config_dir).unwrap();
     assert_eq!(now.passwords.keys().collect::<Vec<_>>(), ["key-anna", "key-old"]);

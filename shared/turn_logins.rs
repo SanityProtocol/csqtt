@@ -62,6 +62,10 @@ pub struct Logins {
     pub streams: u32,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub refused: String,
+    /// The owner closed the way through the network's DNS (card p3-dns-question): a client that keeps these logins asks no
+    /// name of this server, not even once they have ended.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub no_dns: bool,
 }
 
 /// Why a server that knows the password gives no logins.
@@ -454,7 +458,7 @@ fn unpack(plain: &[u8]) -> Option<Logins> {
     } else {
         vec![of(urls)]
     };
-    Some(Logins { version: VERSION, groups: vec![group], streams, refused: String::new() })
+    Some(Logins { version: VERSION, groups: vec![group], streams, ..Default::default() })
 }
 
 /// A client's collector of one answer: the datagrams of an answer to its ask, in any order; the logins once every part
@@ -528,7 +532,7 @@ mod tests {
             version: VERSION,
             groups: (0..groups).map(|g| vec![login(&format!("{g}a-1764889911:abcdefghijklmnopqrstuvwxyz0123456789"), 9), login(&format!("{g}b"), 9)]).collect(),
             streams: (groups * 10) as u32,
-            refused: String::new(),
+            ..Default::default()
         }
     }
 
@@ -553,7 +557,7 @@ mod tests {
     }
 
     fn group_of(group: Vec<Login>) -> Logins {
-        Logins { version: VERSION, groups: vec![group], streams: 30, refused: String::new() }
+        Logins { version: VERSION, groups: vec![group], streams: 30, ..Default::default() }
     }
 
     #[test]

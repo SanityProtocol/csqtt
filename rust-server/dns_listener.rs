@@ -66,7 +66,20 @@ pub enum Found {
     Unknown,
 }
 
+/// What the check found last; None while the way is closed or not looked at yet.
+pub fn found() -> Option<Found> {
+    crate::lock_unpoison(&FOUND).clone()
+}
+
+pub fn look_again() {
+    LOOK.notify_one();
+}
+
 impl Found {
+    pub fn works(&self) -> bool {
+        *self == Self::Works
+    }
+
     pub fn words(&self) -> String {
         match self {
             Self::Works => "Работает".to_owned(),
@@ -81,6 +94,8 @@ impl Found {
 }
 
 static FOUND: Mutex<Option<Found>> = Mutex::new(None);
+/// The owner changed something: the keeper looks at once.
+static LOOK: tokio::sync::Notify = tokio::sync::Notify::const_new();
 /// The address whose port 53 the firewall lets in for this server.
 static OPENED: Mutex<Option<Ipv4Addr>> = Mutex::new(None);
 
@@ -100,7 +115,10 @@ pub async fn keeper(app: Arc<App>) {
     let mut tried: Option<Instant> = None;
     let mut checked: Option<Instant> = None;
     loop {
-        let wanted = app.db.read().await.vk_calls() == crate::model::VK_CALLS_SERVER;
+        let wanted = {
+            let db = app.db.read().await;
+            db.vk_calls() == crate::model::VK_CALLS_SERVER && !db.net_dns_off
+        };
         let own = if wanted { own_address(&app).await } else { None };
         if listening.as_ref().is_some_and(|now| Some(now.own) != own || now.task.is_finished()) {
             stop().await;
@@ -109,7 +127,7 @@ pub async fn keeper(app: Arc<App>) {
         let Some(own) = own else {
             (elsewhere, tried, checked) = (None, None, None);
             say(&app, wanted.then_some(Found::NoAddress));
-            tokio::time::sleep(HERE_EVERY).await;
+            rest().await;
             continue;
         };
         if let Some(now) = &listening {
@@ -160,8 +178,12 @@ pub async fn keeper(app: Arc<App>) {
             let address = dialled_address(&app).await.unwrap_or(own);
             say(&app, Some(check(address, &RESOLVERS).await));
         }
-        tokio::time::sleep(HERE_EVERY).await;
+        rest().await;
     }
+}
+
+async fn rest() {
+    let _ = tokio::time::timeout(HERE_EVERY, LOOK.notified()).await;
 }
 
 /// The server stops, or lets the port go: the firewall is closed again.

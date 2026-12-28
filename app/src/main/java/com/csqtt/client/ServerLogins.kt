@@ -25,10 +25,14 @@ internal object ServerLoginsCache {
         root.keys().asSequence().toList().forEach { name ->
             if ((root.optJSONObject(name)?.optLong("u") ?: 0L) <= nowSecs) root.remove(name)
         }
-        val until = lastEnd(json)
+        // card p3-dns-question: the owner's «no DNS» holds after the logins have ended, whichever server is used meanwhile
+        val until = if (noDns(json)) Long.MAX_VALUE else lastEnd(json)
         if (until > nowSecs) root.put(key(peer, password), JSONObject().put("l", encrypt(json)).put("u", until))
         return root.toString()
     }
+
+    /** Whether the owner closed the way through the network's DNS: the core reads it from the logins it is given back. */
+    private fun noDns(json: String): Boolean = runCatching { JSONObject(json).optBoolean("no_dns") }.getOrDefault(false)
 
     /** When the last login of the server's JSON ends (unix s); 0 for none. */
     fun lastEnd(json: String): Long = runCatching {

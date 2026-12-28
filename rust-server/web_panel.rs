@@ -119,6 +119,9 @@ struct SettingsRequest {
     /// «Только DTLS» (card p3-server-panel-fixes)
     #[serde(default)]
     dtls_only: Option<bool>,
+    /// «Запасной путь через DNS» (card p3-dns-question)
+    #[serde(default)]
+    net_dns: Option<bool>,
     /// «Название подключения» (card p3-link-titles): the template, `{client}` = «Имя клиента»
     #[serde(default)]
     link_title: Option<String>,
@@ -1547,6 +1550,11 @@ async fn settings_get(State(state): State<WebState>) -> impl IntoResponse {
         "strict_apps": switch_view(&db, db.strict_apps, |entry| entry.no_word_at, now()),
         "bind_devices": switch_view(&db, db.bind_devices, |entry| entry.no_id_at, now()),
         "client_set": &db.client_set,
+        // card p3-dns-question: the switch, and what the server's own check found last (null: not looked yet, or off)
+        "net_dns": {
+            "on": !db.net_dns_off,
+            "found": crate::dns_listener::found().map(|found| serde_json::json!({ "works": found.works(), "words": found.words() })),
+        },
     }))
 }
 
@@ -1888,6 +1896,9 @@ async fn settings_post(
         if let Some(on) = request.dtls_only {
             db.dtls_only_off = !on;
         }
+        if let Some(on) = request.net_dns {
+            db.net_dns_off = !on;
+        }
         if let Some(template) = request.link_title {
             db.set_link_title(template);
         }
@@ -1946,6 +1957,13 @@ async fn settings_post(
     // D21) and its Dion room (card p3-dion)
     if request.vk_calls.is_some() || request.prov.is_some() {
         state.app.vk.teams_wake.notify_one();
+    }
+    // card p3-dns-question: port 53 is taken or let go now, and looked at
+    if request.vk_calls.is_some() || request.net_dns.is_some() {
+        crate::dns_listener::look_again();
+    }
+    if let Some(on) = request.net_dns {
+        log_event(&state.app, "INFO", "DNS", if on { "Запасной путь через DNS включён" } else { "Запасной путь через DNS выключен" });
     }
     let main_password_changed = retired_main_password.is_some();
     if let Some(password) = retired_main_password
@@ -3095,6 +3113,9 @@ struct ServerExportData {
     strict_apps: Option<bool>,
     #[serde(default)]
     bind_devices: Option<bool>,
+    /// «Запасной путь через DNS» (card p3-dns-question); a file without it keeps the server's own
+    #[serde(default)]
+    net_dns: Option<bool>,
     #[serde(default)]
     client_set: Option<ClientSet>,
     #[serde(default)]
@@ -3181,6 +3202,7 @@ fn export_of(db: &model::Database, exported_at: i64) -> ServerExportData {
         device_limit: Some(db.server_device_limit()),
         strict_apps: Some(db.strict_apps),
         bind_devices: Some(db.bind_devices),
+        net_dns: Some(!db.net_dns_off),
         client_set: Some(db.client_set.clone()),
         groups: db.groups.clone(),
         routing_rules: db.routing_rules.clone(),
@@ -3278,6 +3300,9 @@ fn import_settings(db: &mut model::Database, export: &ServerExportData, vk_works
     }
     if let Some(on) = export.bind_devices {
         db.set_bind_devices(on);
+    }
+    if let Some(on) = export.net_dns {
+        db.net_dns_off = !on;
     }
     if let Some(set) = &export.client_set {
         db.client_set = set.clone().cleaned();
@@ -3380,6 +3405,7 @@ async fn api_import_post(
     if let Err(response) = wait_for_persistence(&state, revision).await {
         return response;
     }
+    crate::dns_listener::look_again();
     if let Some(dns) = applied_dns {
         *state.app.dns.write().await = dns;
         let _ = crate::protocol::broadcast_tunnel_configuration(&state.app).await;
@@ -9404,6 +9430,19 @@ const PANEL_HTML: &str = concat!(
                     <span class="hint">Чьи серверы несут трафик: VK или Dion. Когда основной не пускает, берётся запасной.</span>
                     <span class="hint" id="provNow" style="display: none;"></span>
                 </div>
+                <div class="input-group" id="netDnsGroup" style="display: none;">
+                    <div class="toggle-row">
+                        <label for="netDnsToggle">Запасной путь через DNS</label>
+                        <label class="switch">
+                            <input type="checkbox" id="netDnsToggle" disabled onchange="saveNetDns()">
+                            <span class="slider"></span>
+                        </label>
+                    </div>
+                    <span class="s">Если сеть не пускает приложение к серверу, оно попросит звонок через DNS этой сети. Адрес сервера при этом виден тем, кто ведёт этот DNS.</span>
+                    <div class="cells" style="margin-top: 8px;">
+                        <div class="cell dense"><svg class="ic" aria-hidden="true"><use id="netDnsIcon" href="#i-check"></use></svg><span class="grow"><span class="t" id="netDnsLine"></span></span></div>
+                    </div>
+                </div>
             </div>
             <div class="card">
                 <h3>Название подключения</h3>
@@ -10263,7 +10302,7 @@ const PANEL_HTML: &str = concat!(
                 </div>
                 <div class="api-card-body">
                     <p style="font-size: 12px; color: var(--text-muted);">
-                        Получение и сохранение настроек: главный пароль, DNS, интервал автоперезапуска, ссылки VK сервера (<code>vk_hashes</code>), звонки (<code>vk_calls</code>: own, hashes, server), провайдер (<code>prov</code>: vk, dion), защита от сканеров (<code>ice_lock</code> — проверка по DTLS, <code>dtls_only</code> — только DTLS), подключений одновременно у ключей без своего значения (<code>device_limit</code>: 1–100), только новые приложения, которые соблюдают ограничения (<code>strict_apps</code>), привязка к устройству (<code>bind_devices</code>), настройки клиентов, заданные сервером (<code>client_set</code>: <code>{ "calls": true, "prov": true, "streams": 0, "dns": true, "lan": false }</code>, только заданные), название подключения (<code>link_title</code>: шаблон с <code>{client}</code>, <code>{group}</code>, <code>{server}</code>; <code>{client}</code> — имя клиента, по умолчанию; пустой — без названия). GET также отдаёт ссылки VK Teams и комнату Dion сервера. <code>POST /api/settings/link-title-preview</code> с <code>{"link_title": …}</code> возвращает пример названия, не сохраняя шаблон.
+                        Получение и сохранение настроек: главный пароль, DNS, интервал автоперезапуска, ссылки VK сервера (<code>vk_hashes</code>), звонки (<code>vk_calls</code>: own, hashes, server), провайдер (<code>prov</code>: vk, dion), защита от сканеров (<code>ice_lock</code> — проверка по DTLS, <code>dtls_only</code> — только DTLS), запасной путь через DNS сети (<code>net_dns</code>), подключений одновременно у ключей без своего значения (<code>device_limit</code>: 1–100), только новые приложения, которые соблюдают ограничения (<code>strict_apps</code>), привязка к устройству (<code>bind_devices</code>), настройки клиентов, заданные сервером (<code>client_set</code>: <code>{ "calls": true, "prov": true, "streams": 0, "dns": true, "lan": false }</code>, только заданные), название подключения (<code>link_title</code>: шаблон с <code>{client}</code>, <code>{group}</code>, <code>{server}</code>; <code>{client}</code> — имя клиента, по умолчанию; пустой — без названия). GET также отдаёт ссылки VK Teams и комнату Dion сервера. <code>POST /api/settings/link-title-preview</code> с <code>{"link_title": …}</code> возвращает пример названия, не сохраняя шаблон.
                     </p>
                 </div>
             </div>
@@ -12604,6 +12643,8 @@ const PANEL_HTML: &str = concat!(
                 // reads them again by itself, nothing else of the page
                 refreshTeamsLinks();
                 if (value === 'hashes') setTimeout(refreshTeamsLinks, 10000);
+                // the server takes port 53 and looks at the way through DNS
+                if (value === 'server') for (const wait of [5000, 30000]) setTimeout(refreshTeamsLinks, wait);
             } else {
                 if (select) select.value = savedVkCalls;
                 const why = r.status === 409 ? await r.text() : '';
@@ -12717,7 +12758,33 @@ const PANEL_HTML: &str = concat!(
             renderDionAccount(x.dion_account, x.dion_room);
             renderVkAccount(x.vk_account);
             renderProv(x);
+            renderNetDns(x);
             renderTeamsLinks();
+        }
+
+        // «Запасной путь через DNS» (card p3-dns-question): shown while «Звонки» is «С сервера»; what the server's own check found
+        // is under it. The server needs some seconds to look after a change, so the line is read again
+        function renderNetDns(x) {
+            const group = document.getElementById('netDnsGroup');
+            if (!group || !x.net_dns) return;
+            group.style.display = savedVkCalls === 'server' ? '' : 'none';
+            const { on, found } = x.net_dns, toggle = document.getElementById('netDnsToggle');
+            toggle.checked = on;
+            toggle.disabled = false;
+            const words = !on ? 'Выключен. Приложения узнают об этом при подключении.' : found ? found.words : 'Проверяется…';
+            iceLine('netDnsIcon', 'netDnsLine', on && found && found.works ? 'check' : on && found ? 'alert' : 'info', words);
+        }
+        async function saveNetDns() {
+            const toggle = document.getElementById('netDnsToggle'), on = toggle.checked;
+            const r = await api('/api/settings', { method: 'POST', body: JSON.stringify({ net_dns: on }) });
+            if (!r.ok) {
+                toggle.checked = !on;
+                showToast('Не удалось сохранить «Запасной путь через DNS»', 'error');
+                return;
+            }
+            showToast(on ? 'Запасной путь через DNS включён' : 'Запасной путь через DNS выключен');
+            await refreshTeamsLinks();
+            if (on) for (const wait of [5000, 30000]) setTimeout(refreshTeamsLinks, wait);
         }
 
         // «Провайдер» (card p3-dion, D35–D37): VK or Dion, the other the reserve — under every way (card p3-dion-account,
@@ -15403,7 +15470,7 @@ pub(crate) mod tests {
         let parsed: super::ServerExportData = serde_json::from_str(older).unwrap();
         assert_eq!(parsed.vk_calls, "");
         assert_eq!(parsed.prov, "", "an older file names no provider: the server keeps its own");
-        assert_eq!((parsed.strict_apps, parsed.bind_devices, parsed.client_set), (None, None, None));
+        assert_eq!((parsed.strict_apps, parsed.bind_devices, parsed.net_dns, parsed.client_set), (None, None, None, None));
     }
 
     /// Card p3-controls-panel: the files «Импорт и экспорт» wrote until 2.6.1 — both boxes, «Клиенты» alone, «Настройки» alone —
@@ -15416,7 +15483,7 @@ pub(crate) mod tests {
         let clients = set(&["clients", "groups", "routing_rules"]);
         let settings = set(&[
             "main_password", "dns", "dns_provider", "auto_restart_interval_hours", "vk_access_token", "vk_hashes", "vk_calls", "prov",
-            "link_title", "device_limit", "strict_apps", "bind_devices", "client_set",
+            "link_title", "device_limit", "strict_apps", "bind_devices", "net_dns", "client_set",
         ]);
 
         let app = router_app("");
@@ -15424,7 +15491,7 @@ pub(crate) mod tests {
             let mut db = app.db.write().await;
             db.main_password = "the-exported-main-1".to_owned();
             db.dns = "9.9.9.9, 1.1.1.1".to_owned();
-            (db.strict_apps, db.device_limit) = (true, Some(7));
+            (db.strict_apps, db.device_limit, db.net_dns_off) = (true, Some(7), true);
             db.set_bind_devices(true);
             db.client_set = crate::owner_controls::ClientSet { calls: true, streams: Some(0), lan: Some(false), ..Default::default() };
             db.passwords.insert("an-exported-key-1".to_owned(), crate::model::PasswordEntry { name: "Маша".into(), group_id: "g9".into(), ..Default::default() });
@@ -15459,6 +15526,7 @@ pub(crate) mod tests {
             let from = if with_settings { app.db.read().await.clone() } else { before };
             assert_eq!((&db.main_password, &db.dns, &db.dns_provider), (&from.main_password, &from.dns, &from.dns_provider));
             assert_eq!((db.strict_apps, db.bind_devices, &db.client_set), (from.strict_apps, from.bind_devices, &from.client_set));
+            assert_eq!(db.net_dns_off, from.net_dns_off);
             assert_eq!(db.server_device_limit(), from.server_device_limit());
             let _ = std::fs::remove_dir_all(&other.config_dir);
         }
@@ -15868,6 +15936,7 @@ pub(crate) mod tests {
                 "saveGroupSettings",
                 "saveLinkTitle",
                 "saveMainPassword",
+                "saveNetDns",
                 "saveNoticeEdit",
                 "saveProfileDlg",
                 "saveProv",
@@ -16413,9 +16482,12 @@ pub(crate) mod tests {
         phone(3, "owner-main-password", 0xc, false);
         assert_eq!(settings(serde_json::json!({"client_set": set, "strict_apps": true, "bind_devices": true})).await.status(), ok);
         assert_eq!(on(), [2, 3], "the switch ends what came without the word, but not the owner's own");
-        // a save of something else keeps all three
+        assert_eq!(shown().await["net_dns"]["on"], true, "on by itself");
+        assert_eq!(settings(serde_json::json!({"net_dns": false})).await.status(), ok);
+        // a save of something else keeps all four
         assert_eq!(settings(serde_json::json!({"device_limit": 2})).await.status(), ok);
         let now_shown = shown().await;
+        assert_eq!(now_shown["net_dns"]["on"], false);
         assert_eq!(
             (&now_shown["strict_apps"]["on"], &now_shown["bind_devices"]["on"], &now_shown["client_set"]),
             (&true.into(), &true.into(), &set)

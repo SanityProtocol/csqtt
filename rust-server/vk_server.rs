@@ -1388,7 +1388,7 @@ impl VkServer {
             version: turn_logins::VERSION,
             streams: (groups.len() as u32 * STREAMS_PER_GROUP).min(streams.max(1)),
             groups,
-            refused: String::new(),
+            ..Default::default()
         })
     }
 

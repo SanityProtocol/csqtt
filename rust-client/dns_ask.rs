@@ -156,7 +156,7 @@ mod tests {
             until: crate::server_logins::now_secs() + 3600,
             kind: turn_logins::KIND_TEAMS.into(),
         };
-        Logins { version: turn_logins::VERSION, groups: vec![vec![login]], streams: 30, refused: String::new() }
+        Logins { version: turn_logins::VERSION, groups: vec![vec![login]], streams: 30, ..Default::default() }
     }
 
     fn zones() -> [String; 1] {

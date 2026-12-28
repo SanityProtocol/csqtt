@@ -48,6 +48,18 @@ class ServerCallsTest {
     }
 
     @Test
+    fun `the owner's word against the DNS way outlives the logins it came with, until the server takes it back`() {
+        val now = 1_000_000L
+        val closed = JSONObject(logins(now + 3600)).put("no_dns", true).toString()
+        val stored = ServerLoginsCache.write(null, "a:1", "pw", closed, encrypt, now)
+        val later = ServerLoginsCache.write(stored, "b:1", "pw", logins(now + 900_000), encrypt, now + 7200)
+        assertTrue(JSONObject(ServerLoginsCache.read(later, "a:1", "pw", decrypt)).getBoolean("no_dns"))
+        assertFalse(ServerLoginsCache.usable(ServerLoginsCache.read(later, "a:1", "pw", decrypt), now + 7200))
+        val open = ServerLoginsCache.write(later, "a:1", "pw", logins(now + 8000), encrypt, now + 7200)
+        assertEquals("", ServerLoginsCache.read(ServerLoginsCache.write(open, "b:1", "pw", logins(now + 900_000), encrypt, now + 9000), "a:1", "pw", decrypt))
+    }
+
+    @Test
     fun `a link says «С сервера» with calls=server and no panel port`() {
         val link = com.csqtt.client.ui.legacy.utils.formatCsqttLink("203.0.113.5", 46000, "pw-1234567890", calls = "server")
         assertEquals("server", com.csqtt.client.ui.legacy.utils.parseCsqttLink(link)?.calls)

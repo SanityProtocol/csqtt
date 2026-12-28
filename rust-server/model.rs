@@ -537,6 +537,10 @@ pub struct Database {
     /// no answer. ON unless switched off, as `ice_lock_off`: meta row `dtls_only`, desired.json's `dtls_only`
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub dtls_only_off: bool,
+    /// Card p3-dns-question: «С сервера» through the network's DNS. ON unless switched off, as `ice_lock_off`: meta row
+    /// `net_dns`. Off, port 53 is let go and the clients are told with their logins to ask no name of this server
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub net_dns_off: bool,
     /// Card p3-ice-in-channel: when (Unix s) this server started counting the keys the lock would cut — at the first
     /// start of a build with the card, and again at a start after no such build ran for over a day (`ice_count_seen`, the
     /// review's F2: an older build counts nothing); the panel says counting started then while it is under 7 days old
@@ -2024,6 +2028,7 @@ fn write_database_snapshot(connection: &mut Connection, db: &Database) -> Result
     for (key, value) in [
         ("ice_lock", switch(db.ice_lock_off)),
         ("dtls_only", switch(db.dtls_only_off)),
+        ("net_dns", switch(db.net_dns_off)),
         ("ice_count_since", (db.ice_count_since != 0).then(|| db.ice_count_since.to_string())),
         ("ice_count_seen", (db.ice_count_seen != 0).then(|| db.ice_count_seen.to_string())),
         ("ice_unknown", (!db.ice_unknown.is_empty()).then(|| db.ice_unknown.clone())),
@@ -2406,6 +2411,7 @@ fn read_database_snapshot(config_dir: &Path) -> Result<Database> {
                 "logging_active" => db.logging_active = Some(value == "1"),
                 "ice_lock" => db.ice_lock_off = value == "0",
                 "dtls_only" => db.dtls_only_off = value == "0",
+                "net_dns" => db.net_dns_off = value == "0",
                 "ice_count_since" => db.ice_count_since = value.parse().unwrap_or_default(),
                 "ice_count_seen" => db.ice_count_seen = value.parse().unwrap_or_default(),
                 "ice_unknown" => db.ice_unknown = value,
