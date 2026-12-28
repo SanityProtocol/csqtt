@@ -582,6 +582,8 @@ pub struct VkServer {
     pushes: StdMutex<HashMap<(String, DeviceKey), u64>>,
     /// Card p3-teams-links: wakes the keeper of the server's VK Teams links at once (the way became «По ссылкам»)
     pub teams_wake: tokio::sync::Notify,
+    /// Card p3-keeper-again: a link is lacking and the keeper asks for it again within minutes, not at its hour (the panel says which)
+    pub teams_soon: std::sync::atomic::AtomicBool,
     /// When each of the server's VK Teams links was last joined by its check (in memory: a pass runs at start)
     teams_checked: StdMutex<HashMap<String, u64>>,
 }
@@ -656,6 +658,7 @@ impl VkServer {
             direct: StdMutex::new(Direct::default()),
             pushes: StdMutex::new(HashMap::new()),
             teams_wake: tokio::sync::Notify::new(),
+            teams_soon: std::sync::atomic::AtomicBool::new(false),
             teams_checked: StdMutex::new(HashMap::new()),
         }
     }

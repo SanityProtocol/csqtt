@@ -16,6 +16,8 @@ use std::time::Duration;
 
 /// D20 (the operator, 2026-12-11): each link is joined once an hour.
 pub const CHECK_EVERY: Duration = Duration::from_secs(3600);
+/// Card p3-keeper-again: after a creation that got no answer (or a limit) the next tries; after them the hour again.
+const AGAIN: [Duration; 4] = [Duration::from_secs(60), Duration::from_secs(180), Duration::from_secs(600), Duration::from_secs(1800)];
 /// How many links the server keeps: one a phone uses, one ready (a backup, D19 / M-T12).
 pub const KEEP: usize = 2;
 /// The most it holds, the owner's «Создать» included (card p3-links-server): what a phone's link and its core take.
@@ -61,6 +63,9 @@ pub fn link_calls(db: &crate::model::Database) -> LinkCalls {
 pub struct Pass {
     pub dead: Vec<String>,
     pub made: Vec<String>,
+    /// One is still lacking, and asking again soon may give it: no answer, or a limit. Not when VK lets no guest in: that keeps
+    /// its hour, as the panel says.
+    pub again: bool,
 }
 
 impl Pass {
@@ -74,13 +79,13 @@ impl Pass {
     }
 }
 
-/// One pass over `kept`: each joined once — kept if it took the guest, or if the check failed for any reason but the
+/// One pass over `kept`: each joined once (`join`; a try between the hours joins none) — kept if it took the guest, or if the check failed for any reason but the
 /// link's own (guests closed, a limit, no answer say nothing of it) — then new ones made up to [KEEP], until one cannot
 /// be made.
-pub async fn pass(vk: &VkServer, kept: &[String]) -> Pass {
+pub async fn pass(vk: &VkServer, kept: &[String], join: bool) -> Pass {
     let mut pass = Pass::default();
     let mut links = kept.len();
-    for link in kept {
+    for link in kept.iter().filter(|_| join) {
         match vk.teams_link_joins(link).await {
             Ok(()) => {}
             Err(GuestFail::Refused(Refusal::DeadLink(code, message))) => {
@@ -101,7 +106,8 @@ pub async fn pass(vk: &VkServer, kept: &[String]) -> Pass {
                 pass.made.push(link);
             }
             Err(fail) => {
-                eprintln!("[VK TEAMS] Ссылка сервера не создана ({fail}): следующая попытка через час");
+                eprintln!("[VK TEAMS] Ссылка сервера не создана ({fail}): сервер попробует снова");
+                pass.again = !matches!(fail, GuestFail::Refused(Refusal::Closed(_) | Refusal::DeadLink(..)));
                 break;
             }
         }
@@ -112,8 +118,8 @@ pub async fn pass(vk: &VkServer, kept: &[String]) -> Pass {
 /// The Dion pass (card p3-dion, plan CALL-PROVIDERS §15.4 S3): one guest joins the server's room (its check, D20's hour);
 /// the room is made when there is none, or when it is gone (404, a status not `active`) — never by age. Any other failure
 /// says nothing of the room: it stays. Some(slug): the room to keep now (empty: a gone room with no account to make
-/// another).
-pub async fn dion_pass(dion: &Dion, room: &str) -> Option<String> {
+/// another). `again`: no room was made for sure, and asking again soon may give one.
+pub async fn dion_pass(dion: &Dion, room: &str, again: &mut bool) -> Option<String> {
     let gone = if room.is_empty() {
         false
     } else {
@@ -135,17 +141,18 @@ pub async fn dion_pass(dion: &Dion, room: &str) -> Option<String> {
     match dion.room_made().await {
         Ok(slug) => Some(slug),
         Err(fail) => {
-            eprintln!("[DION] Комната Dion не создана ({fail}): следующая попытка через час");
+            eprintln!("[DION] Комната Dion не создана ({fail}): сервер попробует снова");
+            *again = matches!(fail, Fail::NoAnswer(_) | Fail::Refused(crate::dion::Refusal::Limited(_)));
             gone.then(String::new)
         }
     }
 }
 
-/// The keeper's look at the server's VK Teams links.
-async fn teams_look(app: &Arc<crate::App>) {
+/// The keeper's look at the server's VK Teams links, `whole` or only for those it lacks; whether to try again soon.
+async fn teams_look(app: &Arc<crate::App>, whole: bool) -> bool {
     let kept = stored(&app.db.read().await.teams_links);
-    let pass = pass(&app.vk, &kept).await;
-    if pass != Pass::default() {
+    let pass = pass(&app.vk, &kept, whole).await;
+    if !pass.dead.is_empty() || !pass.made.is_empty() {
         let revision = {
             let mut db = app.db.write().await;
             db.teams_links = pass.over(&db.teams_links);
@@ -160,18 +167,24 @@ async fn teams_look(app: &Arc<crate::App>) {
             eprintln!("[VK TEAMS] Ссылки сервера не записаны: {error:#}");
         }
     }
+    pass.again
 }
 
 /// The keeper's look at the server's Dion room. One hand on the room at a time ([Dion::rooms]): a room the owner makes meanwhile
-/// waits for the look, and the look reads the room only once it has its turn.
-async fn dion_look(app: &Arc<crate::App>) {
+/// waits for the look, and the look reads the room only once it has its turn. Not `whole`: only if there is no room.
+async fn dion_look(app: &Arc<crate::App>, whole: bool) -> bool {
     let _one = app.vk.dion.rooms.lock().await;
     let room = app.db.read().await.dion_room.clone();
-    if let Some(room) = dion_pass(&app.vk.dion, &room).await
+    let mut again = false;
+    if !whole && !room.is_empty() {
+        return again;
+    }
+    if let Some(room) = dion_pass(&app.vk.dion, &room, &mut again).await
         && let Err(error) = room_kept(app, room).await
     {
         eprintln!("[DION] Комната Dion сервера не записана: {error:#}");
     }
+    again
 }
 
 async fn room_kept(app: &Arc<crate::App>, room: String) -> anyhow::Result<()> {
@@ -296,9 +309,17 @@ fn written(result: anyhow::Result<()>) -> Result<(), String> {
 /// The keeper: a pass at start, then every hour, or at once when woken (`VkServer::teams_wake`: the way or the provider
 /// changed, a Dion account was given). Card p3-dion adds the Dion account's keep-alive (whenever one is set) and the
 /// room (while the way is «С сервера» or «По ссылкам», the ways a room serves — either provider is the other's reserve,
-/// D37).
+/// D37). A creation that failed is tried again after each pause of [AGAIN], for what is lacking alone: a new server whose
+/// first guest got no answer is not left without a link for an hour (card p3-keeper-again).
 pub async fn keeper(app: Arc<crate::App>) {
+    // what the next look is for: None is the whole look, Some the (Teams links, Dion room) lacking after the last one
+    let mut lacking: Option<(bool, bool)> = None;
+    let mut tries = 0;
+    let mut looked = tokio::time::Instant::now();
     loop {
+        let whole = lacking.is_none();
+        let (teams, room) = lacking.unwrap_or((true, true));
+        let mut again = (false, false);
         let (wanted, dion_way) = {
             let db = app.db.read().await;
             let way = db.vk_calls();
@@ -307,16 +328,30 @@ pub async fn keeper(app: Arc<crate::App>) {
                 way == crate::model::VK_CALLS_HASHES || way == crate::model::VK_CALLS_SERVER,
             )
         };
-        if wanted {
-            teams_look(&app).await;
+        if whole {
+            looked = tokio::time::Instant::now();
         }
-        app.vk.dion.keep_alive().await;
-        if dion_way {
-            dion_look(&app).await;
+        if wanted && teams {
+            again.0 = teams_look(&app, whole).await;
         }
+        if whole {
+            app.vk.dion.keep_alive().await;
+        }
+        if dion_way && room {
+            again.1 = dion_look(&app, whole).await;
+        }
+        if again == (false, false) {
+            tries = 0;
+        }
+        let hour = CHECK_EVERY.saturating_sub(looked.elapsed());
+        let soon = AGAIN.get(tries).copied().filter(|pause| again != (false, false) && *pause < hour);
+        app.vk.teams_soon.store(soon.is_some() && again.0, std::sync::atomic::Ordering::Relaxed);
         tokio::select! {
-            _ = tokio::time::sleep(CHECK_EVERY) => {}
-            _ = app.vk.teams_wake.notified() => {}
+            _ = tokio::time::sleep(soon.unwrap_or(hour)) => {
+                lacking = soon.map(|_| again);
+                tries += usize::from(soon.is_some());
+            }
+            _ = app.vk.teams_wake.notified() => (lacking, tries) = (None, 0),
         }
     }
 }
@@ -329,8 +364,8 @@ pub(crate) mod tests {
 
     /// One pass, put on the list it began with: the links then, and whether they changed.
     async fn refresh(vk: &VkServer, kept: Vec<String>) -> (Vec<String>, bool) {
-        let pass = pass(vk, &kept).await;
-        (stored(&pass.over(&kept.join(","))), pass != Pass::default())
+        let pass = pass(vk, &kept, true).await;
+        (stored(&pass.over(&kept.join(","))), !pass.dead.is_empty() || !pass.made.is_empty())
     }
 
     fn joined_codes(script: &Script) -> Vec<String> {
@@ -348,25 +383,25 @@ pub(crate) mod tests {
     async fn the_dion_pass_makes_a_room_checks_it_and_replaces_only_a_gone_one() {
         let script = Arc::new(Script::default());
         let vk = guest_server(&dir("dion-pass"), &script);
-        assert_eq!(dion_pass(&vk.dion, "").await, None, "no account, no room");
+        assert_eq!(dion_pass(&vk.dion, "", &mut false).await, None, "no account, no room");
         with_dion_account(&vk).await;
-        let room = dion_pass(&vk.dion, "").await.expect("a room");
+        let room = dion_pass(&vk.dion, "", &mut false).await.expect("a room");
         assert_eq!(room, "made-slug1");
         assert_eq!(script.dion_steps("/conference/v1/events"), 1);
         // the next hour: one guest joins it, nothing changes
-        assert_eq!(dion_pass(&vk.dion, &room).await, None);
+        assert_eq!(dion_pass(&vk.dion, &room, &mut false).await, None);
         assert_eq!(script.dion_join_frames(), 1);
         assert!(vk.dion.checked_at(&room).is_some());
         // a check that fails for any reason but the room keeps it
         script.dion_answer("/platform/v1/users/register/guest", Some((403, json!({"message": "Запрещено"}))));
-        assert_eq!(dion_pass(&vk.dion, &room).await, None);
+        assert_eq!(dion_pass(&vk.dion, &room, &mut false).await, None);
         // the room gone: a new one
         script.dion_answer(&format!("/conference/v1/events/slug/{room}"), Some((404, json!({}))));
-        assert_eq!(dion_pass(&vk.dion, &room).await.as_deref(), Some("made-slug2"));
+        assert_eq!(dion_pass(&vk.dion, &room, &mut false).await.as_deref(), Some("made-slug2"));
         // gone with no account to make another: the room is dropped
         vk.dion.remove().await.unwrap();
         script.dion_answer("/conference/v1/events/slug/made-slug2", Some((404, json!({}))));
-        assert_eq!(dion_pass(&vk.dion, "made-slug2").await.as_deref(), Some(""));
+        assert_eq!(dion_pass(&vk.dion, "made-slug2", &mut false).await.as_deref(), Some(""));
     }
 
     #[tokio::test(start_paused = true)]
@@ -409,7 +444,7 @@ pub(crate) mod tests {
             tokio::time::sleep(Duration::from_millis(200)).await;
             app.db.write().await.teams_links = [link(1), link(3), link(4)].join(",");
         };
-        tokio::join!(teams_look(&app), owner);
+        tokio::join!(teams_look(&app, true), owner);
         assert_eq!(script.guest_steps("vchat.joinConversationByLink"), 3, "the look joined what it found at its start");
         assert_eq!(stored(&app.db.read().await.teams_links), [link(3), link(4)]);
         let woken = async || tokio::time::timeout(Duration::from_millis(1), app.vk.teams_wake.notified()).await.is_ok();
@@ -421,14 +456,14 @@ pub(crate) mod tests {
             tokio::time::sleep(Duration::from_millis(600)).await;
             removed(&app, &link(2)).await.unwrap();
         };
-        tokio::join!(teams_look(&app), owner);
+        tokio::join!(teams_look(&app, true), owner);
         assert_eq!(stored(&app.db.read().await.teams_links), [link(3)]);
         assert!(woken().await, "one is left");
         // a dead one that no other could be made for: no look again before its hour
         script.guest_answer("vchat.joinConversationByLink", Some((200, json!({"error_code": 1107, "error_msg": "EXTERNAL_API_ERROR : 9000:Call not found"}))));
         script.guest_answer("rapi/auth/guest", Some((200, json!({"status": {"code": 20000}, "results": {"token": "gt", "sn": "g", "ts": 1}}))));
         script.guest_answer("rapi/auth/guest", Some((200, json!({"status": {"code": 40300, "reason": "guests are disabled"}}))));
-        teams_look(&app).await;
+        teams_look(&app, true).await;
         assert!(!woken().await, "nothing could be made");
         let _ = std::fs::remove_dir_all(&app.config_dir);
     }
@@ -477,7 +512,7 @@ pub(crate) mod tests {
         assert!(made(&app, &press("")).await.unwrap_err().contains("нужен аккаунт Dion"));
         with_dion_account(&app.vk).await;
         // the keeper makes the first room while the owner presses for it: one room, and it is the answer
-        let (_, first) = tokio::join!(dion_look(&app), async { made(&app, &press("")).await });
+        let (_, first) = tokio::join!(dion_look(&app, true), async { made(&app, &press("")).await });
         assert_eq!((first.as_deref(), rooms()), (Ok("https://dion.vc/event/made-slug1"), 1));
         // «Новая комната», pressed on two pages at once: one new room
         let (one, two) = (press("https://dion.vc/event/made-slug1"), press("https://dion.vc/event/made-slug1"));
@@ -488,6 +523,102 @@ pub(crate) mod tests {
         script.dion_answer("/conference/v1/events", None);
         assert!(made(&app, &press("https://dion.vc/event/made-slug2")).await.unwrap_err().contains("не ответил"));
         assert_eq!((rooms(), app.db.read().await.dion_room.as_str()), (3, "made-slug2"));
+        let _ = std::fs::remove_dir_all(&app.config_dir);
+    }
+
+    /// The paused clock at `seconds`, the store's writes until then done and what waited for them. The clock runs on by itself while
+    /// the keeper waits for the disk, but not beside a blocking task: one waits for the disk here, however long it takes.
+    async fn at(app: &Arc<crate::App>, start: tokio::time::Instant, seconds: u64) {
+        for step in (0..4).rev() {
+            tokio::time::sleep_until(start + Duration::from_secs(seconds - 2 * step)).await;
+            let (app, here) = (app.clone(), tokio::runtime::Handle::current());
+            let written = move || {
+                here.block_on(async {
+                    let revision = app.db_persistence.submit(app.db.read().await.clone());
+                    app.db_persistence.wait(revision).await
+                })
+            };
+            tokio::task::spawn_blocking(written).await.unwrap().unwrap();
+        }
+    }
+
+    /// Card p3-keeper-again: a new server whose guests get no answer tries again after 1, 3, 10 and 30 minutes, then at its hour,
+    /// and has its two links as soon as VK answers. A wake and a success begin the pauses anew. `teams_soon` is what the page says
+    /// by: it names the hour only once the next try is an hour away. Red with AGAIN empty: the first try is the only one for an hour.
+    #[tokio::test(start_paused = true)]
+    async fn a_creation_with_no_answer_is_tried_again_soon_and_then_hourly() {
+        let script = Arc::new(Script::default());
+        let app = app_on(&script);
+        app.db.write().await.vk_calls = crate::model::VK_CALLS_HASHES.into();
+        let sends = crate::vk_teams::TRANSPORT_TRIES as usize;
+        (0..8 * sends).for_each(|_| script.guest_answer("rapi/auth/guest", None));
+        let keeper = tokio::spawn(keeper(app.clone()));
+        let start = tokio::time::Instant::now();
+        let soon = || app.vk.teams_soon.load(std::sync::atomic::Ordering::Relaxed);
+        // (when, how many guests asked by then): 1, +1, +3, +10, +30 minutes, and the hour's whole look
+        for (at, guests) in [(30, 1), (90, 2), (230, 2), (270, 3), (830, 3), (870, 4), (2630, 4), (2680, 5), (3590, 5), (3610, 6), (3690, 6)] {
+            tokio::time::sleep_until(start + Duration::from_secs(at)).await;
+            assert_eq!(script.guest_steps("rapi/auth/guest"), guests * sends, "at {at} s");
+            assert_eq!((app.vk.status().guests, soon()), ("closed", at < 2640), "at {at} s");
+        }
+        app.vk.teams_wake.notify_one();
+        at(&app, start, 3730).await;
+        assert_eq!((script.guest_steps("rapi/auth/guest"), soon()), (7 * sends, true), "woken: at once");
+        at(&app, start, 3930).await;
+        assert_eq!(script.guest_steps("rapi/auth/guest"), 8 * sends, "…and after the first pause again");
+        assert!(app.db.read().await.teams_links.is_empty());
+        at(&app, start, 3970).await;
+        assert_eq!((stored(&app.db.read().await.teams_links).len(), soon()), (KEEP, false), "VK answers");
+        // the next look finds none and gets no answer: the first pause again, not the one after those before
+        app.db.write().await.teams_links.clear();
+        (0..sends).for_each(|_| script.guest_answer("rapi/auth/guest", None));
+        at(&app, start, 7330).await;
+        assert!(app.db.read().await.teams_links.is_empty() && soon());
+        at(&app, start, 7400).await;
+        assert_eq!(stored(&app.db.read().await.teams_links).len(), KEEP);
+        keeper.abort();
+        let _ = std::fs::remove_dir_all(&app.config_dir);
+    }
+
+    /// What is there is not joined again between the hours; a refusal keeps its hour; and a Dion room whose creation got no answer
+    /// may exist, so another is not asked for before the hour.
+    #[tokio::test(start_paused = true)]
+    async fn a_try_between_the_hours_makes_only_what_is_lacking() {
+        let script = Arc::new(Script::default());
+        let app = app_on(&script);
+        with_dion_account(&app.vk).await;
+        {
+            let mut db = app.db.write().await;
+            db.vk_calls = crate::model::VK_CALLS_HASHES.into();
+            db.teams_links = crate::vk_teams::link_of("abcdefghijklmnopqrstuvwxyz012341");
+        }
+        // the one link is joined; the second cannot be made; Dion gives no slug
+        script.guest_answer("rapi/auth/guest", Some((200, json!({"status": {"code": 20000}, "results": {"token": "gt", "sn": "g", "ts": 1}}))));
+        (0..crate::vk_teams::TRANSPORT_TRIES).for_each(|_| script.guest_answer("rapi/auth/guest", None));
+        (0..crate::dion::TRANSPORT_TRIES).for_each(|_| script.dion_answer("/conference/v1/events/slug/generate", None));
+        script.dion_answer("/conference/v1/events", None);
+        let keeper = tokio::spawn(keeper(app.clone()));
+        let start = tokio::time::Instant::now();
+        let at = async |seconds: u64| at(&app, start, seconds).await;
+        let rooms = || script.dion_steps("/conference/v1/events");
+        at(30).await;
+        assert_eq!((stored(&app.db.read().await.teams_links).len(), rooms()), (1, 0));
+        at(100).await;
+        assert_eq!((stored(&app.db.read().await.teams_links).len(), rooms()), (2, 1), "the link is made, the room's answer is lost");
+        assert_eq!(script.guest_steps("vchat.joinConversationByLink"), 1, "joined once, at the start");
+        at(3500).await;
+        assert_eq!(rooms(), 1, "no second room before the hour");
+        at(3700).await;
+        assert_eq!((rooms(), app.db.read().await.dion_room.is_empty()), (2, false));
+        // VK lets no guest in: asked once, then not before the hour
+        app.db.write().await.teams_links.clear();
+        script.guest_answer("rapi/auth/guest", Some((200, json!({"status": {"code": 40300, "reason": "guests are disabled"}}))));
+        let before = script.guest_steps("rapi/auth/guest");
+        app.vk.teams_wake.notify_one();
+        at(7100).await;
+        assert_eq!(script.guest_steps("rapi/auth/guest"), before + 1);
+        assert!(!app.vk.teams_soon.load(std::sync::atomic::Ordering::Relaxed));
+        keeper.abort();
         let _ = std::fs::remove_dir_all(&app.config_dir);
     }
 

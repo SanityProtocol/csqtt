@@ -68,13 +68,15 @@ pub struct Status {
 pub enum Fail {
     Refused(Refusal),
     NoAnswer(String),
+    /// No answer to a room's creation, which is sent once: the room may exist (card p3-keeper-again)
+    Lost(String),
 }
 
 impl std::fmt::Display for Fail {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Refused(refusal) => write!(formatter, "{refusal}"),
-            Self::NoAnswer(detail) => write!(formatter, "Dion не отвечает ({detail})"),
+            Self::NoAnswer(detail) | Self::Lost(detail) => write!(formatter, "Dion не отвечает ({detail})"),
         }
     }
 }
@@ -83,7 +85,7 @@ impl Fail {
     /// The reason as one word, for whoever words it himself (the swg panel's `made_link`, csqttPanel's button).
     pub fn why(&self) -> &'static str {
         match self {
-            Self::NoAnswer(_) => "no_answer",
+            Self::NoAnswer(_) | Self::Lost(_) => "no_answer",
             Self::Refused(Refusal::Limited(_)) => "wait",
             Self::Refused(Refusal::SessionLost(_)) => "sign_in",
             Self::Refused(_) => "refused",
@@ -291,7 +293,10 @@ impl Dion {
         let access = self.access().await?;
         let reply = self.call(&dion::slug_generate(&access)).await?;
         let slug = dion::slug_of(&reply.body, reply.status)?;
-        let reply = self.call_once(&dion::room_create(&slug, &access)).await?;
+        let reply = self.call_once(&dion::room_create(&slug, &access)).await.map_err(|fail| match fail {
+            Fail::NoAnswer(detail) => Fail::Lost(detail),
+            fail => fail,
+        })?;
         dion::created(&reply.body, reply.status, &slug)?;
         eprintln!("[DION SERVER] Комната Dion сервера создана");
         Ok(slug)
@@ -323,7 +328,7 @@ impl Dion {
                 }
             }
             Err(Fail::NoAnswer(_)) => *crate::lock_unpoison(&self.unanswered_until) = now_secs() + REST_AFTER_NO_ANSWER_SECS,
-            Err(Fail::Refused(_)) => {}
+            Err(Fail::Refused(_) | Fail::Lost(_)) => {}
         }
         result
     }
@@ -543,7 +548,7 @@ pub(crate) mod tests {
         *crate::lock_unpoison(&dion.account) = Some(Account { access, refresh, refused: String::new() });
         assert_eq!(dion.room_made().await.unwrap(), "made-slug1");
         script.dion_answer("/conference/v1/events", None);
-        assert!(matches!(dion.room_made().await, Err(Fail::NoAnswer(_))));
+        assert!(matches!(dion.room_made().await, Err(Fail::Lost(_))));
         assert_eq!(script.dion_steps("/conference/v1/events"), 2, "the lost creation is not repeated");
     }
 }

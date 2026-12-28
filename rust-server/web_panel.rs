@@ -1529,6 +1529,8 @@ async fn settings_get(State(state): State<WebState>) -> impl IntoResponse {
             "url": link,
             "checked": state.app.vk.teams_checked_at(link),
         })).collect::<Vec<_>>(),
+        // card p3-keeper-again: a lacking one is asked for again within minutes, whatever `vk_account.guests` says
+        "teams_soon": state.app.vk.teams_soon.load(std::sync::atomic::Ordering::Relaxed),
         "vk_account": state.app.vk.status(),
         // card p3-dion: the main provider, who made the last login, the Dion account (never a token) and its room
         "prov": db.prov(),
@@ -12618,7 +12620,7 @@ const PANEL_HTML: &str = concat!(
         function renderTeamsLinks() {
             const body = document.getElementById('teamsLinksBody');
             if (!body || !lastCalls) return;
-            const { teams_links: links, vk_account: vkAccount, dion_room: dionRoom, dion_account: dionAccount } = lastCalls;
+            const { teams_links: links, teams_soon: soon, vk_account: vkAccount, dion_room: dionRoom, dion_account: dionAccount } = lastCalls;
             if (savedVkCalls !== 'hashes') {
                 body.innerHTML = '<span class="s">Идут на телефоны, только пока «Звонки» — «По ссылкам».</span>';
                 return;
@@ -12638,7 +12640,7 @@ const PANEL_HTML: &str = concat!(
                 + `<button class="ib sm" type="button" onclick="copyTeamsLink(${i})" title="Копировать" aria-label="Копировать"><svg class="ic" aria-hidden="true"><use href="#i-copy"></use></svg></button>`
                 + (link === room ? '' : `<button class="btn btn-sm" type="button" onclick="removeTeamsLink(${i})">Убрать</button>`)
                 + `</div><span class="s">${ago(link.checked)}</span>`;
-            const none = vkAccount && vkAccount.guests === 'closed'
+            const none = vkAccount && vkAccount.guests === 'closed' && !soon
                 ? '<span class="s" style="color: var(--warn);">Пока нет: VK не пускает гостей. Сервер попробует снова через час.</span>'
                 : '<span class="s">Пока нет: сервер создаёт их.</span>';
             const full = teams.length >= MOST_TEAMS_LINKS;
