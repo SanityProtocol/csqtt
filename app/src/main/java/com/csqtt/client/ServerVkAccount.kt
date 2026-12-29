@@ -111,9 +111,25 @@ internal object ServerVkAccount {
         data class Failed(val reason: String) : PanelAnswer()
     }
 
+    /** Why a call of the panel failed, for «Логи»: never the exception's own words, which name the server's address. */
+    internal fun failureReason(e: Exception): String {
+        val said = generateSequence<Throwable>(e) { it.cause }.take(5).joinToString(" ") { it.message.orEmpty() }.lowercase()
+        return when {
+            e is java.net.SocketTimeoutException -> "нет ответа за отведённое время"
+            e is java.net.UnknownHostException -> "имя сервера не найдено"
+            e is java.net.ConnectException || e is java.net.NoRouteToHostException -> "соединиться не удалось"
+            e is org.json.JSONException -> "ответ не похож на ответ панели"
+            listOf("closed", "reset", "eof", "end of stream", "end of file", "terminated", "broken pipe").any { it in said } -> "соединение оборвалось"
+            e is javax.net.ssl.SSLException -> "ошибка TLS"
+            else -> e.javaClass.simpleName
+        }
+    }
+
     /** One call of the panel's API, its key and its TLS by B5c1's rule. */
     internal fun panelCall(panel: ServerPanel, cert: SubscriptionCertRecord?, method: String, path: String, body: String?): PanelAnswer {
         if (panel.webPassword.any { it !in ' '..'~' }) return PanelAnswer.PasswordNotAscii
+        // it listens on its server's 127.0.0.1 alone: nothing from here reaches it, and a wait of several seconds would say no more
+        if (panel.localOnly) return PanelAnswer.Failed("local only")
         val url = runCatching { URL(panel.url + path) }.getOrElse { return PanelAnswer.Failed("неверный адрес") }
         val pin = SubscriptionCertPin(url.host.trim('[', ']'), panel.webPort, cert, System.currentTimeMillis())
         var connection: HttpURLConnection? = null
@@ -143,7 +159,12 @@ internal object ServerVkAccount {
                 PanelAnswer.Refused(code, text.trim().take(200))
             }
         } catch (e: Exception) {
-            if (pin.refusedByPin) PanelAnswer.CertificateChanged else PanelAnswer.Failed(e.message ?: e.javaClass.simpleName)
+            if (pin.refusedByPin) PanelAnswer.CertificateChanged
+            else {
+                // with the VPN on, the way it went is TunnelDial's line before this one
+                TunnelDial.core?.say("panel_failed", "[СЕТЬ] ${TunnelDial.PANEL}: не ответила (${failureReason(e)})", noVpn = false)
+                PanelAnswer.Failed(e.message ?: e.javaClass.simpleName)
+            }
         } finally {
             runCatching { connection?.disconnect() }
         }

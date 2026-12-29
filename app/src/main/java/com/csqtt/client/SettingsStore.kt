@@ -74,6 +74,8 @@ internal data class ServerPanel(
     val webPort: Int,
     val secretPath: String,
     val webPassword: String,
+    /** It listens on its server's 127.0.0.1 alone, by the last read-back or check (item 43): only the owner's own proxy leads to it. */
+    val localOnly: Boolean = false,
 ) {
     /** The panel's own page, as a browser opens it. */
     val url: String
@@ -158,6 +160,8 @@ internal class ServerRecord(
     val takesWay: Boolean = false,
     /** The name its owner gave the server; "" for none: a profile made for it is called by the VPS then. */
     val title: String = "",
+    /** The panel listens on 127.0.0.1 alone ([ServerPanel.localOnly]). */
+    val panelLocal: Boolean = false,
 ) {
     override fun toString(): String = "ServerRecord($host, UDP $udpPort, panel $webPort)"
 }
@@ -559,6 +563,7 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
         // and two servers on one VPS would have shared one panel sign-in. A VPS record is how the phone signs in to
         // a box by SSH, and the form's drafts
         private val SERVER_PANEL_HOST = profileString("server_panel_host")
+        private val SERVER_PANEL_LOCAL = profileBoolean("server_panel_local")
         private val SERVER_MAIN_PASSWORD = profileString("server_main_password")
         private val SERVER_MAIN_PASSWORD_ENCRYPTED = profileString("server_main_password_encrypted")
         private val SERVER_WEB_LOGIN = profileString("server_web_login")
@@ -1025,6 +1030,7 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
         internal fun putPanelHost(prefs: MutablePreferences, profile: Int, host: String) {
             val key = getProfileKey(SERVER_PANEL_HOST, profile)
             if (host.isBlank()) prefs.remove(key) else prefs[key] = host.trim()
+            prefs.remove(getProfileKey(SERVER_PANEL_LOCAL, profile))
         }
 
         /** A profile's own VK token as the store kept it until step 13: encrypted, from before encryption, and the id it named. */
@@ -2127,7 +2133,7 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
             if (host.isEmpty() || path.isEmpty()) return null
             val password = webPassword(profile).takeIf { it.isNotEmpty() } ?: return null
             val port = prefs[getProfileKey(SERVER_WEB_PORT, profile)] ?: CsqttConstants.Network.DEFAULT_SERVER_WEB_PORT
-            return ServerPanel(profile, host, port, path, password)
+            return ServerPanel(profile, host, port, path, password, prefs[getProfileKey(SERVER_PANEL_LOCAL, profile)] == true)
         }
 
         internal fun decodeServerVkIds(raw: String?): Map<Int, String> = runCatching {
@@ -2442,6 +2448,7 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
                 prefs.putSecretValue(getProfileKey(encrypted, profile), getProfileKey(legacy, profile), value, encrypt, decrypt)
             secret(SERVER_MAIN_PASSWORD_ENCRYPTED, SERVER_MAIN_PASSWORD, record.mainPassword)
             putPanelHost(prefs, profile, record.panelHost)
+            if (record.panelLocal) prefs[getProfileKey(SERVER_PANEL_LOCAL, profile)] = true
             prefs[getProfileKey(SERVER_WEB_LOGIN, profile)] = record.webLogin
             secret(SERVER_WEB_PASSWORD_ENCRYPTED, SERVER_WEB_PASSWORD, record.webPassword)
             val path = record.secretPath.trim().trim('/')
@@ -4931,6 +4938,16 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
         val panel = serverPanelOf(prefs, profile) { holder -> readSecret(prefs, SERVER_WEB_PASSWORD_ENCRYPTED, SERVER_WEB_PASSWORD, holder) }
             ?: return@withContext null
         panel to decodePanelCert(prefs[getProfileKey(SERVER_PANEL_CERT, profile)])
+    }
+
+    /** Whether each of these profiles' panels listens on its server's 127.0.0.1 alone, as a check of the server found it. */
+    internal suspend fun savePanelsLocal(found: Map<Int, Boolean>) {
+        dataStore.edit { prefs ->
+            for ((profile, local) in found) {
+                val key = getProfileKey(SERVER_PANEL_LOCAL, profile)
+                if (local) prefs[key] = true else prefs.remove(key)
+            }
+        }
     }
 
     /** A leaf the panel of [profile] was first trusted with on use (B5c1): kept, unless one is recorded already. */

@@ -46,8 +46,7 @@ import kotlinx.coroutines.launch
 /**
  * An own server's panel, read on «Туннель» whatever the way (card p3-dion-account, plan CALL-PROVIDERS §20.13 O5, §24 Round
  * 2): its VK and Dion accounts' states, which the rows that name the server's accounts, the lists' server sections and
- * «С сервера»'s offer read — the fetch stays with «Туннель», as before the lists, never in a sheet. True while the
- * profile holds a panel.
+ * «С сервера»'s offer read. The two lists ask once more at each opening (item 43). True while the profile holds a panel.
  */
 @Composable
 internal fun rememberServerPanel(view: TunnelView): Boolean {
@@ -88,9 +87,12 @@ internal fun ServerVkRow(view: TunnelView) {
 internal fun ServerDionRow(view: TunnelView) {
     val nav = LocalNav.current
     val ui = ServerDionAccounts.states[view.profile] ?: ServerDionUi()
-    // a server older than card p3-dion has no Dion account: no row (as its block was)
-    val status = ui.status?.takeIf { it.known } ?: return
+    val status = ui.status
+    // a server older than card p3-dion has no Dion account: no row
+    if (ui.swg || status?.known == false) return
     val line = when {
+        status == null && ui.unreachable -> stringResource(R.string.server_row_unreachable)
+        status == null -> null
         status.held && !status.works -> stringResource(R.string.server_row_dion_broken)
         status.works && status.guests == com.csqtt.client.ServerVkAccount.GUESTS_CLOSED -> stringResource(R.string.server_row_dion_closed)
         status.works && !status.room -> stringResource(R.string.server_row_dion_no_room)
@@ -98,7 +100,8 @@ internal fun ServerDionRow(view: TunnelView) {
         else -> stringResource(R.string.server_row_dion_none)
     }
     NavRow(
-        stringResource(R.string.tunnel_dion_account), stringResource(R.string.server_row, line), danger = status.held && !status.works,
+        stringResource(R.string.tunnel_dion_account), line?.let { stringResource(R.string.server_row, it) },
+        danger = status != null && status.held && !status.works,
     ) { nav.open(Routes.dionAccounts(view.profile)) }
 }
 
@@ -174,8 +177,8 @@ internal fun DionAccountsSheet(profileArg: String, close: () -> Unit) {
     val serverName by produceState("", profile) { value = store.profileEntries.first().firstOrNull { it.index == profile }?.name.orEmpty() }
     var deleting by rememberSaveable { mutableStateOf<String?>(null) }
     val own = hasPanel == true
-    // opened before «Туннель» read the panel (from «Главная»): the sheet reads it itself (the review's F8)
-    LaunchedEffect(own) { if (own && ServerDionAccounts.states[profile] == null) ServerDionAccounts.refresh(store, profile, context) }
+    // each opening asks the panel: it may answer now, or its account may have changed (item 43)
+    LaunchedEffect(own) { if (own) ServerDionAccounts.refresh(store, profile, context) }
     Sheet(
         onDismiss = close, title = stringResource(R.string.dion_accounts_title),
         subtitle = if (own) null else stringResource(R.string.vk_accounts_sub), messages = messages,
@@ -208,8 +211,7 @@ internal fun DionAccountsSheet(profileArg: String, close: () -> Unit) {
             modifier = Modifier.fillMaxWidth(), icon = Icons.user,
             kind = if (selectedKey.isEmpty()) BtnKind.Primary else BtnKind.Plain,
         )
-        // a server older than card p3-dion has no Dion account (its block draws nothing): no section
-        if (own && (ServerDionAccounts.states[profile]?.status?.known == true || ServerDionAccounts.states[profile]?.swg == true)) {
+        if (own) {
             SectionLabel(stringResource(R.string.accounts_server_section, serverName))
             Card { ServerDionBlock(profile) }
             Text(stringResource(R.string.accounts_dion_separate), style = Type.sub, color = colors.muted)

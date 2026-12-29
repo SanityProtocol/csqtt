@@ -251,6 +251,9 @@ internal interface RunWrites {
     /** A server of VPS [vps] renamed from [was] to [title]: those of its [profiles] the app named itself are renamed with it. */
     suspend fun followTitle(vps: Int, profiles: List<Int>, was: String, title: String) {}
 
+    /** Which profiles' panels listen on their server's 127.0.0.1 alone, by profile, as a check found them (item 43). */
+    suspend fun panelsLocal(found: Map<Int, Boolean>) {}
+
     /** «Вход без пароля» (P3 B4b-2): the key made for VPS [vps], kept BEFORE it is installed (P2 B2). False: not kept. */
     suspend fun pendingKey(vps: Int, key: LoginKey): Boolean = true
 
@@ -899,6 +902,19 @@ internal class DeployOwner(
         }
     }
 
+    /**
+     * What a check says of the panels this phone's profiles hold, for the profile that signs in to each (panelHolder): one
+     * written before the app kept it (item 43), or a server made anew elsewhere, is right again with no «Подключиться».
+     */
+    private suspend fun panelsAfterCheck(index: Int, host: String, box: ServerBox) {
+        runCatching {
+            val found = InstanceViews.of(box, index, host, profiles()).mapNotNull { view ->
+                view.panelHolder?.let { it.index to view.entry.installation.claims.panelLocal }
+            }.toMap()
+            if (found.isNotEmpty()) writes.panelsLocal(found)
+        }.onFailure { if (it is kotlinx.coroutines.CancellationException) throw it }
+    }
+
     private suspend fun runCheck(index: Int, run: Any) {
         val started = now()
         // a record that is gone, or whose secrets no longer read: there is nothing to sign in with
@@ -982,6 +998,7 @@ internal class DeployOwner(
                     // a new list: «На swgPanel»'s read of the box before it is read again (the review's O6)
                     if (mine) swgReads.update { it - index }
                     if (mine) box.swg?.let { host -> scope.launch { swgAfterCheck(index, host) } }
+                    if (mine) scope.launch { panelsAfterCheck(index, access.host.trim(), box) }
                 }
             }
         } catch (change: HostKeyChanged) {
@@ -1667,6 +1684,7 @@ internal class DeployOwner(
                         prov = connection.prov,
                         takesWay = request.work == Work.Create || request.work == Work.Resume || request.work == Work.Restore,
                         title = connection.title,
+                        panelLocal = connection.panelLocalOnly,
                     ),
                     record.fresh,
                 )
@@ -2884,6 +2902,8 @@ internal class DeployOwner(
                     store.deleteProfilesOfServer(profiles, TunnelManager.runTargetProfile().takeIf { TunnelManager.connectionState.value.powerIsOn })
 
                 override suspend fun followTitle(vps: Int, profiles: List<Int>, was: String, title: String) = store.followTitle(vps, profiles, was, title)
+
+                override suspend fun panelsLocal(found: Map<Int, Boolean>) = store.savePanelsLocal(found)
 
                 override suspend fun pendingKey(vps: Int, key: LoginKey): Boolean = store.saveLoginKeyPending(vps, key.privateKey, key.publicBlob)
                 override suspend fun useKey(vps: Int, key: LoginKey, dropPassword: Boolean) = store.useLoginKey(vps, key.privateKey, key.publicBlob, dropPassword)

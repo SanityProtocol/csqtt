@@ -87,6 +87,10 @@ class DeployOwnerRunTest {
         val renamed = java.util.concurrent.CopyOnWriteArrayList<List<Any>>()
         override suspend fun followTitle(vps: Int, profiles: List<Int>, was: String, title: String) { renamed += listOf(vps, profiles, was, title) }
 
+        /** Which profiles' panels a check found on their server's 127.0.0.1 alone (item 43). */
+        val local = java.util.concurrent.CopyOnWriteArrayList<Map<Int, Boolean>>()
+        override suspend fun panelsLocal(found: Map<Int, Boolean>) { local += found }
+
         /** «Вход без пароля»'s writes, in the order made (with the box's own steps in [order]). */
         val keys = java.util.concurrent.CopyOnWriteArrayList<String>()
         var order: MutableList<String>? = null
@@ -280,6 +284,17 @@ class DeployOwnerRunTest {
     private fun checked(report: String = Reports.report(), scope: CoroutineScope = CoroutineScope(Dispatchers.Unconfined)): DeployOwner {
         server.reports = ArrayDeque(listOf(report))
         return owner(scope).also { it.check(3) }
+    }
+
+    /** Item 43: a profile written before the app kept it learns from a check whether its panel is open only on its server. */
+    @Test
+    fun `a check tells each profile that holds a panel whether it is open only on its server`() {
+        fun holder(index: Int, web: Int) = ServerProfile(index, "Мой $index", "203.0.113.5", web - 111, 3, "203.0.113.5", web)
+        phone = listOf(holder(6, 41222), holder(7, 42222), ServerProfile(8, "Без панели", "203.0.113.5", 41111, 3))
+        val two = Reports.ours("0a1b2c", 1).map { it.replace("--web-port 41222", "--web-port 41222 --web-bind 127.0.0.1") } + Reports.ours("0d4e5f", 2)
+        checked(Reports.report(more = two))
+        await("the check's word") { writes.local.isNotEmpty() }
+        assertEquals(listOf(mapOf(6 to true, 7 to false)), writes.local.toList())
     }
 
     private val stateFile get() = File(dir, "3.state")

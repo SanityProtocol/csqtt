@@ -657,6 +657,7 @@
     <string name="home_to_server">Включить «С сервера»</string>
     <!-- card p3-dion: the owner's «Аккаунт Dion сервера» (D35, owner.png) -->
     <string name="server_dion_title">Аккаунт Dion сервера</string>
+    <string name="server_dion_too_old">Эта версия сервера не знает Dion — обновите сервер</string>
     <string name="server_dion_none">Нет. Нужен, чтобы сервер мог раздавать звонки Dion.</string>
     <string name="server_dion_ok">Работает · %1$s</string>
     <string name="server_dion_no_room">Работает · комната создаётся</string>
@@ -719,6 +720,7 @@
     <string name="server_account_none">Нет. Сервер входит в звонки гостем — аккаунт не нужен.</string>
     <string name="server_account_broken">Не работает: войдите заново</string>
     <string name="server_account_unreachable">Панель сервера не ответила</string>
+    <string name="server_account_asking">Спрашиваем панель сервера…</string>
     <string name="server_account_under">Запасной путь: сервер войдёт через этот аккаунт, если VK закроет вход гостям.</string>
     <string name="server_account_paste">Вставить токен или cookie</string>
     <string name="server_account_move">Перенести аккаунт с телефона</string>

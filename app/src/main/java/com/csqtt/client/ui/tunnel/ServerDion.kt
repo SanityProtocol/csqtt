@@ -76,6 +76,8 @@ import kotlinx.coroutines.withContext
 /** What «Аккаунт Dion сервера» shows of [profile]'s server: its account as last read, and a line of the last act. */
 internal data class ServerDionUi(
     val status: ServerDionAccount.Status? = null,
+    /** The panel did not answer the last reading, and nothing is known from before: [line] says so. */
+    val unreachable: Boolean = false,
     /** A refusal or a failure of the last act, said under the buttons (red). */
     val line: String? = null,
     /** A server on swgPanel (card p3-create-swg, Q2): nothing reads its account back; [swgGiven] a sign-in was given through the panel. */
@@ -90,17 +92,18 @@ internal data class ServerDionUi(
  */
 internal object ServerDionAccounts {
     val states = mutableStateMapOf<Int, ServerDionUi>()
+    val readings = PanelReadings()
 
     /** A move to [profile]'s server on its way: kept here, for its sheet can be closed and opened again meanwhile. */
     val moving = mutableStateMapOf<Int, Boolean>()
 
-    private fun failure(context: Context, outcome: ServerDionAccount.Outcome): String = when (outcome) {
+    private fun failure(context: Context, outcome: ServerDionAccount.Outcome, local: Boolean): String = when (outcome) {
         is ServerDionAccount.Outcome.Refused -> context.getString(
             R.string.server_account_failed, outcome.message.ifBlank { context.getString(R.string.server_account_code, outcome.code) },
         )
         ServerDionAccount.Outcome.CertificateChanged -> context.getString(R.string.server_account_cert)
         ServerDionAccount.Outcome.PasswordNotAscii -> context.getString(R.string.server_account_password)
-        is ServerDionAccount.Outcome.Failed -> context.getString(R.string.server_account_unreachable)
+        is ServerDionAccount.Outcome.Failed -> context.getString(if (local) R.string.server_panel_local else R.string.server_account_unreachable)
         is ServerDionAccount.Outcome.Ok -> ""
     }
 
@@ -115,7 +118,10 @@ internal object ServerDionAccounts {
                 true
             }
             else -> {
-                states[profile] = (states[profile] ?: ServerDionUi()).copy(line = failure(context, outcome))
+                states[profile] = (states[profile] ?: ServerDionUi()).copy(
+                    unreachable = outcome is ServerDionAccount.Outcome.Failed && states[profile]?.status == null,
+                    line = failure(context, outcome, store.serverPanelWithCert(profile)?.first?.localOnly == true),
+                )
                 false
             }
         }
@@ -140,18 +146,19 @@ internal object ServerDionAccounts {
 
     suspend fun refresh(store: SettingsStore, profile: Int, context: Context) {
         if (swgServer(store, profile)) {
-            if (states[profile] == null) states[profile] = ServerDionUi(swg = true)
+            if (readings.another(profile, store.swgRefs()[profile] ?: return) || states[profile] == null) states[profile] = ServerDionUi(swg = true)
             return
         }
         val (panel, cert) = store.serverPanelWithCert(profile) ?: return
-        take(store, profile, withContext(Dispatchers.IO) { ServerDionAccount.status(panel, cert) }, context, keepRoom = false)
+        if (readings.another(profile, panel)) states.remove(profile)
+        readings.read(profile, { withContext(Dispatchers.IO) { ServerDionAccount.status(panel, cert) } }) { take(store, profile, it, context, keepRoom = false) }
     }
 
     /** Gives the server its Dion account (the two cookies). True when the server took it. */
-    suspend fun give(store: SettingsStore, profile: Int, cookies: String, context: Context): Boolean {
-        if (swgServer(store, profile)) return swgAct(store, profile, context, cookies, remove = false)
-        val (panel, cert) = store.serverPanelWithCert(profile) ?: return false
-        return take(store, profile, withContext(Dispatchers.IO) { ServerDionAccount.give(panel, cert, cookies) }, context, keepRoom = true)
+    suspend fun give(store: SettingsStore, profile: Int, cookies: String, context: Context): Boolean = readings.act(profile) {
+        if (swgServer(store, profile)) return@act swgAct(store, profile, context, cookies, remove = false)
+        val (panel, cert) = store.serverPanelWithCert(profile) ?: return@act false
+        take(store, profile, withContext(Dispatchers.IO) { ServerDionAccount.give(panel, cert, cookies) }, context, keepRoom = true)
     }
 
     /**
@@ -165,8 +172,10 @@ internal object ServerDionAccounts {
         // what an earlier act said is not this one's
         states[profile]?.let { states[profile] = it.copy(line = null) }
         val moved = try {
-            DionSession.move(store.dionKeep(), key) { cookies ->
-                withContext(Dispatchers.Main) { if (swgServer(store, profile)) swgAct(store, profile, context, cookies, remove = false, move = true) else moveToOwn(store, profile, cookies, context) }
+            readings.act(profile) {
+                DionSession.move(store.dionKeep(), key) { cookies ->
+                    withContext(Dispatchers.Main) { if (swgServer(store, profile)) swgAct(store, profile, context, cookies, remove = false, move = true) else moveToOwn(store, profile, cookies, context) }
+                }
             }
         } finally {
             moving.remove(profile)
@@ -193,16 +202,17 @@ internal object ServerDionAccounts {
         return moved.taken
     }
 
-    suspend fun remove(store: SettingsStore, profile: Int, context: Context): Boolean {
-        if (swgServer(store, profile)) return swgAct(store, profile, context, "", remove = true)
-        val (panel, cert) = store.serverPanelWithCert(profile) ?: return false
-        return take(store, profile, withContext(Dispatchers.IO) { ServerDionAccount.remove(panel, cert) }, context, keepRoom = true)
+    suspend fun remove(store: SettingsStore, profile: Int, context: Context): Boolean = readings.act(profile) {
+        if (swgServer(store, profile)) return@act swgAct(store, profile, context, "", remove = true)
+        val (panel, cert) = store.serverPanelWithCert(profile) ?: return@act false
+        take(store, profile, withContext(Dispatchers.IO) { ServerDionAccount.remove(panel, cert) }, context, keepRoom = true)
     }
 }
 
 /**
  * The server's Dion account, in «Аккаунты Dion»'s section «Сервер «…»» (card p3-dion-account, §20.13 O4, D46 —
- * accounts.png; before it under «Аккаунт VK сервера» on «Туннель»: D35, owner.png), as «Туннель» last read it.
+ * accounts.png; before it under «Аккаунт VK сервера» on «Туннель»: D35, owner.png), as last read. The panel being asked, one
+ * that did not answer and a server too old for Dion are said here, with no buttons (item 43: the section was missing).
  */
 @Composable
 internal fun ServerDionBlock(profile: Int) {
@@ -211,8 +221,16 @@ internal fun ServerDionBlock(profile: Int) {
     val ui = ServerDionAccounts.states[profile] ?: ServerDionUi()
     // a server on swgPanel (card p3-create-swg, Q2): what was given through the panel, never read back
     val status = if (ui.swg) ServerDionAccount.Status(if (ui.swgGiven) "given" else ServerVkAccount.STATE_NONE)
-    // a server older than card p3-dion has no Dion account to take (the review's F8): no block, no sign-in that cannot land
-    else ui.status?.takeIf { it.known } ?: return
+    // a server older than card p3-dion has no Dion account to take (the review's F8): no sign-in that cannot land
+    else ui.status?.takeIf { it.known } ?: return ServerNotRead(
+        when {
+            ui.status != null -> stringResource(R.string.server_dion_too_old)
+            ServerDionAccounts.readings.asking(profile) -> stringResource(R.string.server_account_asking)
+            ui.unreachable -> ui.line
+            else -> null
+        },
+        ui.line.takeUnless { ui.status != null || ui.unreachable || ServerDionAccounts.readings.asking(profile) },
+    )
     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
         Column(Modifier.weight(1f)) {
             Text(stringResource(R.string.accounts_server_account), style = Type.body, color = colors.text)
@@ -241,6 +259,16 @@ internal fun ServerDionBlock(profile: Int) {
         }
     }
     ui.line?.let { Text(it, style = Type.sub, color = colors.danger) }
+}
+
+/** «Аккаунт сервера» with nothing to show of it: why, or what the panel said (red). */
+@Composable
+private fun ServerNotRead(why: String?, line: String?) {
+    Column(Modifier.fillMaxWidth()) {
+        Text(stringResource(R.string.accounts_server_account), style = Type.body, color = Csq.colors.text)
+        why?.let { Text(it, style = Type.sub, color = Csq.colors.muted) }
+        line?.let { Text(it, style = Type.sub, color = Csq.colors.danger) }
+    }
 }
 
 @Composable

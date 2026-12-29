@@ -9,10 +9,14 @@ import androidx.compose.ui.test.performScrollTo
 import androidx.test.core.app.ActivityScenario
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
+import com.csqtt.client.ui.tunnel.ServerAccountUi
+import com.csqtt.client.ui.tunnel.ServerAccounts
 import com.csqtt.client.ui.tunnel.ServerDionAccounts
 import com.csqtt.client.ui.tunnel.ServerDionUi
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import org.junit.After
 import org.junit.Assert.assertEquals
@@ -156,6 +160,9 @@ class DionAccountScreenTest {
                 compose.waitUntil(10_000) { compose.onAllNodes(move).fetchSemanticsNodes().isNotEmpty() }
                 compose.onNode(move).performScrollTo().performClick()
                 compose.waitUntil(5_000) { shown("Аккаунт с телефона") }
+                // (the lists' own reading of the silent panel is over, and what it said is not the move's)
+                compose.waitUntil(20_000) { ServerDionAccounts.states[OWN]?.line != null }
+                scenario.onActivity { ServerDionAccounts.states[OWN] = none }
                 compose.waitUntil(5_000) { shown("$EMAIL · выбран на этом телефоне") }
                 // (the lapsed one is still in «Аккаунты Dion» under this sheet, with what is wrong with it)
                 assertTrue("a sign-in that ended is not offered", !shown("boris@example.ru"))
@@ -167,6 +174,97 @@ class DionAccountScreenTest {
         } finally {
             ServerDionAccounts.states.remove(OWN)
             runBlocking { store.deleteVps(vps, withProfiles = false) }
+        }
+    }
+
+    /**
+     * csqtt 2.6.1 item 43: the server's section stands in both lists whatever its panel does — asked, silent, too old for
+     * Dion — with no button that could not land, and each opening asks again.
+     */
+    @Test
+    fun theServersSectionStandsWhateverItsPanelDoesAndEachOpeningAsksAgain() {
+        val section = "Сервер «"
+        val asking = "Спрашиваем панель сервера…"
+        val silent = "Панель сервера не ответила"
+        val move = hasContentDescription("Перенести аккаунт с телефона")
+        // holds what connects until it is let go: a panel that has not answered yet
+        val door = java.net.ServerSocket(46002, 16, java.net.InetAddress.getByName("127.0.0.1"))
+        val held = java.util.concurrent.LinkedBlockingQueue<java.net.Socket>()
+        val taking = kotlin.concurrent.thread { runCatching { while (true) held.put(door.accept()) } }
+        val vps = runBlocking {
+            signedIn()
+            ShellTestKit.aServerFor(store, OWN, "127.0.0.1", "MainPass16chars00")
+        }
+        fun letGo() = checkNotNull(held.poll(10, java.util.concurrent.TimeUnit.SECONDS)) { "the panel was not asked" }.close()
+        try {
+            ServerDionAccounts.states.remove(OWN)
+            ServerAccounts.states.remove(OWN)
+            ActivityScenario.launch(MainActivity::class.java).use { scenario ->
+                compose.waitUntil(10_000) { shown("Главная") }
+                for (route in listOf(com.csqtt.client.ui.shell.Routes.dionAccounts(OWN), com.csqtt.client.ui.shell.Routes.vkAccounts(OWN))) repeat(2) { opening ->
+                    scenario.onActivity { it.nav.open(route) }
+                    compose.waitUntil(10_000) { shown(asking) }
+                    assertTrue("$route, opening $opening", shown(section, substring = true) && !shown(silent))
+                    letGo()
+                    // (the platform may try the TLS once more)
+                    compose.waitUntil(10_000) { held.poll()?.close(); shown(silent) }
+                    assertEquals("said once", 1, compose.onAllNodes(hasText(silent)).fetchSemanticsNodes().size)
+                    assertTrue("no button that could not land", compose.onAllNodes(move).fetchSemanticsNodes().isEmpty())
+                    scenario.onActivity { it.nav.closeRoutes(route.route) }
+                    compose.waitUntil(5_000) { !shown(section, substring = true) }
+                }
+                scenario.onActivity {
+                    ServerDionAccounts.states[OWN] = ServerDionUi(ServerDionAccount.Status(ServerVkAccount.STATE_NONE, known = false))
+                    it.nav.open(com.csqtt.client.ui.shell.Routes.dionAccounts(OWN))
+                }
+                compose.waitUntil(10_000) { shown("Эта версия сервера не знает Dion — обновите сервер") }
+                assertTrue(shown(section, substring = true) && compose.onAllNodes(move).fetchSemanticsNodes().isEmpty())
+                letGo()
+            }
+        } finally {
+            door.close()
+            taking.join(5_000)
+            held.forEach { it.close() }
+            ServerDionAccounts.states.remove(OWN)
+            ServerAccounts.states.remove(OWN)
+            runBlocking { store.deleteVps(vps, withProfiles = false) }
+        }
+    }
+
+    /** A server made anew for its owner's proxy alone, then one on swgPanel in the profile's place: neither shows the old one's account (item 43's review). */
+    @Test
+    fun anotherServerInTheProfilesPlaceShowsNothingOfTheOldOne() = runBlocking {
+        val context = InstrumentationRegistry.getInstrumentation().targetContext.applicationContext
+        // (nothing listens on the panel's port: its answer is a failure at once)
+        val vps = ShellTestKit.aServerFor(store, OWN, "127.0.0.1", "MainPass16chars00")
+        try {
+            withContext(Dispatchers.Main) {
+                ServerDionAccounts.refresh(store, OWN, context)
+                ServerAccounts.refresh(store, OWN, context)
+                ServerDionAccounts.states[OWN] = ServerDionUi(ServerDionAccount.Status(ServerVkAccount.STATE_NONE, known = true))
+                ServerAccounts.states[OWN] = ServerAccountUi(ServerVkAccount.Status(ServerVkAccount.STATE_OK, "7007", "paste", 0, "", ""))
+                ServerDionAccounts.refresh(store, OWN, context)
+                assertTrue("the same server's stays through a silence", ServerDionAccounts.states[OWN]?.status != null)
+                store.savePanelsLocal(mapOf(OWN to true))
+                ServerDionAccounts.refresh(store, OWN, context)
+                ServerAccounts.refresh(store, OWN, context)
+                val local = context.getString(R.string.server_panel_local)
+                assertEquals(ServerDionUi(unreachable = true, line = local), ServerDionAccounts.states[OWN])
+                assertEquals(ServerAccountUi(unreachable = true, line = local), ServerAccounts.states[OWN])
+                // the server is deleted, and one on swgPanel takes the profile's place
+                store.deleteProfile(OWN)
+                val link = SwgDevice("203.0.113.63", 56002, "DevPass16chars000", listOf("E".repeat(20)), emptyList(), emptyList(), "", "", false).link("Тестовый csqtt0")
+                checkNotNull(store.saveSwgProfile(link, OWN, "Тестовый csqtt0", vps, SwgRef("vps:$vps", "n1", "csqtt0")))
+                ServerDionAccounts.refresh(store, OWN, context)
+                ServerAccounts.refresh(store, OWN, context)
+                assertEquals(ServerDionUi(swg = true), ServerDionAccounts.states[OWN])
+                assertEquals(ServerAccountUi(swg = true), ServerAccounts.states[OWN])
+            }
+        } finally {
+            ServerDionAccounts.states.remove(OWN)
+            ServerAccounts.states.remove(OWN)
+            store.deleteProfile(OWN)
+            store.deleteVps(vps, withProfiles = false)
         }
     }
 
