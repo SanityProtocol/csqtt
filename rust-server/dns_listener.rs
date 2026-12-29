@@ -41,9 +41,9 @@ const HERE_ANSWER: Duration = Duration::from_secs(1);
 const MOST_SERVERS: usize = 8;
 /// The word between the csqtt servers of one machine: this and the tunnel port; the listener answers with this alone.
 const HERE: &[u8] = b"csqtt here";
-/// How long a question waits for a server: well within a resolver's own patience. A login made later is given to the
-/// phone's next question, which is of the same ask.
-const SERVER_ANSWERS_WITHIN: Duration = Duration::from_millis(1200);
+/// How long a question waits for a server: enough for a login that is there, less than a resolver waits before it asks
+/// again or gives up with an error. A login made later is given to the phone's next question, which is of the same ask.
+const SERVER_ANSWERS_WITHIN: Duration = Duration::from_millis(150);
 /// Questions that carry a request, a second and at once. Past either the name gets [`NOTHING`].
 const REQUESTS_A_SECOND: u32 = 20;
 const REQUESTS_AT_ONCE: usize = 64;

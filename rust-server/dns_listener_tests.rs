@@ -65,11 +65,12 @@ async fn a_question_reaches_the_server_whose_password_it_is_and_its_answer_comes
 
 #[tokio::test]
 async fn a_login_still_being_made_is_said_as_nothing_in_time() {
-    let slow = server(1, b"late", SERVER_ANSWERS_WITHIN * 3).await;
+    let slow = server(1, b"late", Duration::from_secs(2)).await;
     let listener = listener(slow).await;
     let from = Instant::now();
     assert_eq!(text_of(listener.at, 1).await, [NOTHING]);
-    assert!((SERVER_ANSWERS_WITHIN..SERVER_ANSWERS_WITHIN * 2).contains(&from.elapsed()), "{:?}", from.elapsed());
+    assert!(SERVER_ANSWERS_WITHIN < Duration::from_millis(300), "a public resolver asks again after some 300 ms");
+    assert!((SERVER_ANSWERS_WITHIN..Duration::from_secs(1)).contains(&from.elapsed()), "{:?}", from.elapsed());
 }
 
 #[tokio::test]
