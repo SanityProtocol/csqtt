@@ -430,6 +430,8 @@
     <string name="settings_theme_light">Светлая</string>
     <string name="settings_theme_dark">Тёмная</string>
     <string name="settings_background">Работа в фоне</string>
+    <string name="settings_after_restart">Подключаться после перезагрузки</string>
+    <string name="settings_after_restart_sub">если до перезагрузки было подключено</string>
     <string name="settings_updates">Обновления</string>
     <string name="settings_updates_auto">Проверять автоматически</string>
     <string name="settings_updates_latest">У вас последняя версия %1$s</string>

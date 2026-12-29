@@ -57,6 +57,7 @@ class CsqttApplication : Application() {
             override fun access(profile: Int) = kotlinx.coroutines.runBlocking { store.panelVpsAccess(profile) }
         }
         ShareManager.begin(this)
+        AfterRestart.follow(this)
 
         // B5h2 (verify N1): a captcha need lives in one process; a notice an earlier process left (an app update, a crash)
         // is no question any more, and its «Отменить и выключить» would stop a run the system restored

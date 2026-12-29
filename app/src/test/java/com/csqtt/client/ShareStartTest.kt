@@ -325,6 +325,8 @@ class ShareStartTest {
         assertTrue(provider.contains("\${applicationId}${ShareProvider.AUTHORITY_SUFFIX}\""))
         // a phone never set up starts nothing at its boot
         assertTrue(part("ShareBoot", "receiver").contains("android:enabled=\"false\""))
+        // nor one without «Подключаться после перезагрузки»
+        assertTrue(part("AfterRestart", "receiver").contains("android:enabled=\"false\""))
         assertTrue(File(app, "proguard-rules.pro").readText().contains("-keep class ${ShareHelper::class.java.name} {"))
         assertTrue("the trial screen is in a release", !manifest.contains("ShareTry"))
         val command = coreBaseCommand("core", TunnelParams(peer = "203.0.113.7:56000", vkHashes = "a", workersPerHash = 10, port = 9000), 10, "vkcalls", ShareLink.SOCKET)

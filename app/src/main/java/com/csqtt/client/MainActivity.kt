@@ -97,31 +97,11 @@ class MainActivity : ComponentActivity() {
         // on the process's scope: a Back or a recreate within the grace must not lose the check (review F3)
         TunnelManager.scope.launch(Dispatchers.Main) {
             delay(SYSTEM_STOP_GRACE_MS)
-            val was = runCatching { store.tunnelWasRunningState() }.getOrNull() ?: return@launch
-            val runOn = TunnelManager.running.value || TunnelManager.starting.value || TunnelManager.stopping.value ||
-                TunnelManager.autoPausedForWifi.value
-            StopCause.systemStop(
-                wasRunning = was.running,
-                savedBoot = was.boot,
-                bootNow = store.bootCount(),
-                savedUpdate = was.update,
-                updateNow = store.appUpdateTime(),
-                userStopped = lastExitWasTheUsers(app),
-                runOn = runOn,
-                failure = TunnelManager.failure.value,
-            )?.let { TunnelManager.recordRunFailure(it, app) }
+            val cause = runCatching { AfterRestart.cause(app, store, TunnelManager.failure.value) }.getOrNull() ?: return@launch
+            // «Подключаться после перезагрузки»: the app opened before Android said «booted», or where a phone maker keeps it from the app
+            if (cause == StopCause.REBOOTED && AfterRestart.connect(app, store)) return@launch
+            TunnelManager.recordRunFailure(cause, app)
         }
-    }
-
-    /** Android's own «Остановить» (API 30+ records why the last process ended; review F2). */
-    private fun lastExitWasTheUsers(context: Context): Boolean {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return false
-        return runCatching {
-            val reason = context.getSystemService(android.app.ActivityManager::class.java)
-                .getHistoricalProcessExitReasons(context.packageName, 0, 1).firstOrNull()?.reason
-            reason == android.app.ApplicationExitInfo.REASON_USER_REQUESTED ||
-                reason == android.app.ApplicationExitInfo.REASON_USER_STOPPED
-        }.getOrDefault(false)
     }
 
     // B5f2: back in front (a permission dialog and the location settings return here too) while a run uses a list rule,

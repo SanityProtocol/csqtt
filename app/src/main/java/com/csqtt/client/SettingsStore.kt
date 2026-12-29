@@ -603,6 +603,8 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
         private val SPLIT_TUNNEL_WHITELIST_MIGRATED = booleanPreferencesKey("split_tunnel_whitelist_migrated")
         private val AUTO_JS_RISK_ACKNOWLEDGED = booleanPreferencesKey("auto_js_risk_acknowledged")
         private val AUTO_PAUSE_ON_WIFI = booleanPreferencesKey("auto_pause_on_wifi")
+        /** «Подключаться после перезагрузки» (item 48). */
+        private val CONNECT_AFTER_RESTART = booleanPreferencesKey("connect_after_restart")
         // card p3-share-helper, «Раздать VPN»: whether it is offered, whether it ends with nobody connected (both on until
         // the user says otherwise), and the key this phone's Wireless debugging knows csqtt by — encrypted, never exported
         private val SHARE_ENABLED = booleanPreferencesKey("share_enabled")
@@ -680,6 +682,8 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
         // told from a kill
         private val TUNNEL_WAS_RUNNING_BOOT = intPreferencesKey("tunnel_was_running_boot")
         private val TUNNEL_WAS_RUNNING_UPDATE = longPreferencesKey("tunnel_was_running_update")
+        /** The clock as the flag was set: Android's record of a stop is this run's only if it is later (item 48). */
+        private val TUNNEL_WAS_RUNNING_AT = longPreferencesKey("tunnel_was_running_at")
         // B5h1: the cause of the last stop the user did not ask for, until the next start (this device's state)
         private val LAST_STOP_CAUSE = stringPreferencesKey("last_stop_cause")
         // the profile that stop was of, for the row it opens there alone (card p3-controls-app)
@@ -1235,7 +1239,7 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
                 ACTIVE_PROFILE to StoredKind.INT, CONNECTION_PROFILE to StoredKind.INT, SHOW_SYSTEM_APPS to StoredKind.BOOLEAN,
                 SUBSCRIPTION_META to StoredKind.STRING, AUTO_JS_RISK_ACKNOWLEDGED to StoredKind.BOOLEAN,
                 VK_DEVICE_ID to StoredKind.STRING,
-                AUTO_PAUSE_ON_WIFI to StoredKind.BOOLEAN, SHARE_STOP_WHEN_IDLE to StoredKind.BOOLEAN,
+                AUTO_PAUSE_ON_WIFI to StoredKind.BOOLEAN, CONNECT_AFTER_RESTART to StoredKind.BOOLEAN, SHARE_STOP_WHEN_IDLE to StoredKind.BOOLEAN,
                 THEME_MODE to StoredKind.STRING, IS_DYNAMIC_COLOR to StoredKind.BOOLEAN, THEME_PALETTE to StoredKind.STRING,
                 UPDATE_CHECK_INTERVAL_HOURS to StoredKind.INT,
                 HOME_LAYOUT to StoredKind.STRING, PROFILE_SORT to StoredKind.STRING, PROFILE_ORDER to StoredKind.STRING,
@@ -1249,7 +1253,7 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
                 UPDATE_LAST_CHECK_AT, UPDATE_LATEST_VERSION, UPDATE_LAST_ERROR,
                 UPDATE_POSTPONE_UNTIL, UPDATE_POSTPONE_VERSION, UPDATE_OFFER,
                 CLIENT_ID_CHECK_RESULTS, CONNECTION_GENERATION, TUNNEL_LAST_DIAGNOSTIC, TUNNEL_LAST_DIAGNOSTIC_AT,
-                TUNNEL_WAS_RUNNING, TUNNEL_WAS_RUNNING_BOOT, TUNNEL_WAS_RUNNING_UPDATE, PROFILE_EPOCH, VK_ACCOUNTS,
+                TUNNEL_WAS_RUNNING, TUNNEL_WAS_RUNNING_BOOT, TUNNEL_WAS_RUNNING_UPDATE, TUNNEL_WAS_RUNNING_AT, PROFILE_EPOCH, VK_ACCOUNTS,
                 VK_ACCOUNT_SELECTED, VK_ACCOUNT_REFUSED, DION_ACCOUNTS, DION_ACCOUNT_SELECTED, SERVER_LOGINS, SERVER_VK_IDS, BOUND_SERVERS,
                 UI_OWNER_MODE, LAST_STOP_CAUSE, LAST_STOP_PROFILE, RUN_PROFILE, DEVICE_KEY, SWG_PANELS,
                 // B5f2 (F7): the networks' names and what any other network gets stay on this phone; card B6a-3's file
@@ -4226,6 +4230,13 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
     val autoPauseOnWifi: Flow<Boolean> = dataStore.data.map { prefs ->
         prefs[AUTO_PAUSE_ON_WIFI] ?: false
     }
+    /** «Подключаться после перезагрузки» (item 48): off until the user turns it on. */
+    val connectAfterRestart: Flow<Boolean> = dataStore.data.map { it[CONNECT_AFTER_RESTART] ?: false }.distinctUntilChanged()
+
+    suspend fun saveConnectAfterRestart(on: Boolean) {
+        dataStore.edit { it[CONNECT_AFTER_RESTART] = on }
+    }
+
     /** «Раздать VPN» (card p3-share-helper): offered, and ended after 5 minutes with nobody connected. */
     val shareEnabled: Flow<Boolean> = dataStore.data.map { it[SHARE_ENABLED] ?: true }.distinctUntilChanged()
     val shareStopWhenIdle: Flow<Boolean> = dataStore.data.map { it[SHARE_STOP_WHEN_IDLE] ?: true }.distinctUntilChanged()
@@ -4350,14 +4361,15 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
             prefs[TUNNEL_WAS_RUNNING] = running
             if (boot != null) prefs[TUNNEL_WAS_RUNNING_BOOT] = boot else prefs.remove(TUNNEL_WAS_RUNNING_BOOT)
             if (update != null) prefs[TUNNEL_WAS_RUNNING_UPDATE] = update else prefs.remove(TUNNEL_WAS_RUNNING_UPDATE)
+            if (running) prefs[TUNNEL_WAS_RUNNING_AT] = System.currentTimeMillis() else prefs.remove(TUNNEL_WAS_RUNNING_AT)
         }
     }
 
-    /** B5f: the run's flag, and the boot count and install time it was set with (null: none recorded). */
-    internal data class WasRunning(val running: Boolean, val boot: Int?, val update: Long?)
+    /** B5f: the run's flag, and the boot count, install time and clock it was set with (null: none recorded). */
+    internal data class WasRunning(val running: Boolean, val boot: Int?, val update: Long?, val at: Long?)
 
     internal suspend fun tunnelWasRunningState(): WasRunning = dataStore.data.first().let {
-        WasRunning(it[TUNNEL_WAS_RUNNING] ?: false, it[TUNNEL_WAS_RUNNING_BOOT], it[TUNNEL_WAS_RUNNING_UPDATE])
+        WasRunning(it[TUNNEL_WAS_RUNNING] ?: false, it[TUNNEL_WAS_RUNNING_BOOT], it[TUNNEL_WAS_RUNNING_UPDATE], it[TUNNEL_WAS_RUNNING_AT])
     }
 
     /** The app's install time (it changes with every update), or null. */

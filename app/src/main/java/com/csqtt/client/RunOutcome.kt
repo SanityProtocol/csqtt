@@ -157,7 +157,7 @@ internal object StopCause {
      * and no advice (P3 §1.9: the app asks for no battery exemption); the screen puts «Настройки приложения» under it.
      */
     const val SYSTEM_KILLED = "Туннель остановлен системой"
-    /** B5f: the phone restarted with the tunnel on; nothing brings it back by itself. */
+    /** B5f: the phone restarted with the tunnel on; only «Подключаться после перезагрузки» brings it back ([AfterRestart]). */
     const val REBOOTED = "Телефон перезагрузился: туннель выключен"
     /** B5f (review F1): installing an update stops the app, and Android restarts none of its services. */
     const val UPDATED = "CSQTT обновился: туннель выключен"
@@ -173,7 +173,7 @@ internal object StopCause {
      * for a sticky restart Android has pending to show as a start. [wasRunning]: the run's own flag (set at its start,
      * cleared by every stop); [savedBoot] and [bootNow]: the phone's boot count then and now; [savedUpdate] and
      * [updateNow]: the app's install time then and now (none saved: an earlier build set the flag, so an update came);
-     * [userStopped]: Android says the user stopped the app. Null when there is nothing to say: no run was cut, a run or a
+     * [userStopped]: Android says the user stopped the app, after that run began. Null when there is nothing to say: no run was cut, a run or a
      * start is on, or a cause is already shown.
      */
     fun systemStop(
@@ -188,8 +188,9 @@ internal object StopCause {
     ): String? = when {
         !wasRunning || runOn || failure != null -> null
         savedUpdate == null || (updateNow != null && savedUpdate != updateNow) -> UPDATED
-        savedBoot != null && bootNow != null && savedBoot != bootNow -> REBOOTED
+        // before the restart: a run the user had ended in Android's own list does not come back with it (item 48's review)
         userStopped -> STOPPED_OUTSIDE
+        savedBoot != null && bootNow != null && savedBoot != bootNow -> REBOOTED
         else -> SYSTEM_KILLED
     }
 

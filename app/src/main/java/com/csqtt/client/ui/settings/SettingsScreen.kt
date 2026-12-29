@@ -8,6 +8,7 @@ import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -71,6 +72,7 @@ internal fun SettingsScreen(close: () -> Unit) {
     // null until the store has answered: nothing is drawn from a default (§4.2 rule 3)
     val theme by store.themeMode.collectAsStateWithLifecycle(initialValue = null)
     val wifi by store.wifiRules.collectAsStateWithLifecycle(initialValue = null)
+    val afterRestart by store.connectAfterRestart.collectAsStateWithLifecycle(initialValue = null)
     val interval by store.updateCheckIntervalHours.collectAsStateWithLifecycle(initialValue = null)
     val latest by store.updateLatestVersion.collectAsStateWithLifecycle(initialValue = "")
     // null until the store has answered: no «Ещё не проверяли» drawn from a default (§4.2 rule 3; the review's F8)
@@ -107,6 +109,16 @@ internal fun SettingsScreen(close: () -> Unit) {
         Card(flush = true) {
             wifi?.let { rules ->
                 WifiRow(rules, onOpen = { nav.open(Routes.wifiRules()) }, onInfo = { nav.open(Routes.info(InfoTopic.WIFI)) })
+            }
+            afterRestart?.let { on ->
+                HorizontalDivider(color = Csq.colors.lineSoft)
+                SwitchRow(
+                    stringResource(R.string.settings_after_restart),
+                    checked = on,
+                    onChange = { asked -> TunnelManager.scope.launch { store.saveConnectAfterRestart(asked) } },
+                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
+                    sub = stringResource(R.string.settings_after_restart_sub),
+                )
             }
         }
 

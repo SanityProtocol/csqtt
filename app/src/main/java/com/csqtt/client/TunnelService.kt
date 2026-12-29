@@ -381,6 +381,15 @@ class TunnelService : Service() {
             "STOP", "DISCONNECT" -> {
                 stopTunnel(finishVkCalls = true)
             }
+            // «Подключаться после перезагрузки»: the run the phone's restart ended, as the system's own restart brings one back
+            ACTION_AFTER_RESTART -> {
+                // the user's own tap came first
+                if (foregroundStarted) return START_STICKY
+                TunnelManager.workPause.value = null
+                val restored = restoreTunnel()
+                if (restored) TunnelManager.updateLog("after_restart", "[NET] Телефон перезагрузился · подключаемся снова", 2, false, LogLevel.NET)
+                return if (restored) START_STICKY else START_NOT_STICKY
+            }
             CsqttConstants.General.ACTION_RESTART_WHEN_VK_REACHABLE -> verifyVkAndRestart()
             CsqttConstants.General.ACTION_VERIFY_VK_REACHABILITY -> verifyVkAndSuspend()
             CsqttConstants.General.ACTION_SWITCH_PROFILE -> switchProfile()
@@ -517,6 +526,9 @@ class TunnelService : Service() {
                     launch(Dispatchers.Main) { stopTunnel() }
                     return@launch
                 }
+                // as a START saves it: from now on the run is this boot's, so a restart of the phone is answered once
+                // (AfterRestart), however long the run waits for a network
+                if (!switching) store.saveTunnelWasRunning(true)
                 autoPauseRequested = true
                 applyWifiRules(store.wifiRules.first())
                 if (reconcileWifiAutoPause()) return@launch
@@ -1776,6 +1788,9 @@ class TunnelService : Service() {
 
         /** «Возобновить» of a pause: the C of «Главная», the notification's button. */
         internal const val ACTION_RESUME = "com.csqtt.client.RESUME"
+
+        /** The phone restarted with the tunnel on ([AfterRestart]). */
+        internal const val ACTION_AFTER_RESTART = "com.csqtt.client.AFTER_RESTART"
 
         /** «Остановить раздачу» of the notification (card p3-share-screens). */
         internal const val ACTION_SHARE_OFF = "com.csqtt.client.SHARE_OFF"

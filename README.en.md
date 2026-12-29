@@ -123,6 +123,9 @@ How the phone joins calls is chosen in the «Туннель» (Tunnel) tab, unde
 - **«По ссылкам»** (by links) — the phone joins calls by links; the links come from the server or are your own.
 - **«С сервера»** (from the server) — the server hands out the calls; no account sign-in on the phone.
 
+To have CSQTT connect by itself after the phone restarts, if it was connected before, turn on «Настройки» (Settings) →
+«Подключаться после перезагрузки» (Connect after a restart).
+
 A Linux or Windows computer connects to a CSQTT server with
 [csq-socks](https://github.com/SanityProtocol/csq-socks), from the command line.
 

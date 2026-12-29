@@ -49,6 +49,7 @@ class SettingsScreenTest {
         private const val SLOT = 16
         private const val PORT = "Порт"
         private const val WIFI = "Автопауза при Wi-Fi"
+        private const val RESTART = "Подключаться после перезагрузки"
     }
 
     @get:Rule
@@ -136,6 +137,28 @@ class SettingsScreenTest {
             compose.waitForIdle()
             Thread.sleep(1_000)
             assertEquals("the draft left by the gear came back over the store", 46000, port())
+        }
+    }
+
+    /** «Подключаться после перезагрузки»: stored at once, and the boot's receiver is on only with it. */
+    @Test
+    fun theBootReceiverFollowsItsSwitch() {
+        val receiver = android.content.ComponentName(context, AfterRestart::class.java)
+        fun on() = context.packageManager.getComponentEnabledSetting(receiver) == android.content.pm.PackageManager.COMPONENT_ENABLED_STATE_ENABLED
+        val before = runBlocking { store.connectAfterRestart.first() }
+        try {
+            runBlocking { store.saveConnectAfterRestart(false) }
+            ActivityScenario.launch(MainActivity::class.java).use {
+                compose.waitUntil(10_000) { compose.onAllNodes(hasContentDescription("Настройки")).fetchSemanticsNodes().isNotEmpty() }
+                compose.onNode(hasContentDescription("Настройки")).performClick()
+                compose.waitUntil(5_000) { shown(RESTART) && shown("если до перезагрузки было подключено") && !on() }
+                compose.onNode(hasText(RESTART)).performClick()
+                compose.waitUntil(5_000) { runBlocking { store.connectAfterRestart.first() } && on() }
+                compose.onNode(hasText(RESTART)).performClick()
+                compose.waitUntil(5_000) { !runBlocking { store.connectAfterRestart.first() } && !on() }
+            }
+        } finally {
+            runBlocking { store.saveConnectAfterRestart(before) }
         }
     }
 
