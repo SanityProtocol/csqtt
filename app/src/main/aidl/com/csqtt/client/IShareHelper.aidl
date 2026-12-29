@@ -8,8 +8,8 @@ import com.csqtt.client.IShareEvents;
  * a package. It answers csqtt's uid alone. New calls go to the end: a helper outlives an app update.
  */
 interface IShareHelper {
-    /** The versionCode of the APK it runs from. */
-    int version();
+    /** The path of the APK it runs from: every update of csqtt has another. */
+    String apk();
 
     /** Events go to [events] from now on, the hotspot as it stands first. */
     void attach(IShareEvents events);

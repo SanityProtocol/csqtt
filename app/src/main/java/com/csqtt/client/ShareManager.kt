@@ -16,6 +16,7 @@ import android.net.NetworkCapabilities
 import android.net.NetworkRequest
 import android.os.Build
 import android.os.PowerManager
+import android.os.Process
 import android.os.SystemClock
 import android.provider.Settings
 import androidx.core.app.NotificationManagerCompat
@@ -43,6 +44,7 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.coroutines.resume
 
 /** What the set-up still needs, in the order the user is led through it. */
@@ -62,6 +64,12 @@ internal object ShareManager {
     private val hotspotOn = MutableStateFlow<Boolean?>(null)
     private val resolvers = MutableStateFlow<List<String>>(emptyList())
     private val starts = Mutex()
+
+    /** Helpers that have handed themselves over and are not taken yet. */
+    private val arriving = MutableStateFlow(0)
+
+    /** A helper from before an update of csqtt was asked for its successor: once a process, as an update ends the process. */
+    private val renewed = AtomicBoolean()
 
     @Volatile
     private var link: ShareLink? = null
@@ -199,8 +207,41 @@ internal object ShareManager {
         when {
             !supported || !store.shareEnabled.first() -> ShareEnd.NotSetUp
             helper.value?.alive?.value == true -> null
-            else -> startShareHelper(Start(attended))
+            store.shareKey() != null && comesBack() -> null
+            else -> startShareHelper(Start(attended)).also { if (it == ShareEnd.NeedsWifi) sayNoHelper() }
         }
+    }
+
+    /** A helper that was there may be gone for a reason only the phone knows: what tells them apart. */
+    private fun sayNoHelper() {
+        val installed = runCatching { app.packageManager.getPackageInfo(app.packageName, 0) }.getOrNull()
+        say(
+            "none",
+            "Помощника нет, без Wi-Fi новый не запустить. CSQTT работает ${sinceStart() / 1000} с" +
+                installed?.takeIf { it.lastUpdateTime != it.firstInstallTime }
+                    ?.let { ", обновлён ${(System.currentTimeMillis() - it.lastUpdateTime) / 60_000} мин назад" }.orEmpty() +
+                ", телефон включён ${SystemClock.elapsedRealtime() / 60_000} мин, отладка по USB " +
+                if (usbDebugging) "включена" else "выключена",
+        )
+    }
+
+    private fun sinceStart() = SystemClock.elapsedRealtime() - Process.getStartElapsedRealtime()
+
+    /**
+     * A helper outlives csqtt and an update of it, and hands itself over as csqtt starts, a moment after a quick tap asked for
+     * it: it is waited for, as away from any Wi-Fi no other can be started.
+     */
+    private suspend fun comesBack(): Boolean =
+        waitForHelper(HAND_OVER_MS - sinceStart(), arriving, helper) && helper.value?.alive?.value == true
+
+    /** [young]: how long yet a helper may hand itself over. True: one was taken. */
+    internal suspend fun waitForHelper(young: Long, arriving: Flow<Int>, helper: Flow<Any?>): Boolean {
+        val coming = combine(arriving, helper) { coming, here -> coming > 0 || here != null }
+        if (coming.first() || withTimeoutOrNull(young) { coming.first { it } } != null) {
+            // one from before an update starts its successor first
+            withTimeoutOrNull(TAKE_MS) { arriving.first { it == 0 } }
+        }
+        return helper.first() != null
     }
 
     /**
@@ -280,13 +321,18 @@ internal object ShareManager {
     fun helperArrived(context: Context, ipc: IShareHelper) {
         if (!supported) return
         if (!::app.isInitialized) app = context.applicationContext
-        scope.launch(Dispatchers.IO) { runCatching { take(ipc) } }
+        arriving.update { it + 1 }
+        scope.launch(Dispatchers.IO) {
+            runCatching { take(ipc) }
+            arriving.update { it - 1 }
+        }
     }
 
     private suspend fun take(ipc: IShareHelper) {
         if (!store.shareEnabled.first()) return ipc.forget()
         // one from before an update of csqtt starts one from the new APK, and is kept only if none comes
-        if (ipc.version() != BuildConfig.VERSION_CODE && runCatching { ipc.succeed() }.isSuccess) {
+        val old = runCatching { ipc.apk() }.getOrNull() != app.applicationInfo.sourceDir
+        if (old && renewed.compareAndSet(false, true) && runCatching { ipc.succeed() }.isSuccess) {
             val next = withTimeoutOrNull(ARRIVAL_MS) { helper.first { it?.alive?.value == true } }
             if (next != null) {
                 runCatching { ipc.quit() }
@@ -295,15 +341,15 @@ internal object ShareManager {
             // switched off while it was waited for
             if (!store.shareEnabled.first()) return ipc.forget()
         }
-        val old = helper.value?.takeIf { it.alive.value }
-        if (old != null && engine.state.value !is ShareState.Off) {
+        val before = helper.value?.takeIf { it.alive.value }
+        if (before != null && engine.state.value !is ShareState.Off) {
             ipc.quit()
             return
         }
         val taken = HelperLink(ipc)
         taken.attach()
         helper.value = taken
-        old?.quit()
+        before?.quit()
     }
 
     /** The core is started: the shared network goes to it before the VPN's own; null when nothing is shared. */
@@ -653,7 +699,9 @@ internal object ShareManager {
     private const val SWITCH_MS = 2_000L
     private const val AGAIN_AFTER_MS = 3_000L
     private const val AGAIN_EVERY_MS = 10 * 60_000L
+    private const val HAND_OVER_MS = 8_000L
     private const val ARRIVAL_MS = 20_000L
+    private const val TAKE_MS = 25_000L
     private const val SETTLE_MS = 5_000L
     private const val AWAKE_MS = 30_000L
     private const val LEFT_MS = 5_000L

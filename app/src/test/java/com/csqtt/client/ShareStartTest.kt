@@ -2,11 +2,15 @@ package com.csqtt.client
 
 import android.content.Context
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asFlow
 import kotlinx.coroutines.flow.emptyFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.test.currentTime
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -55,6 +59,7 @@ class ShareStartTest {
         ask("coreStarted") { assertNull(ShareManager.coreStarted()) }
         ask("resolvers") { ShareManager.resolvers(listOf("192.0.2.1")) }
         ask("startsAgain") { ShareManager.startsAgain(true, true, true, true, null) }
+        ask("waitForHelper") { assertFalse(ShareManager.waitForHelper(0, flowOf(0), flowOf(null))) }
         ask("wifiIsShared") { ShareManager.wifiIsShared(emptyList()) }
         assertEquals(emptyMap<String, String>(), asked.filterValues { it.isNotEmpty() })
         // a member that comes later is asked here too
@@ -252,6 +257,48 @@ class ShareStartTest {
         val words = Regex("""Self::\w+(?:\(_\))? => "([a-z_]+)"""").findAll(core).map { it.groupValues[1] }.toSet()
         assertEquals(words + "done", AdbAnswer.Result.entries.map { it.word }.toSet())
         assertTrue("the core starts another class", core.contains("\"${ShareHelper::class.java.name}\""))
+    }
+
+    /** Card p3-share-update: after an update of csqtt a quick tap asked for a Wi-Fi network, the living helper being a moment behind it. */
+    @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+    @Test
+    fun aHelperOnItsWayIsWaitedFor() = runTest {
+        val arriving = MutableStateFlow(0)
+        val helper = MutableStateFlow<Any?>(null)
+        fun comes(after: Long, taking: Long, stays: Boolean = true) = launch {
+            delay(after)
+            arriving.value = 1
+            delay(taking)
+            if (stays) helper.value = this
+            arriving.value = 0
+        }
+        // a csqtt that has just started: the helper hands itself over, and one from before an update brings its successor
+        comes(after = 700, taking = 4_000)
+        assertTrue(ShareManager.waitForHelper(5_000, arriving, helper))
+        assertEquals(4_700, currentTime)
+        // there already
+        assertTrue(ShareManager.waitForHelper(0, arriving, helper))
+        assertEquals(4_700, currentTime)
+        // on its way, whatever csqtt's age
+        helper.value = null
+        arriving.value = 1
+        launch { delay(100); helper.value = this; arriving.value = 0 }
+        assertTrue(ShareManager.waitForHelper(-60_000, arriving, helper))
+        assertEquals(4_800, currentTime)
+        // none: a csqtt that has run for a while does not wait, a young one does for the rest of its first seconds
+        helper.value = null
+        assertFalse(ShareManager.waitForHelper(-60_000, arriving, helper))
+        assertEquals(4_800, currentTime)
+        assertFalse(ShareManager.waitForHelper(3_000, arriving, helper))
+        assertEquals(7_800, currentTime)
+        // one that was sent away
+        comes(after = 100, taking = 50, stays = false)
+        assertFalse(ShareManager.waitForHelper(1_000, arriving, helper))
+        // a taking that never ends holds nobody for ever
+        arriving.value = 1
+        val from = currentTime
+        assertFalse(ShareManager.waitForHelper(0, arriving, helper))
+        assertEquals(25_000, currentTime - from)
     }
 
     @Test

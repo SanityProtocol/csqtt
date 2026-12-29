@@ -106,6 +106,8 @@ object ShareHelper {
         private var sent = false
         private var devices = 0
         private var way: Network? = null
+        /** To end once the hotspot is off. */
+        private var leaving = false
         /** The hotspot's settings before we set 2.4 GHz. */
         private var bandBefore: SoftApConfiguration? = null
 
@@ -168,6 +170,7 @@ object ShareHelper {
             if (shared == null || orphaned) bandBack()
             if (orphaned) release()
             if (shared == null) attempt("preference off") { prefer(false) }
+            if (leaving) Runtime.getRuntime().halt(0)
         }
 
         private fun bandBack() {
@@ -281,7 +284,7 @@ object ShareHelper {
 
         // ---- the calls ----
 
-        override fun version(): Int = asked("version") { BuildConfig.VERSION_CODE }
+        override fun apk(): String = asked("apk") { System.getenv("CLASSPATH").orEmpty() }
 
         override fun attach(events: IShareEvents) = asked("attach") {
             synchronized(this) {
@@ -477,7 +480,13 @@ object ShareHelper {
 
         private fun end() {
             // the preference is one for the whole phone: another helper may have set it, and a hotspot that is on needs it
-            synchronized(this) { if (shared != null && !on) attempt("preference off") { prefer(false) } }
+            synchronized(this) {
+                // csqtt died while it shared and is back with a newer helper, the hotspot's «off» still on its way: without this
+                // process its guests would go past the VPN
+                leaving = orphaned && on
+                if (leaving) return
+                if (shared != null && !on) attempt("preference off") { prefer(false) }
+            }
             // after this call's answer is on its way
             main.postDelayed({ Runtime.getRuntime().halt(0) }, 200L)
         }
