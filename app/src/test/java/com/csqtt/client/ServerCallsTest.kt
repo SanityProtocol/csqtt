@@ -60,6 +60,46 @@ class ServerCallsTest {
     }
 
     @Test
+    fun `the word on the DNS way said with the settings is kept with no logins, there and back`() {
+        val now = 1_000_000L
+        fun told(stored: String?, closed: Boolean, at: Long = now, peer: String = "a:1") = ServerLoginsCache.told(stored, peer, "pw", closed, encrypt, decrypt, at)
+        fun kept(stored: String?, peer: String = "a:1") = ServerLoginsCache.read(stored, peer, "pw", decrypt)
+        fun closed(stored: String?, peer: String = "a:1") = kept(stored, peer).let { it.isNotEmpty() && JSONObject(it).optBoolean("no_dns") }
+
+        assertNull("open and nothing kept: nothing is written", told(null, closed = false))
+        val off = told(null, closed = true)!!
+        assertTrue(closed(off))
+        assertEquals("what the core needs of a set of logins", 1, JSONObject(kept(off)).getInt("v"))
+        assertFalse(ServerLoginsCache.usable(kept(off), now))
+        assertNull("said again: nothing is written", told(off, closed = true))
+        assertFalse("another server starts open", closed(off, "b:1"))
+        assertEquals("open again, and nothing else to keep", "", kept(told(off, closed = false)))
+
+        // logins that still run stay, with the word; and they say it themselves, none being open
+        val some = ServerLoginsCache.write(null, "a:1", "pw", logins(now + 3600), encrypt, now)
+        val both = told(some, closed = true)!!
+        assertTrue(closed(both) && ServerLoginsCache.usable(kept(both), now))
+        val back = kept(told(both, closed = false))
+        assertTrue(ServerLoginsCache.usable(back, now) && !JSONObject(back).has("no_dns"))
+        assertFalse(closed(ServerLoginsCache.write(off, "a:1", "pw", logins(now + 3600), encrypt, now)))
+        assertEquals("open again after the logins have ended", "", kept(told(both, closed = false, at = now + 3601)))
+        val two = told(off, closed = true, peer = "b:1")!!
+        assertTrue("one server's word leaves another's", closed(told(two, closed = false), "b:1"))
+        assertEquals("a run's own logins, none", "", ServerLoginsCache.withWord("", closed = false))
+    }
+
+    @Test
+    fun `the settings message is read with the word, both ways, and without it`() {
+        fun parse(json: String) = TunnelEventParser.parse("__CSQTT_EVENT__|HASHES|" + JSONObject().put("hashes", json)) as TunnelEventParser.Event.Hashes?
+        assertEquals(true, parse("""{"version":1,"hashes":[],"set":{},"no_dns":true}""")!!.noDns)
+        assertEquals(false, parse("""{"version":1,"hashes":[],"set":{},"no_dns":false}""")!!.noDns)
+        assertNull("a server that says nothing of it changes nothing", parse("""{"version":1,"hashes":[],"set":{}}""")!!.noDns)
+        assertNull(parse("""{"version":1,"hashes":[],"set":{},"no_dns":"true"}""")!!.noDns)
+        val hash = "H".repeat(20)
+        assertEquals("the links are read as before", listOf(hash), ReceivedHashes.parse("""{"version":1,"hashes":["$hash"],"set":{},"no_dns":true}"""))
+    }
+
+    @Test
     fun `a link says «С сервера» with calls=server and no panel port`() {
         val link = com.csqtt.client.ui.legacy.utils.formatCsqttLink("203.0.113.5", 46000, "pw-1234567890", calls = "server")
         assertEquals("server", com.csqtt.client.ui.legacy.utils.parseCsqttLink(link)?.calls)

@@ -106,7 +106,7 @@ async fn a_forced_rule_and_the_client_settings_reach_only_an_app_that_said_the_w
     assert!(new.line.ends_with(":says-set:says-rule"), "{}", new.line);
     assert_eq!(
         message(&new, "HASHES").unwrap(),
-        serde_json::json!({"version": 1, "hashes": [], "set": {"calls": true, "streams": 0, "lan": false}, "calls": "own"}),
+        serde_json::json!({"version": 1, "hashes": [], "set": {"calls": true, "streams": 0, "lan": false}, "calls": "own", "no_dns": true}),
         "the way the server is on is said beside the set: the phone's link can name another"
     );
     let second = server.stream("alice", A, 2, 2, "10").await;
@@ -142,6 +142,32 @@ async fn a_forced_rule_and_the_client_settings_reach_only_an_app_that_said_the_w
     // the owner's own key is told them too
     let owner = server.connect("owner-main-password", B, 4).await;
     assert_eq!(message(&owner, "HASHES").unwrap()["set"], serde_json::json!({}));
+}
+
+/// Card p3-dns-word: the owner's word on the way through DNS goes with every set, both ways and as the logins say it, whatever the
+/// way of calls; 2.6.0 and older are told nothing.
+#[tokio::test]
+async fn the_word_on_the_dns_way_is_said_with_the_settings_there_and_back() {
+    for by_swg in [false, true] {
+        let mut server = Server::new(&[("alice", "10.66.67.3", Some(1))], by_swg);
+        server.app.db.write().await.passwords.get_mut("alice").unwrap().vk_hashes = "abcdefghijklmnop".into();
+        let mut generation = 0;
+        for way in [crate::model::VK_CALLS_SERVER, crate::model::VK_CALLS_HASHES, "own"] {
+            server.app.db.write().await.vk_calls = way.to_owned();
+            for off in [false, true, false] {
+                server.app.db.write().await.net_dns_off = off;
+                for says in ["h1", V260, FOLLOWS] {
+                    server.says = says;
+                    generation += 1;
+                    let answer = server.connect("alice", A, generation).await;
+                    let said = message(&answer, "HASHES").unwrap();
+                    let word = (says == FOLLOWS).then(|| serde_json::json!(off || by_swg));
+                    assert_eq!(said.get("no_dns"), word.as_ref(), "{way} {off} {says}: {said}");
+                    server.stop(&answer);
+                }
+            }
+        }
+    }
 }
 
 /// Card p3-core-words: a rule of 500 entries a list goes out a few pieces at a time on its own — the connect line, the settings

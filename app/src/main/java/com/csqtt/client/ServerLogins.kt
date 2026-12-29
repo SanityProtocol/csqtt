@@ -31,6 +31,26 @@ internal object ServerLoginsCache {
         return root.toString()
     }
 
+    /**
+     * Card p3-dns-word: the word the server's settings said of the way through DNS ([closed]), to a run that reads no logins too
+     * («Свой звонок», or a server that has none now): kept with the logins, or in their place. Null: what is kept says so already.
+     */
+    fun told(stored: String?, peer: String, password: String, closed: Boolean, encrypt: (String) -> String, decrypt: (String?) -> String?, nowSecs: Long): String? {
+        val kept = read(stored, peer, password, decrypt)
+        val json = withWord(kept, closed)
+        if (json == kept) return null
+        // the entry goes first: with the way open again and its logins ended there is nothing left to keep
+        val others = runCatching { JSONObject(stored ?: "{}") }.getOrElse { JSONObject() }.apply { remove(key(peer, password)) }
+        return write(others.toString(), peer, password, json, encrypt, nowSecs)
+    }
+
+    /** [json], the server's logins or "" for none, with the owner's word [closed] on the way through DNS. */
+    fun withWord(json: String, closed: Boolean): String {
+        if (noDns(json) == closed) return json
+        val logins = runCatching { JSONObject(json) }.getOrElse { JSONObject().put("v", 1) }
+        return logins.apply { if (closed) put("no_dns", true) else remove("no_dns") }.toString()
+    }
+
     /** Whether the owner closed the way through the network's DNS: the core reads it from the logins it is given back. */
     private fun noDns(json: String): Boolean = runCatching { JSONObject(json).optBoolean("no_dns") }.getOrDefault(false)
 

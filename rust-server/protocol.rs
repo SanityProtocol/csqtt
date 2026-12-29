@@ -5283,8 +5283,7 @@ async fn turn_logins_for(
         {
             return refused(if why == crate::owner_controls::DENIED_DEACTIVATED { refusal::DENIED } else { refusal::DEVICES });
         }
-        // under swg-panel nothing listens on port 53: a phone would name the server's address for nothing
-        let no_dns = db.net_dns_off || crate::swgpanel::run_by_swg();
+        let no_dns = dns_way_closed(&db);
         // the provider order and the Dion room (card p3-dion) from this snapshot: the server keeps no copy of either
         (resolve_worker_limit_access(&db, &access).unwrap_or(u32::from(MAX_STREAM_WORKERS_U16)), device, asker, db.call_order(), no_dns)
     };
@@ -5302,6 +5301,12 @@ async fn turn_logins_for(
             refused(why.code())
         }
     }
+}
+
+/// Whether a client asks no name of this server (card p3-dns-question): its owner closed the way, or it runs under swg-panel,
+/// where nothing listens on port 53 and a phone would name the server's address for nothing.
+fn dns_way_closed(db: &crate::model::Database) -> bool {
+    db.net_dns_off || crate::swgpanel::run_by_swg()
 }
 
 /// «С сервера» (D5a): the logins of a client that reads `TURNLOGINS`, sent on its worker-1 session, chunked as HASHES.
@@ -6108,6 +6113,9 @@ fn link_hashes_for_access(db: &Database, access: &CredentialAccess) -> Vec<Strin
 /// also empty and with no links to send, so that «nothing is fixed any more» arrives. With it, where the owner fixed them, the
 /// server's way of calls and its provider (card p3-controls-app), as a link names them: a phone on a plain link knows only those of
 /// the day its link was made, and `prov` alone says the provider of the links sent here, which under «С сервера» are none.
+///
+/// Card p3-dns-word: `no_dns` beside `set`, true and false both, the word the logins carry ([`dns_way_closed`]): a client on
+/// its own call reads no logins, and one that keeps the last word it heard must hear that the way is open again.
 #[allow(clippy::too_many_arguments)]
 fn hashes_message(
     caps: &ClientCaps,
@@ -6117,7 +6125,7 @@ fn hashes_message(
     teams: &[String],
     dion: &[String],
     prov: &str,
-    set: Option<&(crate::owner_controls::ClientSet, &'static str, &'static str)>,
+    set: Option<&(crate::owner_controls::ClientSet, &'static str, &'static str, bool)>,
 ) -> Option<String> {
     let no_links = !caps.hashes || (hashes.is_empty() && teams.is_empty() && dion.is_empty());
     if rejected || worker_id > 1 || (no_links && set.is_none()) {
@@ -6135,8 +6143,9 @@ fn hashes_message(
     if prov == crate::model::PROV_DION {
         message["prov"] = serde_json::json!(prov);
     }
-    if let Some((set, way, main)) = set {
+    if let Some((set, way, main, no_dns)) = set {
         message["set"] = serde_json::json!(set);
+        message["no_dns"] = serde_json::json!(no_dns);
         if set.calls {
             message["calls"] = serde_json::json!(way);
         }
@@ -6950,7 +6959,7 @@ async fn handle_getconf(
                         if let (CredentialAccess::Slot(key), Some(id)) = (&access, device.id()) {
                             noted |= db.bind_device(key, id, matches!(decision, PasswordEpochDecision::Replaced), now());
                         }
-                        client_set = caps.follows.then(|| (db.client_set.clone(), db.vk_calls(), db.prov()));
+                        client_set = caps.follows.then(|| (db.client_set.clone(), db.vk_calls(), db.prov(), dns_way_closed(&db)));
                         tunnel_ip = crate::tun_device::parse_ipv4(&ip_str);
                         routing_rule = resolve_routing_rule_access(&db, &access).cloned();
                         // S8: only a client that announced it reads HASHES:, so the work is done only for one

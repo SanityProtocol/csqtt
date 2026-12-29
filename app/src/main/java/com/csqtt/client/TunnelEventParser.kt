@@ -68,7 +68,13 @@ object TunnelEventParser {
         /** S8: the owner's hashes the server sent, already checked (ReceivedHashes). */
         /** [prov]: the server's «Провайдер» the push names (card p3-dion). */
         /** [set]: the client settings the owner fixed (card p3-controls-app), with no links too; null — a server that sends none. */
-        data class Hashes(val hashes: List<String>, val prov: String = com.csqtt.client.Provider.VK, val set: ClientSet? = null) : Event()
+        /** [noDns]: whether the owner closed the way through DNS (card p3-dns-word); null — a server that says nothing of it. */
+        data class Hashes(
+            val hashes: List<String>,
+            val prov: String = com.csqtt.client.Provider.VK,
+            val set: ClientSet? = null,
+            val noDns: Boolean? = null,
+        ) : Event()
         /** S9 (card p3-b8-notices): the server's whole set of messages for the run's password, its JSON as sent. */
         data class Notices(val json: String) : Event()
         /**
@@ -136,7 +142,8 @@ object TunnelEventParser {
             "HASHES" -> payload.optString("hashes", "").let { json ->
                 val set = ClientSet.ofHashes(json)
                 val hashes = ReceivedHashes.parse(json)
-                if (hashes == null && set == null) null else Event.Hashes(hashes.orEmpty(), ReceivedHashes.provOf(json), set)
+                val noDns = runCatching { JSONObject(json).opt("no_dns") as? Boolean }.getOrNull()
+                if (hashes == null && set == null) null else Event.Hashes(hashes.orEmpty(), ReceivedHashes.provOf(json), set, noDns)
             }
             "UNREAD" -> Event.Unread(payload.optString("kind", ""), payload.optString("why", ""))
             "NOTICES" -> payload.optString("notices", "").takeIf { it.isNotEmpty() }?.let { Event.Notices(it) }

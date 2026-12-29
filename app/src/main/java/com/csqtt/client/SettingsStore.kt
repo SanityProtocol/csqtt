@@ -4976,6 +4976,15 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
         }
     }
 
+    /** Card p3-dns-word: what [peer]'s server said to a run of [password] of the way through DNS, kept for the next «С сервера». */
+    internal suspend fun saveServerDnsWord(peer: String, password: String, closed: Boolean) {
+        dataStore.edit { prefs ->
+            ServerLoginsCache.told(
+                prefs[SERVER_LOGINS], peer, password, closed, secureStore::encrypt, secureStore::decrypt, System.currentTimeMillis() / 1000,
+            )?.let { prefs[SERVER_LOGINS] = it }
+        }
+    }
+
     /** D2: whether a session with [peer]'s server on [password] had keys bound to the password (BoundServers). */
     internal suspend fun serverBinds(peer: String, password: String): Boolean = withContext(Dispatchers.IO) {
         BoundServers.has(dataStore.data.first()[BOUND_SERVERS], peer, password)

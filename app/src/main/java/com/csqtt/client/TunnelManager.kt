@@ -1387,6 +1387,7 @@ object TunnelManager {
                 val link = sourceLink
                 setSaid = Said(identity, identity.firstStreamLife.get())
                 noteClientSet(event.set)
+                noteDnsWord(event.noDns)
                 // an owner's run gets its own hashes back (the main password's set): neither masked nor stored (review F3)
                 if (link != null && event.hashes.isNotEmpty()) {
                     // masked in every later line, like the link's; stored for the next connect, a recovery restart included
@@ -3561,6 +3562,21 @@ object TunnelManager {
                 val before = beforeSubscriptionWrite(listOf(profile)) { store.runRead() }
                 store.saveClientSet(set, link)
                 subscriptionWrote(before) { store.runRead() }
+            }
+        }
+    }
+
+    /** The owner's word on the way through DNS (card p3-dns-word), for the next «С сервера» of the run's server and password, whichever way this run is on. */
+    private fun noteDnsWord(closed: Boolean?) {
+        val params = currentParams
+        if (closed == null || params == null) return
+        // as fresh logins do: the run's own restarts start from these
+        if (params.vkHashMode == CsqttConstants.VkAutoHash.MODE_SERVER) {
+            currentParams = params.copy(serverLogins = ServerLoginsCache.withWord(params.serverLogins, closed))
+        }
+        activeContext()?.let { ctx ->
+            activeScope.launch {
+                runCatching { SettingsStore(ctx).saveServerDnsWord(params.peer, params.connectionPassword, closed) }
             }
         }
     }
