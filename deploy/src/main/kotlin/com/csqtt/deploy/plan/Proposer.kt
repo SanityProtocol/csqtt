@@ -75,6 +75,9 @@ object Proposer {
     /** The env key a server sets over its store's main password at every start (rust-server main.rs; card p3-server-envpass). */
     private const val MAIN_PASSWORD = "CSQTT_MAIN_PASSWORD"
 
+    /** The first server build with --read-store. */
+    private val READS_STORE = Version(2, 6, 0)
+
     /** The runs that tidy or start an instance of ours, and so take [MAIN_PASSWORD] out of its env (run.sh inst_env_main_out; «Запустить» is run.sh's restart). */
     private val ENV_PASSWORD_ACTIONS = setOf(Action.REBUILD_MANIFEST, Action.UPDATE, Action.REPAIR, Action.RESTART, Action.START, Action.RESTORE)
 
@@ -212,10 +215,10 @@ object Proposer {
         }
         // a run that tidies or starts an instance of ours takes the main password out of its env, its store keeping it (card
         // p3-server-envpass; run.sh inst_env_main_out): said where its env has one (a server made by hand; the app's never do).
-        // The tidy, a restart and a start read the store with the server's own binary, which reads it from the app's build on
-        // (--read-store came with 2.6.0): an older one keeps the line, so it is not said there (the card's review F1); an update,
+        // The tidy, a restart and a start read the store with the server's own binary, which reads it from 2.6.0 on
+        // (--read-store): an older one keeps the line, so it is not said there (the card's review F1); an update,
         // a repair and a restore read with the app's own core
-        val reads = offer.action !in setOf(Action.REBUILD_MANIFEST, Action.RESTART, Action.START) || (installed != null && installed >= carried)
+        val reads = offer.action !in setOf(Action.REBUILD_MANIFEST, Action.RESTART, Action.START) || (installed != null && installed >= READS_STORE)
         val envPassword = ENV_PASSWORD.takeIf {
             install.owner == Owner.OURS && offer.action in ENV_PASSWORD_ACTIONS && reads && install.stores.any { MAIN_PASSWORD in it.envKeys }
         }

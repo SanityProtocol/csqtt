@@ -8574,7 +8574,7 @@ const PANEL_HTML: &str = concat!(
                     <svg id="themeIcon" class="ic" viewBox="0 0 24 24" aria-hidden="true"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"></path></svg>
                 </button>
                 <div class="version-badge">
-                    <svg class="version-logo" viewBox="152 0 362 64" role="img" aria-label="v2.6.0 by amurcanov" fill="none" stroke="url(#versionLogoGradient)" stroke-width="6" stroke-linecap="round" stroke-linejoin="round">
+                    <svg class="version-logo" viewBox="152 0 362 64" role="img" aria-label="v2.6.1 by amurcanov" fill="none" stroke="url(#versionLogoGradient)" stroke-width="6" stroke-linecap="round" stroke-linejoin="round">
                         "##,
     brand_by_art!(),
     r##"

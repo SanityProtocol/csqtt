@@ -296,14 +296,15 @@
     <string name="whats_new_title">CSQTT %1$s</string>
     <string name="whats_new_installed">у вас установлена</string>
     <string name="whats_new_heading">Что нового</string>
-    <!-- this release's words; they change with every release (the operator, 2026-12-13: a lead, then five lines) -->
-    <string name="whats_new_lead">Практически всё — от интерфейса до самого подключения. Обратите внимание:</string>
+    <!-- this release's words; they change with every release (the operator, 2026-12-13: a lead, then a few lines) -->
+    <string name="whats_new_lead">Главное в этой версии:</string>
     <string-array name="whats_new_lines">
-        <item>Главная в двух видах: одно подключение или список всех.</item>
-        <item>Свой сервер ставится из приложения на ваш VPS — профиль появится сам.</item>
-        <item>В настройках туннеля: звонки VK, VK Teams или Dion, потоки, MTU и обход DPI.</item>
-        <item>Меньше расход батареи: туннель засыпает вместе с телефоном.</item>
-        <item>«Защита от сканеров» в панели сервера: чужим сервер не отвечает.</item>
+        <item>«Раздать VPN»: телевизор и ноутбук — в интернет через ваш телефон.</item>
+        <item>Ссылка VK Teams, VK или комната Dion — одной кнопкой.</item>
+        <item>«С сервера» — и там, где сервер недоступен напрямую.</item>
+        <item>Потерянный сервер собирается заново из резервной копии.</item>
+        <item>Владелец сервера может задать клиентам правила и настройки.</item>
+        <item>Настройка «Подключаться после перезагрузки»: после перезапуска телефона csqtt подключится сам, если до этого был подключён. По умолчанию выключена.</item>
     </string-array>
     <string name="whats_new_issues">Задачи</string>
     <!-- one line beside «Задачи» at 360 dp and 1.3× font (the operator, 2026-12-13: «"Ошибка?" looks good») -->

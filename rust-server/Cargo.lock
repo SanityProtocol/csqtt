@@ -572,7 +572,7 @@ dependencies = [
 
 [[package]]
 name = "csqtt"
-version = "2.6.0"
+version = "2.6.1"
 dependencies = [
  "aes",
  "anyhow",

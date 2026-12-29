@@ -1,11 +1,13 @@
 [Русский](README.md) | **English**&emsp;&emsp;&emsp;[Telegram channel](https://t.me/swgPanel)
 
-<p align="center"><code>2.6.0</code></p>
+<p align="center"><code>2.6.1</code></p>
 
 <!-- WHATS-NEW:START -->
-> **What's new in 2.6.0** — [full changelog](CHANGELOG.en.md)
-> - **This repository's first release:** the Android app, the server with its own web panel, and installing the server from the app, based on amurcanov's csqtt 2.5.0.
-> - **«Защита от сканеров» (scanner protection) is on from the start:** a 2.6.0 server with its own web panel, new or updated, does not answer older apps until its switches are turned off in the panel.
+> **What's new in 2.6.1** — [full changelog](CHANGELOG.en.md)
+> - **«Раздать VPN» (Share VPN):** a TV, a laptop or another phone reaches the internet through your phone's VPN.
+> - **The owner's rules and backup:** a server's owner sets rules and settings for their clients, and a lost server is put together again from one file.
+> - **Easier calls:** a VK Teams link, a VK link or a Dion room with one button, and «С сервера» (From the server) works where the server cannot be reached directly.
+> - New setting «Подключаться после перезагрузки» (Connect after a restart): csqtt connects by itself after the phone restarts, if it was connected before. Off by default.
 <!-- WHATS-NEW:END -->
 
 # CSQTT
@@ -124,7 +126,8 @@ How the phone joins calls is chosen in the «Туннель» (Tunnel) tab, unde
 - **«С сервера»** (from the server) — the server hands out the calls; no account sign-in on the phone.
 
 To have CSQTT connect by itself after the phone restarts, if it was connected before, turn on «Настройки» (Settings) →
-«Подключаться после перезагрузки» (Connect after a restart).
+«Подключаться после перезагрузки» (Connect after a restart). If the phone does not let apps start by themselves, turn on
+autostart for CSQTT in the phone's settings; otherwise it connects when you open it.
 
 A Linux or Windows computer connects to a CSQTT server with
 [csq-socks](https://github.com/SanityProtocol/csq-socks), from the command line.
