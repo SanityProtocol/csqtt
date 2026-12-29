@@ -533,9 +533,10 @@ internal object SubscriptionImporter {
         silent: MutableSet<String>,
         redirectsLeft: Int = MAX_REDIRECTS,
     ): BodyResult {
-        val connection = runCatching {
+        var connection: HttpURLConnection? = null
+        return try {
             val target = URL(rawUrl)
-            TunnelDial.open(target, TunnelDial.SUBSCRIPTION, silent).apply {
+            connection = TunnelDial.connect(target, TunnelDial.SUBSCRIPTION, silent, { pin?.refusedByPin == true }) {
                 connectTimeout = TIMEOUT_MS
                 readTimeout = TIMEOUT_MS
                 instanceFollowRedirects = false
@@ -548,11 +549,6 @@ internal object SubscriptionImporter {
                     hostnameVerifier = pin.hostnameVerifier
                 }
             }
-        }.getOrElse {
-            return BodyResult.Failed("Ошибка сети: ${it.message ?: "нет соединения"}")
-        }
-
-        return try {
             val code = connection.responseCode
             if (code in 300..399) {
                 val location = connection.getHeaderField("Location")
@@ -598,7 +594,7 @@ internal object SubscriptionImporter {
         } catch (e: Exception) {
             BodyResult.Failed("Ошибка сети: ${e.message ?: "нет соединения"}")
         } finally {
-            connection.disconnect()
+            connection?.disconnect()
         }
     }
 

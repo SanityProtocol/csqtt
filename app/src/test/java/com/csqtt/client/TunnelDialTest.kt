@@ -29,6 +29,7 @@ class TunnelDialTest {
     fun back() {
         TunnelDial.dialler = dialler
         TunnelDial.core = null
+        TunnelDial.forget()
         servers.forEach { it.stop(0) }
     }
 
@@ -43,7 +44,7 @@ class TunnelDialTest {
     }
 
     /** The core's port: one connection, a CONNECT, a 200, then [to]. */
-    private fun pipe(to: Int, ip: String = "203.0.113.7"): Dialled.Open {
+    private fun pipe(to: Int, ip: String = "203.0.113.7", firstWordAfterMs: Long = 0): Dialled.Open {
         val door = ServerSocket(0, 1, InetAddress.getByName("127.0.0.1"))
         thread(isDaemon = true) {
             runCatching {
@@ -53,7 +54,12 @@ class TunnelDialTest {
                     app.getOutputStream().write("HTTP/1.1 200 OK\r\n\r\n".toByteArray())
                     Socket("127.0.0.1", to).use { server ->
                         val up = thread(isDaemon = true) { runCatching { app.getInputStream().copyTo(server.getOutputStream()); server.shutdownOutput() } }
-                        runCatching { server.getInputStream().copyTo(app.getOutputStream()); app.shutdownOutput() }
+                        runCatching {
+                            val word = ByteArray(16 * 1024).let { it.copyOf(server.getInputStream().read(it)) }
+                            Thread.sleep(firstWordAfterMs)
+                            app.getOutputStream().write(word)
+                            server.getInputStream().copyTo(app.getOutputStream()); app.shutdownOutput()
+                        }
                         up.join(5_000)
                     }
                 }
@@ -166,12 +172,130 @@ class TunnelDialTest {
         ssh.close()
     }
 
+    /** The core's port of a server whose own proxy cannot come back to it: the connection is taken, then nothing, or its end. */
+    private fun mute(closes: Boolean): Dialled.Open {
+        val door = ServerSocket(0, 1, InetAddress.getByName("127.0.0.1"))
+        thread(isDaemon = true) {
+            runCatching {
+                door.accept().use { app ->
+                    door.close()
+                    head(app.getInputStream())
+                    app.getOutputStream().write("HTTP/1.1 200 OK\r\n\r\n".toByteArray())
+                    if (closes) app.getInputStream().read() else while (app.getInputStream().read() >= 0) Unit
+                }
+            }
+        }
+        return Dialled.Open("127.0.0.1", door.localPort)
+    }
+
+    @Test
+    fun `a panel mute through the tunnel is asked directly, once, and directly first from then on`() {
+        val answer = """{"ok":true,"panel":{"version":"1.8.14","url":"https://p"},"data":{}}"""
+        val (port, paths) = https { 200 to answer }
+        val said = mutableListOf<String>()
+        TunnelDial.core = object : TunnelDial.Core {
+            override fun ask(command: String) = false
+            override fun say(key: String, line: String, noVpn: Boolean) { said += line }
+        }
+        answers { _, _ -> mute(closes = true) }
+        fun call(pin: String = SubscriptionTestServers.fixtureSha256) = SwgApi.call(SwgWay.Https("https://127.0.0.1:$port", pin), "t", "POST", "servers", org.json.JSONObject())
+        assertTrue(call().toString(), call() is SwgAnswer.Ok)
+        assertEquals("the tunnel was tried for the first alone", 1, asked.size)
+        assertEquals("each call landed once", 2, paths.size)
+        assertEquals(listOf("[СЕТЬ] Панель: через VPN", "[СЕТЬ] Панель: напрямую (через VPN сервер не ответил)"), said)
+        assertEquals("another certificate is an answer on the direct way too", SwgAnswer.CertificateChanged, call("ab".repeat(32)))
+        assertEquals(1 to 2, asked.size to paths.size)
+        // the direct way gone meanwhile (another network): the tunnel is tried again
+        servers.last().stop(0)
+        assertTrue((call() as SwgAnswer.Unreachable).unsent)
+        assertEquals(2, asked.size)
+        TunnelDial.forget()
+    }
+
+    @Test
+    fun `a certificate refused through the tunnel is an answer, with no second way`() {
+        val (port, paths) = https { 200 to "" }
+        answers { _, to -> pipe(to) }
+        repeat(2) { assertEquals(SwgAnswer.CertificateChanged, SwgApi.call(SwgWay.Https("https://127.0.0.1:$port", "ab".repeat(32)), "t", "GET", "nodes")) }
+        assertEquals("the tunnel each time", 2, asked.size)
+        assertEquals(emptyList<String>(), paths)
+    }
+
+    @Test
+    fun `an SSH server mute through the tunnel is reached directly, and directly first from then on`() {
+        val ssh = ServerSocket(0, 5, InetAddress.getByName("127.0.0.1"))
+        thread(isDaemon = true) { runCatching { while (true) ssh.accept().use { it.getOutputStream().write("SSH-2.0-test\r\n".toByteArray()); it.getInputStream().read() } } }
+        answers { _, _ -> mute(closes = false) }
+        val start = System.nanoTime()
+        assertNull("go directly", TunnelDial.socket("127.0.0.1", ssh.localPort))
+        assertTrue("a person waits for it", (System.nanoTime() - start) / 1_000_000 in 5_000..8_000)
+        TunnelDial.socket("127.0.0.1", ssh.localPort)!!.use { socket ->
+            assertTrue(socket.isConnected)
+            assertEquals("127.0.0.1", socket.inetAddress.hostAddress)
+            assertEquals("SSH-2.0-test", socket.getInputStream().bufferedReader().readLine())
+        }
+        assertEquals("the second did not ask the tunnel", 1, asked.size)
+        // no longer reachable directly: the tunnel again, and when that is no way either, what the direct one said, not a second try of it
+        ssh.close()
+        answers { _, _ -> Dialled.NoVpn }
+        assertTrue(runCatching { TunnelDial.socket("127.0.0.1", ssh.localPort) }.exceptionOrNull() is java.net.ConnectException)
+        assertEquals(2, asked.size)
+        assertNull("and as ever from then on", TunnelDial.socket("127.0.0.1", ssh.localPort))
+    }
+
+    /** The VPN mute and the server shut directly as well (its hoster drops the port): each way is waited for once in a visit. */
+    @Test
+    fun `a server shut on both ways is not tried directly twice`() {
+        val held = Socket().apply { bind(java.net.InetSocketAddress("127.0.0.1", 0)) } // never listening
+        val gone = held.localPort
+        answers { _, _ -> mute(closes = true) }
+        assertNull("the first time the caller goes directly itself", TunnelDial.socket("127.0.0.1", gone))
+        assertTrue("then it has been tried", runCatching { TunnelDial.socket("127.0.0.1", gone) }.exceptionOrNull() is java.net.ConnectException)
+        assertEquals(2, asked.size)
+        val (port, _) = https { 200 to "" }
+        servers.last().stop(0)
+        val url = java.net.URL("https://127.0.0.1:$port/")
+        var made = 0
+        fun tries(): Int { made = 0; assertTrue(runCatching { TunnelDial.connect(url, TunnelDial.PANEL) { made++ } }.isFailure); return made }
+        assertEquals("the tunnel, then directly", 2, tries())
+        assertEquals("directly, then the tunnel", 2, tries())
+    }
+
+    /** A phone on a bad network: the server's first word takes 5 s through the tunnel, and that is still the way. */
+    @Test
+    fun `a slow way through the tunnel is a good one`() {
+        val ssh = ServerSocket(0, 5, InetAddress.getByName("127.0.0.1"))
+        thread(isDaemon = true) { runCatching { ssh.accept().use { it.getOutputStream().write("SSH-2.0-test\r\n".toByteArray()); it.getInputStream().read() } } }
+        answers { _, _ -> pipe(ssh.localPort, firstWordAfterMs = 5_000) }
+        TunnelDial.socket("vps.fixture.invalid", 22)!!.use { assertEquals("SSH-2.0-test", it.getInputStream().bufferedReader().readLine()) }
+        ssh.close()
+        val (port, paths) = https { 200 to """{"ok":true,"panel":{"version":"1.8.14","url":"https://p"},"data":{}}""" }
+        answers { _, to -> pipe(to, firstWordAfterMs = 5_000) }
+        val got = SwgApi.call(SwgWay.Https("https://panel.fixture.invalid:$port", SubscriptionTestServers.fixtureSha256), "t", "GET", "nodes")
+        assertTrue("its name is nowhere in the DNS: only the tunnel leads there: $got", got is SwgAnswer.Ok)
+        assertEquals(1, paths.size)
+    }
+
+    @Test
+    fun `with the VPN off nothing is waited for and nothing remembered`() {
+        val ssh = ServerSocket(0, 5, InetAddress.getByName("127.0.0.1"))
+        answers { _, _ -> Dialled.NoVpn }
+        val start = System.nanoTime()
+        repeat(3) { assertNull(TunnelDial.socket("127.0.0.1", ssh.localPort)) }
+        assertTrue((System.nanoTime() - start) / 1_000_000 < 1_000)
+        assertEquals("asked each time, as before", 3, asked.size)
+        ssh.soTimeout = 200
+        assertTrue("and no connection made for a look", runCatching { ssh.accept() }.isFailure)
+        ssh.close()
+    }
+
     @Test
     fun `a port that closes leaves the direct way`() {
         val door = ServerSocket(0, 1, InetAddress.getByName("127.0.0.1"))
         door.close()
         answers { _, _ -> Dialled.Open("203.0.113.7", door.localPort) }
         assertNull(TunnelDial.socket("203.0.113.7", 22))
+        TunnelDial.forget()
         answers { _, _ -> Dialled.NoVpn }
         assertNull(TunnelDial.socket("203.0.113.7", 22))
     }

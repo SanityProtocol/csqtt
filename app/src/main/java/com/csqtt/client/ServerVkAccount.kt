@@ -13,6 +13,8 @@ import java.net.URL
  */
 internal object ServerVkAccount {
     private const val TIMEOUT_MS = 15_000
+    /** The connection alone (item 45): a port that is dropped on the way keeps the person waiting this long before SSH is tried. */
+    private const val CONNECT_MS = 8_000
 
     /** The server's account as its panel says it; [vkCalls] is the server's «Звонки VK». */
     data class Status(
@@ -50,7 +52,8 @@ internal object ServerVkAccount {
         data object CertificateChanged : Outcome()
         /** The panel's API key header carries visible ASCII only; another password is never sent. */
         data object PasswordNotAscii : Outcome()
-        data class Failed(val reason: String) : Outcome()
+        /** [local]: the panel is open only on its server, and SSH is no way to it here. */
+        data class Failed(val reason: String, val local: Boolean = false) : Outcome()
     }
 
     /** [observed]: the leaf trusted by a successful call, to be recorded. */
@@ -62,8 +65,9 @@ internal object ServerVkAccount {
     const val GUESTS_OK = "ok"
     const val GUESTS_CLOSED = "closed"
 
-    fun status(panel: ServerPanel, cert: SubscriptionCertRecord?): Result =
-        call(panel, cert, "GET", "api/settings", null) { body ->
+    /** [overSsh]: the server's SSH may be signed in to for it (item 45): never by «Туннель» on its own, whose reading nobody asked for. */
+    fun status(panel: ServerPanel, cert: SubscriptionCertRecord?, overSsh: Boolean = true): Result =
+        call(panel, cert, "GET", "api/settings", null, overSsh) { body ->
             statusOf(body.optJSONObject("vk_account"), body.optString("vk_calls")).copy(prov = body.optString("prov"))
         }
 
@@ -93,13 +97,14 @@ internal object ServerVkAccount {
         method: String,
         path: String,
         body: String?,
+        overSsh: Boolean = true,
         read: (JSONObject) -> Status,
-    ): Result = when (val answer = panelCall(panel, cert, method, path, body)) {
+    ): Result = when (val answer = panelCall(panel, cert, method, path, body, overSsh)) {
         is PanelAnswer.Ok -> Result(Outcome.Ok(read(answer.body)), answer.observed)
         is PanelAnswer.Refused -> Result(Outcome.Refused(answer.code, answer.message), null)
         PanelAnswer.CertificateChanged -> Result(Outcome.CertificateChanged, null)
         PanelAnswer.PasswordNotAscii -> Result(Outcome.PasswordNotAscii, null)
-        is PanelAnswer.Failed -> Result(Outcome.Failed(answer.reason), null)
+        is PanelAnswer.Failed -> Result(Outcome.Failed(answer.reason, answer.local), null)
     }
 
     /** What the server's panel answered a call (card p3-dion: the Dion account's calls take the same way). */
@@ -108,7 +113,7 @@ internal object ServerVkAccount {
         data class Refused(val code: Int, val message: String) : PanelAnswer()
         data object CertificateChanged : PanelAnswer()
         data object PasswordNotAscii : PanelAnswer()
-        data class Failed(val reason: String) : PanelAnswer()
+        data class Failed(val reason: String, val local: Boolean = false) : PanelAnswer()
     }
 
     /** Why a call of the panel failed, for «Логи»: never the exception's own words, which name the server's address. */
@@ -125,19 +130,38 @@ internal object ServerVkAccount {
         }
     }
 
-    /** One call of the panel's API, its key and its TLS by B5c1's rule. */
-    internal fun panelCall(panel: ServerPanel, cert: SubscriptionCertRecord?, method: String, path: String, body: String?): PanelAnswer {
+    /**
+     * One call of the panel's API, its key and its TLS by B5c1's rule: as the phone goes (TunnelDial), and over the server's
+     * own SSH (PanelSsh, item 45) when no connection to the panel could be made, or at once for a panel open only on its
+     * server. Nothing is sent twice: the second way is taken only when not a byte of the request left on the first.
+     */
+    internal fun panelCall(panel: ServerPanel, cert: SubscriptionCertRecord?, method: String, path: String, body: String?, overSsh: Boolean = true): PanelAnswer {
         if (panel.webPassword.any { it !in ' '..'~' }) return PanelAnswer.PasswordNotAscii
-        // it listens on its server's 127.0.0.1 alone: nothing from here reaches it, and a wait of several seconds would say no more
-        if (panel.localOnly) return PanelAnswer.Failed("local only")
         val url = runCatching { URL(panel.url + path) }.getOrElse { return PanelAnswer.Failed("неверный адрес") }
+        val direct = !panel.localOnly && !(overSsh && PanelSsh.serves(panel.profile, panel.webPort))
+        if (direct) ask(panel, cert, url, method, body) { pin, setup -> TunnelDial.connect(url, TunnelDial.PANEL, refused = { pin.refusedByPin }, setup = setup) }?.let { return it }
+        if (!overSsh) return PanelAnswer.Failed("not asked over SSH", local = panel.localOnly)
+        return when (val way = PanelSsh.open(panel.profile, panel.webPort)) {
+            is PanelSsh.Way.Open -> ask(panel, cert, url, method, body) { _, setup -> TunnelDial.through(url, way.port, setup) }?.also { if (it is PanelAnswer.Ok) PanelSsh.served(panel.webPort) }
+                ?: PanelAnswer.Failed("no connection over SSH")
+            PanelSsh.Way.None -> PanelAnswer.Failed("no way", local = panel.localOnly)
+            is PanelSsh.Way.Failed -> PanelAnswer.Failed(way.reason)
+        }
+    }
+
+    /** The request over the connection [open] makes; null when it could not be made, so nothing was sent. */
+    private fun ask(
+        panel: ServerPanel, cert: SubscriptionCertRecord?, url: URL, method: String, body: String?,
+        open: (SubscriptionCertPin, HttpURLConnection.() -> Unit) -> HttpURLConnection,
+    ): PanelAnswer? {
         val pin = SubscriptionCertPin(url.host.trim('[', ']'), panel.webPort, cert, System.currentTimeMillis())
         var connection: HttpURLConnection? = null
         return try {
-            connection = (TunnelDial.open(url, TunnelDial.PANEL) as javax.net.ssl.HttpsURLConnection).apply {
-                sslSocketFactory = pin.socketFactory
+            // the connection and its TLS, with nothing of the request yet
+            connection = open(pin) {
+                (this as javax.net.ssl.HttpsURLConnection).sslSocketFactory = pin.socketFactory
                 hostnameVerifier = pin.hostnameVerifier
-                connectTimeout = TIMEOUT_MS
+                connectTimeout = CONNECT_MS
                 readTimeout = TIMEOUT_MS
                 instanceFollowRedirects = false
                 useCaches = false
@@ -161,9 +185,9 @@ internal object ServerVkAccount {
         } catch (e: Exception) {
             if (pin.refusedByPin) PanelAnswer.CertificateChanged
             else {
-                // with the VPN on, the way it went is TunnelDial's line before this one
+                // with the VPN on, or over SSH, the way it went is TunnelDial's or PanelSsh's line before this one
                 TunnelDial.core?.say("panel_failed", "[СЕТЬ] ${TunnelDial.PANEL}: не ответила (${failureReason(e)})", noVpn = false)
-                PanelAnswer.Failed(e.message ?: e.javaClass.simpleName)
+                if (connection != null) PanelAnswer.Failed(e.message ?: e.javaClass.simpleName) else null
             }
         } finally {
             runCatching { connection?.disconnect() }

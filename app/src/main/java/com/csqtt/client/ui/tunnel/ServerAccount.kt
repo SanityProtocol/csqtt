@@ -77,13 +77,13 @@ internal object ServerAccounts {
     val states = mutableStateMapOf<Int, ServerAccountUi>()
     val readings = PanelReadings()
 
-    private fun failure(context: Context, outcome: ServerVkAccount.Outcome, local: Boolean): String = when (outcome) {
+    private fun failure(context: Context, outcome: ServerVkAccount.Outcome): String = when (outcome) {
         is ServerVkAccount.Outcome.Refused -> context.getString(
             R.string.server_account_failed, outcome.message.ifBlank { context.getString(R.string.server_account_code, outcome.code) },
         )
         ServerVkAccount.Outcome.CertificateChanged -> context.getString(R.string.server_account_cert)
         ServerVkAccount.Outcome.PasswordNotAscii -> context.getString(R.string.server_account_password)
-        is ServerVkAccount.Outcome.Failed -> context.getString(if (local) R.string.server_panel_local else R.string.server_account_unreachable)
+        is ServerVkAccount.Outcome.Failed -> context.getString(if (outcome.local) R.string.server_panel_local else R.string.server_account_unreachable)
         is ServerVkAccount.Outcome.Ok -> ""
     }
 
@@ -101,7 +101,7 @@ internal object ServerAccounts {
             else -> {
                 states[profile] = (states[profile] ?: ServerAccountUi()).copy(
                     unreachable = outcome is ServerVkAccount.Outcome.Failed && states[profile]?.status == null,
-                    line = failure(context, outcome, store.serverPanelWithCert(profile)?.first?.localOnly == true),
+                    line = failure(context, outcome),
                 )
                 null
             }
@@ -129,7 +129,8 @@ internal object ServerAccounts {
         return false
     }
 
-    suspend fun refresh(store: SettingsStore, profile: Int, context: Context) {
+    /** [asked]: somebody opened the list. «Туннель» reads on its own too, and then signs in to nothing (item 45). */
+    suspend fun refresh(store: SettingsStore, profile: Int, context: Context, asked: Boolean = true) {
         if (swgServer(store, profile)) {
             readings.another(profile, store.swgRefs()[profile] ?: return)
             // nothing to read: the id the phone gave it, as it recorded it
@@ -138,7 +139,10 @@ internal object ServerAccounts {
         }
         val (panel, cert) = store.serverPanelWithCert(profile) ?: return
         if (readings.another(profile, panel)) states.remove(profile)
-        readings.read(profile, { withContext(Dispatchers.IO) { ServerVkAccount.status(panel, cert) } }) { result ->
+        if (!asked && panel.localOnly) return
+        readings.read(profile, { withContext(Dispatchers.IO) { ServerVkAccount.status(panel, cert, overSsh = asked) } }) { result ->
+            // what the list read over SSH stands: «Туннель» alone cannot ask that way
+            if (!asked && result.outcome is ServerVkAccount.Outcome.Failed && states[profile]?.status != null) return@read
             val status = take(store, profile, result, context)
             if (status != null) states[profile] = ServerAccountUi(status)
         }

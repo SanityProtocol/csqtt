@@ -97,13 +97,13 @@ internal object ServerDionAccounts {
     /** A move to [profile]'s server on its way: kept here, for its sheet can be closed and opened again meanwhile. */
     val moving = mutableStateMapOf<Int, Boolean>()
 
-    private fun failure(context: Context, outcome: ServerDionAccount.Outcome, local: Boolean): String = when (outcome) {
+    private fun failure(context: Context, outcome: ServerDionAccount.Outcome): String = when (outcome) {
         is ServerDionAccount.Outcome.Refused -> context.getString(
             R.string.server_account_failed, outcome.message.ifBlank { context.getString(R.string.server_account_code, outcome.code) },
         )
         ServerDionAccount.Outcome.CertificateChanged -> context.getString(R.string.server_account_cert)
         ServerDionAccount.Outcome.PasswordNotAscii -> context.getString(R.string.server_account_password)
-        is ServerDionAccount.Outcome.Failed -> context.getString(if (local) R.string.server_panel_local else R.string.server_account_unreachable)
+        is ServerDionAccount.Outcome.Failed -> context.getString(if (outcome.local) R.string.server_panel_local else R.string.server_account_unreachable)
         is ServerDionAccount.Outcome.Ok -> ""
     }
 
@@ -120,7 +120,7 @@ internal object ServerDionAccounts {
             else -> {
                 states[profile] = (states[profile] ?: ServerDionUi()).copy(
                     unreachable = outcome is ServerDionAccount.Outcome.Failed && states[profile]?.status == null,
-                    line = failure(context, outcome, store.serverPanelWithCert(profile)?.first?.localOnly == true),
+                    line = failure(context, outcome),
                 )
                 false
             }
@@ -144,14 +144,20 @@ internal object ServerDionAccounts {
         return false
     }
 
-    suspend fun refresh(store: SettingsStore, profile: Int, context: Context) {
+    /** [asked]: somebody opened the list. «Туннель» reads on its own too, and then signs in to nothing (item 45). */
+    suspend fun refresh(store: SettingsStore, profile: Int, context: Context, asked: Boolean = true) {
         if (swgServer(store, profile)) {
             if (readings.another(profile, store.swgRefs()[profile] ?: return) || states[profile] == null) states[profile] = ServerDionUi(swg = true)
             return
         }
         val (panel, cert) = store.serverPanelWithCert(profile) ?: return
         if (readings.another(profile, panel)) states.remove(profile)
-        readings.read(profile, { withContext(Dispatchers.IO) { ServerDionAccount.status(panel, cert) } }) { take(store, profile, it, context, keepRoom = false) }
+        if (!asked && panel.localOnly) return
+        readings.read(profile, { withContext(Dispatchers.IO) { ServerDionAccount.status(panel, cert, overSsh = asked) } }) { result ->
+            // what the list read over SSH stands: «Туннель» alone cannot ask that way
+            if (!asked && result.outcome is ServerDionAccount.Outcome.Failed && states[profile]?.status != null) return@read
+            take(store, profile, result, context, keepRoom = false)
+        }
     }
 
     /** Gives the server its Dion account (the two cookies). True when the server took it. */
@@ -196,7 +202,7 @@ internal object ServerDionAccounts {
             val (panel, cert) = store.serverPanelWithCert(profile) ?: return ServerDionAccount.Result(ServerDionAccount.Outcome.Failed(""), null)
             return withContext(Dispatchers.IO) { call(panel, cert) }.also { store.recordServerPanelCert(profile, it.observed) }
         }
-        val moved = ServerDionAccount.moved({ ask(ServerDionAccount::status) }, { ask { panel, cert -> ServerDionAccount.give(panel, cert, cookies) } })
+        val moved = ServerDionAccount.moved({ ask { panel, cert -> ServerDionAccount.status(panel, cert) } }, { ask { panel, cert -> ServerDionAccount.give(panel, cert, cookies) } })
         take(store, profile, moved.result, context, keepRoom = true)
         if (moved.unsure) states[profile] = (states[profile] ?: ServerDionUi()).copy(line = context.getString(R.string.server_dion_move_unknown))
         return moved.taken

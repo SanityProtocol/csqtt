@@ -408,6 +408,9 @@ host_fw_mode() {
 	fi
 }
 
+# host_ufw_open <port/proto>: ufw lets everybody in there already; a rule for one address opens nothing to the others (item 45)
+host_ufw_open() { ufw status 2>/dev/null | grep -qE "^$1[[:space:]]+ALLOW[[:space:]]+Anywhere([[:space:]]|\$)"; }
+
 # waits for the package lock up to 20 minutes, the heartbeat naming its holder; false when it is still held
 host_lock_wait() {
 	[ -n "$(apt_lock_holder)" ] || return 0
@@ -509,7 +512,7 @@ host_firewall() {
 	case $cr_fw in
 	ufw)
 		for hf_r in $cr_open; do
-			ufw status 2>/dev/null | grep -qE "^${hf_r}[[:space:]]+ALLOW" && continue
+			host_ufw_open "$hf_r" && continue
 			host_add ufw "rule=$hf_r"
 			run_cmd ufw allow "$hf_r" comment "sqc-$cr_id" || cr_fail "ufw would not open $hf_r"
 		done
@@ -2588,7 +2591,7 @@ case ${1:-} in
 open)
 	# (the rule itself is asked, never the note alone: a reboot drops a runtime rule and keeps the note, B14 review F5)
 	case $(fw) in
-	ufw) ufw status 2>/dev/null | grep -qE '^80/tcp[[:space:]]+ALLOW' ||
+	ufw) ufw status 2>/dev/null | grep -qE '^80/tcp[[:space:]]+ALLOW[[:space:]]+Anywhere([[:space:]]|$)' ||
 		{ ufw allow 80/tcp comment sanity-csqtt-le >/dev/null && echo ufw >"$LE_DIR/port80"; } ;;
 	firewalld) z=$(firewall-cmd --get-default-zone 2>/dev/null)
 		firewall-cmd -q --zone="$z" --query-port=80/tcp 2>/dev/null ||
@@ -3389,7 +3392,7 @@ cmd_fw_open() {
 	fo_fw=$(host_fw_mode) fo_zone=-
 	case $fo_fw in
 	ufw)
-		if ! ufw status 2>/dev/null | grep -qE "^$2/udp[[:space:]]+ALLOW"; then
+		if ! host_ufw_open "$2/udp"; then
 			ufw allow "$2/udp" comment "csqtt-app $1" >/dev/null 2>&1 || { csqtt_emit SWG error "ufw would not open $2/udp"; csqtt_end; exit 1; }
 			swg_ports_add "$1" "$2" ufw -
 		fi

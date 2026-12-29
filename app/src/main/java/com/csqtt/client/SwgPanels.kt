@@ -137,8 +137,8 @@ internal object SwgApi {
         val trust = PinTrust(way.pin)
         var c: HttpURLConnection? = null
         return try {
-            c = (TunnelDial.open(url, TunnelDial.PANEL) as HttpsURLConnection).apply {
-                sslSocketFactory = SSLContext.getInstance("TLS").apply { init(null, arrayOf(trust), null) }.socketFactory
+            c = TunnelDial.connect(url, TunnelDial.PANEL, refused = { trust.refused }) {
+                (this as HttpsURLConnection).sslSocketFactory = SSLContext.getInstance("TLS").apply { init(null, arrayOf(trust), null) }.socketFactory
                 hostnameVerifier = HostnameVerifier { host, session -> trust.byPin || getDefaultHostnameVerifier().verify(host, session) }
                 connectTimeout = TIMEOUT_MS
                 readTimeout = TIMEOUT_MS
@@ -157,7 +157,7 @@ internal object SwgApi {
             val stream = if (code in 200..299) c.inputStream else c.errorStream
             Raw.Got(code, stream?.bufferedReader()?.use { it.readText() }.orEmpty(), trust.byPin)
         } catch (e: Exception) {
-            Raw.Failed(if (trust.refused) SwgAnswer.CertificateChanged else SwgAnswer.Unreachable(e.message ?: e.javaClass.simpleName, unsent = e is java.net.ConnectException || e is java.net.UnknownHostException))
+            Raw.Failed(if (trust.refused) SwgAnswer.CertificateChanged else SwgAnswer.Unreachable(e.message ?: e.javaClass.simpleName, unsent = c == null))
         } finally {
             runCatching { c?.disconnect() }
         }
@@ -171,6 +171,8 @@ internal object SwgApi {
         @Volatile var refused = false
 
         override fun checkServerTrusted(chain: Array<out X509Certificate>, authType: String) {
+            // (one check for each way tried: what an earlier one found is not this one's)
+            byPin = false
             try {
                 system.checkServerTrusted(chain, authType)
             } catch (e: Exception) {

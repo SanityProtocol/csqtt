@@ -308,13 +308,34 @@ class SwgInstallTest {
         }
     }
 
+    /** `ufw status` as ufw 0.36.2 prints it: who may come in, not that a rule is there (item 45). */
+    @Test
+    fun ufwIsOpenOnlyToEverybody() {
+        val dir = kotlin.io.path.createTempDirectory("ufw").toFile()
+        val check = script.lineSequence().single { it.startsWith("host_ufw_open()") } + "\nufw() { cat \"${'$'}RUN_DIR/open\"; }\nhost_ufw_open 41222/tcp && echo open || echo closed\n"
+        fun said(rule: String): String {
+            File(dir, "open").writeText("Status: active\n\nTo                         Action      From\n--                         ------      ----\n$rule\n\n")
+            return sh(dir, check).second.trim()
+        }
+        try {
+            assertEquals("open", said("41222/tcp                  ALLOW       Anywhere"))
+            assertEquals("open", said("41222/tcp                  ALLOW       Anywhere                   # sqc-0a1b2c"))
+            for (rule in listOf(
+                "41222/tcp                  ALLOW       198.51.100.7", "41222/tcp (v6)             ALLOW       Anywhere (v6)",
+                "41222/tcp                  DENY        Anywhere", "141222/tcp                 ALLOW       Anywhere", "41222/tcp on eth0          ALLOW       Anywhere",
+            )) assertEquals(rule, "closed", said(rule))
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
     @Test
     fun aPortIsOpenedOnlyWhereClosedAndClosedOnlyWhereTheAppOpenedIt() {
         val dir = kotlin.io.path.createTempDirectory("swg-fw").toFile()
         try {
             val block = script.substringAfter("\nSWG_RAW=").substringBefore("\n# journal <instance id>").let { "SWG_RAW=$it" }
                 .replace("/var/lib/sanityprotocol", dir.path)
-            val ufw = """
+            val ufw = script.lineSequence().single { it.startsWith("host_ufw_open()") } + "\n" + """
                 host_fw_mode() { echo ufw; }
                 ufw() { echo "ufw ${'$'}*" >>"${'$'}RUN_DIR/calls"; [ "${'$'}1" = status ] && cat "${'$'}RUN_DIR/open" 2>/dev/null; return 0; }
             """.trimIndent() + "\n"
@@ -328,6 +349,12 @@ class SwgInstallTest {
             File(dir, "calls").delete()
             sh(dir, block + ufw + "cmd_fw_open csqtt2 56004\n")
             assertFalse("allow" in File(dir, "calls").readText())
+            assertEquals("csqtt0 56002 ufw -\n", File(dir, "swg-ports").readText())
+            // a rule for one address opens nothing to the phones (item 45): ours goes beside it, and is the one closed again
+            File(dir, "open").writeText("56006/udp                  ALLOW       198.51.100.7\n56006/udp (v6)             ALLOW       Anywhere (v6)\n")
+            sh(dir, block + ufw + "cmd_fw_open csqtt3 56006\n")
+            assertTrue("ufw allow 56006/udp comment csqtt-app csqtt3" in File(dir, "calls").readText())
+            sh(dir, block + ufw + "cmd_fw_close csqtt3\n")
             assertEquals("csqtt0 56002 ufw -\n", File(dir, "swg-ports").readText())
             // a server gone: its port closed and forgotten; another's stays
             File(dir, "swg-ports").appendText("csqtt5 56010 ufw -\n")

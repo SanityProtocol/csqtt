@@ -24,6 +24,8 @@ import net.schmizz.sshj.common.DisconnectReason
 import net.schmizz.sshj.common.SSHPacket
 import net.schmizz.sshj.connection.ConnectionException
 import net.schmizz.sshj.connection.ConnectionImpl
+import net.schmizz.sshj.connection.channel.OpenFailException
+import net.schmizz.sshj.connection.channel.direct.DirectConnection
 import net.schmizz.sshj.DefaultConfig
 import net.schmizz.sshj.SSHClient
 import net.schmizz.sshj.common.KeyType
@@ -37,7 +39,9 @@ import net.schmizz.sshj.userauth.password.PasswordFinder
 import net.schmizz.sshj.userauth.password.PasswordUtils
 import java.io.ByteArrayOutputStream
 import java.io.Closeable
+import java.io.IOException
 import java.io.InputStream
+import java.io.OutputStream
 import java.io.StringReader
 import java.net.InetAddress
 import java.net.Socket
@@ -53,6 +57,16 @@ import kotlin.concurrent.thread
 /** What one remote command left: its stdout bytes (marker lines live here), its stderr text, and its exit status. */
 class ExecResult(val stdout: ByteArray, val stderr: String, val exitStatus: Int?) {
     val stdoutText: String get() = String(stdout, Charsets.UTF_8)
+}
+
+/** The server answered that it opens no stream to its port: [forbidden] by its sshd's settings, or nothing took it there. */
+class LocalRefused(val forbidden: Boolean, cause: Throwable) : IOException("no stream to the server's own port: ${cause.message}", cause)
+
+/** A stream to a port of the server's own 127.0.0.1 ([SshSession.local]). */
+class LocalStream internal constructor(private val channel: DirectConnection) : Closeable {
+    val input: InputStream get() = channel.inputStream
+    val output: OutputStream get() = channel.outputStream
+    override fun close() { runCatching { channel.close() } }
 }
 
 data class SshTimeouts(
@@ -144,6 +158,22 @@ class SshSession private constructor(private val client: SSHClient, private val 
                 writeError?.let { throw SshError(SshFailures.classify(it), "write the command's stdin: ${it.message}", it) }
             }
             return ExecResult(stdout.toByteArray(), String(stderr.toByteArray(), Charsets.UTF_8), status)
+        }
+    }
+
+    /**
+     * A stream to [port] on the server's own 127.0.0.1, as `ssh -L` makes one: nothing runs on the server for it, and no root is
+     * needed. [LocalRefused] when the server says no; an SshError when it does not answer in [openMs], which then is the
+     * session's bound for every channel it opens.
+     */
+    fun local(port: Int, openMs: Int): LocalStream {
+        client.connection.timeoutMs = openMs
+        return try {
+            LocalStream(client.newDirectConnection("127.0.0.1", port))
+        } catch (error: Exception) {
+            val said = generateSequence<Throwable>(error) { it.cause }.take(8).filterIsInstance<OpenFailException>().firstOrNull()
+            if (said != null) throw LocalRefused(said.reason == OpenFailException.Reason.ADMINISTRATIVELY_PROHIBITED, error)
+            throw SshError(SshFailures.classify(error), "a stream to the server's own port: ${error.message}", error)
         }
     }
 
@@ -241,12 +271,12 @@ class SshSession private constructor(private val client: SSHClient, private val 
          * Connects to [target], checks its host key against [pins] (TOFU), and signs in. Throws [HostKeyChanged] for a new
          * key, SshError for everything else; nothing is left open on a failure. [through]: asked before each attempt for a
          * connected socket to the host and port by another way (the app's VPN, card p3-ssh-via-vpn), which takes sshj's own
-         * connect as done; null: directly.
+         * connect as done; null: directly. [tries]: 1 for a caller that somebody waits for on the screen.
          */
-        fun open(target: SshTarget, pins: HostKeyPins, timeouts: SshTimeouts = SshTimeouts(), through: (String, Int) -> Socket? = { _, _ -> null }): SshSession {
+        fun open(target: SshTarget, pins: HostKeyPins, timeouts: SshTimeouts = SshTimeouts(), tries: Int = 2, through: (String, Int) -> Socket? = { _, _ -> null }): SshSession {
             val keys = (target.auth as? SshAuth.Key)?.let { loadKey(it) }
             var lastError: Exception? = null
-            for (attempt in 1..2) {
+            for (attempt in 1..tries) {
                 val verifier = TofuVerifier(pins, target)
                 val moved = AtomicLong(0)
                 val client = newClient(timeouts, moved)
@@ -268,7 +298,7 @@ class SshSession private constructor(private val client: SSHClient, private val 
                     val kind = SshFailures.classify(error)
                     val failure = SshError(kind, "connect to ${target.host}:${target.port}: ${error.message}", error)
                     lastError = failure
-                    if (kind.retryable && attempt == 1) {
+                    if (kind.retryable && attempt < tries) {
                         Thread.sleep(RETRY_PAUSE_MS)
                         continue
                     }
@@ -284,7 +314,7 @@ class SshSession private constructor(private val client: SSHClient, private val 
                     // a refused login is never retried; a link that dropped during the handshake is, once
                     val failure = SshError(kind, "sign in as ${target.user}: ${error.message}", error)
                     lastError = failure
-                    if (kind.retryable && attempt == 1) {
+                    if (kind.retryable && attempt < tries) {
                         Thread.sleep(RETRY_PAUSE_MS)
                         continue
                     }

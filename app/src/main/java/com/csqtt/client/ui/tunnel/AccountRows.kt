@@ -46,7 +46,9 @@ import kotlinx.coroutines.launch
 /**
  * An own server's panel, read on «Туннель» whatever the way (card p3-dion-account, plan CALL-PROVIDERS §20.13 O5, §24 Round
  * 2): its VK and Dion accounts' states, which the rows that name the server's accounts, the lists' server sections and
- * «С сервера»'s offer read. The two lists ask once more at each opening (item 43). True while the profile holds a panel.
+ * «С сервера»'s offer read. The two lists ask once more at each opening (item 43), over the
+ * server's SSH too, which this reading never signs in to: it goes with a change of tabs (item 45). True while the profile
+ * holds a panel.
  */
 @Composable
 internal fun rememberServerPanel(view: TunnelView): Boolean {
@@ -54,8 +56,8 @@ internal fun rememberServerPanel(view: TunnelView): Boolean {
     val hasPanel by produceState<Boolean?>(null, view.profile) { value = view.store.serverPanelWithCert(view.profile) != null }
     LaunchedEffect(view.profile, hasPanel) {
         if (hasPanel == true) {
-            launch { ServerAccounts.refresh(view.store, view.profile, context) }
-            launch { ServerDionAccounts.refresh(view.store, view.profile, context) }
+            launch { ServerAccounts.refresh(view.store, view.profile, context, asked = false) }
+            launch { ServerDionAccounts.refresh(view.store, view.profile, context, asked = false) }
         }
     }
     return hasPanel == true

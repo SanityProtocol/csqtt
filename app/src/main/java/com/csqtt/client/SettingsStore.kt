@@ -3525,6 +3525,12 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
         )
     }
 
+    /** The sign-in to the VPS [profile]'s server is on (item 45); null: no record of it, or one that lacks what it signs in with. */
+    internal suspend fun panelVpsAccess(profile: Int): VpsAccess? {
+        val vps = linkedVps(dataStore.data.first(), profile) ?: return null
+        return vpsAccess(vps)?.takeIf { it.host.isNotBlank() && it.login.isNotBlank() && (if (it.byKey) it.privateKey else it.password).isNotEmpty() }
+    }
+
     /**
      * «Проверить сервер» stores the form whole, in one write (never a field at a time): into record [index], or with
      * null into a new record (freeVpsIndex). Returns the record's index; null when a new one found no free slot.

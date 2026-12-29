@@ -24,6 +24,7 @@ class TunnelDialOnDeviceTest {
     @After
     fun back() {
         TunnelDial.dialler = dialler
+        TunnelDial.forget()
     }
 
     @Test
@@ -44,10 +45,9 @@ class TunnelDialOnDeviceTest {
             }
         }
         TunnelDial.dialler = { _, _ -> Dialled.Open("203.0.113.7", door.localPort) }
-        val connection = TunnelDial.open(URL("https://panel.fixture.invalid:8443/json"), TunnelDial.PANEL)
-        connection.connectTimeout = 5_000
-        connection.readTimeout = 5_000
-        assertTrue(runCatching { connection.responseCode }.isFailure)
+        // (the direct try after it finds no such name)
+        val failed = runCatching { TunnelDial.connect(URL("https://panel.fixture.invalid:8443/json"), TunnelDial.PANEL) { connectTimeout = 5_000; readTimeout = 5_000 } }
+        assertTrue(failed.isFailure)
         door.close()
         assertEquals(listOf("CONNECT panel.fixture.invalid:8443 HTTP/1.1 | TLS with its name"), seen)
     }

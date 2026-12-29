@@ -76,8 +76,8 @@ class PanelReadingsTest {
         TunnelDial.dialler = { _, _ -> dialled++; Dialled.NoVpn }
         try {
             fun panel(local: Boolean) = ServerPanel(1, "127.0.0.1", 1, "p", "w", localOnly = local)
-            assertTrue(ServerVkAccount.status(panel(local = true), null).outcome is ServerVkAccount.Outcome.Failed)
-            assertTrue(ServerDionAccount.status(panel(local = true), null).outcome is ServerDionAccount.Outcome.Failed)
+            assertEquals(ServerVkAccount.Outcome.Failed("no way", local = true), ServerVkAccount.status(panel(local = true), null).outcome)
+            assertEquals(ServerDionAccount.Outcome.Failed("no way", local = true), ServerDionAccount.status(panel(local = true), null).outcome)
             assertEquals(0, dialled)
             assertTrue(ServerVkAccount.status(panel(local = false), null).outcome is ServerVkAccount.Outcome.Failed)
             assertEquals(1, dialled)

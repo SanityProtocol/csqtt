@@ -331,7 +331,12 @@ class AddressesTest {
                 val silent = Outside.check(swapped)
                 assertFalse(silent.udp)
                 assertTrue(silent.panel is PanelAnswer.NoAnswer)
-                assertEquals("127.0.0.2, UDP ${udp.localPort} не отвечает снаружи: откройте порт в файрволе хостера", silent.cause(swapped))
+                // both silent: both named, for the owner opens what the words name (item 45)
+                assertEquals("127.0.0.2, UDP ${udp.localPort} и панель (127.0.0.1, TCP ${panel.localPort}) не отвечают снаружи: откройте оба порта в файрволе хостера",
+                    silent.cause(swapped))
+                assertEquals("127.0.0.2, UDP ${udp.localPort} не отвечает снаружи: откройте порт в файрволе хостера",
+                    silent.copy(panel = PanelAnswer.Status(200)).cause(swapped))
+                assertEquals("127.0.0.2, UDP ${udp.localPort} не отвечает снаружи: откройте порт в файрволе хостера", silent.copy(panel = null).cause(swapped))
                 assertEquals("панель (127.0.0.1, TCP ${panel.localPort}) не отвечает снаружи: откройте порт в файрволе хостера",
                     silent.copy(udp = true).cause(swapped))
                 // a panel behind the user's own proxy is not asked at all, whatever its address
@@ -374,7 +379,7 @@ class AddressesTest {
         // both resolve: the ports are asked, and a silent one is the port's cause, named with its address
         val silent = Outside.check(c, resolver("neither"))
         assertNull(silent.unresolved)
-        assertEquals("fwd.example.net, UDP $udpPort не отвечает снаружи: откройте порт в файрволе хостера", silent.cause(c))
+        assertEquals("fwd.example.net, UDP $udpPort и панель (panel.example.net, TCP $tcpPort) не отвечают снаружи: откройте оба порта в файрволе хостера", silent.cause(c))
         // a panel behind the user's own proxy is not asked about, so its name is not either
         val local = connection("fwd.example.net", udpPort, "panel.example.net", tcpPort, "127.0.0.1")
         assertNull(Outside.check(local, resolver("panel.example.net")).unresolved)

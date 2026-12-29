@@ -34,13 +34,15 @@ internal object ServerDionAccount {
         data class Refused(val code: Int, val message: String) : Outcome()
         data object CertificateChanged : Outcome()
         data object PasswordNotAscii : Outcome()
-        data class Failed(val reason: String) : Outcome()
+        /** [local]: the panel is open only on its server, and SSH is no way to it here. */
+        data class Failed(val reason: String, val local: Boolean = false) : Outcome()
     }
 
     data class Result(val outcome: Outcome, val observed: SubscriptionCertRecord?)
 
-    fun status(panel: ServerPanel, cert: SubscriptionCertRecord?): Result =
-        call(panel, cert, "GET", "api/settings", null) { body -> statusOf(body.optJSONObject("dion_account"), body.optJSONObject("dion_room")) }
+    /** [overSsh]: the server's SSH may be signed in to for it (item 45): never by «Туннель» on its own, whose reading nobody asked for. */
+    fun status(panel: ServerPanel, cert: SubscriptionCertRecord?, overSsh: Boolean = true): Result =
+        call(panel, cert, "GET", "api/settings", null, overSsh) { body -> statusOf(body.optJSONObject("dion_account"), body.optJSONObject("dion_room")) }
 
     /** Gives the server its Dion account: the two cookies of a sign-in or a paste. */
     fun give(panel: ServerPanel, cert: SubscriptionCertRecord?, cookies: String): Result =
@@ -80,13 +82,13 @@ internal object ServerDionAccount {
         known = account != null,
     )
 
-    private fun call(panel: ServerPanel, cert: SubscriptionCertRecord?, method: String, path: String, body: String?, read: (JSONObject) -> Status): Result =
-        when (val answer = ServerVkAccount.panelCall(panel, cert, method, path, body)) {
+    private fun call(panel: ServerPanel, cert: SubscriptionCertRecord?, method: String, path: String, body: String?, overSsh: Boolean = true, read: (JSONObject) -> Status): Result =
+        when (val answer = ServerVkAccount.panelCall(panel, cert, method, path, body, overSsh)) {
             is ServerVkAccount.PanelAnswer.Ok -> Result(Outcome.Ok(read(answer.body)), answer.observed)
             is ServerVkAccount.PanelAnswer.Refused -> Result(Outcome.Refused(answer.code, answer.message), null)
             ServerVkAccount.PanelAnswer.CertificateChanged -> Result(Outcome.CertificateChanged, null)
             ServerVkAccount.PanelAnswer.PasswordNotAscii -> Result(Outcome.PasswordNotAscii, null)
-            is ServerVkAccount.PanelAnswer.Failed -> Result(Outcome.Failed(answer.reason), null)
+            is ServerVkAccount.PanelAnswer.Failed -> Result(Outcome.Failed(answer.reason, answer.local), null)
         }
 
     /** The two cookies a sign-in's page holds, as the panel takes them; null until both are there. */
