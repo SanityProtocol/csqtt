@@ -86,9 +86,10 @@ class CreateTest {
         val create = script.substringAfter("action_create() {").substringBefore("\n}\n")
         val used = Regex("\\$\\(plan ([a-z_]+)\\)").findAll(create).map { it.groupValues[1] }.toSet()
         // (resume only on a continuation: «Продолжить», B8 review F1; the move's keys only on a move, B12, its stock container's
-        // B13b; Docker's only in its mode, B13a: DockerTest; title only where the owner gave one: ServerTitleTest)
+        // B13b; Docker's only in its mode, B13a: DockerTest; title only where the owner gave one: ServerTitleTest;
+        // cert_from and cert_key only with the owner's own certificate: OwnCertTest)
         for (key in used - setOf("resume", "resume_of", "move_role", "move_unit", "move_store", "move_container", "mode", "rootfs_sha256",
-            "rootfs_url", "backup", "own_ip", "title")) {
+            "rootfs_url", "backup", "own_ip", "title", "cert_from", "cert_key")) {
             assertTrue("create reads $key", "\n$key=" in "\n$plan")
         }
     }
@@ -239,7 +240,7 @@ class CreateTest {
         val script = com.csqtt.deploy.bundle.Bundle.bytes("run.sh").toString(Charsets.UTF_8)
         val reads = listOf("action_create", "mv_finish", "mv_settle").flatMap { f ->
             Regex("\\$\\(plan ([a-z_]+)\\)").findAll(script.substringAfter("$f() {").substringBefore("\n}\n")).map { it.groupValues[1] }.toList()
-        }.toSet() - setOf("resume", "resume_of", "mode", "rootfs_sha256", "rootfs_url", "backup", "own_ip", "title")
+        }.toSet() - setOf("resume", "resume_of", "mode", "rootfs_sha256", "rootfs_url", "backup", "own_ip", "title", "cert_from", "cert_key")
         for (key in reads) assertTrue("the move reads $key", key in v)
         // a non-stock installation has no move
         val ours = fixture("handmade-systemd-noble")

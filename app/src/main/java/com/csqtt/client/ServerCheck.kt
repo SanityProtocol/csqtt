@@ -781,6 +781,7 @@ internal object InstanceViews {
             Action.UPDATE_FROM_21 -> "Обновить до ${carried.major}.${carried.minor}" to null
             Action.RESTART -> "Перезапустить" to null
             Action.START -> "Запустить" to null
+            Action.CERTIFICATE -> "Сертификат панели" to "свои файлы на сервере"
             Action.INTO_DOCKER -> "Перенести в Docker" to "пользователи и ссылки сохранятся"
             Action.OUT_OF_DOCKER -> "Вынести из Docker" to "пользователи и ссылки сохранятся"
             Action.REPAIR, Action.REBUILD_MANIFEST -> "Починить" to null

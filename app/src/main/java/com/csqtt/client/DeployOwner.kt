@@ -8,6 +8,9 @@ import android.content.Context
 import com.csqtt.deploy.bundle.Bundle
 import com.csqtt.deploy.plan.Version
 import com.csqtt.deploy.run.Attached
+import com.csqtt.deploy.run.CertAnswer
+import com.csqtt.deploy.run.CertCheckFailed
+import com.csqtt.deploy.run.CertFiles
 import com.csqtt.deploy.run.CancelOutcome
 import com.csqtt.deploy.run.Connection
 import com.csqtt.deploy.run.Addresses
@@ -19,6 +22,7 @@ import com.csqtt.deploy.run.FileStateStore
 import com.csqtt.deploy.run.LeRun
 import com.csqtt.deploy.run.Maintenance
 import com.csqtt.deploy.run.NameFacts
+import com.csqtt.deploy.run.OwnCert
 import com.csqtt.deploy.run.Outside
 import com.csqtt.deploy.run.OutsideCheck
 import com.csqtt.deploy.run.ReadBack
@@ -153,6 +157,9 @@ internal interface Box : Closeable {
     /** Instance `sqc-<id>` called [title] ("" for none), nothing restarted; throws RenameRefused. */
     fun rename(id: String, title: String): Unit = throw UnsupportedOperationException("no rename here")
 
+    /** Whether the panel of instance `sqc-<id>` could use [files] at [panelHost] (2.6.1 item 39); throws CertCheckFailed. */
+    fun checkCert(id: String, files: CertFiles, panelHost: String): CertAnswer = throw UnsupportedOperationException("no certificate check here")
+
     /** What the box says of [names] (Addresses.lookup, as the login user; nothing changes there): «Создать новый»'s typed names. */
     fun names(names: List<String>): NameFacts = NameFacts(false, emptySet(), emptyMap())
 
@@ -224,6 +231,7 @@ internal object EngineOpener : Opener {
             override fun readBack(id: String, fallbackHost: String): Connection = ReadBack.read(root, id, fallbackHost)
             override fun journal(id: String): List<String> = Maintenance.journal(root, id)
             override fun rename(id: String, title: String) = Maintenance.rename(root, id, title)
+            override fun checkCert(id: String, files: CertFiles, panelHost: String): CertAnswer = OwnCert.check(root, id, files, panelHost)
             override fun names(names: List<String>): NameFacts = Addresses.lookup(remote, names)
             override val reachedAt: String? get() = session.reachedAt
             override val root: Boolean get() = privilege is Privilege.Root
@@ -322,6 +330,19 @@ internal sealed interface PanelRead {
     data class Read(val access: PanelAccess, val local: Boolean) : PanelRead
 
     data class Failed(val reason: String) : PanelRead
+}
+
+/** «Сертификат панели»'s sheet (2.6.1 item 39): the server read when it opens. */
+internal sealed interface CertRead {
+    data object Reading : CertRead
+
+    /**
+     * [panel]: the address the panel opens at. [files]: the owner's files it takes its certificate from, null for none; with them the
+     * [names] of the one in place, its last day [until] or, once past, [over], and [why] the newest pair was not taken ("": it was).
+     */
+    data class Read(val panel: String, val files: CertFiles?, val names: String, val until: String, val over: String, val why: String) : CertRead
+
+    data class Failed(val reason: String) : CertRead
 }
 
 /** «На swgPanel»'s read for the sheet (card p3-create-swg): reading; the node and its proposal; a code wanted; why not. */
@@ -1519,6 +1540,8 @@ internal class DeployOwner(
                     }
                     attached is Attached.Done -> {
                         val end = RunEnd.of(request, record.name, attached.result, took)
+                        // (taken, with a word its owner should read: a chain without its middle, phones that do not know who issued it)
+                        if (end.ok && end.cause.startsWith(OwnCert.NOTE)) run.note(end.cause.removePrefix(OwnCert.NOTE))
                         record = (if (end.ok && record.certificate) certificate(run, box, access, record) else null)
                             ?: return finish(run, box, access, record, end)
                     }
@@ -1567,6 +1590,8 @@ internal class DeployOwner(
             return null
         }
         if (back.panelLocalOnly) return null
+        // (a server put back with its owner's own certificate files: theirs is the choice)
+        if (back.certFiles != null) return null
         val panelHost = back.panelHost
         val next = record.copy(runId = Runner.newRunId(), stage = RunRecord.CERTIFICATE)
         synchronized(lock) {
@@ -2173,6 +2198,49 @@ internal class DeployOwner(
             PanelRead.Failed(logged(words(error, access, RunCauses.IN_LOGS), what))
         }
     }
+
+    /** «Сертификат панели» of server [id] on VPS [index] (2.6.1 item 39), read as [readPanel] reads. The files' paths go to the sheet alone. */
+    suspend fun readCert(index: Int, name: String, id: String): CertRead = certWork(index, "Сертификат панели $name", {
+        val c = it.readBack(id, "")
+        CertRead.Read(c.panelHost, c.certFiles, c.certNames, c.certUntil, RunCauses.low(c.certOver.removePrefix("Сертификат ")), c.certWhy)
+    }, CertRead::Failed)
+
+    /**
+     * What the server says of [files] for its panel at [panel], by the sheet's field ([CreateTexts.CHAIN], …; "" for a check that did not
+     * happen); empty: it can use them. An address that is [changed] is asked about as «Создать новый» asks: does it lead to this server.
+     */
+    suspend fun checkCert(index: Int, name: String, id: String, files: CertFiles, panel: String, changed: Boolean): Map<String, String> =
+        certWork(index, "Проверка сертификата $name", { box ->
+            val own = boxOf(shown.value[index])?.preflight
+            val host = access(index)?.host?.trim().orEmpty()
+            val leads = if (!changed || own == null) null else {
+                val facts = box.names(listOf(panel))
+                Addresses.panelProblem(panel, facts, Addresses.leadsHere(com.csqtt.deploy.run.CreateRun.publicAddress(own, host), host, box.reachedAt))
+            }
+            CreateTexts.refusedFiles(box.checkCert(id, files, panel)).ifEmpty { if (leads == null) emptyMap() else mapOf("panel" to leads) }
+        }, { mapOf("" to it) })
+
+    /** One look at the box for the certificate's sheet: [work]'s answer, or [failed] with why there is none. */
+    private suspend fun <T> certWork(index: Int, what: String, work: suspend (Box) -> T, failed: (String) -> T): T =
+        kotlinx.coroutines.withContext(Dispatchers.IO) {
+            var access: VpsAccess? = null
+            try {
+                val with = access(index) ?: error("доступ к этому VPS не найден")
+                access = with
+                opener.open(with, pins) { _, _ -> }.use { work(it) }
+            } catch (closed: kotlinx.coroutines.CancellationException) {
+                throw closed
+            } catch (refused: ReadBackFailed) {
+                ensureActive()
+                failed(logged(Words(RunCauses.CERT_UNREAD, refused.reason), what))
+            } catch (refused: CertCheckFailed) {
+                ensureActive()
+                failed(logged(Words(RunCauses.CERT_UNREAD, refused.reason), what))
+            } catch (error: Exception) {
+                ensureActive()
+                failed(logged(words(error, access, RunCauses.IN_LOGS), what))
+            }
+        }
 
     /**
      * «Переименовать» of a server (card p3-server-title): [target] of VPS [index] is called [title] from now on, "" for none —

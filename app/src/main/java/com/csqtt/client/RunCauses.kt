@@ -20,6 +20,9 @@ internal object RunCauses {
     const val IN_REPORT = "в отчёте"
     const val IN_LOGS = "в «Логах»"
 
+    /** The certificate's sheet could not read the server or have its files checked. */
+    const val CERT_UNREAD = "Сервер не ответил на вопрос о сертификате — подробности $IN_LOGS"
+
     /** A cause in words: [fact], what happened; [advice], what to do ("" when the card's own lines and buttons say it). */
     data class Said(val fact: String, val advice: String = "") {
         val text: String get() = if (advice.isEmpty()) fact else "$fact. $advice"
@@ -248,6 +251,15 @@ internal object RunCauses {
         row("""Docker would not make (\S+)""", AGAIN) { "Docker не создал контейнер ${it[1]}" },
         row("""sqc-(\S+) would not stop""", AGAIN) { "Сервер sqc-${it[1]} не остановился" },
         row("""the move was cut off""") { "Перенос прервался" },
+        // ── the owner's own certificate (2.6.1 item 39): the server's own words, already the app's ──
+        row("""own certificate, (cert|key|host): (.+)""") { it[2] },
+        row("""own certificate: the panel listens on 127\.0\.0\.1 only""") { "Панель открыта только на 127.0.0.1 — сертификат ей не нужен" },
+        row("""own certificate: this server's version cannot use the owner's files""", "Обновите сервер") { "Эта версия сервера не берёт сертификат из файлов" },
+        row("""own certificate: ?(.*)""", RETRY) { it[1].ifEmpty { "Сервер не взял сертификат" } },
+        row("""it is the owner's own""") { "Панель берёт сертификат из файлов на сервере" },
+        row("""the core cannot check the certificate""", UPDATE) { "Сервер не смог проверить сертификат" },
+        row("""the server's own certificate could not be made""", DISK) { "Сервер не смог сделать себе новый сертификат" },
+        row("""the certificate's timer would not start""", RETRY) { "Таймер, который следит за файлами сертификата, не запустился" },
         // ── the certificate's run: why the panel keeps its own (le_keep, the note says it), and its failures ──
         row("""the panel listens on 127\.0\.0\.1 only""") { "Панель открыта только на 127.0.0.1 — сертификат ей не нужен" },
         row("""no public IPv4 address or domain name to certify""") { "Нет публичного адреса IPv4 или доменного имени, на которое его выдать" },

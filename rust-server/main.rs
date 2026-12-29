@@ -41,6 +41,7 @@ mod net_setup;
 mod networks;
 mod owner_controls;
 mod packet;
+mod panel_cert;
 mod path_probe;
 mod protocol;
 mod proxy_route;
@@ -255,6 +256,13 @@ struct Args {
     // exit. Before anything runs there; the other flags are the ones the server will be started with.
     #[arg(long = "restore-in", hide = true)]
     restore_in: bool,
+
+    // Card p3-own-cert (panel_cert.rs): the panel's certificate from the owner's own files. The first says whether the panel
+    // could use a pair; the second puts in place the pair a state dir names. Both touch no running server.
+    #[arg(long = "check-cert", hide = true, num_args = 3, value_names = ["CERT", "KEY", "HOST"])]
+    check_cert: Option<Vec<String>>,
+    #[arg(long = "take-cert", hide = true)]
+    take_cert: Option<std::path::PathBuf>,
 }
 
 /// A field of deploy v3's line protocol (deploy-bundle/lib/marker.sh).
@@ -1249,6 +1257,14 @@ async fn async_main() -> Result<()> {
         print!("{}", read_store_report(dir)?);
         return Ok(());
     }
+    if let Some([cert, key, host]) = args.check_cert.as_deref() {
+        print!("{}", panel_cert::check_report(cert, key, host).await);
+        return Ok(());
+    }
+    if let Some(dir) = &args.take_cert {
+        print!("{}", panel_cert::take_report(dir).await?);
+        return Ok(());
+    }
 
     // swg-panel: lock in the per-instance config (instance/iface/subnet/desired) before anything reads it — the
     // --start/--stop/--restart below act on this instance's unit, so it must be known before them.
@@ -1556,15 +1572,17 @@ async fn async_main() -> Result<()> {
     } else {
         let cert_path = app.config_dir.join("web_cert.pem");
         let key_path = app.config_dir.join("web_key.pem");
-        if !cert_path.exists() && !key_path.exists() {
-            let address = panel_cert_address(std::env::var("CSQTT_PANEL_HOST").ok(), || {
+        let own_address = || {
+            panel_cert_address(std::env::var("CSQTT_PANEL_HOST").ok(), || {
                 let probe = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
                 let _ = probe.set_nonblocking(true);
                 probe.connect("8.8.8.8:53").ok()?;
                 let ip = probe.local_addr().ok()?.ip();
                 (!ip.is_loopback()).then_some(ip)
-            });
-            if let Ok(cert) = panel_self_signed(&address) {
+            })
+        };
+        if !cert_path.exists() && !key_path.exists() {
+            if let Ok(cert) = panel_self_signed(&own_address()) {
                 let cert_pem = cert.cert.pem();
                 let key_pem = cert.key_pair.serialize_pem();
                 let _ = tokio::fs::write(&cert_path, cert_pem).await;
@@ -1577,16 +1595,20 @@ async fn async_main() -> Result<()> {
                             .await;
                 }
             }
-        } else if !cert_path.exists() || !key_path.exists() {
-            anyhow::bail!(
-                "incomplete WEB TLS certificate pair in {}; restore both web_cert.pem and web_key.pem",
-                app.config_dir.display()
-            );
         }
 
-        let tls_config = axum_server::tls_rustls::RustlsConfig::from_pem_file(&cert_path, &key_path)
-            .await
-            .context("load web cert")?;
+        // a pair that does not load (one of the two files lost, or half of a new pair after a power cut) never stops the VPN:
+        // the panel opens with a certificate made in memory until a good pair is in place and the server is told to read it
+        let tls_config = match axum_server::tls_rustls::RustlsConfig::from_pem_file(&cert_path, &key_path).await {
+            Ok(loaded) => loaded,
+            Err(error) => {
+                eprintln!("[WEB] web_cert.pem and web_key.pem cannot be used ({error}): the panel opens with a certificate of its own until they are replaced");
+                let made = panel_self_signed(&own_address())?;
+                axum_server::tls_rustls::RustlsConfig::from_pem(made.cert.pem().into_bytes(), made.key_pair.serialize_pem().into_bytes())
+                    .await
+                    .context("load web cert")?
+            }
+        };
 
         #[cfg(unix)]
         tokio::spawn(web_tls_reload_loop(

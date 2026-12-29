@@ -59,6 +59,9 @@ enum class Action {
     INTO_DOCKER,
     OUT_OF_DOCKER,
 
+    /** «Сертификат панели» (2.6.1 item 39): the panel's certificate from its owner's own files on the box. */
+    CERTIFICATE,
+
     /** «Починить»: ours, the same release again with the store kept; a broken stock 2.5 install, the same move as UPDATE. */
     REPAIR,
 
@@ -238,6 +241,8 @@ object Manager {
                 Offer(Action.CONNECT, recommended = !update),
                 if (update) Offer(Action.UPDATE, recommended = true) else null,
                 Offer(Action.RESTART),
+                // on the app's own build alone, whose server reads the files; a panel on 127.0.0.1 needs no certificate
+                if (installed == carried && !install.claims.panelLocal) Offer(Action.CERTIFICATE) else null,
                 // on the app's own build alone: 2.6.0 has no SOCKS5 in Docker, and an update goes first anyway
                 if (installed != carried) null else if (install.runtime == Runtime.DOCKER) Offer(Action.OUT_OF_DOCKER)
                 else if (docker) Offer(Action.INTO_DOCKER) else null,

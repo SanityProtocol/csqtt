@@ -35,6 +35,7 @@ import com.csqtt.client.ui.settings.WifiAddDialog
 import com.csqtt.client.ui.settings.WifiRulesSheet
 import com.csqtt.client.ui.server.HostKeyDialog
 import com.csqtt.client.ui.server.InstanceDetailsSheet
+import com.csqtt.client.ui.server.ServerCertSheet
 import com.csqtt.client.ui.server.JournalSheet
 import com.csqtt.client.ui.server.LoginKeyDialog
 import com.csqtt.client.ui.server.RunConfirm
@@ -106,6 +107,7 @@ internal object Routes {
     const val VPS_LIST = "vps-list"
     const val VPS_RENAME = "vps-rename"
     const val SERVER_RENAME = "server-rename"
+    const val SERVER_CERT = "server-cert"
     const val VPS_DELETE = "vps-delete"
     const val SSH_KEYS = "ssh-keys"
     const val HOST_KEY = "host-key"
@@ -223,6 +225,9 @@ internal object Routes {
 
     /** «Переименовать» of a server of VPS [vps]: [key] in its list, or the interface of one on its swgPanel node ([onPanel]). */
     fun serverRename(vps: Int, key: String, onPanel: Boolean = false) = Dest(SERVER_RENAME, Layer.Dialog, "$vps|${if (onPanel) "swg" else "own"}|$key")
+
+    /** «Сертификат панели» of server [key] in the list of VPS [vps]. */
+    fun serverCert(vps: Int, key: String) = Dest(SERVER_CERT, Layer.Sheet, "$vps|$key")
     fun vpsDelete(vps: Int) = Dest(VPS_DELETE, Layer.Dialog, vps.toString())
 
     /** «Ключ SSH» of the access form of [target]: a record's index, or DeployOwner.NEW_VPS for a VPS not stored yet. */
@@ -323,6 +328,7 @@ internal object Routes {
         VPS_LIST to { _, close -> VpsListSheet(close) },
         VPS_RENAME to { dest, close -> VpsRenameDialog(dest.arg, close) },
         SERVER_RENAME to { dest, close -> ServerRenameDialog(dest.arg, close) },
+        SERVER_CERT to { dest, close -> ServerCertSheet(dest.arg, close) },
         VPS_DELETE to { dest, close -> VpsDeleteDialog(dest.arg, close) },
         SSH_KEYS to { dest, close -> SshKeysSheet(dest.arg, close) },
         HOST_KEY to { dest, close -> HostKeyDialog(dest.arg, close) },

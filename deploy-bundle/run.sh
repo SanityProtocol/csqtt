@@ -1250,6 +1250,11 @@ action_create() {
 	# shellcheck disable=SC2086 # the flags are words of ours
 	cr_said=$("$RUN_DIR/core" $cr_flags --version 2>&1 | head -n 1)
 	[ "$cr_said" = "csqtt $cr_version CSQTT-WIRE-3" ] || cr_fail "the core does not run here: $cr_said" "check the box's architecture"
+	# the owner's own certificate (card p3-own-cert), judged before anything is made
+	if [ -n "$(plan cert_from)$(plan cert_key)" ]; then
+		cert_judge "$RUN_DIR/core" "$(plan cert_from)" "$(plan cert_key)" "$(plan panel_host)" || cr_fail "the core cannot check the certificate" "update the app"
+		[ -z "$cj_why" ] || cr_fail "own certificate, $cj_why" ""
+	fi
 	# the TUN and the NAT the server needs, tried for real (M-130), as inspect.sh does: in a network namespace of their own
 	# where the box allows one, so what they make goes with it (iptables-nft's nat table included); else undone here
 	cr_probe=sqcp$cr_id
@@ -1342,6 +1347,11 @@ action_create() {
 		# (the copy's own main password stays: the links of everybody who connects by it name it)
 		[ $cr_main = 1 ] || ( umask 077 && printf '{"main_password":"%s"}\n' "$(sed -n 's/^main_password=//p' "$RUN_DIR/secrets" | sed 's/[\\"]/\\&/g')" \
 			>"$cr_state/deploy-overrides.json" ) || cr_fail "cannot write the main password"
+	fi
+	# the owner's own certificate (card p3-own-cert), there before the server's first start; its address is in the env by now
+	if [ -n "$(plan cert_from)" ]; then
+		cert_from_put "$cr_state" && "$cr_release/csqtt-server" --take-cert "$cr_state" 2>/dev/null | grep -q '^CSQTT_CERT|taken' ||
+			cr_fail "own certificate: $(cat "$cr_state/cert_why" 2>/dev/null)" ""
 	fi
 	cr_open_unit=''
 	if [ "$cr_fw" = iptables ]; then
@@ -1448,8 +1458,11 @@ action_create() {
 	# (the server itself is on the disk before the result is said)
 	[ ! -e "$cr_state/restore-in" ] || { sync; RUN_COPY=$cr_state; }
 	[ -z "${cr_notes:-}" ] || printf '%s\n' "$cr_notes" >>"$RUN_LOG"
+	# (the server runs with the owner's certificate already: a timer that would not start is said, never the server undone)
+	if [ -f "$cr_state/cert_from" ] && ! cert_on; then cj_note="Продления не подхватятся сами: таймер не запустился"; fi
 	run_phase "done" 100
-	run_result ok "" "read the connection back"
+	cj_note=${cj_note:+own certificate: $cj_note}
+	run_result ok "$cj_note" "read the connection back"
 }
 
 # ── update: an instance of ours to another build, or the same one again («Починить») (P2-PLAN §3 B10) ─────────────────
@@ -1716,6 +1729,8 @@ action_update() {
 	[ -z "$up_why" ] || up_rollback "the new build does not serve: $up_why" "$up_with"
 	up_prune
 	rm -f "$UP_PENDING"
+	# (the hourly look at the owner's certificate files, as this version has it)
+	[ ! -f "$up_state/cert_from" ] || cert_on
 	run_phase "done" 100
 	run_result ok "" "read the connection back"
 }
@@ -1921,6 +1936,7 @@ action_remove() {
 		MF_OBJECTS="dir $in_state" MF_HOST=''
 		mf_write
 	fi
+	cert_gone
 	rmdir /opt/sanityprotocol/csqtt /opt/sanityprotocol 2>/dev/null
 	run_phase "done" 100
 	if [ "$rm_purge" = 1 ]; then run_result ok "" "sqc-$rm_id is gone, its clients with it"; fi
@@ -2061,8 +2077,136 @@ action_restore() {
 	MF_OBJECTS="dir $in_state$(printf '\n%s' "$MF_OBJECTS")"
 	mf_write
 	rm -f "$in_state/unit.saved"
+	# (the owner's certificate files, named before the removal: one that is gone or refused leaves the last pair and its cause)
+	[ ! -f "$in_state/cert_from" ] || cert_on
 	run_phase "done" 100
 	run_result ok "" "read the connection back"
+}
+
+# ── the owner's own certificate (card p3-own-cert) ───────────────────────────────────────────────────────────────────────
+# A server whose state dir has `cert_from` (two lines: the paths of the full chain and of its key) shows the owner's certificate.
+# The server's binary checks and copies the pair (--take-cert), on the host for a service and a container alike; the timer asks it
+# every hour, so a renewal by the owner's program arrives by itself. The unit is not named sanity-csqtt-*: every such service is
+# read as a server, by the apps already out too.
+CERT_SCRIPT=/opt/sanityprotocol/panel-cert.sh
+CERT_UNIT=/etc/systemd/system/sanity-panel-cert
+
+cert_script_text() {
+	cat <<'EOF'
+#!/bin/sh
+# SanityProtocol csqtt (card p3-own-cert): the panels' certificates from the files their owner named, run by sanity-panel-cert.timer
+SQC_DIR=${SQC_DIR:-/var/lib/sanityprotocol/csqtt}
+SQC_ROOT=${SQC_ROOT:-/opt/sanityprotocol/csqtt}
+CERT_UNIT=${CERT_UNIT:-/etc/systemd/system/sanity-panel-cert}
+exec 9<"$0"
+flock 9
+used=0
+for d in "$SQC_DIR"/*/; do
+	d=${d%/}
+	i=${d##*/}
+	[ -f "$d/cert_from" ] && [ ! -f "$d/unit.saved" ] || continue
+	used=1
+	# (one writer of the pair: a Let's Encrypt lineage beside the owner's files is left from a run that was cut)
+	rm -f "$d/le"
+	case $("$SQC_ROOT/$i/current/csqtt-server" --take-cert "$d" 2>/dev/null) in 'CSQTT_CERT|taken'*) ;; *) continue ;; esac
+	if [ -f "$d/docker" ]; then
+		# (a stopped Docker is not started through its socket for this: its container reads the files when it starts)
+		systemctl is-active --quiet docker.service || continue
+		docker kill -s USR1 "sanity-csqtt-$i" >/dev/null 2>&1 || logger -t sanity-panel-cert "cannot signal sanity-csqtt-$i"
+	else
+		p=$(systemctl show -p MainPID --value "sanity-csqtt-$i.service" 2>/dev/null)
+		[ "${p:-0}" -gt 0 ] 2>/dev/null || continue
+		kill -USR1 "$p" || logger -t sanity-panel-cert "cannot signal sanity-csqtt-$i.service"
+	fi
+done
+[ $used = 0 ] || exit 0
+# nobody uses it any more, whoever removed the last such server: nothing of it stays
+systemctl disable --now sanity-panel-cert.timer >/dev/null 2>&1
+rm -f "$CERT_UNIT.timer" "$CERT_UNIT.service" "$0"
+systemctl daemon-reload
+rmdir "${0%/*}" 2>/dev/null
+exit 0
+EOF
+}
+
+# cert_on: the script and its timer in place, and one pass now
+cert_on() {
+	mkdir -p "${CERT_SCRIPT%/*}" && cert_script_text >"$CERT_SCRIPT.new" && chmod 755 "$CERT_SCRIPT.new" || return 1
+	# (one that says the same stays: its lock is the file itself)
+	if cmp -s "$CERT_SCRIPT.new" "$CERT_SCRIPT"; then rm -f "$CERT_SCRIPT.new"; else mv -f "$CERT_SCRIPT.new" "$CERT_SCRIPT" || return 1; fi
+	printf '[Unit]\nDescription=SanityProtocol csqtt: the panel certificates their owner renews\n\n[Service]\nType=oneshot\nExecStart=%s\n' \
+			"$CERT_SCRIPT" >"$CERT_UNIT.service" &&
+		printf '[Unit]\nDescription=SanityProtocol csqtt: the panel certificates their owner renews, every hour\n\n[Timer]\nOnBootSec=30s\nOnCalendar=hourly\n\n[Install]\nWantedBy=timers.target\n' \
+			>"$CERT_UNIT.timer" || return 1
+	systemctl daemon-reload
+	run_cmd systemctl enable --now sanity-panel-cert.timer || return 1
+	"$CERT_SCRIPT"
+}
+
+# cert_gone: after a removal, the script's own look at whether anybody is left who needs it
+cert_gone() { [ ! -x "$CERT_SCRIPT" ] || "$CERT_SCRIPT"; }
+
+# cert_judge <binary> <chain> <key> <panel address>: whether the panel could use the pair. A refusal in cj_why, as «<field>: <words>»;
+# the words of a good pair the owner should read in cj_note, its last day in cj_until, its names in cj_names
+cert_judge() {
+	cj_why='' cj_note='' cj_until='' cj_names=''
+	cj_said=$("$1" --check-cert "$2" "$3" "$4" 2>/dev/null | grep '^CSQTT_CERT|' | head -n 1)
+	cj_field() { printf '%s\n' "$cj_said" | cut -d'|' -f"$1" | sed 's/%0[AD]/ /g; s/%7C/|/g; s/%25/%/g'; }
+	case $cj_said in
+	'CSQTT_CERT|good|'*) cj_until=$(cj_field 3) cj_note=$(cj_field 4) cj_names=$(cj_field 5) ;;
+	'CSQTT_CERT|refused|'*) cj_why="$(cj_field 3): $(cj_field 4)" ;;
+	*) return 1 ;;
+	esac
+	return 0
+}
+
+# cert_from_put <state dir>: the plan's two paths as the choice
+cert_from_put() {
+	(umask 077 && printf '%s\n%s\n' "$(plan cert_from)" "$(plan cert_key)" >"$1/cert_from.new") && mv -f "$1/cert_from.new" "$1/cert_from"
+}
+
+# «Сертификат панели» of a server that runs: the plan's pair, for the plan's panel address; no paths: the owner's files no longer
+# used, and the server's own certificate made anew
+action_cert() {
+	ct_id=$(plan id) ct_host=$(plan panel_host)
+	inst_paths "$ct_id"
+	ct_def=/etc/systemd/system/$in_unit ct_bin=$in_root/current/csqtt-server le_id=$ct_id
+	[ -f "$ct_def" ] || ct_def=$in_state/docker
+	[ -f "$ct_def" ] && [ -f "$in_state/env" ] && [ ! -f "$in_state/unit.saved" ] ||
+		run_result failed-cleaned "sqc-$ct_id is not installed here" "check again"
+	run_phase prepare 10
+	if [ -z "$(plan cert_from)$(plan cert_key)" ]; then
+		[ -f "$in_state/cert_from" ] || run_result ok "" "read the connection back"
+		rm -f "$in_state/cert_from" "$in_state/cert_why"
+		cert_gone
+		"$ct_bin" --take-cert "$in_state" >/dev/null 2>&1 || run_result failed-not-rolled-back "the server's own certificate could not be made" "check the box's disk"
+		le_signal
+		run_phase "done" 100
+		run_result ok "" "read the connection back"
+	fi
+	! grep -q -- '--web-bind 127\.0\.0\.1' "$ct_def" || run_result failed-cleaned "own certificate: the panel listens on 127.0.0.1 only" ""
+	case $ct_host in '' | *[!A-Za-z0-9.:_-]*) run_result failed-cleaned "the plan's address is no address" "update the app" ;; esac
+	cert_judge "$ct_bin" "$(plan cert_from)" "$(plan cert_key)" "$ct_host" ||
+		run_result failed-cleaned "own certificate: this server's version cannot use the owner's files" "update the server"
+	[ -z "$cj_why" ] || run_result failed-cleaned "own certificate, $cj_why" ""
+	run_safe_point
+	run_phase install 60
+	# the address first: the pair is checked against it again when it is taken
+	if [ "$(inst_env "$in_state" CSQTT_PANEL_HOST)" != "$ct_host" ]; then
+		(umask 077 && { grep -v '^CSQTT_PANEL_HOST=' "$in_state/env"; printf 'CSQTT_PANEL_HOST=%s\n' "$ct_host"; } >"$in_state/env.new") &&
+			mv -f "$in_state/env.new" "$in_state/env" || run_result failed-cleaned "cannot write $in_state/env" "check the box's disk"
+	fi
+	cert_from_put "$in_state" || run_result failed-not-rolled-back "cannot write $in_state/cert_from" "check the box's disk"
+	[ ! -f "$in_state/le" ] || le_drop "$in_state"
+	cert_on || run_result failed-not-rolled-back "the certificate's timer would not start" "try again"
+	[ ! -s "$in_state/cert_why" ] || run_result failed-not-rolled-back "own certificate: $(cat "$in_state/cert_why")" "try again"
+	run_phase verify 90
+	# (against the owner's file, so a pair that never got into place is seen)
+	tls_serves "$ct_def" "$(plan cert_from)" ||
+		run_result failed-not-rolled-back "the server did not take the new certificate (it keeps the one it had)" "«Перезапустить», then read the connection back"
+	run_phase "done" 100
+	cj_note=${cj_note:+own certificate: $cj_note}
+	run_result ok "$cj_note" "read the connection back"
 }
 
 # «Перезапустить» and «Запустить»: the unit (re)started and verified
@@ -2778,6 +2922,21 @@ le_signal() {
 	return 0
 }
 
+# tls_serves <unit or docker file> <chain>: whether the panel shows that certificate, asked for up to ten seconds; no openssl
+# here: taken as it is
+tls_serves() {
+	ts_want=$(openssl x509 -noout -fingerprint -sha256 -in "$2" 2>/dev/null)
+	[ -n "$ts_want" ] || return 0
+	ts_web=$(sed -n 's/.*--web-port \([0-9]*\).*/\1/p' "$1" | head -n 1)
+	ts_at=$(sed -n 's/.*--web-bind \([^ ]*\).*/\1/p' "$1" | head -n 1)
+	case ${ts_at:-0.0.0.0} in 0.0.0.0 | ::) ts_at=127.0.0.1 ;; esac
+	for _ in 1 2 3 4 5 6 7 8 9 10; do
+		[ "$(echo | timeout 5 openssl s_client -connect "$ts_at:$ts_web" 2>/dev/null | openssl x509 -noout -fingerprint -sha256 2>/dev/null)" != "$ts_want" ] || return 0
+		sleep 1
+	done
+	return 1
+}
+
 action_le() {
 	# (le_panel: the panel's address, this run's alone; le_venv has a le_host of its own, the wheelhouse's)
 	le_id=$(plan id) le_panel=$(plan panel_host | tr '[:upper:]' '[:lower:]') le_url=$(plan acme_url)
@@ -2786,6 +2945,8 @@ action_le() {
 	[ -f "$le_def" ] || le_def=$in_state/docker
 	[ -f "$le_def" ] && [ -f "$in_state/env" ] && [ ! -f "$in_state/unit.saved" ] ||
 		run_result failed-cleaned "sqc-$le_id is not installed here" "check again"
+	# the owner's own files are the choice until they stop using them (card p3-own-cert)
+	[ ! -f "$in_state/cert_from" ] || run_result ok "the panel keeps its own certificate: it is the owner's own" ""
 	# a panel bound to loopback is reached through the tunnel alone: no certificate to get for it
 	! grep -q -- '--web-bind 127\.0\.0\.1' "$le_def" || run_result ok "the panel keeps its own certificate: the panel listens on 127.0.0.1 only" ""
 	# what is certified: an IPv4 address, or a domain name; anything else gets none
@@ -2842,18 +3003,7 @@ action_le() {
 		run_result failed-not-rolled-back "our renewal timer would not start" "get the certificate again"
 	# the server reloads on SIGUSR1: it serves the lineage's certificate now, or the reload failed
 	run_phase verify 90
-	le_want=$(openssl x509 -noout -fingerprint -sha256 -in "$LE_DIR/live/$le_name/fullchain.pem" 2>/dev/null)
-	le_web=$(sed -n 's/.*--web-port \([0-9]*\).*/\1/p' "$le_def" | head -n 1)
-	le_at=$(sed -n 's/.*--web-bind \([^ ]*\).*/\1/p' "$le_def" | head -n 1)
-	case ${le_at:-0.0.0.0} in 0.0.0.0 | ::) le_at=127.0.0.1 ;; esac
-	le_i=0 le_got=''
-	while [ $le_i -lt 10 ]; do
-		le_got=$(echo | timeout 5 openssl s_client -connect "$le_at:$le_web" 2>/dev/null | openssl x509 -noout -fingerprint -sha256 2>/dev/null)
-		[ -z "$le_want" ] || [ "$le_got" != "$le_want" ] || break
-		le_i=$((le_i + 1))
-		sleep 1
-	done
-	[ -z "$le_want" ] || [ "$le_got" = "$le_want" ] ||
+	tls_serves "$le_def" "$LE_DIR/live/$le_name/fullchain.pem" ||
 		run_result failed-not-rolled-back "the server did not take the new certificate (it keeps the one it had)" "«Перезапустить», then read the connection back"
 	run_phase "done" 100
 	run_result ok "" "read the connection back"
@@ -3479,6 +3629,17 @@ cmd_title() {
 	csqtt_end
 }
 
+# cert-check <instance id> <chain> <key> <panel address>: whether the panel of a server that runs could use the pair; nothing is
+# written (card p3-own-cert). The paths come in base64: whatever they hold, no shell between reads it
+cmd_cert_check() {
+	cc_bin=/opt/sanityprotocol/csqtt/$1/current/csqtt-server
+	if ! inst_id_ok "$1" || [ ! -x "$cc_bin" ]; then csqtt_emit CERT error "sqc-$1 is not installed"
+	elif ! cert_judge "$cc_bin" "$(printf '%s' "$2" | base64 -d)" "$(printf '%s' "$3" | base64 -d)" "$4"; then csqtt_emit CERT error "the server said nothing"
+	elif [ -n "$cj_why" ]; then csqtt_emit CERT refused "${cj_why%%: *}" "${cj_why#*: }"
+	else csqtt_emit CERT good "$cj_until" "$cj_note"; fi
+	csqtt_end
+}
+
 # readback <instance id>: the connection to an instance of ours, for the engine alone (stdout; never a log): the ports and
 # the panel's bind from its unit, the panel's login and the two addresses (what clients dial, what the panel is opened at:
 # empty in an instance made before it had one) from its env, the main password from a copy of its store read by its
@@ -3506,7 +3667,7 @@ cmd_readback() {
 	csqtt_emit RB web_pass "$(rb_env CSQTT_WEB_PASS)"
 	csqtt_emit RB secret_path "$(rb_env CSQTT_WEB_SECRET_PATH)"
 	rb_cert=$(awk '/-----BEGIN CERTIFICATE-----/ {f = 1; next} /-----END CERTIFICATE-----/ {exit} f' "$rb_state/web_cert.pem" 2>/dev/null |
-		base64 -d 2>/dev/null | sha256sum | cut -d' ' -f1)
+		tr -d '\r' | base64 -d 2>/dev/null | sha256sum | cut -d' ' -f1)
 	[ "$rb_cert" = e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855 ] && rb_cert=
 	csqtt_emit RB cert_sha256 "$rb_cert"
 	# who issued it and until when (P2 B14: Let's Encrypt's, renewed by our timer, or the server's own), the lineage it follows
@@ -3515,6 +3676,15 @@ cmd_readback() {
 		csqtt_emit RB cert_not_after "$(openssl x509 -noout -enddate -in "$rb_state/web_cert.pem" 2>/dev/null | sed 's/^notAfter=//')"
 	fi
 	csqtt_emit RB cert_le "$(cat "$rb_state/le" 2>/dev/null)"
+	# the owner's own files, and why the newest of them was not taken (card p3-own-cert)
+	csqtt_emit RB cert_from "$(sed -n 1p "$rb_state/cert_from" 2>/dev/null)"
+	csqtt_emit RB cert_key "$(sed -n 2p "$rb_state/cert_from" 2>/dev/null)"
+	csqtt_emit RB cert_why "$(cat "$rb_state/cert_why" 2>/dev/null)"
+	if [ -f "$rb_state/cert_from" ] && cert_judge "$rb_bin" "$rb_state/web_cert.pem" "$rb_state/web_key.pem" ''; then
+		csqtt_emit RB cert_names "$cj_names"
+		csqtt_emit RB cert_until "$cj_until"
+		csqtt_emit RB cert_over "${cj_why#*: }"
+	fi
 	csqtt_emit RB title "$(head -n 1 "$rb_state/title" 2>/dev/null | tr -cd 'A-Za-z0-9_-' | cut -c1-400)"
 	# (the server's line is escaped already; a copy that could not be made reads as a store that could not be read)
 	rb_store=$(inst_store_read "$rb_state" "$rb_bin")
@@ -3585,6 +3755,7 @@ cmd_exec() {
 	remove-foreign) action_remove_foreign ;;
 	repair-box) action_repair_box ;;
 	le) action_le ;;
+	cert) action_cert ;;
 	rebuild-manifest) action_rebuild_manifest ;;
 	swg-install) action_swg_install ;;
 	swg-uninstall) action_swg_uninstall ;;
@@ -3602,6 +3773,7 @@ settle) cmd_settle "${2:?run id}" ;;
 readback) cmd_readback "${2:?instance id}" ;;
 journal) cmd_journal "${2:?instance id}" "${3:-200}" ;;
 names) shift; cmd_names "$@" ;;
+cert-check) cmd_cert_check "${2:?instance id}" "${3:?chain}" "${4:?key}" "${5:?address}" ;;
 title) cmd_title "${2:?instance id}" "${3:?title}" ;;
 swg-code) cmd_swg_code ;;
 swg-api) cmd_swg_api ;;

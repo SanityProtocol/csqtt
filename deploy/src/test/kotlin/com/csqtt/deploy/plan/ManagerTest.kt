@@ -279,9 +279,9 @@ class ManagerTest {
         assertEquals(Compatibility.UNKNOWN, unknown.compatibility)
         assertEquals(listOf(Action.REMOVE), unknown.offers.map { it.action })
         assertEquals("Сборка не определена: обновлять её не будем", unknown.note)
-        // ours, running: connected to, restarted, removed; nothing else, and nothing named a clean reinstall
+        // ours, running: connected to, restarted, its panel's certificate, removed; nothing else, and nothing named a clean reinstall
         val ours = box(*ours("0a1b2c", 2, "active")).let { (c, i) -> Manager.entries(c, carried, i) }.single()
-        assertEquals(listOf(Action.CONNECT, Action.RESTART, Action.REMOVE, Action.REMOVE_WITH_STORE), ours.offers.map { it.action })
+        assertEquals(listOf(Action.CONNECT, Action.RESTART, Action.CERTIFICATE, Action.REMOVE, Action.REMOVE_WITH_STORE), ours.offers.map { it.action })
         assertFalse(Action.entries.any { it.name == "REINSTALL_CLEAN" })
     }
 

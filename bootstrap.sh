@@ -4,7 +4,7 @@
 #
 # A csqtt server installed, updated, moved between Docker and systemd, and removed from the server itself, with no phone (csqtt 2.6.1 item 9):
 #   sudo bash -c "$(curl -fsSL https://github.com/SanityProtocol/csqtt/releases/latest/download/bootstrap.sh)" -- install
-#   … -- update | convert | uninstall
+#   … -- update | convert | uninstall | cert
 # It drives the app's own engine (deploy-bundle/): inspect.sh reads the box, this script writes the plan the app would write,
 # run.sh does every change. So the server is the app's in every way, and the app finds, updates and removes it.
 # This file is a template: ci/build-bootstrap.sh stamps the version and the sha256 of the files it fetches (marker.sh + run.sh is
@@ -22,7 +22,7 @@ URL=https://github.com/SanityProtocol/csqtt/releases
 BASE=${CSQTT_BASE:-$URL/download/v$VERSION}
 STATE=/var/lib/sanityprotocol/csqtt RUNS=/var/lib/sanityprotocol/csqtt-deploy ROOT=/opt/sanityprotocol/csqtt LOCK=/run/sanity-csqtt-deploy.lock
 BUSY='На сервере уже идёт другая установка (например, из приложения). Дождитесь её конца и повторите'
-YES=0 PORT='' WEB='' ADDRESS='' T='' KIND='' CAUSE='' ARCH='' CORE_SHA='' FS_SHA=''
+YES=0 PORT='' WEB='' ADDRESS='' CERT='' KEY='' OFF=0 T='' KIND='' CAUSE='' ARCH='' CORE_SHA='' FS_SHA=''
 
 say() { printf '%s\n' "$*"; }
 die() { printf '✗ %s\n' "$*" >&2; exit 1; }
@@ -309,7 +309,7 @@ access() {
 	say "  Пароль:      $ac_pass"
 	[ -z "$ac_link" ] || say "  Ваша ссылка: $ac_link"
 	say ""
-	[ -n "$(rb cert_le)" ] || say "Браузер предупредит о сертификате панели: это ожидаемо, продолжайте."
+	[ -n "$(rb cert_le)$(rb cert_from)" ] || say "Браузер предупредит о сертификате панели: это ожидаемо, продолжайте."
 	say "В панели добавляйте участников: у каждого своя ссылка и QR-код."
 	say "Если у хостера свой файрвол, откройте в нём UDP $(rb udp_port)$ac_open."
 	[ "${2:-}" != new ] || say "«Защита от сканеров» включена: старые приложения не подключатся, пока в панели не выключить оба её переключателя."
@@ -354,6 +354,7 @@ plan_expect() {
 }
 plan_docker() { printf 'mode=docker\nrootfs_sha256=%s\nrootfs_url=%s\n' "$FS_SHA" "$BASE/csqtt-rootfs-$ARCH.tar.gz"; }
 plan_remove() { printf 'action=remove\nid=%s\npurge=1\n' "$1"; }
+plan_cert() { printf 'action=cert\nid=%s\ncert_from=%s\ncert_key=%s\npanel_host=%s\n' "$1" "$2" "$3" "$4"; }  # plan_cert <id> <chain> <key> <panel address>; no paths: stop
 
 cmd_install() {
 	in_move=$(ours | awk '$2 == "move" {print $1; exit}')
@@ -487,6 +488,69 @@ cmd_convert() {
 	say "✓ sqc-$PICK_ID теперь работает $co_what"
 }
 
+# judged_cert <id> <chain> <key> <panel address>: what the server itself says of a pair: CE_WORD (good, refused, or nothing from a server too
+# old to say), and after it CE_1, CE_2: the last day and the warning, or the field and the sentence
+judged_cert() {
+	IFS='|' read -r _ CE_WORD CE_1 CE_2 _ <<<"$("$ROOT/$1/current/csqtt-server" --check-cert "$2" "$3" "$4" 2>/dev/null | grep '^CSQTT_CERT|')"
+	CE_2=$(plain "$CE_2")
+}
+cert_state() {  # cert_state <id>: one server's own certificate, for `cert` alone
+	if [ ! -f "$STATE/$1/cert_from" ]; then say "sqc-$1: свои файлы не указаны"; return; fi
+	{ read -r cs_cert; read -r cs_key; } <"$STATE/$1/cert_from"
+	judged_cert "$1" "$STATE/$1/web_cert.pem" "$STATE/$1/web_key.pem" ''
+	say "sqc-$1: свои файлы на сервере"
+	say "  сертификат: $cs_cert"
+	say "  ключ:       $cs_key"
+	if [ "$CE_WORD" = good ]; then say "  действует до $CE_1"; else say "  $CE_2"; fi
+	[ ! -s "$STATE/$1/cert_why" ] || say "  новый не принят: $(cat "$STATE/$1/cert_why")"
+}
+
+cmd_cert() {
+	ce_list=$(ours | grep -E ' (server|docker) ')
+	[ -n "$ce_list" ] || { nothing_here; exit 1; }
+	if [ -z "$CERT$KEY$ADDRESS" ] && [ $OFF = 0 ]; then
+		while read -r ce_id _; do cert_state "$ce_id"; done <<<"$ce_list"
+		say "Указать файлы: $(again 'cert --cert /путь/fullchain.pem --key /путь/privkey.pem')"
+		return 0
+	fi
+	pick "$ce_list" "Для какого сервера?"
+	[ "$PICK_VER" = "$VERSION" ] || die "На sqc-$PICK_ID версия $PICK_VER, а нужна $VERSION. Сначала обновите его: $(again update)"
+	if [ $OFF = 1 ]; then
+		[ -z "$CERT$KEY$ADDRESS" ] || die "--off — без других параметров"
+		[ -f "$STATE/$PICK_ID/cert_from" ] || { say "sqc-$PICK_ID: свои файлы и так не указаны"; return 0; }
+		say "Панель sqc-$PICK_ID перестанет брать сертификат из ваших файлов и сделает свой: браузер предупредит при входе, а подписки попросят подтвердить сертификат."
+		yes_no "Отключить свои файлы? [Y/n]" y || { say "Ничего не изменено"; return 0; }
+		plan_cert "$PICK_ID" '' '' '' >"$T/up/plan"
+		run_plan
+		run_ok || exit 1
+		say "✓ sqc-$PICK_ID: свои файлы больше не используются"
+		return 0
+	fi
+	[ -n "$CERT" ] && [ -n "$KEY" ] || die "Нужны оба файла: --cert и --key"
+	ce_rb=$(engine readback "$PICK_ID")
+	ce_was=$(plain "$(sed -n 's/^CSQTT_RB|panel_host|//p' <<<"$ce_rb" | head -n 1)")
+	! grep -q '^CSQTT_RB|web_bind|127\.0\.0\.1$' <<<"$ce_rb" || die "Панель sqc-$PICK_ID открывается только на самом сервере: сертификат ей не нужен"
+	ce_host=${ADDRESS:-$ce_was}
+	judged_cert "$PICK_ID" "$CERT" "$KEY" "$ce_host"
+	case $CE_WORD in
+	good) ;;
+	refused)
+		say "$CE_2. Ничего не изменено."
+		ce_name=$(sed -n 's/^Сертификат выдан на \([A-Za-z0-9.-]*\).*/\1/p' <<<"$CE_2")
+		[ "$CE_1" != host ] || [ -z "$ce_name" ] || say "Добавьте к команде: --address $ce_name"
+		exit 1 ;;
+	*) die "Сервер sqc-$PICK_ID не ответил на проверку. Ничего не изменено" ;;
+	esac
+	[ -z "$CE_2" ] || say "$CE_2."
+	[ "$ce_host" = "$ce_was" ] || say "Панель будет открываться по $ce_host. Подписки со старым адресом перестанут обновляться, пока в них не нажать «Проверить сертификат», затем «Доверять новому». VPN у клиентов работает."
+	yes_no "Поставить? [Y/n]" y || { say "Ничего не изменено"; return 0; }
+	plan_cert "$PICK_ID" "$CERT" "$KEY" "$ce_host" >"$T/up/plan"
+	run_plan
+	CAUSE=${CAUSE#own certificate: }
+	run_ok || exit 1
+	say "✓ sqc-$PICK_ID: сертификат поставлен, действует до $CE_1. Продления панель подхватит сама."
+}
+
 cmd_uninstall() {
 	un_list=$(ours)
 	[ -n "$un_list" ] || { nothing_here; exit 1; }
@@ -515,25 +579,29 @@ $nh_others"
 }
 
 usage() {
-	say "Сервер CSQTT $VERSION. Команды: install, update, convert, uninstall"
+	say "Сервер CSQTT $VERSION. Команды: install, update, convert, cert, uninstall"
 	say "  convert         перенести сервер в Docker или обратно"
+	say "  cert            свой сертификат для веб-панели: --cert файл --key файл, а без них — что стоит сейчас"
 	say "  -y              без вопросов"
 	say "  --port N        порт подключений, UDP (install)"
 	say "  --web-port N    порт веб-панели, TCP (install)"
-	say "  --address X     внешний адрес сервера или домен (install)"
+	say "  --address X     внешний адрес сервера или домен (install, cert)"
+	say "  --cert, --key   полные пути к цепочке сертификатов и к ключу (cert)"
+	say "  --off           больше не брать сертификат из своих файлов (cert)"
 }
 
 main() {
 	# `bash -c "$(curl …)" install`, without the `--`: the word is the script's name then
-	case $0 in install | update | convert | uninstall) set -- "$0" "$@" ;; esac
+	case $0 in install | update | convert | cert | uninstall) set -- "$0" "$@" ;; esac
 	cmd=''
 	while [ $# -gt 0 ]; do
 		case $1 in
-		install | update | convert | uninstall) [ -z "$cmd" ] || die "Одна команда за раз"; cmd=$1 ;;
+		install | update | convert | cert | uninstall) [ -z "$cmd" ] || die "Одна команда за раз"; cmd=$1 ;;
 		-y | --yes) YES=1 ;;
-		--port | --web-port | --address)
+		--off) OFF=1 ;;
+		--port | --web-port | --address | --cert | --key)
 			[ -n "${2:-}" ] || die "После $1 нужно значение"
-			case $1 in --port) PORT=$2 ;; --web-port) WEB=$2 ;; *) ADDRESS=$2 ;; esac
+			case $1 in --port) PORT=$2 ;; --web-port) WEB=$2 ;; --cert) CERT=$2 ;; --key) KEY=$2 ;; *) ADDRESS=$2 ;; esac
 			shift ;;
 		-h | --help) usage; return 0 ;;
 		*) usage >&2; die "Неизвестно: $1" ;;
@@ -542,6 +610,8 @@ main() {
 	done
 	[ -n "$cmd" ] || { usage; return 1; }
 	[[ $ADDRESS =~ ^([A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?)?$ ]] || die "--address: адрес IPv4 или домен, например vpn.example.net"
+	case $CERT$KEY in *$'\n'*) die "В пути к файлу не может быть перевода строки" ;; esac
+	[ "$cmd" = cert ] || [ -z "$CERT$KEY" ] && { [ "$cmd" = cert ] || [ $OFF = 0 ]; } || die "--cert, --key и --off — только для команды cert"
 	case $VERSION in *@*) die "Это заготовка: готовый файл лежит в выпуске, $URL" ;; esac
 	[ "$(id -u)" = 0 ] || die "Нужны права root: $(again "$cmd")"
 	[ $YES = 1 ] || [ -t 0 ] || die "Нужен терминал. Запустите так: $(again "$cmd") — или добавьте -y, чтобы обойтись без вопросов"

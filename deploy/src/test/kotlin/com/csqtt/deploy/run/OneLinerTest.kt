@@ -239,6 +239,33 @@ class OneLinerTest {
     }
 
     @Test
+    fun aCertificateIsPutOnlyWhenTheServerTakesItAndTheOwnerSaysYes() {
+        fun said(answer: String, typed: String, more: String) = commanded("'0a1b2c server 2.6.1'", "cmd_cert", typed, """
+            VERSION=2.6.1; mkdir -p ${'$'}ROOT/0a1b2c/current ${'$'}STATE/0a1b2c; printf '#!/bin/sh\necho "$answer"\n' >${'$'}ROOT/0a1b2c/current/csqtt-server; chmod +x ${'$'}ROOT/0a1b2c/current/csqtt-server
+            engine() { echo 'CSQTT_RB|panel_host|203.0.113.5'; }; $more
+            """.trimIndent())
+        val two = "CERT=/etc/f.pem KEY=/etc/k.pem"
+        val good = "CSQTT_CERT|good|14.03.2027||vpn.example.com"
+        val put = said(good, "y\n", "$two ADDRESS=vpn.example.com")
+        assertEquals("action=cert id=0a1b2c cert_from=/etc/f.pem cert_key=/etc/k.pem panel_host=vpn.example.com", put.runs().single())
+        assertTrue("$put", put.any { "Подписки со старым адресом" in it } && put.any { "до 14.03.2027" in it })
+        assertTrue(said(good, "y\n", two).let { it.runs().single().endsWith("panel_host=203.0.113.5") && it.none { line -> "старым адресом" in line } })
+        assertEquals(emptyList<String>(), said(good, "n\n", two).runs())
+        // refused: nothing runs, and the address to add is named
+        val refused = said("CSQTT_CERT|refused|host|Сертификат выдан на vpn.example.com, а панель открывается по 203.0.113.5", "y\n", two)
+        assertEquals(emptyList<String>(), refused.runs())
+        assertTrue("$refused", "Добавьте к команде: --address vpn.example.com" in refused)
+        assertEquals(emptyList<String>(), said("", "y\n", two).runs())
+        assertEquals(emptyList<String>(), said(good, "y\n", "CERT=/etc/f.pem").runs())
+        // stopped, where there is something to stop
+        assertEquals(emptyList<String>(), said(good, "y\n", "OFF=1").runs())
+        assertEquals("action=cert id=0a1b2c cert_from= cert_key= panel_host=", said(good, "y\n", "OFF=1; : >${'$'}STATE/0a1b2c/cert_from").runs().single())
+        // looked at: nothing runs
+        val seen = said(good, "", "printf '/etc/f.pem\n/etc/k.pem\n' >${'$'}STATE/0a1b2c/cert_from; printf 'Ключ не от этого сертификата' >${'$'}STATE/0a1b2c/cert_why")
+        assertTrue("$seen", seen.runs().isEmpty() && seen.any { "/etc/f.pem" in it } && "  действует до 14.03.2027" in seen && "  новый не принят: Ключ не от этого сертификата" in seen)
+    }
+
+    @Test
     fun dockerIsRefusedWhereTheAppRefusesIt() {
         for (facts in listOf("bin=", "bin=/usr/bin/docker|flavour=docker|rootless=0", "bin=/usr/bin/docker|flavour=docker|rootless=1",
             "bin=/snap/bin/docker|flavour=snap|rootless=0", "bin=/usr/bin/docker|flavour=podman|rootless=0")) {
@@ -261,6 +288,9 @@ class OneLinerTest {
         val id = UpdateRun.idOf(ours)
         val update = UpdateRun.plan(ours, inv, core)
         assertEquals(update.planText().trim().lines(), bash("plan_update $id 2.6.1 ${core.sha256} ${update.values["expect_sha"]}\n"))
+        val files = CertFiles("/etc/a b/fullchain.pem", "/etc/a b/privkey.pem")
+        assertEquals(OwnCert.plan("0a1b2c", files, "vpn.example.com").planText().trim().lines(), bash("plan_cert 0a1b2c '${files.chain}' '${files.key}' vpn.example.com\n"))
+        assertEquals(OwnCert.plan("0a1b2c", null, "").planText().trim().lines(), bash("plan_cert 0a1b2c '' '' ''\n"))
         assertEquals(Maintenance.remove(ours, purge = true).planText().trim().lines(), bash("plan_remove $id\n"))
         val pin = checkNotNull(Rootfs.pin("amd64"))
         val image = "VERSION=2.6.1 BASE=${'$'}URL/download/v2.6.1 ARCH=amd64 FS_SHA=${pin.sha256}\n"

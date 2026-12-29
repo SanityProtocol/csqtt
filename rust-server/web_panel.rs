@@ -1555,6 +1555,7 @@ async fn settings_get(State(state): State<WebState>) -> impl IntoResponse {
             "on": !db.net_dns_off,
             "found": crate::dns_listener::found().map(|found| serde_json::json!({ "works": found.works(), "words": found.words() })),
         },
+        "cert_notice": crate::panel_cert::notice(&state.app.config_dir),
     }))
 }
 
@@ -8601,6 +8602,8 @@ const PANEL_HTML: &str = concat!(
                         </select>
                     </div>
                 </div>
+                <!-- card p3-own-cert: only while the owner's new certificate is not taken -->
+                <div class="note" id="certNotice" hidden><svg class="ic" aria-hidden="true"><use href="#i-alert"></use></svg><span class="grow"><span class="t b">Новый сертификат не принят</span><span class="s" id="certNoticeWhy"></span></span></div>
                 <section class="dashboard">
                     <div class="card stat-card">
                         <div class="stat-header"><svg class="ic" aria-hidden="true"><use href="#i-server"></use></svg><span class="stat-label">Сервер</span></div>
@@ -10776,6 +10779,15 @@ const PANEL_HTML: &str = concat!(
             }
         }
 
+        // card p3-own-cert: why the certificate from the owner's own files was not taken; the one before it serves on
+        function renderCertNotice(said) {
+            document.getElementById('certNotice').hidden = !said;
+            if (!said) return;
+            const day = said.until && new Date(said.until * 1000).toLocaleDateString('ru-RU', { day: 'numeric', month: 'long', year: 'numeric' }).replace(/\s*г\.$/, '');
+            const old = !day ? 'Панель работает на прежнем.' : said.until * 1000 > Date.now() ? `Панель работает на прежнем, до ${day}.` : `Прежний кончился ${day}.`;
+            document.getElementById('certNoticeWhy').textContent = said.words + '. ' + old;
+        }
+
         async function loadSettings() {
             let r = await api("/api/settings"); if(!r.ok) return; let x = await r.json();
             savedMainPassword = x.main_password || '';
@@ -10787,6 +10799,7 @@ const PANEL_HTML: &str = concat!(
             sharedVkHashes = x.vk_hashes || '';
             savedVkCalls = ['hashes', 'server'].includes(x.vk_calls) ? x.vk_calls : 'own';
             renderCalls(x);
+            renderCertNotice(x.cert_notice);
             renderIceLock(x.ice_lock);
             renderOwnerControls(x);
             renderLinkTitle(x);

@@ -34,9 +34,10 @@ class InstanceActionsTest {
         assertEquals(listOf("Подключиться", "Перезапустить"), view.row())
         assertTrue("the recommended one is the primary button", view.actions[0].primary)
         assertFalse(view.actions[1].primary)
-        assertEquals(listOf("Удалить", "Удалить вместе с базой"), view.menu())
-        assertTrue(view.more.all { it.danger && !it.primary })
-        assertEquals("набранное подтверждение", view.more[1].sub)
+        assertEquals(listOf("Сертификат панели", "Удалить", "Удалить вместе с базой"), view.menu())
+        assertFalse(view.more[0].danger)
+        assertTrue(view.more.drop(1).all { it.danger } && view.more.none { it.primary })
+        assertEquals("набранное подтверждение", view.more[2].sub)
         assertEquals("Профиля на телефоне нет: «Подключиться» создаст его и включит VPN", view.note)
     }
 

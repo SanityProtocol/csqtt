@@ -682,6 +682,8 @@ private fun Found(entry: VpsEntry, box: ServerBox, profiles: List<ServerProfile>
                         owners.deploy.readJournal(entry.index, view.label, id)
                         nav.open(Routes.journal())
                     }
+                    // (its own sheet: what stands there is read from the server first)
+                    Action.CERTIFICATE -> nav.open(Routes.serverCert(entry.index, view.key))
                     // one handler, by the phone's state for this server, never by the button's words (§0 item 26)
                     Action.CONNECT -> when (slot) {
                         ConnectSlot.Refresh, ConnectSlot.ReadAndConnect -> startRun(

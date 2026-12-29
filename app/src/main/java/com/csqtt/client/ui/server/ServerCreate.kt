@@ -70,9 +70,11 @@ import com.csqtt.deploy.inspect.SwgHost
 import com.csqtt.deploy.plan.Proposal
 import com.csqtt.deploy.plan.Proposer
 import com.csqtt.deploy.run.Addresses
+import com.csqtt.deploy.run.CertFiles
 import com.csqtt.deploy.run.CreateRun
 import com.csqtt.deploy.run.Credentials
 import com.csqtt.deploy.run.DockerMode
+import com.csqtt.deploy.run.OwnCert
 
 /**
  * «Создать новый» (F-CreateNewP3, F-CreateNewLocalPanel; P3 B4b-2): the check's proposal as a form — the two addresses
@@ -245,6 +247,10 @@ private fun AloneForm(vps: Int, entry: VpsEntry, box: ServerBox, draft: Proposal
     var docker by rememberSaveable(vps) { mutableStateOf(start.docker) }
     var local by rememberSaveable(vps) { mutableStateOf(start.localPanel) }
     var le by rememberSaveable(vps) { mutableStateOf(start.le) }
+    // the panel's certificate from its owner's files on the server (2.6.1 item 39), in place of `le`
+    var byFiles by rememberSaveable(vps) { mutableStateOf(start.files != null) }
+    var chain by rememberSaveable(vps) { mutableStateOf(start.files?.chain.orEmpty()) }
+    var certKey by rememberSaveable(vps) { mutableStateOf(start.files?.key.orEmpty()) }
     var asked by rememberSaveable(vps) { mutableStateOf(false) }
     // what the server refused, field by field (the run's «Не начато», card p3-alone-stays): shown until that field is changed
     var refused by remember(vps) { mutableStateOf(failed?.fields.orEmpty()) }
@@ -280,6 +286,7 @@ private fun AloneForm(vps: Int, entry: VpsEntry, box: ServerBox, draft: Proposal
         // a panel only the user's own proxy reaches has no address of its own: one typed before the switch is not sent
         connect = typed(connect), panel = if (local) null else typed(panel), docker = docker && dockerRefusal == null, localPanel = local, le = le,
         backup = fromCopy || copy != null, title = ServerTitle.clean(title),
+        files = if (byFiles && !local) CertFiles(chain.trim(), certKey.trim()) else null,
     )
     // what the phone can hold the form to: the addresses' shape, and the engine's own rules against the list it has
     val local0 = buildMap {
@@ -290,6 +297,10 @@ private fun AloneForm(vps: Int, entry: VpsEntry, box: ServerBox, draft: Proposal
         }
         if (udp.toIntOrNull() == null) put("udpPort", "1024–65535")
         if (web.toIntOrNull() == null) put("webPort", "1024–65535")
+        spec.files?.let { files ->
+            OwnCert.problem(files.chain)?.let { put(CreateTexts.CHAIN, it) }
+            OwnCert.problem(files.key)?.let { put(CreateTexts.KEY, it) }
+        }
     }
     val secretsBad = CreateDrafts.credentials(vps) == null
     /** The field holds the copy's own port: whatever is wrong with it is said at once, it was not typed here. */
@@ -398,6 +409,19 @@ private fun AloneForm(vps: Int, entry: VpsEntry, box: ServerBox, draft: Proposal
             },
         )
         CopyPortBusy(box, copyPort("webPort").takeIf { local0["webPort"] == Proposer.PORT_TAKEN }, web = true)
+        // a panel only the user's own proxy reaches gets no certificate (Le: none for 127.0.0.1)
+        if (!local) {
+            SectionTitle(stringResource(R.string.server_cert_title))
+            CertChoice(le && !byFiles, byFiles, noneSub = if (copy?.issued == true) R.string.server_copy_le_off else R.string.server_cert_none_sub) { wantsLe, wantsFiles ->
+                le = wantsLe
+                byFiles = wantsFiles
+                changed("panel")
+            }
+            if (byFiles) CertFields(
+                chain, { chain = it; changed(CreateTexts.CHAIN) }, error(CreateTexts.CHAIN),
+                certKey, { certKey = it; changed(CreateTexts.KEY) }, error(CreateTexts.KEY),
+            )
+        }
         SectionTitle(stringResource(R.string.server_create_sec_options))
         ValueBox {
             Column(Modifier.padding(horizontal = 14.dp, vertical = 2.dp)) {
@@ -411,14 +435,6 @@ private fun AloneForm(vps: Int, entry: VpsEntry, box: ServerBox, draft: Proposal
                     stringResource(R.string.server_create_local), local, { local = it; changed("panel") },
                     sub = stringResource(R.string.server_create_local_sub), modifier = Modifier.padding(vertical = 4.dp),
                 )
-                // a panel only the user's own proxy reaches gets no certificate (Le: none for 127.0.0.1)
-                if (!local) {
-                    SwitchRow(
-                        stringResource(R.string.server_create_le), le, { le = it },
-                        sub = stringResource(if (copy?.issued == true && !le) R.string.server_copy_le_off else R.string.server_create_le_sub),
-                        modifier = Modifier.padding(vertical = 4.dp),
-                    )
-                }
                 Row(
                     Modifier.fillMaxWidth().defaultMinSize(minHeight = 48.dp), horizontalArrangement = Arrangement.spacedBy(10.dp),
                     verticalAlignment = Alignment.CenterVertically,

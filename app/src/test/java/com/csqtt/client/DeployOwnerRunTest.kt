@@ -1312,6 +1312,41 @@ class DeployOwnerRunTest {
     }
 
     @Test
+    fun `the owner's certificate files are put by a run of their own, and Let's Encrypt is asked for only once they are used no more`() {
+        val files = com.csqtt.deploy.run.CertFiles("/etc/ssl/private/full.pem", "/etc/ssl/private/key.pem")
+        val box = Reports.report(more = Reports.ours("0a1b2c", 1))
+        val owner = checked(box)
+        server.reports = ArrayDeque(listOf(box))
+        server.result = { RunResult("ok", "done", "own certificate: В файле нет промежуточного сертификата: укажите fullchain.pem", "") }
+        assertTrue(owner.run(3, RunRequest(Work.Certificate, ours, cert = CertSpec(files, "vpn.example.net"))))
+        val put = ended(owner).end
+        assertEquals("Сертификат поставлен", RunTexts.title(put))
+        assertEquals(listOf("В файле нет промежуточного сертификата: укажите fullchain.pem"), put.notes)
+        val plan = server.started.single().second
+        assertEquals(listOf("cert", "0a1b2c", files.chain, files.key, "vpn.example.net"),
+            listOf(plan.action) + listOf("id", "cert_from", "cert_key", "panel_host").map { plan.values[it] })
+        assertFalse("no path of theirs in the report", "/etc/ssl" in (listOf(put.detail, put.cause) + put.log + put.notes).joinToString("\n"))
+
+        server.result = { RunResult("ok", "done", "", "") }
+        assertTrue(owner.run(3, RunRequest(Work.Certificate, ours, cert = CertSpec(null))))
+        assertEquals("Файлы больше не используются", RunTexts.title(said(owner)))
+        assertEquals(listOf("cert", "cert", "le"), server.started.map { it.second.action })
+    }
+
+    @Test
+    fun `a server put back with its owner's certificate files is asked no Let's Encrypt one`() {
+        val owner = checked(Reports.report(more = Reports.ours("0a1b2c", 1)))
+        server.connection = {
+            Connection("203.0.113.5", 41111, 41222, null, "MainPass16chars00", "admin", "WebPass20characters0", "abcdef123456", "ab".repeat(32), panelHost = "vpn.example.net",
+                certFiles = com.csqtt.deploy.run.CertFiles("/etc/ssl/full.pem", "/etc/ssl/key.pem"))
+        }
+        // (the run whose certificate is asked for by the same line as a restore's: files used no more, then found again)
+        assertTrue(owner.run(3, RunRequest(Work.Certificate, ours, cert = CertSpec(null))))
+        said(owner)
+        assertEquals(listOf("cert"), server.started.map { it.second.action })
+    }
+
+    @Test
     fun `a process that died between a result's two writes shows the result, and follows nothing`() {
         val owner = checked(Reports.report(more = Reports.ours("0a1b2c", 1)))
         server.result = { RunResult("failed-rolled-back", "verify", "the panel answered 502", "") }

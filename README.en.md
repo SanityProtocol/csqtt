@@ -60,6 +60,9 @@ panel.
 
 - Update: the same command with `update` instead of `install`. Users and settings are kept.
 - Move into Docker or back: `convert`. Users and links are kept; the app can do it too.
+- Your own certificate for the web panel: `cert --cert /path/fullchain.pem --key /path/privkey.pem`. The panel takes it from the
+  files and picks up every renewal by itself; the app can do it too. To see the
+  certificate it uses now: `cert`. To stop using your own files: `cert --off`.
 - Remove: `uninstall`. Everything goes: the server, its users, passwords and settings.
 - No questions: `-y`. Your own ports and address: `--port`, `--web-port`, `--address`.
 

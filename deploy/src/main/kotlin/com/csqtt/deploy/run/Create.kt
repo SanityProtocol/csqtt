@@ -108,10 +108,13 @@ object CreateRun {
      * the server's own address, for a copy of a server that was at it though clients dial a domain now.
      *
      * [title]: the name its owner gives the server, "" for none ([ServerTitle]: encoded, so the plan stays one line a key).
+     *
+     * [certFiles]: the panel's certificate from its owner's own files on the box ([OwnCert]), checked there before anything is made.
      */
     fun plan(p: Proposal, publicIp: String, core: Core, credentials: Credentials, resumeOf: String? = null,
         rootfs: RootfsChoice? = null, panelHost: String = publicIp, backup: BackupSeal.OnTheWay? = null,
-        fromBackup: Boolean = backup != null, ownIp: String = publicIp, title: String = ""): RunPlan = RunPlan(
+        fromBackup: Boolean = backup != null, ownIp: String = publicIp, title: String = "",
+        certFiles: CertFiles? = null): RunPlan = RunPlan(
         action = "create",
         values = linkedMapOf(
             "id" to p.id, "iface" to p.iface, "subnet" to p.subnet, "udp" to p.udpPort.toString(), "web" to p.webPort.toString(),
@@ -122,6 +125,7 @@ object CreateRun {
         ) + (if (resumeOf != null) mapOf("resume" to "1", "resume_of" to resumeOf) else emptyMap()) +
             (if (fromBackup) mapOf("backup" to "1", "own_ip" to plain(ownIp)) else emptyMap()) +
             ServerTitle.encode(title).let { if (it.isEmpty()) emptyMap() else mapOf("title" to it) } +
+            (if (certFiles != null) mapOf("cert_from" to certFiles.chain, "cert_key" to certFiles.key) else emptyMap()) +
             if (p.docker) dockerKeys(checkNotNull(rootfs) { "a Docker create needs its root filesystem" }) else emptyMap(),
         secrets = linkedMapOf("main_password" to credentials.mainPassword, "web_pass" to credentials.webPass,
             "secret_path" to credentials.secretPath) + (if (backup != null) mapOf("backup_key" to backup.key) else emptyMap()),
@@ -132,6 +136,12 @@ object CreateRun {
 
     /** A kept create plan («Продолжить») whose server was to start from a copy. */
     fun fromBackup(text: String): Boolean = text.lines().any { it == "backup=1" }
+
+    /** The certificate files of a kept create plan («Продолжить»); null for none. */
+    fun certFilesOfKeptPlan(text: String): CertFiles? {
+        fun value(key: String) = text.lines().firstOrNull { it.startsWith("$key=") }.orEmpty().substringAfter('=')
+        return value("cert_from").takeIf { it.isNotEmpty() }?.let { CertFiles(it, value("cert_key")) }
+    }
 
     /** The name a kept create plan gives its server («Продолжить»); "" for none. */
     fun titleOfKeptPlan(text: String): String = ServerTitle.decode(text.lines().firstOrNull { it.startsWith("title=") }.orEmpty().substringAfter('='))
@@ -390,7 +400,12 @@ class Connection(val host: String, val udpPort: Int, val webPort: Int, val webBi
     /** The server's main call provider (card p3-dion): `vk` or `dion`; null when the server is older and says nothing. */
     val prov: String? = null,
     /** The name its owner gave the server ([ServerTitle]); "" for none. */
-    val title: String = "") {
+    val title: String = "",
+    /**
+     * The owner's own files the panel's certificate comes from (csqtt 2.6.1 item 39); null: none. With them: the names of the one in
+     * place, its last day («14.03.2027») or, once that is past, [certOver], and why the newest pair was not taken ("": it was).
+     */
+    val certFiles: CertFiles? = null, val certNames: String = "", val certUntil: String = "", val certOver: String = "", val certWhy: String = "") {
     val panelPath: String get() = "/" + secretPath.trim('/').let { if (it.isEmpty()) "" else "$it/" }
     val panelUrl: String get() = "https://${if (':' in panelHost) "[$panelHost]" else panelHost}:$webPort$panelPath"
 
@@ -438,6 +453,8 @@ object ReadBack {
             vkCalls = f["vk_calls"]?.takeIf { it == "own" || it == "hashes" },
             prov = f["prov"]?.takeIf { it == "vk" || it == "dion" },
             title = ServerTitle.decode(f["title"].orEmpty()),
+            certFiles = f["cert_from"]?.takeIf { it.isNotEmpty() }?.let { CertFiles(it, f["cert_key"].orEmpty()) },
+            certNames = f["cert_names"].orEmpty(), certUntil = f["cert_until"].orEmpty(), certOver = f["cert_over"].orEmpty(), certWhy = f["cert_why"].orEmpty(),
         )
     }
 }

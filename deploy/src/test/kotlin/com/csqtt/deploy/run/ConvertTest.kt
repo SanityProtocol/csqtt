@@ -65,6 +65,7 @@ class ConvertTest {
     fun aRunningServerOnTheAppsBuildIsOfferedTheOtherWayToRun() {
         val now = Version(2, 6, 1)
         assertTrue(Action.INTO_DOCKER in offers(asUnit, now, docker = true))
+        assertTrue(listOf(asUnit, inDocker).all { Action.CERTIFICATE in offers(it, now, docker = true) })
         // no Docker that suits: no row
         assertFalse(Action.INTO_DOCKER in offers(asUnit, now, docker = false))
         for (docker in listOf(true, false)) assertTrue(Action.OUT_OF_DOCKER in offers(inDocker, now, docker))

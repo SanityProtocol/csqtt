@@ -300,7 +300,7 @@ fn scrub(store: &mut Database) {
 // ── the certificate ──
 
 /// One DER element: its tag, its content and what follows it.
-fn der_next(input: &[u8]) -> Option<(u8, &[u8], &[u8])> {
+pub(crate) fn der_next(input: &[u8]) -> Option<(u8, &[u8], &[u8])> {
     let (&tag, rest) = input.split_first()?;
     let (&first, rest) = rest.split_first()?;
     let (length, rest) = if first < 0x80 {
@@ -325,9 +325,12 @@ fn self_signed(pem: &str) -> bool {
         .skip(1)
         .take_while(|line| *line != "-----END CERTIFICATE-----")
         .collect();
+    STANDARD.decode(&body).is_ok_and(|der| self_signed_der(&der))
+}
+
+pub(crate) fn self_signed_der(der: &[u8]) -> bool {
     let same = || {
-        let der = STANDARD.decode(&body).ok()?;
-        let (_, certificate, _) = der_next(&der)?;
+        let (_, certificate, _) = der_next(der)?;
         let (_, mut fields, _) = der_next(certificate)?;
         // [0] version, only where it is written; then serial, algorithm, issuer, validity, subject
         if fields.first() == Some(&0xa0) {
@@ -344,8 +347,11 @@ fn self_signed(pem: &str) -> bool {
     same().unwrap_or(false)
 }
 
-/// [Facts::cert] of the certificate in place.
+/// [Facts::cert] of the certificate in place. One from the owner's own files is theirs to renew, whoever issued it (card p3-own-cert).
 fn certificate_mark(dir: &std::path::Path) -> String {
+    if dir.join(crate::panel_cert::FROM).exists() {
+        return CERT_ISSUED.to_owned();
+    }
     match std::fs::read_to_string(dir.join("web_cert.pem")) {
         Ok(pem) if self_signed(&pem) => hex_sha256(pem.as_bytes()),
         Ok(_) => CERT_ISSUED.to_owned(),
@@ -354,6 +360,9 @@ fn certificate_mark(dir: &std::path::Path) -> String {
 }
 
 fn own_certificate(dir: &std::path::Path) -> Option<(String, String)> {
+    if dir.join(crate::panel_cert::FROM).exists() {
+        return None;
+    }
     let cert = std::fs::read_to_string(dir.join("web_cert.pem")).ok()?;
     let key = std::fs::read_to_string(dir.join("web_key.pem")).ok()?;
     self_signed(&cert).then_some((cert, key))

@@ -217,6 +217,13 @@ class DeployRunsTest {
         val record = RunRecord(RunRequest(Work.Create, create = spec), "sqc-abc123", 5, runId = "r1")
         assertEquals(record, RunRecord.decode(record.encode()))
         assertEquals(spec, RunRecord.decode(record.encode())!!.request.create)
+        val files = com.csqtt.deploy.run.CertFiles("/etc/ssl/full.pem", "/etc/ssl/key.pem")
+        for (request in listOf(RunRequest(Work.Create, create = spec.copy(files = files)), RunRequest(Work.Certificate, "x", cert = CertSpec(files, "vpn.example.net")),
+            RunRequest(Work.Certificate, "x", cert = CertSpec(null)))) {
+            assertEquals(request, RunRecord.decode(RunRecord(request, "sqc-abc123", 5).encode())!!.request)
+            assertFalse("/etc/ssl" in request.toString())
+        }
+        assertFalse("own files: no Let's Encrypt run", spec.copy(le = true, files = files).certificate)
         assertNull("a run of anything else keeps no form", RunRecord.decode(RunRecord(RunRequest(Work.Update, "x"), "x", 5).encode())!!.request.create)
     }
 

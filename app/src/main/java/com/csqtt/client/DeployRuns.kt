@@ -11,6 +11,8 @@ import com.csqtt.deploy.plan.Proposer
 import com.csqtt.deploy.plan.Version
 import com.csqtt.deploy.run.BackupSeal
 import com.csqtt.deploy.run.BoxRepair
+import com.csqtt.deploy.run.CertAnswer
+import com.csqtt.deploy.run.CertFiles
 import com.csqtt.deploy.run.Core
 import com.csqtt.deploy.run.CoreRelease
 import com.csqtt.deploy.run.CreateRun
@@ -22,6 +24,7 @@ import com.csqtt.deploy.run.LeRun
 import com.csqtt.deploy.run.Maintenance
 import com.csqtt.deploy.run.NameFacts
 import com.csqtt.deploy.run.MoveRun
+import com.csqtt.deploy.run.OwnCert
 import com.csqtt.deploy.run.Rootfs
 import com.csqtt.deploy.run.RootfsChoice
 import com.csqtt.deploy.run.RunInfo
@@ -55,6 +58,9 @@ internal enum class Work(val action: Action?) {
     Start(Action.START),
     IntoDocker(Action.INTO_DOCKER),
     OutOfDocker(Action.OUT_OF_DOCKER),
+
+    /** «Сертификат панели» (2.6.1 item 39): from [RunRequest.cert]'s files on the server, or its own again. */
+    Certificate(Action.CERTIFICATE),
     Repair(Action.REPAIR),
     RebuildManifest(Action.REBUILD_MANIFEST),
     Remove(Action.REMOVE),
@@ -123,7 +129,12 @@ internal data class RunRequest(
     val pauseTunnel: Boolean = false,
     /** [Work.SwgInstall], [Work.SwgUninstall], [Work.SwgCreate]: what is asked (card p3-create-swg). */
     val swg: SwgSpec? = null,
+    /** [Work.Certificate]: the files and the panel's address. */
+    val cert: CertSpec? = null,
 )
+
+/** «Сертификат панели» as it was sent: the owner's files on the server and the address its panel opens at; [files] null: used no more. */
+internal data class CertSpec(val files: CertFiles?, val panel: String = "")
 
 /**
  * «На swgPanel» (card p3-create-swg; CREATE-NEW-PLAN §1.4–§1.6): one of — a master's install ([master]; its password is the
@@ -153,7 +164,8 @@ internal data class SwgServerAsk(val panel: String, val node: String, val iface:
  * form's rules and asked on the box); [docker] the server in our Docker mode; [localPanel] the panel on 127.0.0.1 alone
  * («Панель только для своего прокси»: no certificate, no panel port in the firewall); [le] the certificate's run after
  * the install; [backup] the server starts from a copy (card p3-backup), which the form holds in memory and no record does;
- * [title] the name its owner gives it ([ServerTitle]), "" for none.
+ * [title] the name its owner gives it ([ServerTitle]), "" for none; [files] the panel's certificate from files on the server,
+ * in place of [le].
  */
 internal data class CreateSpec(
     val udpPort: Int,
@@ -167,6 +179,7 @@ internal data class CreateSpec(
     val le: Boolean = true,
     val backup: Boolean = false,
     val title: String = "",
+    val files: CertFiles? = null,
 ) {
     /** The engine's proposal with the form's changes: the id and the slot stay the engine's. */
     fun applied(to: Proposal): Proposal = to.copy(
@@ -175,7 +188,7 @@ internal data class CreateSpec(
     )
 
     /** The certificate is asked for a panel the world reaches, and only when the form says so. */
-    val certificate: Boolean get() = le && !localPanel
+    val certificate: Boolean get() = le && !localPanel && files == null
 
     /** The addresses the user typed: the ones the form's rules hold and the box is asked about. */
     val typed: List<String> get() = listOfNotNull(connect, panel)
@@ -370,7 +383,8 @@ internal object DeployPlans {
                 val connect = spec?.connect ?: own
                 // (never an empty server in place of the one asked for)
                 val backup = if (spec?.backup != true) null else BackupSeal.forTheWay(copy() ?: refuse(CreateTexts.COPY_GONE))
-                val plan = CreateRun.plan(proposal, connect, using, credentials(), rootfs = rootfs, panelHost = spec?.panel ?: own, backup = backup, ownIp = own, title = spec?.title.orEmpty())
+                val plan = CreateRun.plan(proposal, connect, using, credentials(), rootfs = rootfs, panelHost = spec?.panel ?: own, backup = backup, ownIp = own, title = spec?.title.orEmpty(),
+                    certFiles = spec?.files)
                 return Planned(plan, proposal.id, certificate = spec?.certificate ?: true, fresh = true, name = shownName(spec?.title.orEmpty(), proposal.instance), version = using.version, notes = notes)
             }
             Work.SwgInstall -> {
@@ -424,10 +438,11 @@ internal object DeployPlans {
                 val plan = MoveRun.resumePlan(kept, info.id, using, credentials(), choice) ?: CreateRun.addressesOfKeptPlan(text).let { (connect, panel) ->
                     CreateRun.plan(proposal, connect.ifEmpty { CreateRun.publicAddress(box.preflight, sshHost) }, using, credentials(), info.id, choice,
                         panelHost = panel.ifEmpty { CreateRun.publicAddress(box.preflight, sshHost) }, fromBackup = CreateRun.fromBackup(text),
-                        ownIp = CreateRun.publicAddress(box.preflight, sshHost), title = CreateRun.titleOfKeptPlan(text))
+                        ownIp = CreateRun.publicAddress(box.preflight, sshHost), title = CreateRun.titleOfKeptPlan(text),
+                        certFiles = CreateRun.certFilesOfKeptPlan(text))
                 }
                 // (the form's «Сертификат Let's Encrypt» rides with the request: a create it switched off continues without one)
-                return Planned(plan, proposal.id, certificate = request.create?.certificate ?: true, fresh = true, name = shownName(CreateRun.titleOfKeptPlan(text), proposal.instance), version = using.version)
+                return Planned(plan, proposal.id, certificate = request.create?.certificate ?: (CreateRun.certFilesOfKeptPlan(text) == null), fresh = true, name = shownName(CreateRun.titleOfKeptPlan(text), proposal.instance), version = using.version)
             }
             else -> {}
         }
@@ -464,6 +479,10 @@ internal object DeployPlans {
                 coreStops()
                 val choice = if (request.work == Work.IntoDocker) rootfs(box.carried.toString()) else null
                 Planned(UpdateRun.convert(install, box.inventory, choice), id(), certificate = false, fresh = false, name = install.label)
+            }
+            // («Перестать использовать»: a Let's Encrypt one is asked for after it, as after «Восстановить»)
+            Work.Certificate -> (request.cert ?: refuse("Файлы сертификата не указаны")).let { cert ->
+                Planned(OwnCert.plan(id(), cert.files, cert.panel), id(), certificate = cert.files == null, fresh = false, name = install.label)
             }
             Work.RebuildManifest -> Planned(Maintenance.rebuildManifest(install, box.inventory), null, certificate = false, fresh = false, name = install.label)
             Work.Remove, Work.RemoveWithStore, Work.RemoveLeftovers -> {
@@ -621,7 +640,9 @@ internal data class RunEnd(
         /** The panel took a restart or a delete, and the node has not done it yet (card p3-swg-actions). */
         const val WAITS = "ok-waits"
 
-        fun of(request: RunRequest, name: String, result: RunResult, tookMs: Long) = RunEnd(request, name, result.kind, result.step, result.cause, tookMs)
+        fun of(request: RunRequest, name: String, result: RunResult, tookMs: Long) = RunEnd(
+            request, name, result.kind, result.step, result.cause, tookMs, fields = if (request.work == Work.Create) CreateTexts.refusedFiles(result.cause) else emptyMap(),
+        )
     }
 }
 
@@ -678,12 +699,17 @@ internal data class RunRecord(
             .put("tunnel", JSONArray(tunnelProfiles)).put("pause", pauseTunnel)
             .apply { create?.let { put("create", it.json()) } }
             .apply { swg?.let { put("swg", it.json()) } }
+            .apply { cert?.let { put("cert", JSONObject().put("files", it.files?.json() ?: JSONObject.NULL).put("panel", it.panel)) } }
 
         private fun request(o: JSONObject) = RunRequest(
             Work.valueOf(o.getString("work")), o.optString("target"), o.optLong("seed"), o.optInt("profile", -1).takeIf { it >= 0 },
             o.optJSONArray("drop").ints(), o.optString("resume_of"), o.optJSONObject("create")?.let(::spec),
             o.optJSONArray("tunnel").ints(), o.optBoolean("pause"), o.optJSONObject("swg")?.let(::swg),
+            o.optJSONObject("cert")?.let { CertSpec(files(it.optJSONObject("files")), it.optString("panel")) },
         )
+
+        private fun CertFiles.json() = JSONObject().put("chain", chain).put("key", key)
+        private fun files(o: JSONObject?) = o?.let { CertFiles(it.getString("chain"), it.getString("key")) }
 
         private fun SwgSpec.json() = JSONObject().put("keep_data", keepData).put("again", again)
             .apply {
@@ -714,12 +740,13 @@ internal data class RunRecord(
 
         private fun CreateSpec.json() = JSONObject().put("udp", udpPort).put("web", webPort).put("iface", iface).put("subnet", subnet)
             .put("connect", connect ?: JSONObject.NULL).put("panel", panel ?: JSONObject.NULL)
-            .put("docker", docker).put("local_panel", localPanel).put("le", le).put("backup", backup).put("title", title)
+            .put("docker", docker).put("local_panel", localPanel).put("le", le).put("backup", backup).put("title", title).put("files", files?.json() ?: JSONObject.NULL)
 
         private fun spec(o: JSONObject) = CreateSpec(
             o.getInt("udp"), o.getInt("web"), o.getString("iface"), o.getString("subnet"),
             if (o.isNull("connect")) null else o.optString("connect"), if (o.isNull("panel")) null else o.optString("panel"),
             o.optBoolean("docker"), o.optBoolean("local_panel"), o.optBoolean("le", true), o.optBoolean("backup"), o.optString("title"),
+            files(o.optJSONObject("files")),
         )
 
         private fun JSONArray?.ints(): List<Int> = if (this == null) emptyList() else (0 until length()).map { getInt(it) }
@@ -749,6 +776,19 @@ internal data class RunRecord(
 
 /** The words of «Создать новый»'s form (F-CreateNewP3; P3 B4b-2). */
 internal object CreateTexts {
+    /** The certificate files' fields (2.6.1 item 39). */
+    const val CHAIN = "certChain"
+    const val KEY = "certKey"
+
+    /** What the server refused of the certificate files ([OwnCert]'s answer), under the form's own field. */
+    fun refusedFiles(answer: CertAnswer?): Map<String, String> = when (answer?.field) {
+        null -> emptyMap()
+        CertAnswer.KEY -> mapOf(KEY to answer.why)
+        CertAnswer.HOST -> mapOf("panel" to answer.why)
+        else -> mapOf(CHAIN to answer.why)
+    }
+    fun refusedFiles(cause: String): Map<String, String> = refusedFiles(OwnCert.refusal(cause))
+
     /** The form's fields a refusal can name: the engine's ProposalProblem fields and the form's own. */
     val FIELDS = setOf("connect", "panel", "udpPort", "webPort", "iface", "subnet", "docker")
 
@@ -956,6 +996,7 @@ internal object RunTexts {
         Work.Start -> "Идёт запуск"
         Work.IntoDocker -> "Идёт перенос в Docker"
         Work.OutOfDocker -> "Идёт перенос из Docker"
+        Work.Certificate -> "Идёт замена сертификата панели"
         Work.Remove, Work.RemoveWithStore, Work.RemoveLeftovers -> "Идёт удаление"
         Work.Restore -> "Идёт восстановление"
         Work.FixBox -> "Идёт исправление"
@@ -977,6 +1018,7 @@ internal object RunTexts {
         Work.Start -> "Запуск"
         Work.IntoDocker -> "Перенос в Docker"
         Work.OutOfDocker -> "Перенос из Docker"
+        Work.Certificate -> "Сертификат панели"
         Work.Remove, Work.RemoveWithStore, Work.RemoveLeftovers -> "Удаление"
         Work.Restore -> "Восстановление"
         Work.FixBox -> "Исправление"
@@ -1019,6 +1061,7 @@ internal object RunTexts {
             Work.Start -> "Запущен"
             Work.IntoDocker -> "Перенесён в Docker"
             Work.OutOfDocker -> "Вынесен из Docker"
+            Work.Certificate -> if (end.request.cert?.files != null) "Сертификат поставлен" else "Файлы больше не используются"
             Work.Remove, Work.RemoveWithStore, Work.RemoveLeftovers -> "Удалено"
             Work.Restore -> "Восстановлено"
             Work.FixBox -> "Исправлено"
@@ -1062,6 +1105,7 @@ internal object RunTexts {
         Work.Start -> "запустить сервер"
         Work.IntoDocker -> "перенести сервер в Docker"
         Work.OutOfDocker -> "вынести сервер из Docker"
+        Work.Certificate -> "сменить сертификат панели"
         Work.Remove, Work.RemoveWithStore, Work.RemoveLeftovers -> "удалить сервер"
         Work.Restore -> "восстановить сервер"
         Work.FixBox -> "исправить сервер"
@@ -1083,6 +1127,7 @@ internal object RunTexts {
         Work.Start -> "сервер запущен"
         Work.IntoDocker -> "сервер перенесён в Docker"
         Work.OutOfDocker -> "сервер вынесен из Docker"
+        Work.Certificate -> "сертификат панели сменился"
         Work.Remove, Work.RemoveWithStore, Work.RemoveLeftovers -> "сервер удалён"
         Work.Restore -> "сервер восстановлен"
         Work.FixBox -> "исправлено"
@@ -1174,9 +1219,9 @@ internal object RunTexts {
     fun shownCause(end: RunEnd): String = when {
         end.cause.isBlank() || end.cancelled || end.stopped -> ""
         end.kind == RunEnd.NOT_STARTED || end.kind == RunEnd.INTERRUPTED || end.kind == RunEnd.LOST -> end.cause
-        // the app's own words (a server made through a panel: DeployOwner.swgCreate), as they are (the review's O7)
-        RunCauses.russian(end.cause) -> end.cause
-        else -> RunCauses.say(end.cause) ?: RunCauses.SERVER_FAILED
+        // (the table first: a certificate's refusal is run.sh's prefix and the server's own Russian; then the app's own words, a
+        // server made through a panel: DeployOwner.swgCreate, as they are, the review's O7)
+        else -> RunCauses.say(end.cause) ?: if (RunCauses.russian(end.cause)) end.cause else RunCauses.SERVER_FAILED
     }
 
     /** «2 мин 10 с». */

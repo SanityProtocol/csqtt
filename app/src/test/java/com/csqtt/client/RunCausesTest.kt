@@ -27,7 +27,7 @@ class RunCausesTest {
             "rb_unit" to "csqtt-docker-prereq.service", "cr_mv_unit" to "csqtt.service", "rr_bin" to "/usr/local/bin/csqtt",
             "hf_r" to "51820/udp", "cr_id" to "3f2a1c", "up_id" to "3f2a1c", "rm_id" to "3f2a1c", "rs_id" to "3f2a1c", "rt_id" to "3f2a1c",
             "cv_id" to "3f2a1c", "cv_ctr" to CTR, "cv_key" to "CSQTT_WEB_PASS", "cv_to" to "docker", "cs_why" to "$UNIT is not active", "CV_GUARD" to "/etc/systemd/system/sanityprotocol-convert.service",
-            "le_id" to "3f2a1c", "rbm_id" to "3f2a1c", "cr_of" to "20261210120000-ab12", "cr_made_by" to "20261210130000-cd34",
+            "le_id" to "3f2a1c", "rbm_id" to "3f2a1c", "ct_id" to "3f2a1c", "cr_of" to "20261210120000-ab12", "cr_made_by" to "20261210130000-cd34",
             "cr_slot" to "2", "rs_slot" to "2", "cr_who" to "sanity-csqtt-7a7a7a.service", "rs_who" to "sanity-csqtt-7a7a7a.service",
             "RUN_DIR" to "/var/lib/sanityprotocol/csqtt-deploy/20261224-1", "cr_state" to STATE, "in_state" to STATE, "cr_release" to RELEASE, "up_new" to RELEASE, "up_old" to RELEASE,
             "rc_new" to RELEASE, "cr_mv_dropin" to "/etc/systemd/system/csqtt.service.d/sanity-move.conf", "cr_mv_store" to "/etc/csqtt",
@@ -42,6 +42,8 @@ class RunCausesTest {
             // card p3-create-swg
             "sf_ref" to "main", "si_role" to "master", "si_method" to "bare", "si_rc" to "1", "su_left" to " swg-panel-server.service swg-node",
             "su_rc" to "0",
+            // the owner's own certificate: the server's own Russian, its field before it
+            "cj_why" to "key: Ключ не от этого сертификата",
         )
 
         /** A program's own words a cause carries: never on the card (they go to the report). */
@@ -57,11 +59,11 @@ class RunCausesTest {
             "plan" to ("frobnicate" to true), "inst_start_lines" to ("Failed to start the server" to false),
             "dk_lines" to ("exec format error" to false), "cv_lines" to ("exec format error" to false), "head" to ("cp: No space left on device" to false),
             "up_where_runs" to ("activating" to false), "grep" to ("Certbot failed to authenticate some domains" to false),
-            "tail" to ("ERROR: Could not find a version" to false),
+            "tail" to ("ERROR: Could not find a version" to false), "cat" to ("Ключ не от этого сертификата" to true),
         )
 
         /** The causes that only pass another one on: each of those is read where it is made. */
-        val PASSING = setOf("\$1", "\$cr_why", "\$rs_why", "\$rt_why", "\$le_why", "\$rc_cause", "\$cs_why")
+        val PASSING = setOf("\$1", "\$cr_why", "\$rs_why", "\$rt_why", "\$le_why", "\$rc_cause", "\$cs_why", "\$cj_note")
 
         /** Words a card may hold in Latin letters: the names of programs and protocols. */
         val VOCABULARY = listOf("Let's Encrypt", "net.ipv4.ip_forward", "iptable_nat", "xt_TCPMSS", "python3-venv", "python3", "Python",
@@ -190,6 +192,16 @@ class RunCausesTest {
     }
 
     @Test
+    fun aRefusedCertificateIsSaidInTheServersOwnWords() {
+        assertEquals("Ключ не от этого сертификата", RunCauses.say("own certificate, key: Ключ не от этого сертификата"))
+        assertEquals(mapOf("panel" to "Сертификат выдан на a.example, а панель открывается по 203.0.113.5"),
+            CreateTexts.refusedFiles("own certificate, host: Сертификат выдан на a.example, а панель открывается по 203.0.113.5"))
+        assertEquals(mapOf(CreateTexts.KEY to "Ключ закрыт паролем: панель не сможет его открыть"),
+            CreateTexts.refusedFiles("own certificate, key: Ключ закрыт паролем: панель не сможет его открыть"))
+        assertEquals(emptyMap<String, String>(), CreateTexts.refusedFiles("cannot make /opt/x"))
+    }
+
+    @Test
     fun theCausesThatOnlyPassAnotherOnAreTheKnownOnes() {
         assertEquals(PASSING, runShCauses().filter { Regex("""\$[A-Za-z0-9_]+""").matches(it) }.toSet())
     }
@@ -297,6 +309,7 @@ class RunCausesTest {
         // a run's own cause: through the table, or said as the server's failure
         assertEquals("Служба $UNIT не запущена", RunTexts.shownCause(end("failed-cleaned", "$UNIT is not active")))
         assertEquals(RunCauses.SERVER_FAILED, RunTexts.shownCause(end("failed-rolled-back", "something run.sh says one day")))
+        assertEquals("Файла сертификата нет на сервере", RunTexts.shownCause(end("failed-cleaned", "own certificate, cert: Файла сертификата нет на сервере")))
         assertEquals("", RunTexts.shownCause(end("failed-cleaned", "cancelled")))
         assertEquals("", RunTexts.shownCause(end("failed-cleaned", "")))
         // the app's own kinds: its sentence as it is
