@@ -101,6 +101,10 @@ impl Server {
         }
         if after.iter().any(|line| line.starts_with("HASHES:")) {
             tokio::time::sleep(CHUNKS_PAUSE + Duration::from_millis(5)).await;
+            // on a busy machine both pauses can end at the same moment, and this side may run first: the sender gets its turn
+            for _ in 0..8 {
+                tokio::task::yield_now().await;
+            }
             after.extend(self.words_for(id));
         }
         Answer { line, session, after, commands }
