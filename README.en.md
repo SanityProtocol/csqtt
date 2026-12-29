@@ -72,8 +72,8 @@ are on — on a new one and after an update from the app; to let older apps conn
 panel. On swgPanel they are on for new servers and are switched in swgPanel itself.
 
 The exception is port 53 (UDP). While «С сервера» (from the server) is chosen in «Настройка ссылок» (Link settings) and
-«Запасной путь через DNS» (backup way through DNS) is on, the server answers DNS questions about its own name there,
-whoever asks. It gives a call only to someone who has a password.
+«Запасной путь через DNS» (backup way through DNS) is on, the server answers DNS requests about its own name there,
+whoever sends them. It gives a call only to someone who has a password.
 
 ### Backup
 

@@ -541,6 +541,10 @@ pub struct Database {
     /// `net_dns`. Off, port 53 is let go and the clients are told with their logins to ask no name of this server
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub net_dns_off: bool,
+    /// Card p3-dns-swg: the same way under swg-panel, desired.json's `net_dns`. In memory alone, as the file is read at each
+    /// start; `net_dns_off` has no say there
+    #[serde(skip)]
+    pub swg_net_dns: Option<crate::dns_listener::Given>,
     /// Card p3-ice-in-channel: when (Unix s) this server started counting the keys the lock would cut — at the first
     /// start of a build with the card, and again at a start after no such build ran for over a day (`ice_count_seen`, the
     /// review's F2: an older build counts nothing); the panel says counting started then while it is under 7 days old

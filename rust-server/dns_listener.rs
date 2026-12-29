@@ -15,13 +15,16 @@
 //!
 //! The firewall lets port 53 in only while the listener holds it: a standing opening would show whatever other DNS server
 //! the machine runs, or will run, to everybody.
+//!
+//! Under swg-panel (card p3-dns-swg) port 53 may be another service's, and the firewall is the node's: the node hands the
+//! questions of this server's names over to an inner port, says which in desired.json ([`Given`]), and checks the way itself.
 
 use crate::App;
 use crate::dns_question::{self, Asked, NOTHING, Question, TYPE_TXT};
 use crate::turn_logins::{SHORT_ANSWER_MAX, SHORT_LEN, may_be_short_request};
 use base64::Engine as _;
 use std::collections::HashMap;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::net::UdpSocket;
@@ -39,6 +42,8 @@ const HERE_EVERY: Duration = Duration::from_secs(30);
 const HERE_LASTS: Duration = Duration::from_secs(90);
 const HERE_ANSWER: Duration = Duration::from_secs(1);
 const MOST_SERVERS: usize = 8;
+/// Addresses of one server that desired.json may name.
+const MOST_ZONES: usize = 8;
 /// The word between the csqtt servers of one machine: this and the tunnel port; the listener answers with this alone.
 const HERE: &[u8] = b"csqtt here";
 /// How long a question waits for a server: enough for a login that is there, less than a resolver waits before it asks
@@ -94,7 +99,7 @@ impl Found {
             Self::Taken(by) if by.is_empty() => "Порт 53 на сервере занят другой программой".to_owned(),
             Self::Taken(by) => format!("Порт 53 на сервере занят программой {by}"),
             Self::NoZone => "Служба sslip.io сейчас не отвечает".to_owned(),
-            Self::NotArriving => "Вопросы не доходят: откройте порт 53 (UDP) у хостера".to_owned(),
+            Self::NotArriving => "Запросы не доходят: откройте порт 53 (UDP) у хостера".to_owned(),
             Self::NoAddress => "Нужен адрес IPv4".to_owned(),
             Self::Unknown => "Не удалось проверить: сервер не получает ответов DNS".to_owned(),
         }
@@ -110,11 +115,81 @@ static FIREWALL: Mutex<()> = Mutex::new(());
 /// The last address a name of the server's gave: one failed lookup changes nothing.
 static DIALLED: Mutex<Option<(String, Ipv4Addr)>> = Mutex::new(None);
 
+/// desired.json's `net_dns` (card p3-dns-swg): where the node hands over the questions, and the addresses the clients dial.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Given {
+    pub at: SocketAddrV4,
+    pub zones: Vec<Ipv4Addr>,
+}
+
+impl Given {
+    /// None for no key and for one of a shape this server does not know: the way is closed then. A zone it cannot read is left out.
+    pub fn of(value: &serde_json::Value) -> Option<Self> {
+        let at: SocketAddrV4 = value.get("at")?.as_str()?.parse().ok()?;
+        let zones: Vec<Ipv4Addr> = value.get("zones")?.as_array()?.iter().filter_map(|zone| zone.as_str()?.parse().ok()).take(MOST_ZONES).collect();
+        (!at.ip().is_unspecified() && at.port() != 0 && !zones.is_empty()).then_some(Self { at, zones })
+    }
+}
+
+/// The keeper under swg-panel: it listens where the node says while the server hands out logins, and nothing else.
+async fn given_keeper(app: Arc<App>) {
+    let mut held = None;
+    let mut refused = false;
+    loop {
+        let turn = given_turn(&app, &mut held).await;
+        match &turn {
+            Ok(true) => crate::log_event(&app, "INFO", "DNS", "Логины TURN через DNS: включены"),
+            Err(error) if !refused => crate::log_event(&app, "WARN", "DNS", &format!("Логины TURN через DNS: внутренний порт не открыт ({error})")),
+            _ => {}
+        }
+        refused = turn.is_err();
+        rest().await;
+    }
+}
+
+/// One look at what the node gives. Whether this server took the port now; an error when another program has it, or the
+/// machine does not have the address.
+async fn given_turn(app: &App, held: &mut Option<(SocketAddrV4, Listening)>) -> std::io::Result<bool> {
+    let given = {
+        let db = app.db.read().await;
+        db.swg_net_dns.clone().filter(|_| db.vk_calls() == crate::model::VK_CALLS_SERVER)
+    };
+    if held.as_ref().is_some_and(|(at, now)| given.as_ref().is_none_or(|given| given.at != *at) || now.task.is_finished()) {
+        *held = None;
+    }
+    let Some(given) = given else { return Ok(false) };
+    let zones = given.zones.iter().map(|zone| dns_question::automatic_zone(*zone)).collect();
+    if let Some((_, now)) = held {
+        *crate::lock_unpoison(&now.zones) = zones;
+        return Ok(false);
+    }
+    let (own, port, tunnel) = (*given.at.ip(), given.at.port(), app.listen.port());
+    if another_listens(own, port, tunnel).await {
+        return Ok(false);
+    }
+    match Listening::start(own, port, tunnel, zones).await {
+        Ok(now) => {
+            *held = Some((given.at, now));
+            Ok(true)
+        }
+        // two servers of the node that start together: the other one was first
+        Err(_) if another_listens(own, port, tunnel).await => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
+/// Whether a csqtt server listens there; it is told this one's tunnel port.
+async fn another_listens(own: Ipv4Addr, port: u16, tunnel: u16) -> bool {
+    match Elsewhere::on(own, port).await {
+        Some(there) => there.say_here(tunnel).await,
+        None => false,
+    }
+}
+
 /// Holds port 53 while the server hands out logins, or says to its holder that this server is here.
 pub async fn keeper(app: Arc<App>) {
-    // under swg-panel the way never opens: nothing to keep, nothing to clean up after
     if crate::swgpanel::run_by_swg() {
-        return;
+        return given_keeper(app).await;
     }
     // what a killed server left open: at once, and when the address the clients dial is known
     for wait in [Duration::ZERO, FIRST_TRY] {
@@ -272,7 +347,7 @@ fn say(app: &Arc<App>, found: Option<Found>) {
 
 /// Lets port 53 of `own` in, or closes it again: an iptables rule of the instance's (ufw's own rules come after it), and
 /// firewalld's until its next reload where it runs, since an accept of iptables' does not count there. In Docker the
-/// server cannot speak to the host's firewalld: the check then says the questions do not arrive.
+/// server cannot speak to the host's firewalld: the check then says the requests do not arrive.
 async fn firewall(own: Ipv4Addr, to: Opening) {
     let _ = tokio::task::spawn_blocking(move || {
         let _one = crate::lock_unpoison(&FIREWALL);

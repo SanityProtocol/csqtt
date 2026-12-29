@@ -5159,7 +5159,7 @@ async fn answer_turn_request(
         return;
     }
     // the owner switched the way off; another server's listener on this machine may still hand its questions on
-    if short && app.db.read().await.net_dns_off {
+    if short && dns_way_closed(&*app.db.read().await) {
         return;
     }
     let source = if short { crate::vk_server::Source::Dns } else { crate::vk_server::Source::Address(peer.ip()) };
@@ -5303,10 +5303,10 @@ async fn turn_logins_for(
     }
 }
 
-/// Whether a client asks no name of this server (card p3-dns-question): its owner closed the way, or it runs under swg-panel,
-/// where nothing listens on port 53 and a phone would name the server's address for nothing.
+/// Whether a client asks no name of this server (card p3-dns-question): its owner closed the way. Under swg-panel the node says
+/// it is open (card p3-dns-swg); one that does not hands nothing over, and a phone would name the server's address for nothing.
 fn dns_way_closed(db: &crate::model::Database) -> bool {
-    db.net_dns_off || crate::swgpanel::run_by_swg()
+    if crate::swgpanel::run_by_swg() { db.swg_net_dns.is_none() } else { db.net_dns_off }
 }
 
 /// «С сервера» (D5a): the logins of a client that reads `TURNLOGINS`, sent on its worker-1 session, chunked as HASHES.

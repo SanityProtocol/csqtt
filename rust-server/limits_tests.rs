@@ -569,7 +569,7 @@ async fn the_servers_own_logins_follow_the_limit() {
         }
         let first = turn_logins_for(&app, "alice", DeviceKey::Id(1), 10, LoginsFor::Direct).await;
         assert_eq!((first.refused.as_str(), first.groups.len()), ("", 1), "limit {limit}");
-        assert!(first.no_dns, "under swg-panel nothing listens on port 53");
+        assert!(first.no_dns, "the node of this swg-panel hands no questions over");
         let made = script.methods().len();
         let second = turn_logins_for(&app, "alice", DeviceKey::Id(2), 10, LoginsFor::Direct).await;
         assert_eq!(second.refused, "", "limit {limit}");

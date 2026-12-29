@@ -155,13 +155,19 @@ async fn the_word_on_the_dns_way_is_said_with_the_settings_there_and_back() {
         for way in [crate::model::VK_CALLS_SERVER, crate::model::VK_CALLS_HASHES, "own"] {
             server.app.db.write().await.vk_calls = way.to_owned();
             for off in [false, true, false] {
-                server.app.db.write().await.net_dns_off = off;
+                {
+                    // under swg-panel the word is the node's (card p3-dns-swg), and the store's own switch has no say
+                    let mut db = server.app.db.write().await;
+                    db.net_dns_off = off != by_swg;
+                    let given = crate::dns_listener::Given { at: "192.0.2.1:5453".parse().unwrap(), zones: vec![[203, 0, 113, 7].into()] };
+                    db.swg_net_dns = (by_swg && !off).then_some(given);
+                }
                 for says in ["h1", V260, FOLLOWS] {
                     server.says = says;
                     generation += 1;
                     let answer = server.connect("alice", A, generation).await;
                     let said = message(&answer, "HASHES").unwrap();
-                    let word = (says == FOLLOWS).then(|| serde_json::json!(off || by_swg));
+                    let word = (says == FOLLOWS).then(|| serde_json::json!(off));
                     assert_eq!(said.get("no_dns"), word.as_ref(), "{way} {off} {says}: {said}");
                     server.stop(&answer);
                 }

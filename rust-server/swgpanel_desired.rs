@@ -463,6 +463,13 @@ mod tests {
             assert!(crate::swgpanel_reconcile_desired(&app, &path).await.is_some(), "{file}");
             assert_eq!(app.db.read().await.prov, stored, "{file}");
         }
+        // card p3-dns-swg: the way through DNS is open only while the file says where; another shape closes it and holds back nothing
+        for (n, (net_dns, open)) in [(r#"{"at": "127.0.0.1:5453", "zones": ["203.0.113.7"]}"#, true), ("null", false), (r#"{"at": "127.0.0.1:5453", "zones": ["203.0.113.7"]}"#, true), (r#""on""#, false)].into_iter().enumerate() {
+            std::fs::write(&path, format!(r#"{{"passwords": [{{"password": "dns-{n}"}}], "net_dns": {net_dns}}}"#)).unwrap();
+            assert!(crate::swgpanel_reconcile_desired(&app, &path).await.is_some(), "{net_dns}");
+            let db = app.db.read().await;
+            assert_eq!((db.swg_net_dns.is_some(), db.passwords.contains_key(&format!("dns-{n}"))), (open, true), "{net_dns}");
+        }
         std::fs::write(&path, r#"{"passwords": [{"password": "p-one"}], "vk_account": "remixsid=s", "dion_account": {"id": "d1", "remove": true}}"#).unwrap();
         let gives = crate::swgpanel_reconcile_desired(&app, &path).await.expect("a file read");
         assert!(app.db.read().await.passwords.contains_key("p-one"), "the password applied beside a bad give");

@@ -229,3 +229,81 @@ fn a_name_that_does_not_resolve_now_keeps_its_last_address() {
     assert_eq!(kept(&mut last, "vps.example".into(), Some(two)), Some(two), "it moved");
     assert_eq!(kept(&mut last, "other.example".into(), None), None, "another name's is not its");
 }
+
+/// Card p3-dns-swg: a key of another shape is no key, and never more than that.
+#[test]
+fn what_the_node_gives_is_read_whole_or_not_at_all() {
+    let of = |text: &str| Given::of(&serde_json::from_str(text).unwrap());
+    let given = |port, zones: &[[u8; 4]]| Some(Given { at: SocketAddrV4::new(OWN, port), zones: zones.iter().map(|zone| (*zone).into()).collect() });
+    assert_eq!(of(r#"{"at": "127.0.0.1:5453", "zones": ["203.0.113.7", "203.0.113.8"], "more": 1}"#), given(5453, &[[203, 0, 113, 7], [203, 0, 113, 8]]));
+    assert_eq!(of(r#"{"at": "127.0.0.1:5453", "zones": ["dns.example", 7, "203.0.113.7"]}"#), given(5453, &[[203, 0, 113, 7]]), "a zone it cannot read is left out");
+    let many = serde_json::json!({"at": "127.0.0.1:5453", "zones": vec!["203.0.113.7"; 50]});
+    assert_eq!(Given::of(&many).unwrap().zones.len(), MOST_ZONES);
+    for closed in [
+        "null", "true", "1", "{}", "[]", r#""127.0.0.1:5453""#,
+        r#"{"at": "127.0.0.1:5453"}"#,
+        r#"{"at": "127.0.0.1:5453", "zones": []}"#,
+        r#"{"at": "127.0.0.1:5453", "zones": "203.0.113.7"}"#,
+        r#"{"at": "127.0.0.1:5453", "zones": ["dns.example"]}"#,
+        r#"{"at": "127.0.0.1", "zones": ["203.0.113.7"]}"#,
+        r#"{"at": "127.0.0.1:0", "zones": ["203.0.113.7"]}"#,
+        r#"{"at": "0.0.0.0:5453", "zones": ["203.0.113.7"]}"#,
+        r#"{"at": "[::1]:5453", "zones": ["203.0.113.7"]}"#,
+        r#"{"at": 5453, "zones": ["203.0.113.7"]}"#,
+    ] {
+        assert_eq!(of(closed), None, "{closed}");
+    }
+}
+
+#[tokio::test]
+async fn under_swg_panel_it_listens_where_the_node_says_and_while_the_logins_are_the_servers() {
+    let app = crate::web_panel::tests::router_app("");
+    let port = UdpSocket::bind((OWN, 0)).await.unwrap().local_addr().unwrap().port();
+    let at = SocketAddrV4::new(OWN, port);
+    let give = |zones: &[[u8; 4]]| Some(Given { at, zones: zones.iter().map(|zone| (*zone).into()).collect() });
+    let answers = |within| async move { ask(at.into(), &query(&name_of(&[3; SHORT_LEN], &zone()).unwrap(), 7).unwrap(), within).await.is_some() };
+    let (soon, never) = (Duration::from_secs(5), Duration::from_millis(400));
+    let mut held = None;
+    app.db.write().await.swg_net_dns = give(&[[203, 0, 113, 7]]);
+    assert!(!given_turn(&app, &mut held).await.unwrap(), "the calls are the clients' own");
+    assert!(held.is_none());
+    app.db.write().await.vk_calls = crate::model::VK_CALLS_SERVER.to_owned();
+    assert!(given_turn(&app, &mut held).await.unwrap());
+    assert!(answers(soon).await);
+    // the addresses change under the listener
+    app.db.write().await.swg_net_dns = give(&[[203, 0, 113, 8]]);
+    assert!(!given_turn(&app, &mut held).await.unwrap() && held.is_some());
+    assert!(!answers(never).await, "a zone no longer its own");
+    app.db.write().await.swg_net_dns = give(&[[203, 0, 113, 8], [203, 0, 113, 7]]);
+    given_turn(&app, &mut held).await.unwrap();
+    assert!(answers(soon).await);
+    // a second server of the node leaves the port to the first, and has it when the first is gone
+    let second = crate::web_panel::tests::router_app("");
+    {
+        let mut db = second.db.write().await;
+        (db.vk_calls, db.swg_net_dns) = (crate::model::VK_CALLS_SERVER.to_owned(), give(&[[203, 0, 113, 7]]));
+    }
+    let mut held_too = None;
+    assert!(!given_turn(&second, &mut held_too).await.unwrap() && held_too.is_none());
+    app.db.write().await.swg_net_dns = None;
+    assert!(!given_turn(&app, &mut held).await.unwrap() && held.is_none(), "switched off");
+    assert!(given_turn(&second, &mut held_too).await.unwrap());
+    assert!(answers(soon).await);
+    // another program's port is an error to be said
+    second.db.write().await.swg_net_dns = None;
+    given_turn(&second, &mut held_too).await.unwrap();
+    let mut stranger = UdpSocket::bind((OWN, port)).await;
+    for _ in 0..250 {
+        if stranger.is_ok() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        stranger = UdpSocket::bind((OWN, port)).await;
+    }
+    assert!(stranger.is_ok(), "the port was let go");
+    second.db.write().await.swg_net_dns = give(&[[203, 0, 113, 7]]);
+    assert!(given_turn(&second, &mut held_too).await.is_err());
+    for app in [app, second] {
+        let _ = std::fs::remove_dir_all(&app.config_dir);
+    }
+}
