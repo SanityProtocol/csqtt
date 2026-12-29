@@ -148,12 +148,15 @@ mod tests {
         text.parse().unwrap()
     }
 
+    /// One time for the whole test: the answer is made where it is served and again where it is compared.
+    static UNTIL: std::sync::LazyLock<u64> = std::sync::LazyLock::new(|| crate::server_logins::now_secs() + 3600);
+
     fn answer() -> Logins {
         let login = Login {
             username: "1798300000:1234567890123456".into(),
             credential: "AbCdEfGhIjKlMnOpQrStUvWxYz0=".into(),
             urls: vec!["turn:95.163.34.156:19302".into()],
-            until: crate::server_logins::now_secs() + 3600,
+            until: *UNTIL,
             kind: turn_logins::KIND_TEAMS.into(),
         };
         Logins { version: turn_logins::VERSION, groups: vec![vec![login]], streams: 30, ..Default::default() }
