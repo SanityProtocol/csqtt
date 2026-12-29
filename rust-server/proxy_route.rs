@@ -584,34 +584,25 @@ async fn set_egress_block(on: bool) -> Result<()> {
     egress_block_locked(on).await
 }
 
-/// The caller holds POLICY_LOCK. While on, nothing is deleted: the blackhole route is replaced in place and the rule is
-/// added only when missing, so a re-assert never opens a moment in which client packets fall through to main.
+/// The caller holds POLICY_LOCK. While on, the blackhole route is replaced in place and the rule is added only when missing
+/// or no longer in front (place_rule), so a re-assert never opens a moment in which client packets fall through to main.
 async fn egress_block_locked(on: bool) -> Result<()> {
     let table = crate::swgpanel::egress_block_table();
     let iface = crate::swgpanel::iface();
     for family in ["-4", "-6"] {
         if !on {
-            while command_success("ip", &[family, "rule", "del", "iif", iface, "priority", table, "table", table]).await {}
+            while command_success("ip", &[family, "rule", "del", "iif", iface, "table", table]).await {}
             let _ = command_output("ip", &[family, "route", "flush", "table", table]).await;
             continue;
         }
         let route = [family, "route", "replace", "blackhole", "default", "table", table];
-        let rule = [family, "rule", "add", "iif", iface, "priority", table, "table", table];
-        let present = command_output("ip", &[family, "rule", "list", "pref", table])
-            .await
-            .map(|rules| rules.contains(&format!("iif {iface} ")) && rules.contains(&format!("lookup {table}")))
-            .unwrap_or(false);
         if family == "-4" {
             command_required("ip", &route).await?;
-            if !present {
-                command_required("ip", &rule).await?;
-            }
+            place_rule(family, &["iif", iface], table, 0).await?;
         } else {
             // a host without IPv6 refuses these; its clients have no IPv6 to leak
             let _ = command_output("ip", &route).await;
-            if !present {
-                let _ = command_output("ip", &rule).await;
-            }
+            let _ = place_rule(family, &["iif", iface], table, 0).await;
         }
     }
     let _ = command_output("ip", &["route", "flush", "cache"]).await;
@@ -619,6 +610,18 @@ async fn egress_block_locked(on: bool) -> Result<()> {
 }
 
 static EGRESS_BLOCKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// How often our routing rules' place is looked at.
+pub const PLACE_CHECK: Duration = Duration::from_secs(10);
+
+/// The block, while it is on, put in front again.
+pub async fn keep_egress_block() {
+    if EGRESS_BLOCKED.load(Ordering::Acquire)
+        && let Err(error) = set_egress_block(true).await
+    {
+        eprintln!("[LOCAL-PROXY] the block of the clients' traffic: {error:#}");
+    }
+}
 
 /// Brings the block to the state `profile` and `route_up` call for. While blocked it is re-asserted on every call (the
 /// proxy loop's pass), which repairs a route or rule someone removed. Returns the new state when it changed.
@@ -632,36 +635,121 @@ pub async fn apply_egress(profile: Option<&LocalProxyProfile>, route_up: bool) -
     Ok((on != was).then_some(on))
 }
 
-async fn add_tproxy_shared_rules() -> Result<()> {
+/// Whether `rule`, a line of `ip rule`, can take a packet that came in by `iface` with `mark`. An address, a port or
+/// anything else it asks for counts as «can».
+fn rule_can_take(rule: &str, iface: &str, mark: u32) -> bool {
+    let words: Vec<&str> = rule.split_whitespace().skip(1).collect();
+    if words.first() == Some(&"not") {
+        return true;
+    }
+    let after = |word: &str| words.iter().position(|w| *w == word).and_then(|at| words.get(at + 1)).copied();
+    let number = |text: &str| match text.strip_prefix("0x") {
+        Some(hex) => u32::from_str_radix(hex, 16).ok(),
+        None => text.parse().ok(),
+    };
+    if after("iif").is_some_and(|name| name != iface) || after("oif").is_some() {
+        return false;
+    }
+    let Some(asked) = after("fwmark") else { return true };
+    let (value, mask) = asked.split_once('/').unwrap_or((asked, "0xffffffff"));
+    match (number(value), number(mask)) {
+        (Some(value), Some(mask)) => mark & mask == value,
+        _ => true,
+    }
+}
+
+fn rule_priority(rule: &str) -> Option<u32> {
+    rule.split(':').next()?.trim().parse().ok()
+}
+
+fn rule_leads_to(rule: &str, table: &str) -> bool {
+    rule.split_whitespace().skip_while(|word| *word != "lookup").nth(1) == Some(table)
+}
+
+/// The lowest priority past the local table's of another's rule in `rules` that can take our packets.
+fn others_in_front(rules: &str, table: &str, iface: &str, mark: u32) -> Option<u32> {
+    rules
+        .lines()
+        .filter(|rule| !rule_leads_to(rule, table) && rule_can_take(rule, iface, mark))
+        .filter_map(rule_priority)
+        .filter(|priority| *priority > 0)
+        .min()
+}
+
+/// Puts `selector → table` in front of every other rule that can take the same packets (`mark`: theirs, 0 for none): at the
+/// table's own number, where 2.5 and 2.6 had it, unless another's stands there or earlier. A rule added with no priority goes
+/// in front of all that are there (wg-quick's two for a full tunnel do), so the place is looked at again and again. The new
+/// rule is added before the old one goes. True when something had to be done.
+async fn place_rule(family: &str, selector: &[&str], table: &str, mark: u32) -> Result<bool> {
+    let rules = command_output("ip", &[family, "rule", "show"]).await?;
+    let ahead = others_in_front(&rules, table, crate::swgpanel::iface(), mark);
+    let ours: Vec<u32> = rules.lines().filter(|rule| rule_leads_to(rule, table)).filter_map(rule_priority).collect();
+    if let [only] = ours[..]
+        && ahead.is_none_or(|priority| only < priority)
+    {
+        return Ok(false);
+    }
+    let own: u32 = table.parse().context("policy table number")?;
+    let place = match ahead {
+        Some(priority) if priority <= own => (priority - 1).max(1),
+        _ => own,
+    };
+    let rule = |act: &'static str, priority: &str| -> Vec<String> {
+        let mut args: Vec<String> = [family, "rule", act].map(str::to_owned).to_vec();
+        args.extend(selector.iter().map(|word| (*word).to_owned()));
+        args.extend(["priority", priority, "table", table].map(str::to_owned));
+        args
+    };
+    for priority in std::iter::once(place).chain(ours) {
+        let act = if priority == place { "add" } else { "del" };
+        let args = rule(act, &priority.to_string());
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        if act == "add" {
+            // (there already when only another of ours had to go)
+            if !rules.lines().any(|rule| rule_leads_to(rule, table) && rule_priority(rule) == Some(place)) {
+                command_required("ip", &args).await?;
+            }
+        } else {
+            let _ = command_output("ip", &args).await;
+        }
+    }
+    Ok(true)
+}
+
+/// `fwmark M iif <tun> → table T`, T holding only `local default dev lo`: the packets TPROXY marked reach its socket.
+/// With net.ipv4.conf.all.src_valid_mark=1 (wg-quick sets it for a full tunnel) the kernel looks up the way BACK to a
+/// packet's source under the packet's mark too. A rule by the mark alone answers that lookup with T's `local default`, the
+/// source then reads as an address of our own, and every TCP and UDP packet of every client is dropped. That lookup comes in
+/// by the loopback, so the rule names the tunnel.
+async fn place_tproxy_rule() -> Result<bool> {
+    let mark = crate::swgpanel::tproxy_mark();
+    let value = mark.split('/').next().and_then(|hex| u32::from_str_radix(hex.trim_start_matches("0x"), 16).ok());
+    place_rule(
+        "-4",
+        &["fwmark", mark, "iif", crate::swgpanel::iface()],
+        crate::swgpanel::tproxy_table(),
+        value.context("TPROXY mark")?,
+    )
+    .await
+}
+
+/// Every rule to the proxy's table: ours at any place, and an older server's without the `iif`.
+async fn remove_tproxy_rule() {
     while command_success(
         "ip",
-        &[
-            "rule",
-            "del",
-            "fwmark",
-            crate::swgpanel::tproxy_mark(),
-            "priority",
-            crate::swgpanel::tproxy_table(),
-            "table",
-            crate::swgpanel::tproxy_table(),
-        ],
+        &["rule", "del", "fwmark", crate::swgpanel::tproxy_mark(), "table", crate::swgpanel::tproxy_table()],
     )
     .await
     {}
-    command_required(
-        "ip",
-        &[
-            "rule",
-            "add",
-            "fwmark",
-            crate::swgpanel::tproxy_mark(),
-            "priority",
-            crate::swgpanel::tproxy_table(),
-            "table",
-            crate::swgpanel::tproxy_table(),
-        ],
-    )
-    .await?;
+}
+
+async fn add_tproxy_shared_rules() -> Result<()> {
+    remove_tproxy_rule().await;
+    place_tproxy_rule().await?;
+    set_tproxy_route().await
+}
+
+async fn set_tproxy_route() -> Result<()> {
     command_required(
         "ip",
         &[
@@ -719,28 +807,16 @@ async fn tproxy_interception_present(port: u16) -> bool {
             return false;
         }
     }
-    match command_output("ip", &["rule", "show"]).await {
-        Ok(rules) => {
-            let mark = crate::swgpanel::tproxy_mark()
-                .split('/')
-                .next()
-                .unwrap_or_default();
-            rules
-                .lines()
-                .any(|line| {
-                    line.contains(&format!("fwmark {mark}"))
-                        && line.contains(crate::swgpanel::tproxy_table())
-                })
-        }
-        Err(_) => true,
-    }
+    true
 }
 
 fn spawn_rule_watchdog(port: u16, engine: tokio_util::sync::CancellationToken, log: LogFn) {
     tokio::spawn(async move {
-        let mut ticker = tokio::time::interval(Duration::from_secs(60));
+        // our place among the routing rules every 10 s (one `ip rule`), the iptables rules every minute
+        let mut ticker = tokio::time::interval(PLACE_CHECK);
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         ticker.tick().await;
+        let mut ticks = 0u32;
         loop {
             tokio::select! {
                 _ = engine.cancelled() => break,
@@ -749,7 +825,16 @@ fn spawn_rule_watchdog(port: u16, engine: tokio_util::sync::CancellationToken, l
                     if engine.is_cancelled() {
                         break;
                     }
-                    if !tproxy_interception_present(port).await {
+                    match place_tproxy_rule().await {
+                        Ok(true) => {
+                            println!("[LOCAL-PROXY] the proxy's routing rule put in front again");
+                            let _ = set_tproxy_route().await;
+                        }
+                        Ok(false) => {}
+                        Err(error) => eprintln!("[LOCAL-PROXY] the proxy's routing rule: {error:#}"),
+                    }
+                    ticks += 1;
+                    if ticks % 6 == 0 && !tproxy_interception_present(port).await {
                         log(
                             "WARNING",
                             "TPROXY interception rules vanished (firewalld reload?); re-installing",
@@ -805,6 +890,33 @@ async fn add_tproxy_rules(port: u16) -> Result<()> {
         )
         .await?;
     }
+    // wg-quick's own chain, which can run after ours, gives every UDP packet the mark of its connection (0 for a client's):
+    // the connection has TPROXY's mark too, then
+    command_required(
+        "iptables",
+        &[
+            "-t",
+            "mangle",
+            "-I",
+            "PREROUTING",
+            "1",
+            "-i",
+            crate::swgpanel::iface(),
+            "-s",
+            crate::swgpanel::subnet_cidr(),
+            "-p",
+            "udp",
+            "-m",
+            "comment",
+            "--comment",
+            &comment,
+            "-j",
+            "CONNMARK",
+            "--set-xmark",
+            crate::swgpanel::tproxy_mark(),
+        ],
+    )
+    .await?;
     command_required(
         "iptables",
         &[
@@ -1070,24 +1182,7 @@ async fn cleanup_legacy_proxy_policy() {
 
 async fn cleanup_shared_policy() {
     let stale_rules = cleanup_stale_tproxy_rules();
-    let policy_rule = async {
-        while command_success(
-            "ip",
-            &[
-                "rule",
-                "del",
-                "fwmark",
-                crate::swgpanel::tproxy_mark(),
-                "priority",
-                crate::swgpanel::tproxy_table(),
-                "table",
-                crate::swgpanel::tproxy_table(),
-            ],
-        )
-        .await
-        {}
-    };
-    let (stale_result, ()) = tokio::join!(stale_rules, policy_rule);
+    let (stale_result, ()) = tokio::join!(stale_rules, remove_tproxy_rule());
     if let Err(error) = stale_result {
         eprintln!("[LOCAL-PROXY] stale TPROXY rule cleanup failed: {error:#}");
     }
@@ -1123,8 +1218,7 @@ async fn verify_proxy_policy_clean() -> Result<()> {
     for line in rules.lines() {
         let table = crate::swgpanel::tproxy_table();
         let mark = crate::swgpanel::tproxy_mark().split('/').next().unwrap_or_default();
-        let owned_tproxy = line.trim_start().starts_with(&format!("{table}:"))
-            && line.contains(&format!("fwmark {mark}"))
+        let owned_tproxy = line.contains(&format!("fwmark {mark}"))
             && line.contains(&format!("lookup {table}"));
         let owned_legacy = crate::swgpanel::is_default_instance()
             && line.trim_start().starts_with("1066:")
@@ -1196,6 +1290,27 @@ mod tests {
             let value = LocalProxyProfile { host: bad.to_owned(), ..config() };
             assert!(validate_config(&value).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn our_rule_goes_in_front_of_those_that_can_take_our_packets() {
+        let front = |rules: &str| super::others_in_front(rules, "30001", "csqtt1", 0x7531);
+        // a stock box: main and default stand behind 30001
+        let stock = "0:\tfrom all lookup local\n32766:\tfrom all lookup main\n32767:\tfrom all lookup default\n";
+        assert_eq!(front(stock), Some(32766));
+        // wg-quick's full tunnel raised over our rule
+        let raised = "0:\tfrom all lookup local\n29999:\tfrom all lookup main suppress_prefixlength 0\n\
+            30000:\tnot from all fwmark 0xca6c lookup 51820\n30001:\tfrom all fwmark 0x7531/0x7531 iif csqtt1 lookup 30001\n";
+        assert_eq!(front(raised), Some(29999));
+        // never another csqtt server's: two would go in front of each other for ever
+        for other in ["fwmark 0x7532/0x7532 iif csqttb1", "fwmark 0x7532/0x7532", "iif csqttb1"] {
+            assert_eq!(front(&format!("0:\tfrom all lookup local\n30000:\tfrom all {other} lookup 30002\n")), None, "{other}");
+        }
+        // nor one that asks for another mark or for a packet of the box's own
+        assert_eq!(front("100:\tfrom all fwmark 0xca6c lookup 7\n101:\tfrom all oif eth0 lookup 7\n"), None);
+        assert_eq!(front("100:\tfrom 10.66.67.0/24 lookup 7\n"), Some(100));
+        assert_eq!(front("100:\tfrom all fwmark 0x1/0x1 lookup 7\n"), Some(100), "our mark has that bit");
+        assert_eq!(super::others_in_front("100:\tfrom all fwmark 0x1/0x1 lookup 7\n", "30011", "csqtt1", 0), None);
     }
 
     #[test]

@@ -2376,11 +2376,22 @@ async fn local_proxy_monitor_loop(app: Arc<App>) {
 
     loop {
         if let Some(delay) = wait {
-            tokio::select! {
-                _ = tokio::time::sleep(delay) => {}
-                _ = app.proxy_trigger.notified() => {
-                    port_failures = 0;
-                    pause_round = 0;
+            let until = tokio::time::Instant::now() + delay;
+            loop {
+                let left = until.saturating_duration_since(tokio::time::Instant::now());
+                tokio::select! {
+                    _ = tokio::time::sleep(left.min(proxy_route::PLACE_CHECK)) => {
+                        if left <= proxy_route::PLACE_CHECK {
+                            break;
+                        }
+                        // a long pause with the proxy down: a tunnel raised in it puts its routing rules before the block's
+                        proxy_route::keep_egress_block().await;
+                    }
+                    _ = app.proxy_trigger.notified() => {
+                        port_failures = 0;
+                        pause_round = 0;
+                        break;
+                    }
                 }
             }
         } else {
