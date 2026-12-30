@@ -568,7 +568,7 @@ internal fun InstanceView.connectSlot(runsOn: Int?): ConnectSlot? = when {
  */
 internal data class TunnelLook(val label: String, val tone: Tone, val busy: Boolean, val on: Boolean) {
     companion object {
-        fun of(state: ConnectionState): TunnelLook {
+        fun of(state: ConnectionState, wait: ProxyWait? = null): TunnelLook {
             val visuals = connectionVisuals(state)
             val tone = when {
                 state is ConnectionState.Connected -> Tone.Ok
@@ -577,7 +577,7 @@ internal data class TunnelLook(val label: String, val tone: Tone, val busy: Bool
                 visuals.status == StatusTone.Accent -> Tone.Accent
                 else -> Tone.Muted
             }
-            return TunnelLook(visuals.label, tone, visuals.disc == Disc.Busy, state.powerIsOn || state is ConnectionState.Stopping)
+            return TunnelLook(wait?.short ?: visuals.label, tone, visuals.disc == Disc.Busy, state.powerIsOn || state is ConnectionState.Stopping)
         }
     }
 }

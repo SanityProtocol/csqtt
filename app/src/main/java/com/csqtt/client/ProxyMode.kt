@@ -25,6 +25,32 @@ internal sealed interface ProxyNote {
     data object NewPassword : ProxyNote
 }
 
+/**
+ * What a run that stands behind another VPN asks for, in place of «Ожидание сети»: the phone has a network, only the other
+ * app's settings keep csqtt out of it (the operator, 2026-12-30). [word]: the state's large line on «Главная» and the
+ * notification's title; [short]: the same where one short line is all there is: the widget, the tile, a server's card.
+ */
+internal enum class ProxyWait(val word: String, val short: String, val text: String, val how: String) {
+    OtherVpn(
+        "Исключите CSQTT из другого VPN", "Исключите из VPN",
+        "Сейчас CSQTT идёт через него и не может подключиться. Когда исключите, подключится сам.", "Как исключить",
+    ),
+    Blocked(
+        "Выключите «Блокировать соединения без VPN»", "Настройте VPN",
+        "Из-за этой настройки Android не пускает CSQTT в сеть. Когда выключите, подключится сам.", "Как настроить",
+    );
+
+    companion object {
+        /** Null: [state] waits for nothing of the other app's. [reason]: [TunnelManager.waitSaid], set by a proxy run alone. */
+        fun of(state: ConnectionState, reason: PhysicalNetworkPauseReason?): ProxyWait? = when {
+            state !is ConnectionState.WaitingForNetwork -> null
+            reason == PhysicalNetworkPauseReason.OTHER_VPN -> OtherVpn
+            reason == PhysicalNetworkPauseReason.BLOCKED -> Blocked
+            else -> null
+        }
+    }
+}
+
 /** The run that is on: its front end, [proxy] null for the phone's VPN. */
 internal data class RunFront(val proxy: ProxyAccess?)
 

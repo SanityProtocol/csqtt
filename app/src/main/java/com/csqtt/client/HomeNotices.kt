@@ -44,8 +44,8 @@ internal sealed interface HomeNotice {
         val newPassword: Boolean = false,
     ) : HomeNotice
 
-    /** «Только прокси» waits for a network of its own: csqtt goes through the other VPN, or Android blocks it ([blocked]). */
-    data class ProxyWaits(val blocked: Boolean) : HomeNotice
+    /** «Только прокси» waits for a network of its own: csqtt goes through the other VPN, or Android blocks it. */
+    data class ProxyWaits(val wait: ProxyWait) : HomeNotice
 
     /** VK asks for a check before the run can go on. */
     data object Captcha : HomeNotice
@@ -171,9 +171,7 @@ internal fun homeNotices(
             ),
         )
     }
-    if (state is ConnectionState.WaitingForNetwork && proxy && proxyWaits != null) {
-        add(HomeNotice.ProxyWaits(blocked = proxyWaits == PhysicalNetworkPauseReason.BLOCKED))
-    }
+    if (proxy) ProxyWait.of(state, proxyWaits)?.let { add(HomeNotice.ProxyWaits(it)) }
     if (state is ConnectionState.PausedForWork && pausedFor != null) add(HomeNotice.PausedFor(pausedFor))
     if (state is ConnectionState.CaptchaNeeded) add(HomeNotice.Captcha)
     if (wifi != null) {

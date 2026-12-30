@@ -239,7 +239,7 @@ internal fun HomeTab(
     val front by TunnelManager.front.collectAsStateWithLifecycle()
     val proxyClient by TunnelManager.proxyClient.collectAsStateWithLifecycle()
     val proxyNews by TunnelManager.proxyNews.collectAsStateWithLifecycle()
-    val proxyWaits by TunnelManager.waitsFor.collectAsStateWithLifecycle()
+    val proxyWaits by TunnelManager.waitSaid.collectAsStateWithLifecycle()
     fun changeProxyAndStart(port: Int?) {
         TunnelManager.scope.launch(Dispatchers.Main) {
             ProxyMode.change(store, port)

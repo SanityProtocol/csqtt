@@ -127,11 +127,30 @@ class ProxyScreensTest {
         fun waits(state: ConnectionState, reason: PhysicalNetworkPauseReason?, proxy: Boolean = true) =
             homeNotices(state, true, null, false, null, proxy = proxy, proxyWaits = reason).filterIsInstance<HomeNotice.ProxyWaits>()
         val waiting = ConnectionState.WaitingForNetwork
-        assertEquals(listOf(HomeNotice.ProxyWaits(blocked = false)), waits(waiting, PhysicalNetworkPauseReason.OTHER_VPN))
-        assertEquals(listOf(HomeNotice.ProxyWaits(blocked = true)), waits(waiting, PhysicalNetworkPauseReason.BLOCKED))
+        assertEquals(listOf(HomeNotice.ProxyWaits(ProxyWait.OtherVpn)), waits(waiting, PhysicalNetworkPauseReason.OTHER_VPN))
+        assertEquals(listOf(HomeNotice.ProxyWaits(ProxyWait.Blocked)), waits(waiting, PhysicalNetworkPauseReason.BLOCKED))
         assertTrue("no network at all", waits(waiting, null).isEmpty())
         assertTrue(waits(connected, PhysicalNetworkPauseReason.OTHER_VPN).isEmpty())
         assertTrue(waits(waiting, PhysicalNetworkPauseReason.OTHER_VPN, proxy = false).isEmpty())
+    }
+
+    /** The operator, 2026-12-30: «Ожидание сети» is wrong when the phone has a network and the other VPN is in the way. */
+    @Test
+    fun `every place that says the state says what to do instead`() {
+        val waiting = ConnectionState.WaitingForNetwork
+        assertNull(ProxyWait.of(waiting, null))
+        assertNull(ProxyWait.of(waiting, PhysicalNetworkPauseReason.OFFLINE))
+        assertNull("the wait is over", ProxyWait.of(connected, PhysicalNetworkPauseReason.OTHER_VPN))
+        assertEquals("Ожидание сети", widgetLook(waiting, null).word)
+        assertEquals("Ожидание сети", TunnelLook.of(waiting).label)
+        for (reason in listOf(PhysicalNetworkPauseReason.OTHER_VPN, PhysicalNetworkPauseReason.BLOCKED)) {
+            val wait = ProxyWait.of(waiting, reason)!!
+            assertEquals(widgetLook(waiting).copy(word = wait.short), widgetLook(waiting, wait))
+            assertEquals(TunnelLook.of(waiting).copy(label = wait.short), TunnelLook.of(waiting, wait))
+            assertFalse(wait.short, wait.short.contains("сет"))
+        }
+        assertEquals("Исключите CSQTT из другого VPN", ProxyWait.OtherVpn.word)
+        assertEquals("Выключите «Блокировать соединения без VPN»", ProxyWait.Blocked.word)
     }
 
     // ---- the notification
@@ -159,10 +178,13 @@ class ProxyScreensTest {
         assertEquals("VPN вернётся, когда телефон уйдёт из этой сети", notice(ConnectionState.PausedOnWifi, proxy = false).text)
 
         val other = notice(ConnectionState.WaitingForNetwork, proxy = true, waits = PhysicalNetworkPauseReason.OTHER_VPN)
-        assertEquals("Прокси · Ожидание сети", other.title)
-        assertEquals("CSQTT идёт через другой VPN. Исключите его в том VPN.", other.text)
+        assertEquals("Исключите CSQTT из другого VPN", other.title)
+        assertEquals("Сейчас CSQTT идёт через него и не может подключиться. Когда исключите, подключится сам.", other.text)
         assertEquals("Как исключить", other.guide)
         assertEquals(Tone.NeedsYou, other.tone)
-        assertEquals("Как настроить", notice(ConnectionState.WaitingForNetwork, proxy = true, waits = PhysicalNetworkPauseReason.BLOCKED).guide)
+        val blocked = notice(ConnectionState.WaitingForNetwork, proxy = true, waits = PhysicalNetworkPauseReason.BLOCKED)
+        assertEquals("Выключите «Блокировать соединения без VPN»", blocked.title)
+        assertEquals("Как настроить", blocked.guide)
+        assertTrue(other.proxy && blocked.proxy)
     }
 }

@@ -239,7 +239,7 @@ internal fun rememberStateRest(proxy: Boolean): Int {
 
 /** The notices drawn with the state in both layouts; the list has every other one as a card of its own. */
 internal val HomeNotice.ofTheState: Boolean
-    get() = this is HomeNotice.Captcha || this is HomeNotice.PausedOn || this is HomeNotice.PausedFor
+    get() = this is HomeNotice.Captcha || this is HomeNotice.PausedOn || this is HomeNotice.PausedFor || this is HomeNotice.ProxyWaits
 
 /**
  * The C, the state and what is said under it: the inside of «Одно подключение»'s card, which «Список» has as it is with no
@@ -376,9 +376,9 @@ internal fun ColumnScope.CardInside(view: HomeView, layout: HomeLayout) {
                             }
                         }
                         is HomeNotice.ProxyWaits -> {
-                            NoteLine(stringResource(if (notice.blocked) R.string.proxy_blocked else R.string.proxy_other_vpn), colors.warn)
-                            NoteLine(stringResource(if (notice.blocked) R.string.proxy_blocked_text else R.string.proxy_other_vpn_text), colors.muted)
-                            TextBtn(stringResource(if (notice.blocked) R.string.proxy_note_how else R.string.proxy_other_vpn_how), view.actions.proxyGuide)
+                            // what to do is the state's own line, over the time (stateLabel)
+                            NoteLine(notice.wait.text, colors.muted)
+                            TextBtn(notice.wait.how, view.actions.proxyGuide)
                         }
                         HomeNotice.Captcha -> Btn(
                             stringResource(R.string.home_captcha_solve), view.actions.openCaptcha, kind = BtnKind.Primary, small = true,

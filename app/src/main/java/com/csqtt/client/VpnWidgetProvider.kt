@@ -96,10 +96,11 @@ internal fun widgetRoundel(tone: Tone, proxy: Boolean = false): Int = when (tone
  */
 internal fun widgetViews(
     context: Context, appWidgetId: Int, state: ConnectionState, widthDp: Int = 0, proxy: Boolean = TunnelManager.proxyShown.value,
+    wait: ProxyWait? = ProxyWait.of(state, TunnelManager.waitSaid.value),
 ): RemoteViews {
     val full = widthDp == 0 || widthDp >= widgetFullFromDp(context.resources.configuration.fontScale)
     val views = RemoteViews(context.packageName, if (full) R.layout.vpn_widget else R.layout.vpn_widget_compact)
-    val look = widgetLook(state)
+    val look = widgetLook(state, wait)
     views.setImageViewResource(R.id.widget_roundel, widgetRoundel(look.tone, proxy))
     views.setTextViewText(R.id.widget_status, look.word)
     if (full) {

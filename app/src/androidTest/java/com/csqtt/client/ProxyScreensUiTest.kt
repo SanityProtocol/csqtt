@@ -75,7 +75,7 @@ class ProxyScreensUiTest {
             TunnelManager.traffic.value = null
             TunnelManager.failure.value = null
             hidden<Boolean>("networkPaused").value = false
-            TunnelManager.waitsFor.value = null
+            TunnelManager.waitSaid.value = null
             TunnelManager.proxyClient.value = false
             TunnelManager.proxyNews.value = null
         }
@@ -163,8 +163,15 @@ class ProxyScreensUiTest {
                 connected(access())
                 TunnelManager.vpnReady.value = false
                 hidden<Boolean>("networkPaused").value = true
-                TunnelManager.waitsFor.value = PhysicalNetworkPauseReason.OTHER_VPN
-                wait("CSQTT идёт через другой VPN")
+                TunnelManager.waitSaid.value = PhysicalNetworkPauseReason.OTHER_VPN
+                wait(ProxyWait.OtherVpn.word)
+                assertFalse("the phone has a network", shown("Ожидание сети"))
+                TunnelManager.waitSaid.value = PhysicalNetworkPauseReason.BLOCKED
+                wait(ProxyWait.Blocked.word)
+                TunnelManager.waitSaid.value = null
+                wait("Ожидание сети")
+                TunnelManager.waitSaid.value = PhysicalNetworkPauseReason.OTHER_VPN
+                wait(ProxyWait.OtherVpn.word)
                 compose.onNode(hasText("Как исключить") and hasClickAction()).performScrollTo().performClick()
                 wait(GUIDE)
                 it.onActivity { activity -> activity.nav.closeRoutes(Routes.PROXY_GUIDE) }

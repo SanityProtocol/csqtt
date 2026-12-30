@@ -776,8 +776,11 @@ object TunnelManager {
     /** The service waits for a network VK answers on, before the process starts. */
     internal val awaitingNetwork = MutableStateFlow(false)
 
-    /** «Только прокси»: why «Ожидание сети» waits although the phone has a network (OTHER_VPN, BLOCKED); null otherwise. */
+    /** «Только прокси»: why a run waits although the phone has a network (OTHER_VPN, BLOCKED; [ProxyWait]); null otherwise. */
     internal val waitsFor = MutableStateFlow<PhysicalNetworkPauseReason?>(null)
+
+    /** [waitsFor] as every surface says it: null while the phone has no network at all, where «Ожидание сети» is the truth. */
+    internal val waitSaid = MutableStateFlow<PhysicalNetworkPauseReason?>(null)
     private val serverSilent = MutableStateFlow(false)
     /**
      * Card p3-server-gone: the core waits for its server (STATS `waiting`): «Ожидание сервера», and a stream count of zero
@@ -2041,7 +2044,7 @@ object TunnelManager {
             }
         }
         scope.launch {
-            combine(connectionState, proxyShown) { state, proxy -> state.label to proxy }.distinctUntilChanged().collect {
+            combine(connectionState, proxyShown, waitSaid) { state, proxy, reason -> Triple(state.label, proxy, ProxyWait.of(state, reason)) }.distinctUntilChanged().collect {
                 try {
                     VpnWidgetProvider.updateAllWidgets(appContext)
                     android.service.quicksettings.TileService.requestListeningState(

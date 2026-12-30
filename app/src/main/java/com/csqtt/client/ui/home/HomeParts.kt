@@ -48,6 +48,7 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.repeatOnLifecycle
 import com.csqtt.client.ConnectionState
+import com.csqtt.client.HomeNotice
 import com.csqtt.client.R
 import com.csqtt.client.StreamsLine
 import com.csqtt.client.Tap
@@ -178,7 +179,8 @@ internal fun rememberShowsTraffic(state: ConnectionState): Boolean {
 }
 
 /** The state's word as Home says it. */
-internal fun stateLabel(view: HomeView): String = view.visuals.label
+internal fun stateLabel(view: HomeView): String =
+    view.notices.firstNotNullOfOrNull { (it as? HomeNotice.ProxyWaits)?.wait?.word } ?: view.visuals.label
 
 /** What TalkBack says of the C: what a tap will do, or the state when a tap does nothing now. */
 @Composable

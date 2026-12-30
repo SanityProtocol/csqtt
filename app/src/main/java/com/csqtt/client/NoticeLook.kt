@@ -104,14 +104,9 @@ internal fun tunnelNoticeFor(
 ): TunnelNotice {
     val notice = vpnNoticeFor(state, line, shown, running, work, wifi)
     if (!proxy) return notice
+    // no «Прокси» before it: a closed notice has one line for the title
+    ProxyWait.of(state, waits)?.let { return notice.copy(title = it.word, text = it.text, tone = Tone.NeedsYou, guide = it.how, proxy = true) }
     val own = when {
-        state is ConnectionState.WaitingForNetwork && waits != null -> {
-            val blocked = waits == PhysicalNetworkPauseReason.BLOCKED
-            notice.copy(
-                text = if (blocked) PROXY_BLOCKED_LINE else PROXY_OTHER_VPN_LINE, tone = Tone.NeedsYou,
-                guide = if (blocked) "Как настроить" else "Как исключить",
-            )
-        }
         state == ConnectionState.PausedOnWifi -> notice.copy(text = proxyWords(WIFI_PAUSE_LINE))
         state == ConnectionState.WaitingForServer -> notice.copy(text = proxyWords(SERVER_WAIT_LINE))
         state == ConnectionState.PausedForWork -> notice.copy(text = proxyWords(notice.text))
@@ -121,8 +116,6 @@ internal fun tunnelNoticeFor(
 }
 
 private const val PROXY_WORD = "Прокси"
-internal const val PROXY_OTHER_VPN_LINE = "CSQTT идёт через другой VPN. Исключите его в том VPN."
-internal const val PROXY_BLOCKED_LINE = "Android не пускает CSQTT в сеть. Если в другом VPN включено «Блокировать соединения без VPN», выключите."
 
 /** «VPN вернётся…» of a proxy run. */
 private fun proxyWords(line: String): String = if (line.startsWith("VPN ")) PROXY_WORD + line.removePrefix("VPN") else line
@@ -165,14 +158,15 @@ internal data class WidgetLook(val word: String, val button: String, val primary
 /**
  * F-TileWidget: «Включить» (primary) when off, «Отключить» when on, «Решить» while a captcha waits, «Возобновить» (primary)
  * while paused — a tap resumes, as Home's C (the operator, 2026-12-11, Q1: «A»). Everything here is a function of the
- * state's word, which is what redraws the widget (TunnelManager), so two states with one word draw alike.
+ * state's word, which is what redraws the widget (TunnelManager), so two states with one word draw alike. [wait] has a word
+ * of its own and redraws it too.
  */
-internal fun widgetLook(state: ConnectionState): WidgetLook {
+internal fun widgetLook(state: ConnectionState, wait: ProxyWait? = null): WidgetLook {
     val tone = noticeTone(state)
     return when (quickTapFor(state, stopping = false)) {
         QuickTap.START -> WidgetLook(state.label, "Включить", true, tone)
         QuickTap.RESUME -> WidgetLook(state.label, "Возобновить", true, tone)
         QuickTap.OPEN_CAPTCHA -> WidgetLook(state.label, "Решить", false, tone)
-        QuickTap.STOP, QuickTap.IGNORE -> WidgetLook(state.label, "Отключить", false, tone)
+        QuickTap.STOP, QuickTap.IGNORE -> WidgetLook(wait?.short ?: state.label, "Отключить", false, tone)
     }
 }

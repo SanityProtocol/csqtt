@@ -61,6 +61,7 @@ import com.csqtt.client.GoodEnd
 import com.csqtt.client.RecordWritten
 import com.csqtt.client.RunProgress
 import com.csqtt.client.RunTexts
+import com.csqtt.client.ProxyWait
 import com.csqtt.client.TunnelLook
 import com.csqtt.client.connectSlot
 import com.csqtt.client.RunRequest
@@ -637,7 +638,8 @@ private fun Found(entry: VpsEntry, box: ServerBox, profiles: List<ServerProfile>
     // the tunnel as the cards say it: its state's word, and the connection it runs on — never its speeds, and outside the
     // views above, so a change of the state draws the cards' rows again and nothing else (the plan review's round 5)
     val tunnel = TunnelManager.connectionState.collectAsStateWithLifecycle()
-    val look by remember { derivedStateOf { TunnelLook.of(tunnel.value) } }
+    val waits = TunnelManager.waitSaid.collectAsStateWithLifecycle()
+    val look by remember { derivedStateOf { TunnelLook.of(tunnel.value, ProxyWait.of(tunnel.value, waits.value)) } }
     val connection by store.connectionProfile.collectAsStateWithLifecycle(initialValue = null)
     val runsOn = connection?.takeIf { look.on }
     // what also stops an update is the stop to name: the card's second sentence is about it

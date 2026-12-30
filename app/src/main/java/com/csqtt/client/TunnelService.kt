@@ -833,8 +833,17 @@ class TunnelService : Service() {
         val transition = physicalNetworks.hold(reason)
         // a run that ends is not told that its network is back
         if (!isStopping) onNetworksChanged(transition)
-        // one reason may take the other's place with the state's word unchanged, and the notice says the reason
-        if (!isStopping && foregroundStarted && TunnelManager.proxyShown.value) updateNotification("")
+        sayWait()
+    }
+
+    /** What is said of the wait follows two things that change on their own: its reason, and whether the phone has any network. */
+    private fun sayWait() {
+        val changed = synchronized(vkProbeLock) {
+            val now = TunnelManager.waitsFor.value.takeIf { physicalCandidates.isNotEmpty() }
+            (now != TunnelManager.waitSaid.value).also { TunnelManager.waitSaid.value = now }
+        }
+        // the state's word may be the same as before, and the notice says the reason
+        if (changed && !isStopping && foregroundStarted && TunnelManager.proxyShown.value) updateNotification("")
     }
 
     /** [flagged]: B5f2 (F3) — a list rule is on, so the callback carries the network's name (location info, API 31+). */
@@ -904,6 +913,7 @@ class TunnelService : Service() {
         synchronized(vkProbeLock) {
             physicalCandidates.add(network)
         }
+        sayWait()
     }
 
     private fun isPhysicalCandidate(network: Network): Boolean = synchronized(vkProbeLock) {
@@ -982,6 +992,7 @@ class TunnelService : Service() {
             vkProbeJobs.remove(network)?.cancel()
             vkProbeVoices.remove(network)
         }
+        sayWait()
         updatePhysicalNetwork(network, false)
     }
 
@@ -1762,7 +1773,7 @@ class TunnelService : Service() {
                 // the network the pause is on, read where a list rule decides: under «В любой» the app reads none
                 wifi = pausedOnWifi,
                 proxy = TunnelManager.proxyShown.value,
-                waits = TunnelManager.waitsFor.value,
+                waits = TunnelManager.waitSaid.value,
             ),
             profileName = TunnelManager.runName(),
             // the run's time, ticked by the system itself (no repost), while the connection carries traffic

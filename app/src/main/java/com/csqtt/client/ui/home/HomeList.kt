@@ -315,12 +315,6 @@ private fun ListNotice(notice: HomeNotice, view: HomeView) {
             if (notice.vkChoose) Btn(stringResource(R.string.home_stopped_choose), actions.vkChoose, kind = BtnKind.Primary, small = true)
             if (notice.appSettings) Btn(stringResource(R.string.home_app_settings), actions.appSettings, kind = BtnKind.Primary, small = true)
         }
-        is HomeNotice.ProxyWaits -> NoticeCard(
-            Icons.alert, colors.warn, stringResource(if (notice.blocked) R.string.proxy_blocked else R.string.proxy_other_vpn),
-            stringResource(if (notice.blocked) R.string.proxy_blocked_text else R.string.proxy_other_vpn_text), ground = colors.warnSoft,
-        ) {
-            Btn(stringResource(if (notice.blocked) R.string.proxy_note_how else R.string.proxy_other_vpn_how), actions.proxyGuide, small = true)
-        }
         is HomeNotice.WifiOffer -> NoticeCard(Icons.wifi, colors.accentText, WifiCopy.offer(notice.network), WifiCopy.OFFER_QUESTION, ground = colors.accentSoft) {
             TextBtn(stringResource(R.string.home_wifi_later), { actions.wifiAnswer(notice.network, null) })
             Btn(stringResource(R.string.home_wifi_no_pause), { actions.wifiAnswer(notice.network, false) }, small = true)
@@ -380,7 +374,7 @@ private fun ListNotice(notice: HomeNotice, view: HomeView) {
         // S9 (F-HomeMessage): the newest unread message of a server, under the figures
         is HomeNotice.ServerMessage -> MessageCard(notice.message, actions.openMessages) { actions.readMessage(notice.message) }
         // drawn in the state's own block: the button under the status, the network or the work in the timer's place
-        HomeNotice.Captcha, is HomeNotice.PausedOn, is HomeNotice.PausedFor -> Unit
+        HomeNotice.Captcha, is HomeNotice.PausedOn, is HomeNotice.PausedFor, is HomeNotice.ProxyWaits -> Unit
     }
 }
 

@@ -15,6 +15,8 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.launch
 
 /**
@@ -41,9 +43,8 @@ class QuickToggleTileService : TileService() {
         stateJob?.cancel()
         stateJob = scope.launch {
             try {
-                TunnelManager.connectionState.collect { state ->
-                    updateTile(state)
-                }
+                combine(TunnelManager.connectionState, TunnelManager.waitSaid) { state, reason -> state to ProxyWait.of(state, reason) }
+                    .distinctUntilChanged().collect { (state, wait) -> updateTile(state, wait) }
             } catch (e: CancellationException) {
                 throw e // the curtain stopped listening: no failure
             } catch (e: Exception) {
@@ -80,7 +81,8 @@ class QuickToggleTileService : TileService() {
         super.onDestroy()
     }
 
-    private fun updateTile(connection: ConnectionState) {
+    private fun updateTile(connection: ConnectionState, wait: ProxyWait?) {
+        val word = wait?.short ?: connection.label
         runCatching {
             val tile = qsTile
             if (tile == null) {
@@ -94,11 +96,11 @@ class QuickToggleTileService : TileService() {
                 icon = Icon.createWithResource(this@QuickToggleTileService, tileIconFor(connection))
                 state = tileStateFor(connection)
                 if (Build.VERSION.SDK_INT >= 29) {
-                    subtitle = connection.label
+                    subtitle = word
                 }
                 updateTile()
             }
-            tileLog("tile_state", "Показана: ${tileWord(tileStateFor(connection))} · ${connection.label}")
+            tileLog("tile_state", "Показана: ${tileWord(tileStateFor(connection))} · $word")
         }.onFailure { e ->
             Log.e("QuickToggleTile", "Failed to update QS tile state", e)
             tileLog("tile_update_error", "Не обновлена: ${e.javaClass.simpleName}: ${e.message.orEmpty()}", error = true)

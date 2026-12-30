@@ -1694,11 +1694,6 @@
     <string name="proxy_note_how">Как настроить</string>
     <string name="proxy_note_port">Порт теперь %1$d: измените его в другом приложении.</string>
     <string name="proxy_note_password">Пароль новый: измените его в другом приложении.</string>
-    <string name="proxy_other_vpn">CSQTT идёт через другой VPN</string>
-    <string name="proxy_other_vpn_text">Исключите CSQTT в настройках того VPN. Дальше подключится само.</string>
-    <string name="proxy_other_vpn_how">Как исключить</string>
-    <string name="proxy_blocked">Android не пускает CSQTT в сеть</string>
-    <string name="proxy_blocked_text">Если в другом VPN включено «Блокировать соединения без VPN», выключите.</string>
     <string name="proxy_stop_taken_text">Прокси выключен. Возьмите другой порт, затем укажите его в другом приложении.</string>
     <string name="proxy_stop_closed_text">Прокси выключен. Нажмите С ещё раз или возьмите другой порт.</string>
     <string name="proxy_stop_password_text">Телефон потерял его. Создайте новый и укажите его в другом приложении.</string>
