@@ -128,6 +128,9 @@ class TunnelService : Service() {
     private var networkSwapJob: Job? = null
     private var networkLossJob: Job? = null
     private val physicalNetworks = PhysicalNetworkTracker<Network>()
+    // «Только прокси»: this app's own way out, followed while such a run is wanted (under ownNetworkLock)
+    private val ownNetworkLock = Any()
+    private var ownNetworkCallback: ConnectivityManager.NetworkCallback? = null
     private val physicalCandidates = mutableSetOf<Network>()
     private val vkProbeJobs = mutableMapOf<Network, Job>()
     private val vkProbeVoices = mutableMapOf<Network, VkProbeVoice>()
@@ -253,6 +256,7 @@ class TunnelService : Service() {
                         // keeps it beside its parameters, and the screens compare the store with it (RunRead). An
                         // intent with none is read here, from the same store
                         val read = intent.runRead() ?: store.runRead()
+                        followOwnNetwork(read.proxy != null)
                         val requestedWorkers = intent.getIntExtra("workers_per_hash", CsqttConstants.Tunnel.DEFAULT_WORKERS)
                         val requestedVkAuthMode = sanitizeVkAuthMode(intent.getStringExtra("vk_auth_mode"))
                         val intentHashes = intent.getStringExtra("vk_hashes") ?: ""
@@ -354,6 +358,7 @@ class TunnelService : Service() {
                             ipRoutingEnabled = routing.hasIpRules,
                             ipIsWhitelist = routing.ipIsWhitelist,
                             directIps = routing.activeIps,
+                            proxy = read.proxy,
                         )
                         val taken = read
                         launch(Dispatchers.Main) {
@@ -581,6 +586,8 @@ class TunnelService : Service() {
                 // the run takes of it and what it keeps as its record are the same reading. The settings were read
                 // one by one after the wait for a network, and the hash mode a second time there
                 val read = store.runRead()
+                if (switching) TunnelManager.switchesTo(read.proxy)
+                followOwnNetwork(read.proxy != null)
                 awaitVkNetwork()
                 if (!isCurrentStart(requestGeneration)) return@launch
                 when (val run = storedRunParams(store, source, read, genId, salt)) {
@@ -740,9 +747,58 @@ class TunnelService : Service() {
             TunnelManager.start(this, params, read = read)
         }
         if (!physicalNetworks.hasUsableNetwork()) {
-            TunnelManager.suspendForNoNetwork(physicalNetworkPauseReason(isAirplaneModeOn()))
+            TunnelManager.suspendForNoNetwork(noNetworkReason())
         }
         startStatsUpdater()
+    }
+
+    private fun noNetworkReason(airplaneModeOn: Boolean = isAirplaneModeOn()): PhysicalNetworkPauseReason =
+        physicalNetworks.held ?: physicalNetworkPauseReason(airplaneModeOn)
+
+    /**
+     * «Только прокси» (card p3-proxy-run): while csqtt's own traffic goes through another app's VPN, or Android lets it into no
+     * network, the run waits as it waits for a network and goes on by itself. [on] false: a VPN run, or none; nothing is held.
+     */
+    private fun followOwnNetwork(on: Boolean) {
+        synchronized(ownNetworkLock) {
+            if (!on || !serviceJob.isActive) {
+                ownNetworkCallback?.let { runCatching { connectivityManager.unregisterNetworkCallback(it) } }
+                ownNetworkCallback = null
+                holdForOtherVpn(null)
+                return
+            }
+            if (ownNetworkCallback != null) return
+            val own = OwnNetwork()
+            // the first answer now, before the start looks for a network: the callback's comes a moment later
+            runCatching { connectivityManager.getNetworkCapabilities(connectivityManager.activeNetwork) }.getOrNull()?.let { own.sees(vpn = isVpn(it)) }
+            val callback = object : ConnectivityManager.NetworkCallback() {
+                override fun onCapabilitiesChanged(network: Network, capabilities: NetworkCapabilities) = told { own.sees(vpn = isVpn(capabilities)) }
+                override fun onBlockedStatusChanged(network: Network, blocked: Boolean) = told { own.blocks(blocked) }
+                override fun onLost(network: Network) = told { own.lost() }
+
+                private fun told(what: () -> Unit) = synchronized(ownNetworkLock) {
+                    if (ownNetworkCallback === this) {
+                        what()
+                        holdForOtherVpn(own.waitsFor)
+                    }
+                }
+            }
+            ownNetworkCallback = callback
+            holdForOtherVpn(own.waitsFor)
+            runCatching { connectivityManager.registerDefaultNetworkCallback(callback) }
+                .onFailure { Log.w("TunnelService", "Unable to follow the app's own network", it) }
+        }
+    }
+
+    private fun isVpn(capabilities: NetworkCapabilities): Boolean = !capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
+
+    private fun holdForOtherVpn(reason: PhysicalNetworkPauseReason?) {
+        if (physicalNetworks.held == reason) return
+        reason?.said?.let { TunnelManager.updateLog("own_network", "[СЕТЬ] $it", 2, false, LogLevel.NET) }
+        TunnelManager.waitsFor.value = reason
+        val transition = physicalNetworks.hold(reason)
+        // a run that ends is not told that its network is back
+        if (!isStopping) onNetworksChanged(transition)
     }
 
     /** [flagged]: B5f2 (F3) — a list rule is on, so the callback carries the network's name (location info, API 31+). */
@@ -843,7 +899,8 @@ class TunnelService : Service() {
                         failures++
                         // a try that outlived what it was for — the network gone, or answering to another check of
                         // it, the run stopping — has nothing to say
-                        if (isActive && !isStopping && isPhysicalCandidate(network) && !physicalNetworks.isUsable(network)) {
+                        // while the run is held (another app's VPN) it is not VK that does not answer, and why it waits is said
+                        if (isActive && !isStopping && physicalNetworks.held == null && isPhysicalCandidate(network) && !physicalNetworks.isUsable(network)) {
                             vkProbeVoice(network)
                                 .failed(triedAt, SystemClock.elapsedRealtime(), vkProbeNetwork(network), reason)
                                 ?.let(::logVkProbe)
@@ -944,13 +1001,15 @@ class TunnelService : Service() {
                     // the first VK probe of a network that is there takes a moment: say «Нет сети» only after it
                     delay(AWAIT_NETWORK_SHOWN_AFTER_MS)
                     TunnelManager.awaitingNetwork.value = true
-                    TunnelManager.updateLog(
-                        "vk_network_wait",
-                        "[СЕТЬ] Нет сети, через которую доступен VK · ожидание",
-                        2,
-                        false,
-                        LogLevel.NET,
-                    )
+                    if (physicalNetworks.held == null) {
+                        TunnelManager.updateLog(
+                            "vk_network_wait",
+                            "[СЕТЬ] Нет сети, через которую доступен VK · ожидание",
+                            2,
+                            false,
+                            LogLevel.NET,
+                        )
+                    }
                     withContext(Dispatchers.Main) { if (!isStopping) updateNotification(createNotification(state = ConnectionState.WaitingForNetwork)) }
                     while (isActive) {
                         delay(AWAIT_NETWORK_RESCAN_MS)
@@ -1040,7 +1099,10 @@ class TunnelService : Service() {
     private fun updatePhysicalNetwork(network: Network, usable: Boolean) {
         // VK answers through it — to its probe, or to another check of the network: said where its silence was said
         if (usable) synchronized(vkProbeLock) { vkProbeVoices[network] }?.answered(vkProbeNetwork(network))?.let(::logVkProbe)
-        val transition = physicalNetworks.update(network, usable)
+        onNetworksChanged(physicalNetworks.update(network, usable))
+    }
+
+    private fun onNetworksChanged(transition: PhysicalNetworkTransition) {
         if (autoPausedForWifi) return
         when (transition) {
             PhysicalNetworkTransition.AVAILABLE -> {
@@ -1068,7 +1130,7 @@ class TunnelService : Service() {
                 startVkNetworkProbe(network)
             }
             if (!physicalNetworks.hasUsableNetwork()) {
-                TunnelManager.suspendForNoNetwork(physicalNetworkPauseReason(isAirplaneModeOn()))
+                TunnelManager.suspendForNoNetwork(noNetworkReason())
             }
         }.also { job ->
             job.invokeOnCompletion {
@@ -1082,7 +1144,7 @@ class TunnelService : Service() {
             override fun onReceive(context: Context, intent: Intent) {
                 if (intent.action != Intent.ACTION_AIRPLANE_MODE_CHANGED) return
                 if (isAirplaneModeOn() && !physicalNetworks.hasUsableNetwork()) {
-                    TunnelManager.suspendForNoNetwork(physicalNetworkPauseReason(true))
+                    TunnelManager.suspendForNoNetwork(noNetworkReason(airplaneModeOn = true))
                 }
             }
         }
@@ -1116,6 +1178,7 @@ class TunnelService : Service() {
         startGeneration++
         if (isStopping) return
         isStopping = true
+        followOwnNetwork(false)
         TunnelManager.stopping.value = true
         stopWifiAutoPauseWatch()
         autoPauseRequested = false
@@ -1759,6 +1822,7 @@ class TunnelService : Service() {
             }
             networkCallback = null
         }
+        followOwnNetwork(false)
         if (instance === this) instance = null
         // B5f2: the run's Wi-Fi decision and offer end with it (stopTunnel clears them too; a kill reaches only here)
         TunnelManager.wifiStatus.value = null

@@ -84,6 +84,7 @@ internal suspend fun storedRunParams(
         ipRoutingEnabled = routing.hasIpRules,
         ipIsWhitelist = routing.ipIsWhitelist,
         directIps = routing.activeIps,
+        proxy = read.proxy,
     )
     if (
         params.peer.isNotEmpty() && restored != null &&

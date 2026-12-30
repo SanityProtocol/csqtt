@@ -605,6 +605,10 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
         private val AUTO_PAUSE_ON_WIFI = booleanPreferencesKey("auto_pause_on_wifi")
         /** «Подключаться после перезагрузки» (item 48). */
         private val CONNECT_AFTER_RESTART = booleanPreferencesKey("connect_after_restart")
+        // card p3-proxy-run, «Только прокси»: the phone's mode, its port and its password (encrypted, never exported)
+        private val PROXY_MODE = booleanPreferencesKey("proxy_mode")
+        private val PROXY_PORT = intPreferencesKey("proxy_port")
+        private val PROXY_PASSWORD = stringPreferencesKey("proxy_password")
         // card p3-share-helper, «Раздать VPN»: whether it is offered, whether it ends with nobody connected (both on until
         // the user says otherwise), and the key this phone's Wireless debugging knows csqtt by — encrypted, never exported
         private val SHARE_ENABLED = booleanPreferencesKey("share_enabled")
@@ -1261,7 +1265,22 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
                 WIFI_PAUSE, WIFI_NO_PAUSE, WIFI_UNKNOWN,
                 // this phone's: whether it can share, its own debugging's key, and a hotspot that may be on
                 SHARE_ENABLED, SHARE_KEY, SHARE_NET, SHARE_HOTSPOT_BOOT,
+                // this phone's too: another app on it was set up with them
+                PROXY_MODE, PROXY_PORT, PROXY_PASSWORD,
             ).mapTo(HashSet()) { it.name }
+        }
+
+        /** «Только прокси» as stored, null when it is off. A password this phone cannot read is empty: such a run does not start. */
+        internal fun readProxy(prefs: Preferences, decrypt: (String?) -> String?): ProxyAccess? =
+            if (prefs[PROXY_MODE] != true) null else ProxyAccess(
+                port = prefs[PROXY_PORT]?.takeIf { it in ProxyMode.PORTS } ?: ProxyMode.PORT,
+                password = decrypt(prefs[PROXY_PASSWORD]).orEmpty(),
+            )
+
+        /** The switch. On makes the password where there is none to read, and keeps the one the other app was given. */
+        internal fun writeProxyMode(prefs: MutablePreferences, on: Boolean, encrypt: (String) -> String, decrypt: (String?) -> String?) {
+            prefs[PROXY_MODE] = on
+            if (on && decrypt(prefs[PROXY_PASSWORD]).isNullOrEmpty()) prefs[PROXY_PASSWORD] = encrypt(ProxyMode.newPassword())
         }
 
         /** The Wi-Fi rules as stored (P3 B6a-2). */
@@ -4235,6 +4254,19 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
 
     suspend fun saveConnectAfterRestart(on: Boolean) {
         dataStore.edit { it[CONNECT_AFTER_RESTART] = on }
+    }
+
+    /** «Только прокси» (card p3-proxy-run): off until the user turns it on. */
+    val proxyMode: Flow<Boolean> = dataStore.data.map { it[PROXY_MODE] ?: false }.distinctUntilChanged()
+
+    internal suspend fun proxyAccess(): ProxyAccess? = readProxy(dataStore.data.first(), secureStore::decrypt)
+
+    internal suspend fun saveProxyMode(on: Boolean) {
+        dataStore.edit { writeProxyMode(it, on, secureStore::encrypt, secureStore::decrypt) }
+    }
+
+    internal suspend fun saveProxyPort(port: Int) {
+        dataStore.edit { it[PROXY_PORT] = port }
     }
 
     /** «Раздать VPN» (card p3-share-helper): offered, and ended after 5 minutes with nobody connected. */

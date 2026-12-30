@@ -64,7 +64,7 @@ class TunVpnService : VpnService() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (intent == null) {
-            if (TunnelManager.running.value && !stopRequested) {
+            if (TunnelManager.running.value && !stopRequested && !TunnelManager.proxyRun) {
                 Log.i(TAG, "TunVpnService restarted by Android with null intent, recovering active VPN")
                 val ip = activeClientIp
                 val dns = activeDns

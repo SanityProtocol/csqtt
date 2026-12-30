@@ -38,6 +38,7 @@ object CsqttConstants {
         const val VK_HASHES_ENV = "CSQTT_VK_HASHES"
         // B6: this install's device key, the same way (the core sends an id derived from it, never the key)
         const val DEVICE_KEY_ENV = "CSQTT_DEVICE_KEY"
+        const val PROXY_PASSWORD_ENV = "CSQTT_PROXY_PASSWORD"
         // the phone's languages, most preferred first: the core's Accept-Language to VK (card p3-request-shape-like-web)
         const val LOCALES_ENV = "CSQTT_LOCALES"
 

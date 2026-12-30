@@ -150,6 +150,7 @@ internal suspend fun SettingsStore.runRead(): RunRead = RunRead(
     hashMode = vkHashMode.first(),
     turnSubnet = selectedTurnSubnet.first(),
     turnLimit = turnSubnetIpLimit.first(),
+    proxy = proxyAccess(),
 )
 
 /** Card p3-teams-links, p3-dion: [held] of the selected profile, now and after every write of the store («Главная»'s reading). */
@@ -252,7 +253,7 @@ internal suspend fun toggleTunnelFromQuickAction(context: Context, said: (String
         QuickTap.START -> Unit
     }
     val openMain = Intent(context, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-    if (VpnService.prepare(context) != null) {
+    if (ProxyMode.vpnQuestion(connectionStore(context).proxyMode.first()) { VpnService.prepare(context) } != null) {
         said("нет разрешения на VPN — открыто приложение")
         context.showRaisedToast("Откройте CSQTT и выдайте VPN-разрешение", Toast.LENGTH_LONG)
         open(openMain)

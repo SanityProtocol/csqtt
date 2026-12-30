@@ -96,6 +96,14 @@ internal object StopCause {
     fun linksKind(cause: String): LinkKind = if (cause == NO_VK_LINKS) LinkKind.Vk else LinkKind.Teams
     const val FOREGROUND_REFUSED = "Android не дал запустить туннель в фоне"
     const val VPN_REVOKED = "VPN отключён Android или другим приложением: включите снова"
+
+    /** Card p3-proxy-run: the core could not open the proxy's port ([error]: its own word). */
+    fun proxyPort(error: String, port: Int): String =
+        if (error == "port_busy") "Порт $port занят другим приложением" else "Порт $port не открылся"
+
+    /** Card p3-proxy-run: this phone can no longer read the proxy's password, and without one the port is not opened. */
+    const val PROXY_PASSWORD = "Пароль прокси не читается: выключите и включите «Только прокси»"
+
     /** B6: the server refused this phone: the password's other devices fill its limit, none silent long enough to give way. */
     const val DEVICE_LIMIT = "Достигнут лимит устройств для этого пароля. Отключите VPN на другом устройстве, подождите " +
         "несколько минут, если оно уже выключено, или попросите владельца поднять лимит"

@@ -21,6 +21,7 @@ import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.io.File
@@ -225,9 +226,9 @@ internal fun coreBaseCommand(
     addAll(
         listOf(
             "-listen", "${CsqttConstants.Network.LOCAL_LISTEN_HOST}:${params.port}",
-            "-tun-uds", "csqtt_tun_uds",
         )
     )
+    if (params.proxy == null) addAll(listOf("-tun-uds", "csqtt_tun_uds")) else add("-proxy")
     shareSocket?.let { addAll(listOf("-share-uds", it)) }
     add("-vk-hash-mode")
     add(params.vkHashMode)
@@ -464,10 +465,11 @@ internal fun onTheAccount(params: TunnelParams): TunnelParams = if (coreTeamsRun
 }
 
 /** The core's secrets, for its environment (the core reads CSQTT_PASSWORD, CSQTT_VK_HASHES and, B6, CSQTT_DEVICE_KEY). */
-internal fun coreSecretEnv(password: String, hashes: List<String>, deviceKey: String = ""): Map<String, String> = buildMap {
+internal fun coreSecretEnv(password: String, hashes: List<String>, deviceKey: String = "", proxyPassword: String = ""): Map<String, String> = buildMap {
     if (password.isNotEmpty()) put("CSQTT_PASSWORD", password)
     if (hashes.isNotEmpty()) put(CsqttConstants.Tunnel.VK_HASHES_ENV, hashes.joinToString(","))
     if (deviceKey.isNotEmpty()) put(CsqttConstants.Tunnel.DEVICE_KEY_ENV, deviceKey)
+    if (proxyPassword.isNotEmpty()) put(CsqttConstants.Tunnel.PROXY_PASSWORD_ENV, proxyPassword)
 }
 
 /**
@@ -656,6 +658,21 @@ object TunnelManager {
     /** «Переподключить» was tapped and the run has not yet started again on what the store holds (reconnectRun). */
     internal val reconnecting = MutableStateFlow(false)
 
+    /** The run is one of «Только прокси» (card p3-proxy-run): the phone's VPN is another app's. */
+    internal val proxyRun: Boolean get() = currentParams?.proxy != null
+
+    /** A VPN run is being replaced by one of «Только прокси»: the other app may take the VPN before the core is replaced. */
+    @Volatile
+    private var proxyNext = false
+
+    /** What a switch under way read of the mode, until its run is installed or the switch is given up. */
+    internal fun switchesTo(proxy: ProxyAccess?) {
+        proxyNext = proxy != null
+    }
+
+    /** What TunVpnService says is about a run that is over: another app has the VPN, or is about to. */
+    private val interfaceIsGone: Boolean get() = proxyRun || proxyNext
+
     /**
      * A run's record and parameters take the place of whatever was there — a start, a switch — or go with the run
      * (nulls). A reconnect that was asked for has its run by then, or has none to wait for: the bar's waiting ends
@@ -665,6 +682,7 @@ object TunnelManager {
         currentRead = read
         startSwitched = false
         currentParams = params
+        proxyNext = false
         reconnecting.value = false
         serverFallbackOn.value = params?.serverFallback == true
         if (params?.serverFallback != true) serverFallbackCode.value = ""
@@ -735,6 +753,9 @@ object TunnelManager {
     private val networkPaused = MutableStateFlow(false)
     /** The service waits for a network VK answers on, before the process starts. */
     internal val awaitingNetwork = MutableStateFlow(false)
+
+    /** «Только прокси»: why «Ожидание сети» waits although the phone has a network (OTHER_VPN, BLOCKED); null otherwise. */
+    internal val waitsFor = MutableStateFlow<PhysicalNetworkPauseReason?>(null)
     private val serverSilent = MutableStateFlow(false)
     /**
      * Card p3-server-gone: the core waits for its server (STATS `waiting`): «Ожидание сервера», and a stream count of zero
@@ -1124,7 +1145,16 @@ object TunnelManager {
         }
     }
 
+    /** «Только прокси»: the port listens, as the interface is up in the VPN mode. */
+    private fun onProxyListening() {
+        vpnReady.value = true
+        markConnectedIfReady()
+        lastTunnelDiagnostic.value = ""
+        activeScope.launch { activeSettingsStore?.clearTunnelDiagnostic() }
+    }
+
     fun onVpnInterfaceReady(dns: String? = null, builtRule: ServerRoutingRule? = activeServerRoutingRule.value) {
+        if (interfaceIsGone) return
         vpnReady.value = true
         markConnectedIfReady()
         lastTunnelDiagnostic.value = ""
@@ -1145,6 +1175,7 @@ object TunnelManager {
     }
 
     fun onRoutingUpdated(builtRule: ServerRoutingRule? = activeServerRoutingRule.value) {
+        if (interfaceIsGone) return
         vpnReady.value = true
         lastTunnelDiagnostic.value = ""
         activeScope.launch { activeSettingsStore?.clearTunnelDiagnostic() }
@@ -1169,6 +1200,8 @@ object TunnelManager {
     }
 
     fun onVpnInterfaceStopped() {
+        // the proxy may listen already when the interface before it says that it closed
+        if (proxyRun) return
         vpnReady.value = false
     }
 
@@ -1187,6 +1220,7 @@ object TunnelManager {
     }
 
     internal fun onVpnRecoverableFailure(message: String, kind: VpnFailureKind) {
+        if (interfaceIsGone) return
         if (!VpnRecoveryPolicy.keepsTunnelRequested(kind)) {
             onVpnTerminalFailure(message, kind)
             return
@@ -1208,6 +1242,7 @@ object TunnelManager {
         message: String,
         kind: VpnFailureKind = VpnFailureKind.TunEstablishFailed,
     ) {
+        if (interfaceIsGone) return
         vpnReady.value = false
         val diagnostic = VpnRecoveryPolicy.message(kind, message)
         recordTunnelDiagnostic(kind.code, diagnostic)
@@ -1229,8 +1264,10 @@ object TunnelManager {
         val message = when (reason) {
             PhysicalNetworkPauseReason.AIRPLANE_MODE -> "[NET] Режим полёта · ожидание"
             PhysicalNetworkPauseReason.OFFLINE -> "[NET] Сеть отключена · ожидание"
+            // said when the wait for it began (TunnelService.holdForOtherVpn)
+            PhysicalNetworkPauseReason.OTHER_VPN, PhysicalNetworkPauseReason.BLOCKED -> null
         }
-        updateLog("network_pause", message, 2, false, LogLevel.NET)
+        message?.let { updateLog("network_pause", it, 2, false, LogLevel.NET) }
         val identity = processIdentity ?: return
         activeScope.launch {
             if (pausedForNoNetwork.isPaused()) {
@@ -1462,6 +1499,9 @@ object TunnelManager {
             }
             is TunnelEventParser.Event.Identity -> noteVkIdentity(event, identity)
             is TunnelEventParser.Event.Dial -> TunnelDial.answered(event)
+            is TunnelEventParser.Event.Proxy -> currentParams?.proxy?.takeIf { isCurrent(identity) }?.let { proxy ->
+                if (event.error == null) onProxyListening() else handleCriticalError(StopCause.proxyPort(event.error, proxy.port), identity)
+            }
             is TunnelEventParser.Event.Provider -> {
                 identity.providerSwitched = true
                 if (processIdentity === identity) {
@@ -1754,8 +1794,42 @@ object TunnelManager {
         }
     }
 
-    private fun startTunVpnService(context: Context, intent: Intent) {
-        context.startService(intent)
+    private fun startTunVpnService(context: Context, intent: Intent) = ProxyMode.open(
+        currentParams?.proxy,
+        proxyNext,
+        tellCore = { tellProxy(context, it, intent.getStringExtra("client_ip").orEmpty(), intent.getStringExtra("dns").orEmpty()) },
+        startVpn = { context.startService(intent) },
+    )
+
+    /** One line at a time, each made of the store as it is then: the last one sent is the newest. */
+    private val proxyLines = Mutex()
+
+    private fun tellProxy(context: Context, proxy: ProxyAccess, clientIp: String, dns: String) {
+        val identity = processIdentity ?: return
+        // a config kept from the core before: this one does not know its address in the tunnel yet, and its port stays shut
+        if (!tunconfThisProcess.value) return
+        activeScope.launch {
+            proxyLines.withLock {
+                val settings = SettingsStore(context, ProfileScope.Run).vpnSettings.first()
+                val resolvers = ProxyMode.resolvers(clientIp, dns, activeServerRoutingRule.value, settings)
+                writeProcessCommand(identity, ProxyMode.command(proxy.port, resolvers), "proxy_command_error")
+            }
+        }
+    }
+
+    /** «Только прокси» begins: the phone's VPN is left to the other app, and with it «Раздать VPN», which hands guests to ours. */
+    private fun leaveVpn(context: Context) {
+        vpnReady.value = false
+        ShareManager.off()
+        if (TunVpnService.instance != null) stopVpnInterface(context, processIdentity?.generation)
+    }
+
+    private fun stopVpnInterface(context: Context, generation: Long?) {
+        val stopIntent = Intent(context, TunVpnService::class.java).apply {
+            action = "STOP"
+            stampVpnIntent(this, generation ?: -1L)
+        }
+        try { context.startService(stopIntent) } catch (_: Exception) {}
     }
 
     private const val EXTRA_VPN_GENERATION = "vpn_generation"
@@ -2103,6 +2177,7 @@ object TunnelManager {
                     // a newer command took this switch's place (the run's own restart, a stop, another switch): the
                     // reconnect that asked for it is not made by it, and the bar does not wait for it
                     reconnecting.value = false
+                    proxyNext = false
                     return@withLock
                 }
                 val appContext = context.applicationContext
@@ -2196,6 +2271,13 @@ object TunnelManager {
             processIdentity = null
             nativeProcessPid = null
         }
+        if (params.proxy != null) {
+            leaveVpn(context)
+            if (params.proxy.password.isEmpty()) {
+                failStartLocked("proxy_password_error", "Ошибка: ${StopCause.PROXY_PASSWORD}")
+                return
+            }
+        }
         val hashList = runLinks(params)
 
         val jsHashMode = params.vkHashMode == CsqttConstants.VkAutoHash.MODE_AUTO_JS
@@ -2222,7 +2304,7 @@ object TunnelManager {
 
         val totalWorkers = coreStreams(params, hashList)
         val cmd = coreBaseCommand(
-            binaryPath, params, totalWorkers, effectiveAuthMode, ShareLink.SOCKET.takeIf { ShareManager.supported },
+            binaryPath, params, totalWorkers, effectiveAuthMode, ShareLink.SOCKET.takeIf { ShareManager.supported && params.proxy == null },
         ).toMutableList()
         // card p3-dns-question: whom the core asks when the server does not answer directly
         if (serverRun) NetworkDns.now(context)?.let { cmd.addAll(listOf("-network-dns", it)) }
@@ -2266,7 +2348,7 @@ object TunnelManager {
         pb.environment()[CsqttConstants.Tunnel.PROCESS_ENV_EVENTS] = "1"
         pb.environment()[CsqttConstants.Tunnel.PROCESS_ENV_OWNER_CONTROLS] = "1"
         pb.environment()["RAYON_NUM_THREADS"] = "2"
-        pb.environment().putAll(coreSecretEnv(params.connectionPassword, hashList, deviceKey))
+        pb.environment().putAll(coreSecretEnv(params.connectionPassword, hashList, deviceKey, params.proxy?.password.orEmpty()))
         pb.environment().putAll(coreLocaleEnv(android.os.LocaleList.getDefault().toLanguageTags()))
 
         val ticket = lifecycleState.reserveProcess(epoch, process == null)
@@ -2342,7 +2424,7 @@ object TunnelManager {
         if (screenWord.atStart() != null) activeScope.launch { tellScreen(identity) }
         // «Раздать VPN»: the shared network goes over before the VPN's own, or the answers to its guests would reach the
         // phone's kernel, which resets their connections
-        val shared = ShareManager.coreStarted()
+        val shared = if (params.proxy == null) ShareManager.coreStarted() else null
         config.value
             ?.trim()
             ?.takeIf { it.startsWith("TUNCONF:") }
@@ -3195,13 +3277,8 @@ object TunnelManager {
             dispatchTunnelStop(
                 preserveWifiAutoPause = preserveWifiAutoPause,
                 notifyController = notifyController,
-                stopVpn = {
-                    val stopIntent = Intent(ctx, TunVpnService::class.java).apply {
-                        action = "STOP"
-                        stampVpnIntent(this, identity?.generation ?: -1L)
-                    }
-                    try { ctx.startService(stopIntent) } catch (_: Exception) {}
-                },
+                // a run of «Только прокси» has no interface, and none is started to be stopped
+                stopVpn = { if (!proxyRun) stopVpnInterface(ctx, identity?.generation) },
                 stopController = {
                     val stopIntent = Intent(ctx, TunnelService::class.java).apply { action = "STOP" }
                     try { ctx.startService(stopIntent) } catch (_: Exception) {}
@@ -3860,6 +3937,8 @@ data class TunnelParams(
     // D2 (card p3-dtls-password-binding): this server and password had a session with keys bound to the password before
     // (BoundServers): the core never sends the password under a handshake's own keys (`-require-bind`)
     val serverBinds: Boolean = false,
+    // «Только прокси» (card p3-proxy-run): the core opens this port in place of the VPN interface; null — the VPN mode
+    val proxy: ProxyAccess? = null,
 )
 
 /**

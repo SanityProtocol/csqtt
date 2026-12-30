@@ -97,6 +97,9 @@ object TunnelEventParser {
         /** Card p3-dion: the run went on with the reserve [provider] (`vk` | `dion`) — the main one refused, [reason] its words. */
         data class Provider(val provider: String, val reason: String) : Event()
         data object TunLost : Event()
+
+        /** «Только прокси»: the port listens, or [error] says why it does not. */
+        data class Proxy(val error: String? = null) : Event()
     }
 
     fun parse(line: String): Event? {
@@ -152,6 +155,12 @@ object TunnelEventParser {
                 if (groups <= 0) null else Event.ServerLogins(json, groups)
             }
             "TUN_LOST" -> Event.TunLost
+            "PROXY" -> when {
+                payload.has("error") -> Event.Proxy(payload.optString("error"))
+                payload.has("listening") -> Event.Proxy()
+                // the first login of a run, for the screens
+                else -> null
+            }
             "DIAL" -> {
                 val port = payload.optInt("port", 0)
                 val ip = payload.optString("ip", "")

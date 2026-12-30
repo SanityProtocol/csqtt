@@ -18,12 +18,14 @@ import androidx.compose.ui.res.stringResource
 import androidx.core.content.ContextCompat
 import com.csqtt.client.AppOwners
 import com.csqtt.client.ProfileScope
+import com.csqtt.client.ProxyMode
 import com.csqtt.client.R
 import com.csqtt.client.SettingsStore
 import com.csqtt.client.TunnelManager
 import com.csqtt.client.TunnelStart
 import com.csqtt.client.connectionStore
 import com.csqtt.client.pickProfile
+import com.csqtt.client.reconnectRun
 import com.csqtt.client.startBlocker
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.first
@@ -34,9 +36,13 @@ import kotlinx.coroutines.withTimeoutOrNull
  * The app's one VPN start (§0 item 26, change 1; P3 §1.9): Android's notification permission, asked by Android itself,
  * then the VPN consent, then the connection's service. The C of «Главная» and a server card's «Подключиться» both start
  * here, in the shell — a first start from «Сервер», a new user's with no VPN consent yet, asks for it as the C's does.
- * [forget]: a stop drops a start that still waits for the consent's answer.
+ * [forget]: a stop drops a start that still waits for the consent's answer. [reconnect]: «Переподключить» — a run of «Только
+ * прокси» that goes over to the VPN asks for it first, and keeps running if the answer is no.
  */
-internal class VpnStart(val start: () -> Unit, val forget: () -> Unit)
+internal class VpnStart(val start: () -> Unit, val forget: () -> Unit, val reconnect: () -> Unit)
+
+/** What waits for the answer to Android's VPN question. */
+private enum class AfterConsent { Start, Reconnect }
 
 internal val LocalVpnStart = staticCompositionLocalOf<VpnStart> { error("the VPN start is the shell's") }
 
@@ -57,7 +63,7 @@ internal fun rememberVpnStart(): VpnStart {
     val startRefused = stringResource(R.string.home_start_refused)
     val vpnDenied = stringResource(R.string.home_vpn_denied)
     // a start asked for before the VPN question is still wanted when the screen was made again while Android asked (U4)
-    val afterConsent = rememberSaveable { mutableStateOf(false) }
+    val afterConsent = rememberSaveable { mutableStateOf<AfterConsent?>(null) }
 
     // on the app's scope: a start asked for goes out even if the screen goes the same moment (§4.2 rule 8)
     val startService = remember(store, fillSettings, startRefused) {
@@ -72,33 +78,43 @@ internal fun rememberVpnStart(): VpnStart {
             Unit
         }
     }
+    val goOn = remember(startService) {
+        { after: AfterConsent -> if (after == AfterConsent.Start) startService() else reconnectRun(context) }
+    }
     val consentAsk = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) {
-        if (afterConsent.value) {
-            afterConsent.value = false
-            if (vpnConsent(context) == null) startService() else messages.show(vpnDenied)
+        afterConsent.value?.let { after ->
+            afterConsent.value = null
+            if (vpnConsent(context) == null) goOn(after) else messages.show(vpnDenied)
         }
     }
-    val askVpnAndStart = remember(consentAsk, startService) {
-        {
-            val consent = vpnConsent(context)
-            if (consent != null) {
-                afterConsent.value = true
-                consentAsk.launch(consent)
-            } else {
-                startService()
+    val askVpnAnd = remember(consentAsk, goOn) {
+        { after: AfterConsent ->
+            TunnelManager.scope.launch(Dispatchers.Main) {
+                // a VPN run that reconnects holds the VPN already
+                val holds = after == AfterConsent.Reconnect && !TunnelManager.proxyRun
+                val consent = if (holds) null else ProxyMode.vpnQuestion(store.proxyMode.first()) { vpnConsent(context) }
+                if (consent == null) {
+                    goOn(after)
+                } else {
+                    afterConsent.value = after
+                    // the screen may have gone while the mode was read: then nobody is there to be asked
+                    runCatching { consentAsk.launch(consent) }.onFailure { afterConsent.value = null }
+                }
             }
+            Unit
         }
     }
     // whatever the answer, the start goes on: refused, the screen says what is lost
-    val notificationsAsk = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { askVpnAndStart() }
-    return remember(askVpnAndStart, notificationsAsk) {
+    val notificationsAsk = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { askVpnAnd(AfterConsent.Start) }
+    return remember(askVpnAnd, notificationsAsk) {
         VpnStart(
             start = {
                 val missing = Build.VERSION.SDK_INT >= 33 &&
                     ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
-                if (missing) notificationsAsk.launch(Manifest.permission.POST_NOTIFICATIONS) else askVpnAndStart()
+                if (missing) notificationsAsk.launch(Manifest.permission.POST_NOTIFICATIONS) else askVpnAnd(AfterConsent.Start)
             },
-            forget = { afterConsent.value = false },
+            forget = { afterConsent.value = null },
+            reconnect = { askVpnAnd(AfterConsent.Reconnect) },
         )
     }
 }
