@@ -180,7 +180,9 @@ impl Pace {
             return;
         }
         let took = (now - at).max(Duration::from_millis(1));
-        self.least = self.least.min(took);
+        // so few bytes make no queue that long: the way itself is longer now
+        let longer = self.losses.is_some() && self.window == Self::LEAST && took > self.least * 2 + Self::SLACK;
+        self.least = if longer { took } else { self.least.min(took) };
         let allowed = self.least * 2 + Self::SLACK;
         if took > allowed {
             let fits = self.window as f64 * allowed.as_secs_f64() / took.as_secs_f64();
@@ -945,12 +947,20 @@ pub(crate) mod tests {
         loses: u64,
         /// So many ms more, every other half second, with the order kept.
         swings: i64,
+        /// So many ms more from the first second on.
+        longer: i64,
+        /// Words of 500 bytes, so many ms apart, 60 of them; 0: 3 MB at once.
+        apart: i64,
     }
 
-    /// 3 MB up as [Stack::carry] sends them, on a clock of its own: how long it took in ms, and how many segments carried
+    impl Line {
+        const CLEAN: Self = Self { way: 50, loses: 0, swings: 0, longer: 0, apart: 0 };
+    }
+
+    /// An upload as [Stack::carry] sends it, on a clock of its own: how long it took in ms, and how many segments carried
     /// nothing new.
     fn upload(seed: u64, line: Line, mends: bool) -> (i64, usize) {
-        const SIZE: usize = 3_000_000;
+        let size = if line.apart > 0 { 60 * 500 } else { 3_000_000 };
         let mut dice = Dice(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
         let (own, target): (SocketAddrV4, SocketAddrV4) =
             ("10.66.67.2:2000".parse().unwrap(), format!("{TARGET}:22").parse().unwrap());
@@ -971,7 +981,7 @@ pub(crate) mod tests {
         let mut top = None::<u32>;
         let mut link = std::collections::BTreeMap::<(i64, usize, bool), Vec<u8>>::new();
         let (mut now, mut order, mut free, mut before) = (0i64, 0usize, 0i64, [0i64; 2]);
-        while heard < SIZE {
+        while heard < size {
             assert!(now < 600_000_000, "seed {seed}: it stands still at {heard}");
             let (at, moment) = (StackInstant::from_micros(now), start + Duration::from_micros(now as u64));
             while link.first_key_value().is_some_and(|(key, _)| key.0 <= now) {
@@ -986,8 +996,9 @@ pub(crate) mod tests {
                 let pace = pace.get_or_insert_with(|| Pace::new(near.send_capacity(), mends.then_some(near.losses())));
                 pace.lost(near.losses());
                 pace.heard(near.send_queue(), moment);
-                while near.can_send() && given < SIZE {
-                    let allowed = pace.room(near.send_queue()).min(SIZE - given);
+                let said = if line.apart > 0 { size.min((now / 1000 / line.apart + 1) as usize * 500) } else { size };
+                while near.can_send() && given < said {
+                    let allowed = pace.room(near.send_queue()).min(said - given);
                     if allowed == 0 {
                         break;
                     }
@@ -1018,7 +1029,8 @@ pub(crate) mod tests {
                     }
                     if dice.below(1000) >= line.loses {
                         order += 1;
-                        let mut comes = out + line.way * 500 + dice.below(5_000) as i64;
+                        let longer = if out >= 1_000_000 { line.longer * 500 } else { 0 };
+                        let mut comes = out + line.way * 500 + longer + dice.below(5_000) as i64;
                         if line.swings > 0 {
                             comes += if out / 500_000 % 2 == 1 { line.swings * 1000 } else { 0 };
                             comes = comes.max(before[usize::from(here)]);
@@ -1033,6 +1045,7 @@ pub(crate) mod tests {
                 .flatten()
                 .map(|delay| now + delay.total_micros() as i64)
                 .chain(link.first_key_value().map(|(key, _)| key.0))
+                .chain((line.apart > 0).then(|| (now / 1000 / line.apart + 1) * line.apart * 1000))
                 .min()
                 .expect("something is always to come")
                 .max(now + 1);
@@ -1047,7 +1060,7 @@ pub(crate) mod tests {
         const RUNS: usize = 24;
         for (way, loses) in [(40, 5), (40, 10), (150, 5), (150, 10)] {
             let sum = |mends| {
-                let one = |seed| upload(seed, Line { way, loses, swings: 0 }, mends);
+                let one = |seed| upload(seed, Line { way, loses, ..Line::CLEAN }, mends);
                 (1..=RUNS as u64).map(one).fold((0, 0), |sum, one| (sum.0 + one.0, sum.1 + one.1))
             };
             let (mending, waiting) = (sum(true), sum(false));
@@ -1058,11 +1071,25 @@ pub(crate) mod tests {
         }
     }
 
+    /// The way becomes 300 ms longer for good, as when the phone moves to a slower network: an upload finds its speed again, and
+    /// words a second apart do not each go twice.
+    #[test]
+    fn a_way_that_became_longer_is_learned() {
+        for seed in 1..=6 {
+            for way in [20, 50] {
+                let (took, _) = upload(seed, Line { way, longer: 300, ..Line::CLEAN }, true);
+                assert!(took < 10_000, "seed {seed}, {way} ms: 3 MB took {took} ms");
+            }
+            let (_, again) = upload(seed, Line { longer: 300, apart: 1000, ..Line::CLEAN }, true);
+            assert!(again < 6, "seed {seed}: {again} of 60 words went again");
+        }
+    }
+
     /// Nothing is lost, and the line's delay jumps by 100 ms and back: nothing goes again.
     #[test]
     fn what_is_only_late_does_not_go_again() {
         for (seed, mends) in [(1, true), (2, true), (3, true), (1, false)] {
-            assert_eq!(upload(seed, Line { way: 50, loses: 0, swings: 100 }, mends).1, 0, "seed {seed}, mends {mends}");
+            assert_eq!(upload(seed, Line { swings: 100, ..Line::CLEAN }, mends).1, 0, "seed {seed}, mends {mends}");
         }
     }
 

@@ -262,9 +262,9 @@ impl RttEstimator {
         self.rto = (self.srtt + margin).clamp(self.min_rto as u32, RTTE_MAX_RTO as u32) as u16;
     }
 
-    /// csqtt: new bytes are confirmed: the way carries again, whatever the timer had grown to.
+    /// csqtt: new bytes are confirmed: the way carries again, whatever the timer had grown to. The timeouts without a measurement
+    /// between them go on being counted: on a way that has become longer than the wait only they drop the old measurement.
     fn on_progress(&mut self) {
-        self.rto_count = 0;
         if self.have_measurement {
             self.set_rto();
         } else {

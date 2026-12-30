@@ -880,7 +880,10 @@ mod tests {
                         let table = self.proxy.table();
                         table.tcp.len() + table.udp.len()
                     };
-                    if held == 0 && self.proxy.visitors.available_permits() == limits(FILES).2 {
+                    let free = [&self.proxy.connections, &self.proxy.associations, &self.proxy.roomy, &self.proxy.visitors]
+                        .map(|places| places.available_permits());
+                    let (connections, associations, visitors) = limits(FILES);
+                    if held == 0 && free == [connections, associations, MAX_ROOMY, visitors] {
                         return;
                     }
                     tokio::time::sleep(Duration::from_millis(10)).await;
@@ -944,7 +947,6 @@ mod tests {
         }))
         .await;
         rig.nothing_held().await;
-        assert_eq!(rig.proxy.roomy.available_permits(), MAX_ROOMY);
         // the one name went to the run's resolver, through the tunnel
         assert_eq!(*lock(&rig.asked), [("site.example".to_owned(), RESOLVER.parse().unwrap())]);
         // the first login is said, the others not
