@@ -229,7 +229,8 @@ internal fun coreBaseCommand(
         )
     )
     if (params.proxy == null) addAll(listOf("-tun-uds", "csqtt_tun_uds")) else add("-proxy")
-    shareSocket?.let { addAll(listOf("-share-uds", it)) }
+    // guests are handed to the VPN interface, which a proxy has none of
+    shareSocket?.takeIf { params.proxy == null }?.let { addAll(listOf("-share-uds", it)) }
     add("-vk-hash-mode")
     add(params.vkHashMode)
     if (params.fingerprint.isNotEmpty()) {
@@ -1797,6 +1798,7 @@ object TunnelManager {
     private fun startTunVpnService(context: Context, intent: Intent) = ProxyMode.open(
         currentParams?.proxy,
         proxyNext,
+        configured = tunconfThisProcess.value,
         tellCore = { tellProxy(context, it, intent.getStringExtra("client_ip").orEmpty(), intent.getStringExtra("dns").orEmpty()) },
         startVpn = { context.startService(intent) },
     )
@@ -1806,8 +1808,6 @@ object TunnelManager {
 
     private fun tellProxy(context: Context, proxy: ProxyAccess, clientIp: String, dns: String) {
         val identity = processIdentity ?: return
-        // a config kept from the core before: this one does not know its address in the tunnel yet, and its port stays shut
-        if (!tunconfThisProcess.value) return
         activeScope.launch {
             proxyLines.withLock {
                 val settings = SettingsStore(context, ProfileScope.Run).vpnSettings.first()
@@ -2304,7 +2304,7 @@ object TunnelManager {
 
         val totalWorkers = coreStreams(params, hashList)
         val cmd = coreBaseCommand(
-            binaryPath, params, totalWorkers, effectiveAuthMode, ShareLink.SOCKET.takeIf { ShareManager.supported && params.proxy == null },
+            binaryPath, params, totalWorkers, effectiveAuthMode, ShareLink.SOCKET.takeIf { ShareManager.supported },
         ).toMutableList()
         // card p3-dns-question: whom the core asks when the server does not answer directly
         if (serverRun) NetworkDns.now(context)?.let { cmd.addAll(listOf("-network-dns", it)) }
@@ -2420,6 +2420,14 @@ object TunnelManager {
         resetWorkerRecoveryState()
         startLogReader(identity)
         scheduleStartupDiagnostic(identity)
+        if (waitsFor.value != null) {
+            activeScope.launch {
+                ProxyMode.startPaused(waits = { waitsFor.value != null }, gate = pausedForNoNetwork) { command ->
+                    syncNetworkPaused()
+                    writeProcessCommand(identity, command, "network_pause_command_error")
+                }
+            }
+        }
         // A1: a core starts with its rest traffic off; one started while the receiver said «on» is told so at once
         if (screenWord.atStart() != null) activeScope.launch { tellScreen(identity) }
         // «Раздать VPN»: the shared network goes over before the VPN's own, or the answers to its guests would reach the

@@ -35,11 +35,25 @@ internal object ProxyMode {
     /**
      * The one place where a run's front end is started, rebuilt or asked for again. [next]: a VPN run is on its way to the
      * proxy mode. Its interface may be gone to the other app already, and asking for it back would take that app's VPN.
+     * [configured]: this core has its config; told with one kept from the core before, it would open its port with no address in the tunnel.
      */
-    inline fun open(run: ProxyAccess?, next: Boolean, tellCore: (ProxyAccess) -> Unit, startVpn: () -> Unit) = when {
-        run != null -> tellCore(run)
+    inline fun open(run: ProxyAccess?, next: Boolean, configured: Boolean, tellCore: (ProxyAccess) -> Unit, startVpn: () -> Unit) = when {
+        run != null -> if (configured) tellCore(run) else Unit
         next -> Unit
         else -> startVpn()
+    }
+
+    /**
+     * A core that starts while the run waits for [OwnNetwork]: it was not there when the wait began, and that network works, so it
+     * would go to it. A wait that ends meanwhile may have ended before this pause was said: then the core goes on at once.
+     */
+    fun startPaused(waits: () -> Boolean, gate: NetworkPauseGate, tell: (String) -> Unit) {
+        if (!waits()) return
+        gate.pause()
+        tell("PAUSE")
+        if (waits()) return
+        gate.resume()
+        tell("RESUME")
     }
 
     /** Android's VPN question. [ask] takes the VPN from the app that holds it, so it is not called at all for a proxy. */

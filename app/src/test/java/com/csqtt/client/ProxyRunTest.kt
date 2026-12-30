@@ -26,21 +26,66 @@ class ProxyRunTest {
     fun `a proxy run tells its core and starts no VPN service`() {
         for (next in listOf(false, true)) {
             var told: ProxyAccess? = null
-            ProxyMode.open(proxy, next, tellCore = { told = it }, startVpn = { fail("the VPN service was started") })
+            ProxyMode.open(proxy, next, configured = true, tellCore = { told = it }, startVpn = { fail("the VPN service was started") })
             assertEquals(proxy, told)
+            // before its own config the core does not know its address in the tunnel: the port stays shut
+            ProxyMode.open(proxy, next, configured = false, tellCore = { fail("too early") }, startVpn = { fail("the VPN service was started") })
         }
     }
 
     @Test
     fun `a VPN run on its way to the proxy asks for no interface again`() {
-        ProxyMode.open(null, next = true, tellCore = { fail("the old core is no proxy") }, startVpn = { fail("the other app's VPN was taken") })
+        ProxyMode.open(null, next = true, configured = true, tellCore = { fail("the old core is no proxy") }, startVpn = { fail("the other app's VPN was taken") })
     }
 
     @Test
     fun `a VPN run starts its service as before`() {
         var started = 0
-        ProxyMode.open(null, next = false, tellCore = { fail("no proxy") }, startVpn = { started++ })
-        assertEquals(1, started)
+        for (configured in listOf(true, false)) ProxyMode.open(null, next = false, configured, tellCore = { fail("no proxy") }, startVpn = { started++ })
+        assertEquals(2, started)
+    }
+
+    /** The manager with a run that took [proxy], put there as a start puts it. */
+    private fun withRun(proxy: ProxyAccess?, then: () -> Unit) {
+        val install = TunnelManager::class.java.getDeclaredMethod("installRun", RunRead::class.java, TunnelParams::class.java).apply { isAccessible = true }
+        install.invoke(TunnelManager, null, params(proxy))
+        try {
+            then()
+        } finally {
+            install.invoke(TunnelManager, null, null)
+            TunnelManager.vpnReady.value = false
+        }
+    }
+
+    /** Everything our VPN service can say of an interface that went: nothing of it may stop the run or make it look off. */
+    private fun interfaceGoes() {
+        TunnelManager.onVpnTerminalFailure("отозвано", VpnFailureKind.PermissionRevoked)
+        TunnelManager.onVpnTerminalFailure("не построен")
+        for (kind in VpnFailureKind.entries) TunnelManager.onVpnRecoverableFailure("нет", kind)
+        assertNull(TunnelManager.failure.value)
+    }
+
+    @Test
+    fun `the late words of our interface do not reach a proxy run`() = withRun(proxy) {
+        TunnelManager.vpnReady.value = true
+        TunnelManager.onVpnInterfaceStopped()
+        interfaceGoes()
+        assertTrue("the port listens", TunnelManager.vpnReady.value)
+        TunnelManager.vpnReady.value = false
+        TunnelManager.onVpnInterfaceReady("10.8.0.1")
+        TunnelManager.onRoutingUpdated()
+        assertFalse("an interface is not the port", TunnelManager.vpnReady.value)
+    }
+
+    @Test
+    fun `the other app takes the VPN while the switch to the proxy is under way`() = withRun(null) {
+        TunnelManager.switchesTo(proxy)
+        TunnelManager.vpnReady.value = true
+        interfaceGoes()
+        TunnelManager.onVpnInterfaceStopped()
+        assertFalse("the old run's interface is gone, and it says so", TunnelManager.vpnReady.value)
+        TunnelManager.onVpnInterfaceReady("10.8.0.1")
+        assertFalse(TunnelManager.vpnReady.value)
     }
 
     @Test
@@ -71,15 +116,26 @@ class ProxyRunTest {
         assertEquals(4, Regex("TunVpnService::class").findAll(manager).count())
         assertEquals(3, Regex("""startTunVpnService\(ctx, """).findAll(manager).count())
         assertEquals(1, Regex("""startVpn = \{ context\.startService\(intent\) \}""").findAll(manager).count())
+        assertTrue(manager.contains("stopVpn = { if (!proxyRun) stopVpnInterface("))
+        assertTrue("our interface goes before the core starts", manager.contains("        if (params.proxy != null) {\n            leaveVpn(context)\n"))
+        assertTrue(manager.contains("if (event.error == null) onProxyListening() else handleCriticalError("))
+
+        val service = File(sources, "TunnelService.kt").readText()
+        // a start, and what a restore begins: each follows this app's own network by the mode it read
+        assertEquals(2, Regex("""followOwnNetwork\(read\.proxy != null\)""").findAll(service).count())
+        assertEquals(2, Regex("""followOwnNetwork\(false\)""").findAll(service).count())
+        assertTrue(service.contains("if (switching) TunnelManager.switchesTo(read.proxy)"))
+        assertTrue(service.contains("Boolean = !capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)"))
     }
 
     // ---- the core's start
 
     @Test
     fun `the core gets the proxy in place of the interface and its password in the environment alone`() {
-        val command = coreBaseCommand("core", params(proxy), 10, "vkcalls")
+        val command = coreBaseCommand("core", params(proxy), 10, "vkcalls", ShareLink.SOCKET)
         assertTrue("-proxy" in command)
         assertFalse("-tun-uds" in command)
+        assertFalse("its guests need the interface", "-share-uds" in command)
         assertFalse(command.any { it.contains(proxy.password) })
         assertEquals(proxy.password, coreSecretEnv("tunnel", listOf("a"), "", proxy.password)["CSQTT_PROXY_PASSWORD"])
 
@@ -192,6 +248,31 @@ class ProxyRunTest {
         own.sees(vpn = false)
         assertEquals(PhysicalNetworkTransition.AVAILABLE, networks.hold(own.waitsFor))
         assertTrue(networks.usable.value)
+    }
+
+    @Test
+    fun `a core that starts during the wait is paused, whatever the run was told before`() {
+        for (already in listOf(false, true)) {
+            val gate = NetworkPauseGate().apply { if (already) pause() }
+            val told = mutableListOf<String>()
+            ProxyMode.startPaused({ true }, gate, told::add)
+            assertEquals(listOf("PAUSE"), told)
+            assertTrue("the end of the wait resumes it", gate.resume())
+        }
+        ProxyMode.startPaused({ false }, NetworkPauseGate()) { fail("no wait, no word: $it") }
+    }
+
+    @Test
+    fun `a wait that ends while the core is told to pause leaves it running`() {
+        val gate = NetworkPauseGate()
+        val told = mutableListOf<String>()
+        var waits = true
+        ProxyMode.startPaused({ waits }, gate) {
+            told += it
+            waits = false
+        }
+        assertEquals(listOf("PAUSE", "RESUME"), told)
+        assertFalse(gate.isPaused())
     }
 
     @Test

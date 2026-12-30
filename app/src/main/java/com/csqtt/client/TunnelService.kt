@@ -52,6 +52,7 @@ private const val TUNNEL_NOTIFICATION_ID = CsqttConstants.Notifications.TUNNEL_N
 private const val NOTIFICATION_MIN_REBUILD_INTERVAL_MS = 5_000L
 private const val NETWORK_SWAP_SETTLE_MS = 4_000L
 private const val NETWORK_LOSS_GRACE_MS = 2_000L
+private const val OWN_NETWORK_SETTLES_MS = 500L
 // Network callbacks drive the Wi-Fi auto-pause; this poll is only a safety net. The pause now lasts as long as the
 // phone stays on Wi-Fi (hours), so a 1 s poll woke the app every second for all of it.
 private const val AUTO_PAUSE_WIFI_RECONCILE_MS = 15_000L
@@ -770,25 +771,57 @@ class TunnelService : Service() {
             if (ownNetworkCallback != null) return
             val own = OwnNetwork()
             // the first answer now, before the start looks for a network: the callback's comes a moment later
-            runCatching { connectivityManager.getNetworkCapabilities(connectivityManager.activeNetwork) }.getOrNull()?.let { own.sees(vpn = isVpn(it)) }
-            val callback = object : ConnectivityManager.NetworkCallback() {
-                override fun onCapabilitiesChanged(network: Network, capabilities: NetworkCapabilities) = told { own.sees(vpn = isVpn(capabilities)) }
-                override fun onBlockedStatusChanged(network: Network, blocked: Boolean) = told { own.blocks(blocked) }
-                override fun onLost(network: Network) = told { own.lost() }
-
-                private fun told(what: () -> Unit) = synchronized(ownNetworkLock) {
-                    if (ownNetworkCallback === this) {
-                        what()
-                        holdForOtherVpn(own.waitsFor)
-                    }
-                }
-            }
+            own.sees(vpn = goesThroughVpn())
+            val callback = if (Build.VERSION.SDK_INT >= 28) ownNetworkCallback(own) else vpnCallback(own)
             ownNetworkCallback = callback
             holdForOtherVpn(own.waitsFor)
-            runCatching { connectivityManager.registerDefaultNetworkCallback(callback) }
-                .onFailure { Log.w("TunnelService", "Unable to follow the app's own network", it) }
+            runCatching {
+                if (Build.VERSION.SDK_INT >= 28) {
+                    connectivityManager.registerDefaultNetworkCallback(callback)
+                } else {
+                    val vpns = NetworkRequest.Builder().addTransportType(NetworkCapabilities.TRANSPORT_VPN)
+                        .removeCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN).build()
+                    connectivityManager.registerNetworkCallback(vpns, callback)
+                }
+            }.onFailure { Log.w("TunnelService", "Unable to follow the app's own network", it) }
         }
     }
+
+    private fun ownNetworkCallback(own: OwnNetwork) = object : ConnectivityManager.NetworkCallback() {
+        override fun onCapabilitiesChanged(network: Network, capabilities: NetworkCapabilities) =
+            ownNetworkSays(this, own) { own.sees(vpn = isVpn(capabilities)) }
+        override fun onBlockedStatusChanged(network: Network, blocked: Boolean) = ownNetworkSays(this, own) { own.blocks(blocked) }
+        override fun onLost(network: Network) = ownNetworkSays(this, own) { own.lost() }
+    }
+
+    /**
+     * Android 8: whether its default callback follows this app's network or the system's could not be found out, so it is not
+     * asked. Each VPN that comes or goes is a reason to ask which network this app is on, once Android has settled it.
+     */
+    private fun vpnCallback(own: OwnNetwork) = object : ConnectivityManager.NetworkCallback() {
+        override fun onAvailable(network: Network) = look()
+        override fun onLost(network: Network) = look()
+
+        private fun look() {
+            val callback = this
+            serviceScope.launch {
+                delay(OWN_NETWORK_SETTLES_MS)
+                ownNetworkSays(callback, own) { own.sees(vpn = goesThroughVpn()) }
+            }
+        }
+    }
+
+    /** A callback that is followed no more says nothing. */
+    private fun ownNetworkSays(callback: ConnectivityManager.NetworkCallback, own: OwnNetwork, what: () -> Unit) =
+        synchronized(ownNetworkLock) {
+            if (ownNetworkCallback === callback) {
+                what()
+                holdForOtherVpn(own.waitsFor)
+            }
+        }
+
+    private fun goesThroughVpn(): Boolean =
+        runCatching { connectivityManager.getNetworkCapabilities(connectivityManager.activeNetwork) }.getOrNull()?.let(::isVpn) ?: false
 
     private fun isVpn(capabilities: NetworkCapabilities): Boolean = !capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
 
