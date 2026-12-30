@@ -11,7 +11,8 @@ fn zone() -> String {
     automatic_zone(Ipv4Addr::new(203, 0, 113, 7))
 }
 
-/// A server that answers a request beginning with `its` after `wait`, and is silent to any other, as a password's holder is.
+/// A server that answers a request made of `its` alone after `wait`, and is silent to any other, as a password's holder is:
+/// the check's random request must not pass for its own.
 async fn server(its: u8, says: &'static [u8], wait: Duration) -> u16 {
     let socket = UdpSocket::bind((OWN, 0)).await.unwrap();
     let port = socket.local_addr().unwrap().port();
@@ -20,7 +21,7 @@ async fn server(its: u8, says: &'static [u8], wait: Duration) -> u16 {
         loop {
             let (read, from) = socket.recv_from(&mut buffer).await.unwrap();
             assert_eq!(read, SHORT_LEN, "handed on as it was sealed");
-            if buffer[0] == its {
+            if buffer[..read] == [its; SHORT_LEN] {
                 tokio::time::sleep(wait).await;
                 socket.send_to(says, from).await.unwrap();
             }
