@@ -626,7 +626,7 @@ class VkAccessTest {
     @Test
     fun theHashesSheetSaysWhereToGetAHashUnderTheOwnHashesOnBothSheets() {
         runBlocking { own.saveVkAccess(VkAccess.Hashes) }
-        val hint = "Как получить: в VK — Звонки → Создать звонок → Скопировать ссылку."
+        val hint = "Или в самом VK: Звонки → Создать звонок → Скопировать ссылку."
         ActivityScenario.launch(MainActivity::class.java).use {
             for (profile in listOf(OWN, LINK)) {
                 runBlocking {

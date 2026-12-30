@@ -38,7 +38,7 @@ class RiskDialogSurvivesTest {
         fun noSystemPromptsOverTheApp() = ShellTestKit.noSystemPromptsOverTheApp()
 
         private const val SLOT = 18
-        private const val QUESTION = "входит в звонки от имени вашего аккаунта"
+        private const val QUESTION = "создаёт звонки и входит в них от имени вашего аккаунта"
         private const val HASHES = "По ссылкам"
         private const val AROUND = "Свой звонок"
     }
