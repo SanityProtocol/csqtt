@@ -1231,7 +1231,8 @@ async fn worker_loop(
         if context.paused.is_paused() {
             continue;
         }
-        // card p3-server-gone: a stream of a run that waits for its server takes a new allocation with the run's logins,
+        // cards p3-server-gone, p3-silent-path: a stream of a run that waits for its server, or whose connection the network
+        // forgot, takes a new allocation with the run's logins,
         // which is no failure of its own and no fault of the TURN host's
         if result.as_ref().err().is_some_and(crate::server_watch::is_renewal) {
             attempt = 0;

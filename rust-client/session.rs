@@ -1934,6 +1934,10 @@ async fn run_allocated_session(
             _ = config.repair.changed(config.id, repair_generation) => {
                 (Err(anyhow!("TARGET_REPAIR")), 0)
             }
+            // card p3-silent-path: the stream's way is dead, a new connection passes
+            _ = crate::server_watch::renewed(incarnation_id) => {
+                (Err(anyhow::Error::new(crate::server_watch::Renewal)), 0)
+            }
             // card p3-server-gone: the run waits for its server
             _ = crate::server_watch::gone_now() => {
                 (Ok(()), 3)

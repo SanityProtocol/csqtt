@@ -9,7 +9,12 @@
 //!   expected — the screen is on and one of streams 1–3 sends its silent audio (each answered), or the phone sent data since
 //!   the run last heard the server — and none came for [`QUIET`]. Then a roll call: every stream asks three times in 3 s;
 //!   still unanswered, every stream's relay is asked to renew the server's permission. No stream heard and a relay
-//!   answered: the server is gone. No relay answered either: VK's side or the network, left to the TURN layer.
+//!   answered: the server is gone. No relay answered either: the network, VK's side, or a dead way.
+//! - **A dead way** (card p3-silent-path): a router may forget the streams' connections while a new one passes; the TURN
+//!   layer alone took over 3 minutes to replace them. So a roll call no stream heard also asks a relay on a new
+//!   connection, before its last questions. That one answered and those not: one stream takes a new allocation, and once
+//!   it has its session, the streams still silent take theirs ([`Renewals`]). Not answered: the network is away, and
+//!   every stream stays as it is.
 //! - **The wait:** every stream ends its session and keeps its allocation; one stream at a time tries the handshake again
 //!   on its own ([`turn`]): [`FIRST_TRY`] after the verdict ([`FIRST_TRY_AFTER_NOTICE`] after the server's notice), then
 //!   [`TRY_GAP`] after each failed try for [`QUICK`], then [`TRY_GAP_LATER`]; a try at once when the tunnel becomes
@@ -34,6 +39,8 @@ pub const QUIET: Duration = Duration::from_secs(5);
 const TICK: Duration = Duration::from_secs(1);
 /// A roll call's questions, from its start; the relays are asked at the last of them if no stream heard by then.
 const PROBES: [Duration; 3] = [Duration::ZERO, Duration::from_millis(1_500), Duration::from_millis(3_000)];
+/// The new connection's answer is waited this long: it is in before the last questions go.
+const ANEW_WAIT: Duration = Duration::from_millis(1_400);
 /// A roll call's verdict, from its start.
 const VERDICT: Duration = Duration::from_millis(4_500);
 pub const FIRST_TRY: Duration = Duration::from_secs(1);
@@ -57,14 +64,14 @@ pub enum Cause {
     StartSilent,
 }
 
-/// The renewal of a stream's allocation while the run waits: the error its session ends with (the worker makes the new
-/// allocation at once and counts it as no failure).
+/// The renewal of a stream's allocation, while the run waits or its way is dead: the error its session ends with (the worker
+/// makes the new allocation at once and counts it as no failure).
 #[derive(Debug)]
 pub struct Renewal;
 
 impl std::fmt::Display for Renewal {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("ожидание сервера: поток берёт новую аллокацию")
+        f.write_str("поток берёт новую аллокацию")
     }
 }
 
@@ -92,6 +99,8 @@ struct Run {
     wait: Mutex<Wait>,
     /// a try ended, or the wait began or ended
     changed: Arc<Notify>,
+    /// the sessions (their incarnations) that end for a new allocation: the last word of the watcher's
+    renew: watch::Sender<Vec<u64>>,
     /// the run's pause, given by the watcher's start (tests have none: never paused)
     paused: OnceLock<Arc<PauseGate>>,
     /// tests: the roll calls the watcher started (M1's count)
@@ -105,6 +114,7 @@ impl Run {
             waiting: watch::channel(false).0,
             wait: Mutex::new(Wait::default()),
             changed: Arc::new(Notify::new()),
+            renew: watch::channel(Vec::new()).0,
             paused: OnceLock::new(),
             #[cfg(test)]
             roll_calls: std::sync::atomic::AtomicU64::new(0),
@@ -205,6 +215,7 @@ pub fn reset() {
     with_run(|run| {
         *run.lock() = Wait::default();
         run.waiting.send_replace(false);
+        run.renew.send_replace(Vec::new());
         run.roll_calls.store(0, Ordering::Relaxed);
     });
 }
@@ -225,6 +236,14 @@ pub async fn gone_now() {
         if waiting.changed().await.is_err() {
             return std::future::pending().await;
         }
+    }
+}
+
+/// Card p3-silent-path: resolves when the watcher tells this session to end for a new allocation.
+pub async fn renewed(incarnation: u64) {
+    let mut renew = with_run(|run| run.renew.subscribe());
+    if renew.wait_for(|sessions| sessions.contains(&incarnation)).await.is_err() {
+        std::future::pending::<()>().await;
     }
 }
 
@@ -409,8 +428,71 @@ pub(crate) enum Verdict {
     Gone,
     /// no stream heard, and no relay answered either
     NoRelay,
+    /// the same, while a relay answered a new connection before the last questions went
+    DeadWay,
     /// the tunnel stopped being wanted, the run paused, the server's word changed or no stream is left: no verdict
     Dropped,
+}
+
+/// A session and its count of packets heard, as [`Seen`] keeps them: stream, incarnation, count.
+type Heard = (usize, u64, u64);
+
+/// Card p3-silent-path: the new allocations a dead way costs. **One stream first** — the others, silent as they are, stay
+/// until it has its new session, so a way that let one datagram through and closed again costs one stream, not the run. A
+/// stream that is the only one left is not renewed: with no stream for 4 s the app restarts the core, with new logins.
+/// **The quota:** VK holds [`LOGIN_PLACES`] allocations a login on a relay, and one that a dead way left unreleased keeps its
+/// place for [`PLACE_KEPT`]. The first dead way in that time is always renewed, as the TURN layer would do it minutes later
+/// (a login whose places are all taken is then refused, as there: replaced by a new one, or tried again while it is the
+/// account's own); one more only while the streams, what they
+/// leave and what was left before have room in one login.
+#[derive(Default)]
+struct Renewals {
+    /// what each dead way left behind: when, and how many of one login's places
+    left: Vec<(Instant, usize)>,
+    /// the stream that went first (its old session), and every stream as it was at the verdict
+    first: Option<(usize, u64, Vec<Heard>)>,
+}
+
+const LOGIN_PLACES: usize = crate::worker::WORKERS_PER_CREDENTIAL;
+const PLACE_KEPT: Duration = Duration::from_secs(600);
+
+impl Renewals {
+    fn allowed(&mut self, now: Instant, streams: usize) -> bool {
+        self.left.retain(|(at, _)| now.saturating_duration_since(*at) < PLACE_KEPT);
+        if self.left.is_empty() {
+            // a first stream that never came back holds up no later dead way
+            self.first = None;
+        }
+        let left: usize = self.left.iter().map(|(_, places)| places).sum();
+        let places = streams.min(LOGIN_PLACES);
+        streams > 1 && self.first.is_none() && (left == 0 || left + 2 * places <= LOGIN_PLACES)
+    }
+
+    /// The way is dead: the session that ends first.
+    fn begin(&mut self, now: Instant, streams: Vec<Heard>) -> Option<u64> {
+        if streams.len() < 2 {
+            return None; // the others ended while the roll call ran
+        }
+        let (id, incarnation, _) = *streams.iter().min()?;
+        self.left.push((now, streams.len().min(LOGIN_PLACES)));
+        self.first = Some((id, incarnation, streams));
+        Some(incarnation)
+    }
+
+    /// The first stream has its new session: the sessions still as silent as they were, to end now.
+    fn follow(&mut self, streams: &[Heard]) -> Vec<u64> {
+        let Some((id, old, silent)) = &self.first else { return Vec::new() };
+        if !streams.iter().any(|(stream, incarnation, _)| stream == id && incarnation != old) {
+            return Vec::new();
+        }
+        let rest = streams.iter().filter(|stream| silent.contains(stream)).map(|(_, incarnation, _)| *incarnation).collect();
+        self.first = None;
+        rest
+    }
+}
+
+fn renew(sessions: Vec<u64>) {
+    with_run(|run| run.renew.send_replace(sessions));
 }
 
 /// Card p3-server-gone: the run's watcher. Parks on its words while it has nothing to watch — the server takes no call
@@ -427,10 +509,15 @@ pub async fn watch(dispatcher: Arc<Dispatcher>, stats: Arc<Stats>, paused: Arc<P
     // since when an answer has been expected and none came; whether data went since the run last heard
     let mut expected: Option<Instant> = None;
     let mut data_unanswered = false;
+    let mut renewals = Renewals::default();
     loop {
         let server = *words.server.borrow_and_update();
         let wanted = demand.is_wanted();
         let is_waiting = *waiting.borrow_and_update();
+        if is_waiting {
+            // every stream ends its session for the wait, which renews by its own rule
+            renewals.first = None;
+        }
         if !server || !wanted || is_waiting {
             expected = None;
             data_unanswered = false;
@@ -455,6 +542,12 @@ pub async fn watch(dispatcher: Arc<Dispatcher>, stats: Arc<Stats>, paused: Arc<P
             _ = waiting.changed() => continue,
         }
         let streams = dispatcher.streams();
+        if renewals.first.is_some() {
+            let rest = renewals.follow(&counts(&streams).collect::<Vec<_>>());
+            if !rest.is_empty() {
+                renew(rest);
+            }
+        }
         let now_up = stats.total_bytes_up.load(Ordering::Relaxed);
         let up_moved = std::mem::replace(&mut up, now_up) != now_up;
         let moved = seen.moved(&streams);
@@ -481,10 +574,17 @@ pub async fn watch(dispatcher: Arc<Dispatcher>, stats: Arc<Stats>, paused: Arc<P
         crate::log_error!("[СЕРВЕР] Ответа сервера нет {} с — проверка потоков", QUIET.as_secs());
         #[cfg(test)]
         with_run(|run| run.roll_calls.fetch_add(1, Ordering::Relaxed));
-        match roll_call(&dispatcher, &paused, &mut words, &cancel).await {
+        let may_renew = renewals.allowed(now, streams.len());
+        match roll_call(&dispatcher, &paused, &mut words, may_renew, &cancel).await {
             Verdict::Gone => gone(Cause::Silent),
             Verdict::Alive => crate::log_error!("[СЕРВЕР] Сервер ответил на проверку"),
             Verdict::NoRelay => crate::log_error!("[СЕРВЕР] Не отвечают ни сервер, ни VK — проверка сети"),
+            Verdict::DeadWay => {
+                if let Some(first) = renewals.begin(Instant::now(), counts(&dispatcher.streams()).collect()) {
+                    crate::log_error!("[СЕРВЕР] Прежние подключения к VK молчат, новое проходит: потоки переподключаются");
+                    renew(vec![first]);
+                }
+            }
             Verdict::Dropped => {}
         }
         seen = Seen::of(&dispatcher.streams());
@@ -493,16 +593,21 @@ pub async fn watch(dispatcher: Arc<Dispatcher>, stats: Arc<Stats>, paused: Arc<P
 }
 
 /// Every stream asks the server three times in 3 s; at 3 s, unanswered, every relay is asked to renew the server's
-/// permission (the request libwebrtc repeats every 240 s); the verdict at 4.5 s.
+/// permission (the request libwebrtc repeats every 240 s); the verdict at 4.5 s. With `may_renew`, at the second question
+/// still unheard, a relay is asked on a new connection: answered before the last questions go, it says of their silence
+/// that the way is dead, not the network.
 pub(crate) async fn roll_call(
     dispatcher: &Dispatcher,
     paused: &PauseGate,
     words: &mut crate::call_traffic::Words,
+    may_renew: bool,
     cancel: &CancellationToken,
 ) -> Verdict {
     let started = Instant::now();
     let base = Seen::of(&dispatcher.streams());
     let mut asked = Vec::new();
+    let mut anew: Option<tokio::task::JoinHandle<bool>> = None;
+    let mut passes = false;
     for (index, at) in PROBES.iter().enumerate() {
         tokio::select! {
             _ = cancel.cancelled() => return Verdict::Dropped,
@@ -514,6 +619,15 @@ pub(crate) async fn roll_call(
         }
         if base.moved(&streams) {
             return Verdict::Alive;
+        }
+        if index == 1 && may_renew && let Some(stream) = streams.iter().min_by_key(|stream| stream.channels.id) {
+            let allocation = stream.channels.allocation.clone();
+            anew = Some(tokio::spawn(async move { allocation.relay_answers_anew(ANEW_WAIT).await }));
+        }
+        if index + 1 == PROBES.len()
+            && let Some(answer) = anew.take()
+        {
+            passes = answer.await.unwrap_or(false);
         }
         for stream in streams.iter() {
             dispatcher.probe(stream).await;
@@ -537,6 +651,8 @@ pub(crate) async fn roll_call(
     }
     if asked.iter().any(|(allocation, baseline)| allocation.permission_answered_since(*baseline)) {
         Verdict::Gone
+    } else if passes {
+        Verdict::DeadWay
     } else {
         Verdict::NoRelay
     }
@@ -548,6 +664,52 @@ mod tests {
 
     fn next_try() -> Option<Instant> {
         with_run(|run| run.lock().next_try)
+    }
+
+    /// Card p3-silent-path: a dead way costs the lowest stream first; the others follow once it has its new session, and only
+    /// those that heard nothing meanwhile.
+    #[test]
+    fn a_dead_way_renews_one_stream_and_then_the_silent_rest() {
+        let mut renewals = Renewals::default();
+        let now = Instant::now();
+        assert!(renewals.allowed(now, 3));
+        assert_eq!(renewals.begin(now, vec![(2, 12, 5), (1, 11, 7), (3, 13, 9)]), Some(11));
+        assert!(!renewals.allowed(now, 3), "a second stream went before the first was back");
+        assert!(renewals.follow(&[(1, 11, 7), (2, 12, 5), (3, 13, 9)]).is_empty(), "the first is not back: its old session");
+        assert!(renewals.follow(&[(2, 12, 5), (3, 13, 9)]).is_empty(), "the first is not back: no session");
+        // back; stream 3 heard the server meanwhile and stays
+        assert_eq!(renewals.follow(&[(2, 12, 5), (3, 13, 10), (1, 21, 0)]), [12]);
+        assert!(renewals.follow(&[(2, 12, 5), (1, 21, 0)]).is_empty(), "said once");
+        assert_eq!(Renewals::default().begin(now, vec![(1, 11, 7)]), None, "the only stream left was renewed");
+    }
+
+    /// Silence after silence stays within one login's 10 places, what the dead ways left counted with the streams that live:
+    /// 3 quiet streams are renewed twice in ten minutes, a loading run once; then the TURN layer acts alone. A lone stream
+    /// never.
+    #[test]
+    fn dead_ways_in_a_row_stay_within_one_logins_streams() {
+        for (streams, most) in [(1usize, 0), (2, 4), (3, 2), (10, 1), (20, 1)] {
+            let mut renewals = Renewals::default();
+            let start = Instant::now();
+            let run = || (1..=streams).map(|id| (id, id as u64, 0)).collect::<Vec<_>>();
+            let mut rounds = 0;
+            for second in (0..599).step_by(15) {
+                let now = start + Duration::from_secs(second);
+                if renewals.allowed(now, streams) {
+                    renewals.begin(now, run());
+                    renewals.follow(&[(1, 100, 0)]);
+                    rounds += 1;
+                }
+            }
+            assert_eq!(rounds, most, "{streams} streams");
+            assert_eq!(renewals.allowed(start + PLACE_KEPT, streams), streams > 1, "{streams} streams: 10 minutes on");
+        }
+        // a first stream that never comes back: nothing more for 10 minutes, then again
+        let mut renewals = Renewals::default();
+        let start = Instant::now();
+        assert_eq!(renewals.begin(start, vec![(1, 11, 7), (2, 12, 5)]), Some(11));
+        assert!(!renewals.allowed(start + PLACE_KEPT - Duration::from_secs(1), 2));
+        assert!(renewals.allowed(start + PLACE_KEPT, 2));
     }
 
     /// The wait begins once whatever said it; its first try 1 s on (2 s after the server's notice); a TUNCONF ends it.

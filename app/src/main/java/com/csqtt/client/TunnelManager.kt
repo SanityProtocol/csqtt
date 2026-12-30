@@ -160,7 +160,8 @@ internal fun downlinkRecordKey(lineTrim: String): String? = when {
 /**
  * Card p3-server-gone (plan §2.6): «Логи»'s record of the core's line on the run's wait for its server — its key and whether
  * it is a fault — or null: the wait's start (a roll call or a start nothing answered: a fault; the server's own notice: none),
- * its end, and a roll call that heard neither the server nor VK. The core's lines on its tries and roll calls are not
+ * its end, a roll call that heard neither the server nor VK, and one that found the streams' connections dead while a new one
+ * passes (card p3-silent-path). The core's lines on its tries and roll calls are not
  * recorded; a failed try's DTLS line is, as any stream's (review B's F5; [HandshakeRetries]).
  */
 internal fun serverWaitRecord(lineTrim: String): Pair<String, Boolean>? = when {
@@ -170,6 +171,7 @@ internal fun serverWaitRecord(lineTrim: String): Pair<String, Boolean>? = when {
     lineTrim.endsWith("— ожидание сервера") -> "server_wait" to true
     lineTrim.startsWith("[СЕРВЕР] Сервер снова отвечает") -> "server_back" to false
     lineTrim.startsWith("[СЕРВЕР] Не отвечают ни сервер, ни VK") -> "server_no_answer" to false
+    lineTrim.startsWith("[СЕРВЕР] Прежние подключения к VK молчат") -> "server_dead_way" to false
     else -> null
 }
 

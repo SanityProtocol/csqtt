@@ -227,6 +227,8 @@ pub struct TurnAllocation {
     outbound_queue: Option<Arc<OutboundQueue>>,
     outbound_writer: Mutex<Option<JoinHandle<()>>>,
     deallocated: AtomicBool,
+    /// Card p3-silent-path: where the allocation was made, to ask the same relay on a new connection
+    way: (TurnEndpoint, crate::dpi_split::DpiSplit),
 }
 
 pub struct TurnConnectTarget<'a> {
@@ -411,6 +413,8 @@ impl TurnAllocation {
         )?;
         let (outbound, inbound, server, transport) = connect_transport(&endpoints, target.dpi_split).await?;
         crate::log_error!("[TURN] Транспорт: {}", transport.as_str());
+        let endpoint = endpoints.iter().find(|endpoint| endpoint.transport == transport).unwrap_or(&endpoints[0]);
+        let way = (endpoint.clone(), target.dpi_split);
         let control_transport = if transport == TurnWireTransport::Udp {
             TurnControlTransport::Datagram
         } else {
@@ -475,6 +479,7 @@ impl TurnAllocation {
             outbound_queue,
             outbound_writer: Mutex::new(outbound_writer),
             deallocated: AtomicBool::new(false),
+            way,
         });
         allocation.core.set_look(target.look);
         if control_transport == TurnControlTransport::Datagram {
@@ -815,6 +820,11 @@ impl TurnAllocation {
         let snapshot = self.shared.snapshot.borrow();
         let completion = snapshot.completion(METHOD_CREATE_PERMISSION);
         completion.sequence > baseline && completion.status == 0 && completion.stun_code == 0
+    }
+
+    /// Card p3-silent-path: whether this allocation's relay answers a connection made now.
+    pub(crate) async fn relay_answers_anew(&self, wait: Duration) -> bool {
+        crate::ping::relay_answers(&self.way.0, self.way.1, wait).await
     }
 
     fn ensure_open(&self) -> Result<()> {

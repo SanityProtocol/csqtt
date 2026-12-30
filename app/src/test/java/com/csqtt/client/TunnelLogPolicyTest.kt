@@ -25,6 +25,7 @@ class TunnelLogPolicyTest {
         assertEquals("server_wait" to false, serverWaitRecord("[СЕРВЕР] Сервер сообщил об остановке — ожидание сервера"))
         assertEquals("server_back" to false, serverWaitRecord("[СЕРВЕР] Сервер снова отвечает (ожидание 12 с) — потоки подключаются"))
         assertEquals("server_no_answer" to false, serverWaitRecord("[СЕРВЕР] Не отвечают ни сервер, ни VK — проверка сети"))
+        assertEquals("server_dead_way" to false, serverWaitRecord("[СЕРВЕР] Прежние подключения к VK молчат, новое проходит: потоки переподключаются"))
         // the tries and the roll calls stay in the core's own log
         assertEquals(null, serverWaitRecord("[СЕРВЕР] Сервер пока не отвечает (попытка 2), следующая через 4 с"))
         assertEquals(null, serverWaitRecord("[СЕРВЕР] Ответа сервера нет 5 с — проверка потоков"))

@@ -6619,11 +6619,14 @@ async fn a_message_the_owner_writes_reaches_a_connected_phone_at_once() {
 
 /// A relay whose way to the server can be cut both ways while it keeps answering its client's TURN requests (`data`) — the
 /// server down, or unreachable from VK's side, with VK's side well — or that stops answering anything (`all`): VK's side
-/// or the network gone. It counts the Allocate requests it sees, from its client and from any new one.
+/// or the network gone. It counts the signed Allocate requests it sees, from its client and from any new one; an unsigned one on a
+/// new connection is answered with its realm, as a relay does (card p3-silent-path).
 #[derive(Default)]
 struct RelayCut {
     data: AtomicBool,
     all: AtomicBool,
+    /// the client's way dead both ways, a new connection answered: a router that forgot it (card p3-silent-path)
+    old: AtomicBool,
     allocates: AtomicU64,
     /// the client's address and its channel, once bound: a case passes datagrams to the client through them
     client: std::sync::OnceLock<(SocketAddr, u16)>,
@@ -6653,6 +6656,17 @@ async fn relay_turn_channel_that_can_be_cut(relay: Arc<UdpSocket>, peer: SocketA
                 let (length, source) = received.unwrap();
                 let wire = &buffer[..length];
                 if cut.all.load(Ordering::Acquire) {
+                    continue;
+                }
+                if source != client
+                    && let Some((3, transaction, false)) = crate::turn_core::ping_wire::relay::request_of(wire)
+                {
+                    // an unsigned Allocate on a new connection: the relay names itself and allocates nothing
+                    let named = crate::turn_core::ping_wire::relay::challenge(3, transaction, b"okcdn.ru", b"n1");
+                    relay.send_to(&named, source).await.unwrap();
+                    continue;
+                }
+                if cut.old.load(Ordering::Acquire) {
                     continue;
                 }
                 if source == client
@@ -6994,7 +7008,44 @@ async fn a_silent_relay_is_no_server_gone() {
     tokio::time::sleep(Duration::from_secs(14)).await;
     assert!(crate::server_watch::roll_calls() >= 1, "no roll call ran: the case would hold nothing (review B's F8)");
     assert!(!crate::server_watch::waiting(), "a silent relay read as a gone server");
+    // card p3-silent-path: no new connection passes either: the stream keeps its allocation for the network's return
+    assert!(!run.session.is_finished(), "the network away: the stream gave its allocation up");
+    run.cut.all.store(false, Ordering::Release);
+    tokio::time::sleep(Duration::from_secs(8)).await;
+    assert_eq!(run.dispatcher.active_count(), 1);
+    assert_eq!(run.cut.allocates.load(Ordering::Acquire), 1, "back on the same allocation");
     run.end().await;
+}
+
+/// Card p3-silent-path: the streams' connections forgotten on the way while a new one passes — at the first roll call stream 1
+/// ends its session for a new allocation and stream 2 stays; once stream 1 has a session again, stream 2 is told to follow.
+/// The run does not wait for its server. (Stream 2 is stream 1's double: it hears nothing of its own.)
+#[tokio::test]
+#[ignore = "requires ci/e2e-server.sh up and CSQTT_E2E_PEER"]
+async fn a_forgotten_connection_is_replaced_at_the_first_roll_call() {
+    let Some(peer) = e2e_peer("CSQTT_E2E_PEER") else { return };
+    let mut run = a_gone_run(peer, 20_261_230, false).await;
+    assert!(run.tunconf_within(Duration::from_secs(12)).await.starts_with("TUNCONF:"));
+    run.until(Duration::from_secs(5), "the stream registers", || run.dispatcher.active_count() == 1).await;
+    let mut double = run.dispatcher.streams()[0].channels.clone();
+    (double.id, double.incarnation_id) = (2, u64::MAX);
+    run.dispatcher.register(double.clone());
+    run.cut.old.store(true, Ordering::Release);
+    let result = tokio::time::timeout(Duration::from_secs(16), &mut run.session)
+        .await
+        .expect("the stream kept its dead connection")
+        .expect("the session panicked");
+    let error = result.expect_err("a dead way ends the session for a new allocation");
+    assert!(crate::server_watch::is_renewal(&error), "{error:#}");
+    assert!(!crate::server_watch::waiting(), "a dead way read as a gone server");
+    let follows = crate::server_watch::renewed(u64::MAX);
+    tokio::pin!(follows);
+    assert!(tokio::time::timeout(Duration::from_secs(3), &mut follows).await.is_err(), "stream 2 went before stream 1 was back");
+    (double.id, double.incarnation_id) = (1, u64::MAX - 1);
+    run.dispatcher.register(double);
+    tokio::time::timeout(Duration::from_secs(3), follows).await.expect("stream 2 was left on its dead connection");
+    run.cancel.cancel();
+    run.relay_stop.cancel();
 }
 
 /// Card p3-server-gone (plan §2.1): a roll call to a live server is answered by its own questions — with the screen off no
@@ -7014,6 +7065,7 @@ async fn a_roll_call_to_a_live_server_is_answered_by_its_questions() {
         &run.dispatcher,
         &crate::worker::PauseGate::new(),
         &mut words,
+        true,
         &run.cancel,
     )
     .await;
@@ -7044,7 +7096,8 @@ async fn m1_a_lossy_way_to_a_live_server() {
     }
     let roll_calls = crate::server_watch::roll_calls();
     let allocates = run.cut.allocates.load(Ordering::Acquire);
-    println!("M1: {secs} s at rest, screen on, 1 stream: roll calls {roll_calls}, waits {waits}, allocations {allocates}");
+    let renewed = run.session.is_finished();
+    println!("M1: {secs} s at rest, screen on, 1 stream: roll calls {roll_calls}, waits {waits}, allocations {allocates}, renewed {renewed}");
     if std::env::var("CSQTT_E2E_SOAK_NO_WAIT").as_deref() == Ok("1") {
         assert_eq!(waits, 0, "a live server was taken for gone ({roll_calls} roll calls)");
     }
