@@ -12,6 +12,7 @@ import androidx.datastore.preferences.core.longPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.core.stringSetPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
+import androidx.datastore.preferences.preferencesDataStoreFile
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -398,7 +399,10 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
 
         private val Context.dataStore by preferencesDataStore(
             "settings",
-            produceMigrations = { context -> listOf(StoreMigrations(RuDomains.of(context).toSet())) },
+            produceMigrations = { context ->
+                finishInterruptedSave(context.preferencesDataStoreFile("settings"))   // before the store's first read
+                listOf(StoreMigrations(RuDomains.of(context).toSet()))
+            },
         )
         private val ACTIVE_PROFILE = intPreferencesKey("active_profile")
         // The connection (card p3-list-notes): the profile a start connects and «Главная» shows as chosen. Written by a
