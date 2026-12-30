@@ -19,6 +19,8 @@ use crate::wire::{
 };
 
 mod congestion;
+// csqtt: everything of it is marked so in this file
+mod recovery;
 
 macro_rules! tcp_trace {
     ($($arg:expr),*) => (net_log!(trace, $($arg),*));
@@ -179,6 +181,8 @@ struct RttEstimator {
     min_rto: u16,
     /// RTO used until the first RTT measurement has been made.
     initial_rto: u16,
+    /// csqtt: the wait over the measured time, at least.
+    margin: u32,
     timestamp: Option<(Instant, TcpSeqNumber)>,
     max_seq_sent: Option<TcpSeqNumber>,
     rto_count: u8,
@@ -193,6 +197,7 @@ impl Default for RttEstimator {
             rto: RTTE_INITIAL_RTO,
             min_rto: RTTE_MIN_RTO,
             initial_rto: RTTE_INITIAL_RTO,
+            margin: RTTE_MIN_MARGIN,
             timestamp: None,
             max_seq_sent: None,
             rto_count: 0,
@@ -207,6 +212,7 @@ impl RttEstimator {
             rto: self.initial_rto,
             min_rto: self.min_rto,
             initial_rto: self.initial_rto,
+            margin: self.margin,
             ..Self::default()
         };
     }
@@ -238,8 +244,7 @@ impl RttEstimator {
         }
 
         // RFC 6298 (2.2), (2.3)
-        let margin = RTTE_MIN_MARGIN.max(self.rttvar * RTTE_K);
-        self.rto = (self.srtt + margin).clamp(self.min_rto as u32, RTTE_MAX_RTO as u32) as u16;
+        self.set_rto();
 
         self.rto_count = 0;
 
@@ -250,6 +255,21 @@ impl RttEstimator {
             self.rttvar,
             self.rto
         );
+    }
+
+    fn set_rto(&mut self) {
+        let margin = self.margin.max(self.rttvar * RTTE_K);
+        self.rto = (self.srtt + margin).clamp(self.min_rto as u32, RTTE_MAX_RTO as u32) as u16;
+    }
+
+    /// csqtt: new bytes are confirmed: the way carries again, whatever the timer had grown to.
+    fn on_progress(&mut self) {
+        self.rto_count = 0;
+        if self.have_measurement {
+            self.set_rto();
+        } else {
+            self.rto = self.initial_rto;
+        }
     }
 
     fn on_send(&mut self, timestamp: Instant, seq: TcpSeqNumber) {
@@ -554,6 +574,8 @@ pub struct Socket<'a> {
     local_rx_dup_acks: u8,
     /// If a fast retransmit needs to occur
     pending_fast_retransmit: bool,
+    /// csqtt
+    recovery: recovery::Recovery,
 
     /// Duration for Delayed ACK. If None no ACKs will be delayed.
     ack_delay: Option<Duration>,
@@ -645,6 +667,7 @@ impl<'a> Socket<'a> {
             local_rx_last_seq: None,
             local_rx_dup_acks: 0,
             pending_fast_retransmit: false,
+            recovery: Default::default(),
             ack_delay: Some(ACK_DELAY_DEFAULT),
             ack_delay_timer: AckDelayTimer::Idle,
             challenge_ack_timer: Instant::from_secs(0),
@@ -889,6 +912,18 @@ impl<'a> Socket<'a> {
         self.rtte.initial_rto = initial_rto;
     }
 
+    /// csqtt: what is lost goes again by what the receiver says it has, and the timer waits the measured time and at least 200 ms
+    /// more, as Linux does. Off, the socket sends as the library does.
+    pub fn set_loss_recovery(&mut self, on: bool) {
+        self.recovery.on = on;
+        (self.rtte.margin, self.rtte.min_rto) = if on { (200, 200) } else { (RTTE_MIN_MARGIN, RTTE_MIN_RTO) };
+    }
+
+    /// csqtt: times something was lost so far, with the recovery on.
+    pub fn losses(&self) -> u32 {
+        self.recovery.losses
+    }
+
     /// Enable or disable Nagle's Algorithm.
     ///
     /// Also known as "tinygram prevention". By default, it is enabled.
@@ -993,6 +1028,7 @@ impl<'a> Socket<'a> {
         self.state = State::Closed;
         self.timer = Timer::new();
         self.rtte.reset();
+        self.recovery.reset();
         self.assembler = Assembler::new();
         self.tx_buffer.clear();
         self.rx_buffer.clear();
@@ -2201,7 +2237,11 @@ impl<'a> Socket<'a> {
                         }
                     );
 
-                    if self.local_rx_dup_acks == 3 {
+                    // csqtt: the recovery does not go by the timer's fast resend
+                    if self.local_rx_dup_acks == 3 && self.recovery.on {
+                        let top = self.rtte.max_seq_sent.unwrap_or(self.remote_last_seq);
+                        self.recovery.thrice(ack_number, top);
+                    } else if self.local_rx_dup_acks == 3 {
                         self.timer.set_for_fast_retransmit();
                         net_debug!("started fast retransmit");
                     }
@@ -2247,6 +2287,27 @@ impl<'a> Socket<'a> {
             // deallocated from the buffer.
             if self.remote_last_seq < self.local_seq_no {
                 self.remote_last_seq = self.local_seq_no
+            }
+
+            // csqtt
+            if self.recovery.on {
+                if ack_len > 0 {
+                    self.rtte.on_progress();
+                }
+                let top = self.rtte.max_seq_sent.unwrap_or(self.remote_last_seq);
+                self.recovery.heard(recovery::Heard {
+                    now: cx.now(),
+                    first: ack_number,
+                    top,
+                    ranges: &repr.sack_ranges,
+                    advanced: ack_len > 0,
+                    mss: self.remote_mss,
+                    late: Duration::from_millis(if self.rtte.have_measurement {
+                        self.rtte.srtt as u64 / 4
+                    } else {
+                        0
+                    }),
+                });
             }
         }
 
@@ -2386,6 +2447,10 @@ impl<'a> Socket<'a> {
     fn seq_to_transmit(&self, cx: &mut Context) -> bool {
         // Fast retransmits should always send, even if later congestion checks would disallow
         if self.pending_fast_retransmit && !self.tx_buffer.is_empty() {
+            return true;
+        }
+        // csqtt
+        if self.recovery.gap(self.local_seq_no, 1).is_some() {
             return true;
         }
 
@@ -2573,6 +2638,11 @@ impl<'a> Socket<'a> {
                 // had sent them. This will cause all data in the queue
                 // to be sent again.
                 self.remote_last_seq = self.local_seq_no;
+                // csqtt
+                if self.recovery.on {
+                    let top = self.rtte.max_seq_sent.unwrap_or(self.local_seq_no);
+                    self.recovery.timer(top);
+                }
 
                 // Inform RTTE, so that it can can handle RTO backoff
                 self.rtte.on_rto();
@@ -2669,6 +2739,8 @@ impl<'a> Socket<'a> {
         };
 
         let mut is_zero_window_probe = false;
+        // csqtt
+        let mut resent = false;
 
         #[cfg_attr(
             not(feature = "segmentation-offload"),
@@ -2725,7 +2797,14 @@ impl<'a> Socket<'a> {
                 let local_mss = cx.ip_mtu() - ip_repr.header_len() - TCP_HEADER_LEN;
                 let effective_mss = local_mss.min(self.remote_mss).saturating_sub(options_len);
 
-                let offset = if self.pending_fast_retransmit {
+                let offset = if let Some((at, size)) = self.recovery.gap(self.local_seq_no, effective_mss) {
+                    let offset = at - self.local_seq_no;
+                    repr.seq_number = at;
+                    repr.payload = self.tx_buffer.get_allocated(offset, size);
+                    resent = true;
+
+                    offset
+                } else if self.pending_fast_retransmit {
                     let size = effective_mss.min(self.tx_buffer.len());
                     repr.seq_number = self.local_seq_no;
                     repr.payload = self.tx_buffer.get_allocated(0, size);
@@ -2884,6 +2963,14 @@ impl<'a> Socket<'a> {
 
         // We have successfully emitted, if this was a fast retransmission it is not pending anymore
         self.pending_fast_retransmit = false;
+        // csqtt
+        if resent {
+            self.recovery.sent(repr.seq_number + repr.segment_len());
+            self.rtte.on_retransmit();
+            if repr.seq_number == self.local_seq_no {
+                self.timer.set_for_retransmit(cx.now(), self.rtte.retransmission_timeout());
+            }
+        }
 
         // We've sent something, whether useful data or a keep-alive packet, so rewind
         // the keep-alive timer.

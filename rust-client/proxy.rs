@@ -14,7 +14,7 @@ use crate::{
     dispatcher::Dispatcher,
     events::Events,
     ip_fragments::ipv4_fragment,
-    stack::{LOCAL_BUFFER, QUEUE, Quiet, Road, Stack, tcp_ends},
+    stack::{LOCAL_BUFFER, QUEUE, Quiet, RECEIVE_BUFFER, Road, Rules, Stack, tcp_ends},
     stats::Stats,
 };
 use arc_swap::ArcSwap;
@@ -56,7 +56,12 @@ const RUN_FILES: usize = 256;
 
 /// Up to where the core's own connections begin (dial.rs).
 const PORTS: std::ops::Range<u16> = 1024..61_000;
-const SEND_BUFFER: usize = 128 * 1024;
+const RULES: Rules =
+    Rules { quiet: Quiet::Stays(HALF_CLOSED), receive: RECEIVE_BUFFER, send: 128 * 1024, mends: true };
+/// The first connections open at once have more room: a long way carries more with it. Not all of them: an app that opened
+/// [MAX_CONNECTIONS] downloads and read none would hold half a gigabyte.
+const ROOMY: Rules = Rules { receive: 1024 * 1024, send: 512 * 1024, ..RULES };
+const MAX_ROOMY: usize = 64;
 /// Packets on their way to the one that dispatches them. A full queue makes a connection wait.
 const UPLINK: usize = 128;
 /// Of a UDP datagram, in a packet of the TUN's default 1500 bytes.
@@ -174,6 +179,8 @@ pub struct Proxy {
     port: Mutex<Option<(u16, CancellationToken)>>,
     visitors: Arc<Semaphore>,
     connections: Semaphore,
+    /// The places with [ROOMY], among the connections'.
+    roomy: Semaphore,
     associations: Semaphore,
     /// A client has logged in in this run.
     known: AtomicBool,
@@ -207,6 +214,7 @@ impl Proxy {
             port: Mutex::default(),
             visitors: Arc::new(Semaphore::new(visitors)),
             connections: Semaphore::new(connections),
+            roomy: Semaphore::new(MAX_ROOMY),
             associations: Semaphore::new(associations),
             known: AtomicBool::new(false),
             full_said: Mutex::default(),
@@ -353,7 +361,9 @@ impl Proxy {
             let _ = answer(&mut stream, FAILED, None).await;
             return;
         };
-        let mut opened = match self.open(host, port).await {
+        let room = self.roomy.try_acquire().ok();
+        let rules = if room.is_some() { ROOMY } else { RULES };
+        let mut opened = match self.open(host, port, rules).await {
             Ok(opened) => opened,
             Err(why) => {
                 let _ = answer(&mut stream, why, None).await;
@@ -367,7 +377,7 @@ impl Proxy {
     }
 
     /// A connection whose target has answered, or the reply that says why there is none.
-    async fn open(&self, host: Host, port: u16) -> Result<(Stack<Uplink>, Held<'_>), u8> {
+    async fn open(&self, host: Host, port: u16, rules: Rules) -> Result<(Stack<Uplink>, Held<'_>), u8> {
         let deadline = tokio::time::Instant::now() + CONNECT_TIMEOUT;
         let ip = timeout_at(deadline, self.address(host)).await.map_err(|_| NO_ANSWER)??;
         let tunnel = self.way.load().tunnel;
@@ -378,8 +388,7 @@ impl Proxy {
         let (held, answers) = self.hold_connection(target);
         let own = SocketAddrV4::new(tunnel, held.port);
         let road = Uplink(self.up.clone());
-        let mut stack =
-            Stack::new(road, Quiet::Stays(HALF_CLOSED), own, target, SEND_BUFFER, answers).ok_or(NOT_ALLOWED)?;
+        let mut stack = Stack::new(road, rules, own, target, answers).ok_or(NOT_ALLOWED)?;
         match timeout_at(deadline, stack.connect()).await {
             Ok(Ok(())) => Ok((stack, held)),
             Ok(Err("refused")) => Err(REFUSED),
@@ -935,6 +944,7 @@ mod tests {
         }))
         .await;
         rig.nothing_held().await;
+        assert_eq!(rig.proxy.roomy.available_permits(), MAX_ROOMY);
         // the one name went to the run's resolver, through the tunnel
         assert_eq!(*lock(&rig.asked), [("site.example".to_owned(), RESOLVER.parse().unwrap())]);
         // the first login is said, the others not

@@ -9,7 +9,7 @@
 use crate::{
     dispatcher::Dispatcher,
     events::Events,
-    stack::{LOCAL_BUFFER, QUEUE, Quiet, Road, Stack, tcp_ends},
+    stack::{LOCAL_BUFFER, QUEUE, Quiet, RECEIVE_BUFFER, Road, Rules, Stack, tcp_ends},
 };
 use std::{
     io::{Error, ErrorKind},
@@ -39,6 +39,7 @@ const FIRST_PORT: u16 = 61_000;
 const PORTS: u16 = 4_000;
 /// What is under way to the target at most.
 const SEND_BUFFER: usize = 256 * 1024;
+const RULES: Rules = Rules { quiet: Quiet::Ends(LINGER), receive: RECEIVE_BUFFER, send: SEND_BUFFER, mends: false };
 const MAX_HEAD: usize = 4096;
 
 struct Entry {
@@ -258,7 +259,7 @@ async fn run(dispatcher: &Dispatcher, id: u64, host: &str, port: u16, said: impl
     let _registration = Registration { dials: &dispatcher.dials, port: own_port };
     let own = SocketAddrV4::new(tunnel.into(), own_port);
     let road = Direct { dispatcher, tunnel };
-    let Some(mut stack) = Stack::new(road, Quiet::Ends(LINGER), own, target, SEND_BUFFER, answers) else {
+    let Some(mut stack) = Stack::new(road, RULES, own, target, answers) else {
         return refuse("invalid");
     };
     match tokio::time::timeout_at(deadline, stack.connect()).await {
@@ -290,7 +291,7 @@ mod tests {
     use super::*;
     use crate::{
         packet::PacketPool,
-        stack::{BURST, HEADERS, Pace, RECEIVE_BUFFER, Wire, tests::{TARGET, serve}},
+        stack::{BURST, HEADERS, Pace, Wire, tests::{TARGET, serve}},
     };
     use serde_json::Value;
     use smoltcp::{
@@ -505,7 +506,7 @@ mod tests {
     fn no_more_waits_for_the_targets_word_than_the_link_carries() {
         let start = Instant::now();
         let at = |ms: u64| start + Duration::from_millis(ms);
-        let mut pace = Pace::new(SEND_BUFFER);
+        let mut pace = Pace::new(SEND_BUFFER, None);
         // 80 ms to the word and the window full each time: it doubles
         assert_eq!(pace.room(0), 16_384);
         pace.gave(16_384, at(0));
@@ -527,6 +528,9 @@ mod tests {
         pace.gave(16_384, at(640));
         pace.room(16_384);
         pace.heard(0, at(690));
+        assert_eq!(pace.window, 20_480);
+        // a dial's stack counts no losses, and a count would say nothing
+        pace.lost(1);
         assert_eq!(pace.window, 20_480);
         // never below the first, never above the buffer
         pace.gave(16_384, at(700));

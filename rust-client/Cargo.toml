@@ -82,5 +82,6 @@ primp-h2 = { path = "vendor/primp-h2" }
 primp-hyper = { path = "vendor/primp-hyper" }
 netstack-smoltcp = { path = "vendor/netstack-smoltcp" }
 # 0.14.0 with src/socket/tcp.rs from its main branch, commit 9061cfcd2806fba9c4e8352140ebc61fbe14ae24 (two corrected timers,
-# the resend wait set for each connection). The copy goes when a release has these
+# the resend wait set for each connection), and csqtt's src/socket/tcp/recovery.rs, which the proxy's connections alone turn
+# on. The copy goes when a release has these and a recovery by the receiver's list
 smoltcp = { path = "vendor/smoltcp" }
