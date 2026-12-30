@@ -32,7 +32,7 @@ use crate::turn_logins::{self, Login, Logins, refusal};
 use crate::vk_calls::{self, Answer, Gate, NoLink, Site};
 use crate::vk_http::{Http, Reply};
 use crate::vk_teams::{self, Refusal};
-use crate::vk_web::{Page, VK_CALLS};
+use crate::vk_web::{Page, VK_CALLS, until_sent};
 use anyhow::{Context, Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -938,7 +938,8 @@ impl VkServer {
     }
 
     /// «Создать ссылку» (card p3-vk-link): one planned call of the server's account, as VK's Calls site plans it, and its hash. One
-    /// press, one `calls.start`: it is sent once, because a lost answer may be a call made. Never waits out a pause of VK's.
+    /// press, one `calls.start` VK reads: a connection that never opened is tried again, a lost answer never, as it may be a call
+    /// made. Never waits out a pause of VK's.
     pub(crate) async fn vk_link_made(&self) -> Result<String, NoLink> {
         if !self.account_works() {
             return Err(NoLink::new("account", "рабочего аккаунта VK у сервера нет"));
@@ -950,7 +951,12 @@ impl VkServer {
         self.gate.pass().await;
         let (token, signed_in) = self.calls_token().await?;
         let body = vk_calls::form(&vk_calls::call_start_fields(&token, now_secs()));
-        let reply = match self.http.post(&vk_calls::call_start_endpoint(), body, None, Some(VK_CALLS)).await {
+        let endpoint = vk_calls::call_start_endpoint();
+        let (asked, tries) = until_sent(|| self.http.post(&endpoint, body.clone(), None, Some(VK_CALLS))).await;
+        if tries > 1 {
+            eprintln!("[VK SERVER] calls.start: попыток соединения: {tries}");
+        }
+        let reply = match asked {
             Ok(reply) => reply,
             Err(error) => return Err(NoLink::new("no_answer", format!("calls.start: {error:#}"))),
         };
@@ -1877,6 +1883,8 @@ pub(crate) mod tests {
         dion_frames: StdMutex<VecDeque<Value>>,
         dion_joins: std::sync::atomic::AtomicUsize,
         dion_slugs: std::sync::atomic::AtomicUsize,
+        /// Failures with no connection, one a queued `__cut`
+        cuts: StdMutex<Vec<anyhow::Error>>,
         /// Called with each Dion request's path as it is sent
         pub(crate) dion_watch: StdMutex<Option<Box<dyn Fn(&str) + Send>>>,
     }
@@ -2077,9 +2085,14 @@ pub(crate) mod tests {
                 self.0.sent.lock().unwrap().push((method.clone(), body, cookie.map(str::to_owned)));
                 // as a real answer: whoever waits for a lock gets to it meanwhile
                 tokio::task::yield_now().await;
-                let mut answers = self.0.answers.lock().unwrap();
-                let at = answers.iter().position(|(name, _, _)| *name == method).with_context(|| format!("no answer for {method}"))?;
-                let (_, body, set_cookies) = answers.remove(at).unwrap();
+                let (_, body, set_cookies) = {
+                    let mut answers = self.0.answers.lock().unwrap();
+                    let at = answers.iter().position(|(name, _, _)| *name == method).with_context(|| format!("no answer for {method}"))?;
+                    answers.remove(at).unwrap()
+                };
+                if body.get("__cut").is_some() {
+                    return Err(self.0.cuts.lock().unwrap().pop().unwrap());
+                }
                 if let Some(status) = body.get("__status").and_then(Value::as_u64) {
                     return Ok(Reply { status: status as u16, set_cookies, body: Value::Null });
                 }
@@ -3006,6 +3019,31 @@ pub(crate) mod tests {
             assert_eq!(script.methods(), ["web_token", "web_token", "calls.start"], "{lost:?}");
             assert_eq!(vk.status().state, "ok");
         }
+    }
+
+    /// A connection cut before the request sent nothing: the press goes on, and its call is one.
+    #[tokio::test]
+    async fn a_planned_call_whose_connection_never_opened_is_tried_again() {
+        let script = Arc::new(Script::default());
+        for _ in 0..7 {
+            let cut = crate::vk_web::tests::no_connection().await.context("VK не ответил");
+            script.cuts.lock().unwrap().push(cut);
+        }
+        // only now: a paused clock runs ahead while a real connection is made
+        tokio::time::pause();
+        let vk = server(&dir("link-cut"), &script);
+        vk.give(given_cookies(&script)).await.unwrap();
+        script.answer("web_token", minted(777));
+        script.answer("calls.start", serde_json::json!({"__cut": true}));
+        script.answer("calls.start", serde_json::json!({"__cut": true}));
+        script.answer("calls.start", serde_json::json!({"response": {"join_link": format!("https://vk.com/call/join/{HASH}")}}));
+        assert_eq!(vk.vk_link_made().await.as_deref(), Ok(HASH));
+        assert_eq!(script.methods(), ["web_token", "web_token", "calls.start", "calls.start", "calls.start"]);
+        // cut every time: said after some seconds, and the account is not to blame
+        script.answer("web_token", minted(777));
+        (0..9).for_each(|_| script.answer("calls.start", serde_json::json!({"__cut": true})));
+        assert_eq!((vk.vk_link_made().await.unwrap_err().why, vk.status().state), ("no_answer", "ok"));
+        assert_eq!(script.methods().iter().filter(|method| *method == "calls.start").count(), 3 + 5);
     }
 
     /// Card p3-vk-link, the check: a letter a link; only VK's «not found» is dead; what VK says of the account strikes nothing.

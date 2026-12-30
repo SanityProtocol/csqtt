@@ -2,9 +2,13 @@ package com.csqtt.client
 
 import androidx.datastore.preferences.core.mutablePreferencesOf
 import androidx.datastore.preferences.core.stringPreferencesKey
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.test.currentTime
+import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.io.IOException
 
 /**
  * Card p3-vk-account-entry (plan VK-ACCOUNT-ENTRY §2.1, §3.2; measured M4): an account a sign-in made holds its
@@ -33,6 +37,25 @@ class VkWebTokenTest {
         }
         // the token never shows in a log line made of the answer
         assertTrue("vk1.a.web" !in minted.toString())
+    }
+
+    /** Card p3-vk-link-retry: the token of a «+», on a network that cuts connections for some seconds. */
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test
+    fun `a connection is tried again for ten seconds, and nothing else is`() = runTest {
+        suspend fun tries(cut: Int, error: Exception = IOException("Connection reset")): Triple<Result<Int>, Int, Long> {
+            var asked = 0
+            val began = currentTime
+            val (said, tries) = VkWebToken.untilConnected({ currentTime }) { if (++asked <= cut) throw error else asked }
+            return Triple(said, tries, currentTime - began)
+        }
+        assertEquals(Triple(Result.success(1), 1, 0L), tries(0))
+        assertEquals(Triple(Result.success(3), 3, 1_500L), tries(2))
+        assertEquals(Triple(Result.success(5), 5, 7_500L), tries(4))
+        val (said, tries, took) = tries(100)
+        assertEquals("Connection reset", said.exceptionOrNull()?.message)
+        assertEquals(5 to 7_500L, tries to took)
+        assertTrue(runCatching { tries(1, IllegalStateException()) }.exceptionOrNull() is IllegalStateException)
     }
 
     @Test

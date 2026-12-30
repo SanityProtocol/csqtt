@@ -62,6 +62,15 @@ class LinkMakerTest {
     }
 
     @Test
+    fun `the log says how many tries a link took, when it took more than one`() = runBlocking {
+        for (tries in listOf(1, 3)) {
+            assertTrue(LinkMaker.begin(3, LinkKind.Vk, 0, { LinkMaker.Result.Link(link, tries) }) { true })
+            wait { it is LinkMaker.State.Made }
+        }
+        assertEquals(listOf("[VK] Ссылка создана", "[VK] Ссылка создана, попыток соединения: 3"), lines)
+    }
+
+    @Test
     fun `no profile is no place for a link`() {
         assertFalse(LinkMaker.begin(-1, LinkKind.Teams, 0, { error("not asked") }) { true })
         assertTrue(lines.isEmpty())
@@ -184,6 +193,12 @@ class LinkMakerTest {
         )) {
             assertEquals(word, LinkMaker.Result.None(why, "d"), LinkCore.Vk.read("""__CSQTT_EVENT__|VK_LINK|{"why":"$word","detail":"d"}"""))
         }
+        // a network that cut the first connections: how many tries it took, for «Логи»
+        assertEquals(LinkMaker.Result.Link(hash, 3), LinkCore.Vk.read("""__CSQTT_EVENT__|VK_LINK|{"link":"$hash","tries":3}"""))
+        assertEquals(
+            LinkMaker.Result.None(LinkMaker.Why.NoAnswer, "d; попыток соединения: 5"),
+            LinkCore.Vk.read("""__CSQTT_EVENT__|VK_LINK|{"why":"no_answer","detail":"d","tries":5}"""),
+        )
         // two links in one, or another kind's answer, is no VK link
         assertEquals(LinkMaker.Why.Refused, (LinkCore.Vk.read("""__CSQTT_EVENT__|VK_LINK|{"link":"$hash,$hash"}""") as LinkMaker.Result.None).why)
         assertNull(LinkCore.Vk.read("""__CSQTT_EVENT__|TEAMS_LINK|{"link":"$link"}"""))

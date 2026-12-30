@@ -1434,10 +1434,10 @@ async fn run_make_vk_link(arguments: &Arguments) -> Result<i32> {
     let device_key = std::env::var(crate::protocol::DEVICE_KEY_ENV).unwrap_or_default();
     let transport = vk_account::HttpTransport::new(&profiles::profile(&arguments.fingerprint, &device_key))?;
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |since| since.as_secs());
-    let made = vk_link::make(transport.web(), &bootstrap.token, now).await;
+    let (made, tries) = vk_link::make(transport.web(), &bootstrap.token, now).await;
     Events::from_env().vk_link(match made {
-        Ok(hash) => serde_json::json!({"link": hash}),
-        Err(none) => serde_json::json!({"why": none.why, "detail": none.detail}),
+        Ok(hash) => serde_json::json!({"link": hash, "tries": tries}),
+        Err(none) => serde_json::json!({"why": none.why, "detail": none.detail, "tries": tries}),
     });
     Ok(EXIT_NORMAL)
 }

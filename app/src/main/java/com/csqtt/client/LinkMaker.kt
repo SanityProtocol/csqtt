@@ -46,7 +46,8 @@ internal object LinkMaker {
     }
 
     sealed interface Result {
-        data class Link(val link: String) : Result {
+        /** [tries]: how many times the core tried to connect before VK took the request. */
+        data class Link(val link: String, val tries: Int = 1) : Result {
             override fun toString(): String = "Link"
         }
 
@@ -99,7 +100,7 @@ internal object LinkMaker {
             }.getOrElse { Result.None(Why.NoAnswer, it.javaClass.simpleName) }
             when (result) {
                 is Result.Link -> {
-                    say(kind, "создана", false)
+                    say(kind, if (result.tries > 1) "создана, попыток соединения: ${result.tries}" else "создана", false)
                     mutableState.value = State.Made(profile, kind, field, result.link)
                 }
                 is Result.None -> {
@@ -229,7 +230,8 @@ internal enum class LinkCore(private val flag: String, event: String, private va
         if (!line.startsWith(prefix)) return null
         val json = runCatching { JSONObject(line.removePrefix(prefix)) }.getOrNull() ?: return null
         val link = json.optString("link")
-        if (isLink(link)) return LinkMaker.Result.Link(link)
+        val tries = json.optInt("tries", 1)
+        if (isLink(link)) return LinkMaker.Result.Link(link, tries)
         val why = when (json.optString("why")) {
             "no_answer" -> LinkMaker.Why.NoAnswer
             "wait" -> LinkMaker.Why.Wait
@@ -237,11 +239,11 @@ internal enum class LinkCore(private val flag: String, event: String, private va
             "confirm" -> LinkMaker.Why.Confirm
             else -> LinkMaker.Why.Refused
         }
-        return LinkMaker.Result.None(why, json.optString("detail"))
+        return LinkMaker.Result.None(why, json.optString("detail") + if (tries > 1) "; попыток соединения: $tries" else "")
     }
 
     private companion object {
-        /** The core answers by 24 s: 20 for a guest's call, 4 for its hang-up; a VK call is one request of 15 s. */
+        /** The core answers by 25 s: a guest's call 20 and its hang-up 4; a VK call is one request of 15 s, begun within 10 (vk_web.rs `until_sent`). */
         const val CAP_S = 30L
     }
 }

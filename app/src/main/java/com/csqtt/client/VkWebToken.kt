@@ -1,8 +1,10 @@
 package com.csqtt.client
 
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
+import java.io.IOException
 import java.net.HttpURLConnection
 import java.net.URL
 
@@ -38,23 +40,48 @@ internal object VkWebToken {
         data class Failed(val reason: String) : Mint()
     }
 
-    /** One mint with [cookies], the account's `login.vk.ru` cookie header. */
+    /**
+     * [connect] again while it fails, with the core's pauses and end (vk_web.rs `until_sent`): a network may cut connections
+     * for some seconds, and so far nothing was sent. What it gave, or how it failed last, and how many tries there were.
+     */
+    internal suspend fun <T> untilConnected(nowMs: () -> Long = { System.nanoTime() / 1_000_000 }, connect: () -> T): Pair<Result<T>, Int> {
+        val began = nowMs()
+        var pause = 500L
+        var tries = 1
+        while (true) {
+            val said = try {
+                Result.success(connect())
+            } catch (e: IOException) {
+                Result.failure(e)
+            }
+            if (said.isSuccess || nowMs() - began + pause > 10_000) return said to tries
+            delay(pause)
+            pause *= 2
+            tries++
+        }
+    }
+
+    /** One mint with [cookies], the account's `login.vk.ru` cookie header; the one of a «+» goes on through cut connections. */
     suspend fun mint(cookies: String, app: App = App.Site, nowMs: Long = System.currentTimeMillis()): Mint = withContext(Dispatchers.IO) {
         if (cookies.isBlank()) return@withContext Mint.Refused("нет cookies")
+        fun open() = (URL(URL).openConnection() as HttpURLConnection).apply {
+            connectTimeout = TIMEOUT_MS
+            readTimeout = TIMEOUT_MS
+            instanceFollowRedirects = false
+            useCaches = false
+            requestMethod = "POST"
+            doOutput = true
+            setRequestProperty("Cookie", cookies)
+            setRequestProperty("Origin", app.origin)
+            setRequestProperty("Referer", "${app.origin}/")
+            setRequestProperty("Content-Type", "application/x-www-form-urlencoded")
+            setRequestProperty("User-Agent", USER_AGENT)
+        }
         var connection: HttpURLConnection? = null
         try {
-            connection = (URL(URL).openConnection() as HttpURLConnection).apply {
-                connectTimeout = TIMEOUT_MS
-                readTimeout = TIMEOUT_MS
-                instanceFollowRedirects = false
-                useCaches = false
-                requestMethod = "POST"
-                doOutput = true
-                setRequestProperty("Cookie", cookies)
-                setRequestProperty("Origin", app.origin)
-                setRequestProperty("Referer", "${app.origin}/")
-                setRequestProperty("Content-Type", "application/x-www-form-urlencoded")
-                setRequestProperty("User-Agent", USER_AGENT)
+            connection = if (app == App.Site) open() else {
+                val (opened, tries) = untilConnected { open().also { it.connect() } }
+                opened.getOrElse { return@withContext Mint.Failed((it.message ?: it.javaClass.simpleName) + if (tries > 1) "; попыток соединения: $tries" else "") }
             }
             val body = "version=1&app_id=${app.id}&access_token="
             connection.outputStream.use { it.write(body.toByteArray(Charsets.UTF_8)) }
