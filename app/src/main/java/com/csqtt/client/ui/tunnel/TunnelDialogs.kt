@@ -1,5 +1,7 @@
 package com.csqtt.client.ui.tunnel
 
+import androidx.compose.runtime.getValue
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -149,6 +151,7 @@ internal val CaptchaInfo = listOf(R.string.info_captcha, R.string.info_captcha_a
 /** What a setting's choices mean, one paragraph a choice. */
 @Composable
 internal fun InfoDialog(topic: String, close: () -> Unit) {
+    val proxy by TunnelManager.proxyShown.collectAsStateWithLifecycle()
     val (title, paragraphs) = when (topic) {
         InfoTopic.ACCESS -> R.string.tunnel_access to AccessInfo
         InfoTopic.IDENTITY -> R.string.tunnel_identity to IdentityInfo
@@ -161,7 +164,7 @@ internal fun InfoDialog(topic: String, close: () -> Unit) {
         InfoTopic.SRTP -> R.string.info_srtp_title to SrtpChoices.map { it.info }
         InfoTopic.CAPTCHA -> R.string.tunnel_captcha to CaptchaInfo
         InfoTopic.PAUSE -> R.string.server_pause to listOf(R.string.info_pause)
-        InfoTopic.WIFI -> R.string.wifi_title to listOf(R.string.info_wifi, R.string.info_wifi_lists, R.string.info_wifi_location)
+        InfoTopic.WIFI -> R.string.wifi_title to listOf(if (proxy) R.string.proxy_info_wifi else R.string.info_wifi, R.string.info_wifi_lists, R.string.info_wifi_location)
         InfoTopic.SHARE -> R.string.share_title to listOf(R.string.info_share, R.string.info_share_icon, R.string.info_share_left)
         else -> {
             LaunchedEffect(Unit) { close() }

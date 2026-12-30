@@ -118,7 +118,7 @@ class ProxyRunTest {
         assertEquals(1, Regex("""startVpn = \{ context\.startService\(intent\) \}""").findAll(manager).count())
         assertTrue(manager.contains("stopVpn = { if (!proxyRun) stopVpnInterface("))
         assertTrue("our interface goes before the core starts", manager.contains("        if (params.proxy != null) {\n            leaveVpn(context)\n"))
-        assertTrue(manager.contains("if (event.error == null) onProxyListening() else handleCriticalError("))
+        assertTrue(manager.contains("event.error == null -> onProxyListening()\n                    else -> handleCriticalError(StopCause.proxyPort("))
         assertTrue(manager.contains("configured = tunconfThisProcess.value,"))
         assertTrue("a core that starts during the wait is paused", manager.contains("ProxyMode.startPaused(waits = { waitsFor.value != null }, gate = pausedForNoNetwork)"))
 
@@ -126,6 +126,8 @@ class ProxyRunTest {
         // a start, and what a restore begins: each follows this app's own network by the mode it read
         assertEquals(2, Regex("""followOwnNetwork\(read\.proxy != null\)""").findAll(service).count())
         assertEquals(2, Regex("""followOwnNetwork\(false\)""").findAll(service).count())
+        // the first start waits before it has a run: its notice changes its reason all the same
+        assertTrue(service.contains("foregroundStarted && TunnelManager.proxyShown.value) updateNotification("))
         assertTrue(service.contains("if (switching) TunnelManager.switchesTo(read.proxy)"))
         assertTrue(service.contains("Boolean = !capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)"))
     }
@@ -162,7 +164,8 @@ class ProxyRunTest {
     fun `the core's words`() {
         assertEquals(TunnelEventParser.Event.Proxy(), TunnelEventParser.parse(event("""{"listening":27788}""")))
         assertEquals(TunnelEventParser.Event.Proxy("port_busy"), TunnelEventParser.parse(event("""{"error":"port_busy"}""")))
-        assertNull(TunnelEventParser.parse(event("""{"client":true}""")))
+        assertEquals(TunnelEventParser.Event.Proxy(client = true), TunnelEventParser.parse(event("""{"client":true}""")))
+        assertNull(TunnelEventParser.parse(event("""{"client":false}""")))
         assertEquals("Порт 27788 занят другим приложением", StopCause.proxyPort("port_busy", 27788))
         assertEquals("Порт 27788 не открылся", StopCause.proxyPort("invalid", 27788))
     }

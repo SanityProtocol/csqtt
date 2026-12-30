@@ -833,6 +833,8 @@ class TunnelService : Service() {
         val transition = physicalNetworks.hold(reason)
         // a run that ends is not told that its network is back
         if (!isStopping) onNetworksChanged(transition)
+        // one reason may take the other's place with the state's word unchanged, and the notice says the reason
+        if (!isStopping && foregroundStarted && TunnelManager.proxyShown.value) updateNotification("")
     }
 
     /** [flagged]: B5f2 (F3) — a list rule is on, so the callback carries the network's name (location info, API 31+). */
@@ -1759,6 +1761,8 @@ class TunnelService : Service() {
                 work?.let { WorkPause.NOTICE_TITLE to it.notice },
                 // the network the pause is on, read where a list rule decides: under «В любой» the app reads none
                 wifi = pausedOnWifi,
+                proxy = TunnelManager.proxyShown.value,
+                waits = TunnelManager.waitsFor.value,
             ),
             profileName = TunnelManager.runName(),
             // the run's time, ticked by the system itself (no repost), while the connection carries traffic
@@ -1962,7 +1966,7 @@ internal fun tunnelNotification(
     return NotificationCompat.Builder(context, TUNNEL_NOTIFICATION_CHANNEL_ID)
         .noticeShape(context, notice.title, notice.text, listOfNotNull(profileName?.takeIf { it.isNotBlank() }, share).joinToString(" · "))
         .setSmallIcon(R.drawable.ic_stat_c)
-        .setColor(toneColor(context, notice.tone))
+        .setColor(toneColor(context, notice.tone, notice.proxy))
         .setOngoing(true)
         .setLocalOnly(true)
         .setContentIntent(openIntent)
@@ -1981,6 +1985,15 @@ internal fun tunnelNotification(
                     PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
                 )
                 addAction(0, "Возобновить", resume)
+            }
+            notice.guide?.let { word ->
+                val guide = PendingIntent.getActivity(
+                    context, 8,
+                    Intent(context, MainActivity::class.java).setAction(MainActivity.EXTRA_PROXY_GUIDE)
+                        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP).putExtra(MainActivity.EXTRA_PROXY_GUIDE, true),
+                    PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+                )
+                addAction(0, word, guide)
             }
             if (startedAtWallMs != null) setWhen(startedAtWallMs).setShowWhen(true).setUsesChronometer(true)
             else setWhen(0L).setShowWhen(false).setUsesChronometer(false)

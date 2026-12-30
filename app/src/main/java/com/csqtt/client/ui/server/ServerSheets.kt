@@ -1,5 +1,6 @@
 package com.csqtt.client.ui.server
 
+import com.csqtt.client.ui.settings.modeText
 import android.content.Intent
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -323,7 +324,7 @@ private fun deleteVps(
         val goes = if (withProfiles) preview.keep + preview.shadows else emptyList()
         // the tunnel may run on a profile that would go with the VPS: it is not deleted from under its run
         if (TunnelManager.connectionState.value.powerIsOn && TunnelManager.runTargetProfile() in goes) {
-            messages.show(context.getString(R.string.profile_delete_running))
+            messages.show(context.modeText(R.string.profile_delete_running, R.string.proxy_profile_delete_running))
             return@launch
         }
         // a run on it goes on at the server whatever the phone forgets: its result needs the record

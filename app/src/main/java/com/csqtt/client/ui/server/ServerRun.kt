@@ -1,5 +1,6 @@
 package com.csqtt.client.ui.server
 
+import com.csqtt.client.ui.settings.modeText
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
@@ -574,7 +575,7 @@ internal fun RunQuestion(vps: Int, confirmation: Confirmation, close: () -> Unit
     var typed by rememberSaveable { mutableStateOf("") }
     val phrase = confirmation.phrase
     val names = confirmation.profiles.joinToString(", ") { "«${it.name}»" }
-    val running = stringResource(R.string.profile_delete_running)
+    val running = modeText(R.string.profile_delete_running, R.string.proxy_profile_delete_running)
     DialogFrame(
         title = confirmation.title,
         subtitle = confirmation.subtitle,

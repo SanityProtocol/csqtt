@@ -442,8 +442,9 @@ internal object ShareManager {
         private val connectivity = app.getSystemService(ConnectivityManager::class.java)
         private var asked: ConnectivityManager.NetworkCallback? = null
 
-        override val vpn = combine(TunnelManager.running, TunnelManager.stopping, TunnelManager.autoPausedForWifi) { running, stopping, paused ->
-            running && !stopping && !paused
+        // a run of «Только прокси» has no VPN to share
+        override val vpn = combine(TunnelManager.running, TunnelManager.stopping, TunnelManager.autoPausedForWifi, TunnelManager.front) { running, stopping, paused, front ->
+            running && !stopping && !paused && front?.proxy == null
         }.stateIn(scope, SharingStarted.Eagerly, false)
         override val helper: StateFlow<ShareHands?> get() = ShareManager.helper
         override val network = ShareManager.network.map { it != null }.stateIn(scope, SharingStarted.Eagerly, false)

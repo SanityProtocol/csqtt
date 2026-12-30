@@ -1,5 +1,12 @@
 package com.csqtt.client.ui.home
 
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.buildAnnotatedString
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.withStyle
+import com.csqtt.client.ProxyNote
+import com.csqtt.client.proxyStopText
+import com.csqtt.client.ui.design.proxyInk
 import androidx.compose.animation.animateContentSize
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -121,6 +128,15 @@ private val Rest = 292.dp
  */
 private val Full = 344.dp
 
+/** «Прокси» on the C: how far it hangs under the C's place, and the room from there to the status, in each layout. */
+private val BadgeUnderOne = 12.dp
+private val BadgeUnderList = 10.dp
+private val UnderBadge = 8.dp
+
+/** What «Прокси» adds to the height at rest of «Одно подключение» and of the list. */
+private val BadgeRoomOne = BadgeUnderOne + UnderBadge
+private val BadgeRoomList = BadgeUnderList + UnderBadge - UnderButton
+
 /** What the icon of «Раздать VPN» takes, over the card or beside it. */
 private val ShareRoom = 50.dp
 
@@ -143,6 +159,7 @@ internal fun HomeOne(view: HomeView) {
     // the icon of «Раздать VPN» stands over the card; on a phone held on its side, beside it
     val aside = LocalConfiguration.current.run { screenWidthDp > screenHeightDp }
     val overCard = if (view.shareRoom && !aside) ShareRoom else 0.dp
+    val badge = if (view.proxy) BadgeRoomOne else 0.dp
 
     Box(Modifier.fillMaxSize().padding(horizontal = 20.dp), contentAlignment = Alignment.TopCenter) {
       Box(
@@ -159,7 +176,7 @@ internal fun HomeOne(view: HomeView) {
                   val room = constraints.maxHeight
                   val least = overCard.roundToPx().coerceAtMost(room)
                   val card = measurable.measure(constraints.copy(minHeight = 0, maxHeight = room - least))
-                  val top = ((room - Rest.roundToPx()) / 2).coerceAtMost(room - maxOf(card.height, Full.roundToPx())).coerceAtLeast(least)
+                  val top = ((room - (Rest + badge).roundToPx()) / 2).coerceAtMost(room - maxOf(card.height, (Full + badge).roundToPx())).coerceAtLeast(least)
                   layout(card.width, room) { card.place(0, top) }
               }
               .verticalScroll(rememberScrollState())
@@ -209,13 +226,13 @@ private fun rememberTimeHeight(): Dp {
 
 /** The height of [CardInside] at rest as the list draws it, in pixels, known before anything of it is drawn. */
 @Composable
-internal fun rememberStateRest(): Int {
+internal fun rememberStateRest(proxy: Boolean): Int {
     val measurer = rememberTextMeasurer()
     val density = LocalDensity.current
     val time = rememberTimeHeight()
-    return remember(measurer, density, time) {
+    return remember(measurer, density, time, proxy) {
         with(density) {
-            LogoSize.roundToPx() + UnderButton.roundToPx() + measurer.measure("0", Status).size.height + LineGap.roundToPx() + time.roundToPx()
+            (if (proxy) BadgeRoomList.roundToPx() else 0) + LogoSize.roundToPx() + UnderButton.roundToPx() + measurer.measure("0", Status).size.height + LineGap.roundToPx() + time.roundToPx()
         }
     }
 }
@@ -238,18 +255,25 @@ internal fun ColumnScope.CardInside(view: HomeView, layout: HomeLayout) {
     val streams = rememberStreams(state)
     val said = if (one) view.notices else view.notices.filter { it.ofTheState }
 
-    Logo(
-        on, state.paused, canTap = view.visuals.tap != Tap.Nothing, glows = one && view.visuals.disc == Disc.On, description = tapDescription(view),
-        moves = view.moves, modifier = if (one) Modifier else Modifier.cButton(view.visuals.disc, view.moves), onClick = view.actions.tap,
+    val disc = view.visuals.disc
+    Box(contentAlignment = Alignment.BottomCenter) {
+      Logo(
+        on, state.paused, view.proxy, canTap = view.visuals.tap != Tap.Nothing, glows = one && view.visuals.disc == Disc.On, description = tapDescription(view),
+        moves = view.moves, modifier = if (one) Modifier else Modifier.cButton(disc, view.moves, view.proxy), onClick = view.actions.tap,
+      )
+      if (view.proxy) ProxyBadge(disc == Disc.On || disc == Disc.Busy, view.moves, Modifier.offset(y = if (one) BadgeUnderOne else BadgeUnderList))
+    }
+    StatusWord(
+        stateLabel(view), view.visuals.status, view.proxy, view.moves,
+        Modifier.padding(top = if (view.proxy) (if (one) BadgeRoomOne else BadgeUnderList + UnderBadge) else if (one) 0.dp else UnderButton),
     )
-    StatusWord(stateLabel(view), view.visuals.status, view.moves, if (one) Modifier else Modifier.padding(top = UnderButton))
 
     // The time's place. A pause says there what it is for (the operator's own picture, 2026-12-03); while disconnected it is
     // where the way to connect is said, and with settings missing nothing is (the operator, 2026-12-18)
     val timeHeight = rememberTimeHeight()
     HomeLine(timePlace(view), kind = { it }, moves = view.moves) { now ->
         when (now) {
-            TimePlace.Time -> Clock(on, view.moves)
+            TimePlace.Time -> Clock(on, view.proxy, view.moves)
             TimePlace.Press, TimePlace.Empty -> Box(
                 Modifier.padding(top = LineGap).heightIn(min = timeHeight), contentAlignment = Alignment.Center,
             ) {
@@ -304,6 +328,14 @@ internal fun ColumnScope.CardInside(view: HomeView, layout: HomeLayout) {
                                     if (notice.toOwnCall) TextBtn(stringResource(R.string.home_to_own_call), view.actions.toOwnCall)
                                 }
                             }
+                            proxyStopText(notice)?.let { text ->
+                                NoteLine(stringResource(text), colors.muted)
+                                NoteButtons {
+                                    if (notice.takePort != null && !notice.portTaken) TextBtn(stringResource(R.string.home_stopped_logs), view.actions.openLogs)
+                                    notice.takePort?.let { port -> TextBtn(stringResource(R.string.proxy_take_port, port), { view.actions.takePort(port) }) }
+                                    if (notice.newPassword) TextBtn(stringResource(R.string.proxy_create_password), view.actions.newProxyPassword)
+                                }
+                            }
                             // «Без входа» the guest path could not carry (card p3-teams-guests, D15, D16)
                             if (notice.toAuto) {
                                 NoteLine(
@@ -342,6 +374,11 @@ internal fun ColumnScope.CardInside(view: HomeView, layout: HomeLayout) {
                                     if (notice.appSettings) TextBtn(stringResource(R.string.home_app_settings), view.actions.appSettings)
                                 }
                             }
+                        }
+                        is HomeNotice.ProxyWaits -> {
+                            NoteLine(stringResource(if (notice.blocked) R.string.proxy_blocked else R.string.proxy_other_vpn), colors.warn)
+                            NoteLine(stringResource(if (notice.blocked) R.string.proxy_blocked_text else R.string.proxy_other_vpn_text), colors.muted)
+                            TextBtn(stringResource(if (notice.blocked) R.string.proxy_note_how else R.string.proxy_other_vpn_how), view.actions.proxyGuide)
                         }
                         HomeNotice.Captcha -> Btn(
                             stringResource(R.string.home_captcha_solve), view.actions.openCaptcha, kind = BtnKind.Primary, small = true,
@@ -397,7 +434,7 @@ internal fun ColumnScope.CardInside(view: HomeView, layout: HomeLayout) {
     HomeLine(Unit.takeIf { state.paused }, moves = view.moves) {
         Column(horizontalAlignment = Alignment.CenterHorizontally) {
             view.visuals.hint?.let { NoteLine(hintText(it), colors.muted, Modifier.padding(top = LineGap).then(hintSpoken(it))) }
-            Btn(stringResource(R.string.home_vpn_off), view.actions.stop, icon = Icons.power, small = true, modifier = Modifier.padding(top = 14.dp))
+            Btn(stringResource(if (view.proxy) R.string.proxy_off else R.string.home_vpn_off), view.actions.stop, icon = Icons.power, small = true, modifier = Modifier.padding(top = 14.dp))
         }
     }
     // Under the time, one place for what a start is doing and for the speeds that follow it, then the streams
@@ -406,13 +443,14 @@ internal fun ColumnScope.CardInside(view: HomeView, layout: HomeLayout) {
     // card p3-server-gone (the operator's Q2 «A»; found missing by the live proof): the wait for the server says
     // in this place that the VPN comes back by itself
     val waitLine = view.visuals.hint?.takeIf { state is ConnectionState.WaitingForServer }
-    HomeLine(if (traffic) Unit else view.stage ?: waitLine, kind = { it::class }, moves = view.moves) { now ->
+    HomeLine(view.proxyNote ?: if (traffic) Unit else view.stage ?: waitLine, kind = { it::class }, moves = view.moves) { now ->
         when (now) {
+            is ProxyNote -> ProxyLine(now, view.actions, Modifier.padding(top = LineGap))
             is StartStage -> Text(
-                stringResource(now.text), style = Line, color = colors.muted, textAlign = TextAlign.Center,
+                stringResource(if (view.proxy && now == StartStage.Vpn) R.string.proxy_stage else now.text), style = Line, color = colors.muted, textAlign = TextAlign.Center,
                 modifier = Modifier.padding(top = LineGap),
             )
-            is Int -> NoteLine(hintText(now), colors.muted, Modifier.padding(top = LineGap))
+            is Int -> NoteLine(hintText(if (view.proxy) R.string.proxy_hint_server_waiting else now), colors.muted, Modifier.padding(top = LineGap))
             else -> Traffic(Modifier.padding(top = LineGap))
         }
     }
@@ -446,10 +484,43 @@ internal fun ColumnScope.CardInside(view: HomeView, layout: HomeLayout) {
                 }
                 is HomeNotice.PausedOn, is HomeNotice.PausedFor, HomeNotice.WifiNameUnknown, is HomeNotice.WifiOffer,
                 is HomeNotice.Stopped, HomeNotice.Captcha, HomeNotice.NeedLink, HomeNotice.NeedAccount, HomeNotice.NeedLinkAndAccount,
-                is HomeNotice.ServerQuestion, is HomeNotice.ServerMessage -> Unit
+                is HomeNotice.ServerQuestion, is HomeNotice.ServerMessage, is HomeNotice.ProxyWaits -> Unit
             }
         }
     }
+}
+
+/** «Прокси» on the C's lower edge, one place in every state. */
+@Composable
+private fun ProxyBadge(lit: Boolean, moves: Boolean, modifier: Modifier) {
+    val colors = Csq.colors
+    val ink = proxyInk(colors)
+    val ground by turningColor(if (lit) ink.fill else colors.raised, moves, "badge-ground")
+    val edge by turningColor(if (lit) ink.fill else colors.line, moves, "badge-edge")
+    val word by turningColor(if (lit) Color.White else colors.muted, moves, "badge-word")
+    Box(
+        modifier.heightIn(min = 24.dp).background(ground, CircleShape).border(1.dp, edge, CircleShape).padding(horizontal = 12.dp, vertical = 3.dp),
+        contentAlignment = Alignment.Center,
+    ) { Text(stringResource(R.string.proxy_badge), style = Type.chip.copy(fontWeight = FontWeight.SemiBold), color = word) }
+}
+
+/** The line under «Подключено» of a proxy no app has logged in to: all of it is the way to what it asks for. */
+@Composable
+private fun ProxyLine(note: ProxyNote, actions: HomeActions, modifier: Modifier) {
+    val (text, way) = when (note) {
+        ProxyNote.Waits -> stringResource(R.string.proxy_note_waits) to stringResource(R.string.proxy_note_how)
+        is ProxyNote.NewPort -> stringResource(R.string.proxy_note_port, note.port) to stringResource(R.string.proxy_copy_all)
+        ProxyNote.NewPassword -> stringResource(R.string.proxy_note_password) to stringResource(R.string.proxy_copy_all)
+    }
+    val ink = proxyInk(Csq.colors).text
+    NoteLine(
+        buildAnnotatedString {
+            append("$text ")
+            withStyle(SpanStyle(color = ink, fontWeight = FontWeight.SemiBold)) { append(way) }
+        },
+        Csq.colors.muted,
+        modifier.clickable(role = Role.Button, onClickLabel = way, onClick = if (note == ProxyNote.Waits) actions.proxyGuide else actions.copyProxy),
+    )
 }
 
 /**
@@ -461,7 +532,7 @@ internal fun ColumnScope.CardInside(view: HomeView, layout: HomeLayout) {
  */
 @Composable
 private fun Logo(
-    on: Boolean, paused: Boolean, canTap: Boolean, glows: Boolean, description: String, moves: Boolean, modifier: Modifier, onClick: () -> Unit,
+    on: Boolean, paused: Boolean, proxy: Boolean, canTap: Boolean, glows: Boolean, description: String, moves: Boolean, modifier: Modifier, onClick: () -> Unit,
 ) {
     val lit = turningFloat(if (on) 1f else 0f, moves, "logo-lit")
     val strength = turningFloat(
@@ -474,8 +545,10 @@ private fun Logo(
     )
     val pause = turningFloat(if (paused) 1f else 0f, moves, "logo-pause")
     val glow = turningFloat(if (glows) 1f else 0f, moves, "logo-glow")
+    // «Только прокси»: the violet C over the grey one, in place of the blue
+    val violet = turningFloat(if (proxy) 1f else 0f, moves, "logo-proxy")
     val glowDrawn by remember(glow) { derivedStateOf { glow.value > 0f } }
-    val colour = lit.value
+    val colour = lit.value * (1f - violet.value)
     Box(
         modifier
             .size(LogoSize)
@@ -497,17 +570,20 @@ private fun Logo(
                 painter = painterResource(R.drawable.c_glow),
                 contentDescription = null,
                 modifier = Modifier.fillMaxSize().graphicsLayer { alpha = glow.value * strength },
-                colorFilter = ColorFilter.tint(colors.accent),
+                colorFilter = ColorFilter.tint(if (proxy) proxyInk(colors).fill else colors.accent),
             )
         }
         Image(
             painter = painterResource(R.drawable.ic_c_logo),
             contentDescription = null,
-            modifier = Modifier.fillMaxSize().graphicsLayer { alpha = 1f - pause.value },
+            modifier = Modifier.fillMaxSize().graphicsLayer { alpha = (1f - pause.value) * (1f - lit.value * violet.value) },
             colorFilter = if (colour == 1f) null else ColorFilter.colorMatrix(ColorMatrix().apply { setToSaturation(colour) }),
         )
         // only while paused, or fading in or out: no offscreen layer of it under a C that is not paused
-        if (paused || pause.value > 0f) PausedC(Modifier.fillMaxSize().graphicsLayer { alpha = pause.value })
+        if (paused || pause.value > 0f) GradientC(PausedStart, PausedEnd, Modifier.fillMaxSize().graphicsLayer { alpha = pause.value })
+        if (proxy || violet.value > 0f) {
+            GradientC(ProxyStart, ProxyEnd, Modifier.fillMaxSize().graphicsLayer { alpha = (1f - pause.value) * lit.value * violet.value })
+        }
     }
 }
 
@@ -524,12 +600,14 @@ private val GlowOutside = listOf(86f to 0.62f, 90f to 0.522f, 94f to 0.424f, 98f
  * drawn, so a change redraws this and composes nothing.
  */
 @Composable
-private fun Modifier.cButton(disc: Disc, moves: Boolean): Modifier {
+private fun Modifier.cButton(disc: Disc, moves: Boolean, proxy: Boolean): Modifier {
     val colors = Csq.colors
     val dark = colors.isDark
+    val violet = proxyInk(colors)
+    val shining = if (proxy) violet.fill else colors.accent
     // the state's colour, how much of it the ground has and how much the ring
     val (ink, ground, ring) = when (disc) {
-        Disc.On, Disc.Busy -> if (dark) Triple(colors.accentText, 0.14f, 0.45f) else Triple(colors.accent, 0.10f, 0.35f)
+        Disc.On, Disc.Busy -> if (proxy) Triple(violet.ring, if (dark) 0.14f else 0.10f, if (dark) 0.45f else 0.35f) else if (dark) Triple(colors.accentText, 0.14f, 0.45f) else Triple(colors.accent, 0.10f, 0.35f)
         Disc.Warn, Disc.Paused -> if (dark) Triple(colors.warn, 0.10f, 0.45f) else Triple(colors.warn, 0.08f, 0.35f)
         Disc.Off, Disc.Dim -> if (dark) Triple(colors.muted, 0.08f, 0.30f) else Triple(colors.faint, 0.06f, 0.22f)
     }
@@ -541,8 +619,8 @@ private fun Modifier.cButton(disc: Disc, moves: Boolean): Modifier {
         val reach = GlowOutside.last().first
         val within = if (dark) 0.55f else 0.45f
         val outside = if (dark) 0.60f else 0.42f
-        val stops = GlowWithin.map { (at, much) -> at / reach to colors.accent.copy(alpha = much * within) } +
-            GlowOutside.map { (at, much) -> at / reach to colors.accent.copy(alpha = much * outside) }
+        val stops = GlowWithin.map { (at, much) -> at / reach to shining.copy(alpha = much * within) } +
+            GlowOutside.map { (at, much) -> at / reach to shining.copy(alpha = much * outside) }
         val shine = Brush.radialGradient(*stops.toTypedArray(), radius = reach.dp.toPx())
         onDrawBehind {
             drawCircle(groundNow.value)
@@ -553,15 +631,18 @@ private fun Modifier.cButton(disc: Disc, moves: Boolean): Modifier {
     }
 }
 
+private val PausedStart = Color(0xFFE8913F)
+private val PausedEnd = Color(0xFFA54C06)
+private val ProxyStart = Color(0xFF9B7BFF)
+private val ProxyEnd = Color(0xFF6A3DE8)
+
 /**
- * A paused tunnel's C (the operator's own picture, 2026-12-03): no ring, the C itself in a gradient that ends in the
+ * The C of a state with a gradient of its own: a run of «Только прокси» in violet, and a paused tunnel's (the operator's own picture, 2026-12-03): no ring, the C itself in a gradient that ends in the
  * pause's colour, as the blue C's ends in the accent, with the same soft glow under it — ic_c_logo's geometry on its 108
  * grid, drawn at the logo's size. One orange in both themes, as the blue C is one (the operator, 2026-12-25).
  */
 @Composable
-private fun PausedC(modifier: Modifier) {
-    val start = Color(0xFFE8913F)
-    val end = Color(0xFFA54C06)
+private fun GradientC(start: Color, end: Color, modifier: Modifier) {
     Box(
         modifier.drawBehind {
             val radius = size.minDimension * 40f / 108f
@@ -593,11 +674,11 @@ private fun PausedC(modifier: Modifier) {
 
 /** The status in its state's colour, which turns into the next one's in this piece alone. */
 @Composable
-private fun StatusWord(word: String, tone: StatusTone, moves: Boolean, modifier: Modifier) {
+private fun StatusWord(word: String, tone: StatusTone, proxy: Boolean, moves: Boolean, modifier: Modifier) {
     val colors = Csq.colors
     val color by turningColor(
         when (tone) {
-            StatusTone.Accent -> colors.accentText
+            StatusTone.Accent -> if (proxy) proxyInk(colors).text else colors.accentText
             StatusTone.Warn -> colors.warn
             StatusTone.Danger -> colors.danger
             StatusTone.Muted -> colors.muted
@@ -609,9 +690,9 @@ private fun StatusWord(word: String, tone: StatusTone, moves: Boolean, modifier:
 
 /** The run's time, in the accent while the power is on; its colour turns in this piece alone. */
 @Composable
-private fun Clock(on: Boolean, moves: Boolean) {
+private fun Clock(on: Boolean, proxy: Boolean, moves: Boolean) {
     val colors = Csq.colors
-    val color by turningColor(if (on) colors.accentText else colors.faint, moves, "timer")
+    val color by turningColor(if (!on) colors.faint else if (proxy) proxyInk(colors).text else colors.accentText, moves, "timer")
     Uptime(Timer, color, Modifier.padding(top = LineGap))
 }
 

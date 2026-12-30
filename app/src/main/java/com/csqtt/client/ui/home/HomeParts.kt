@@ -183,11 +183,15 @@ internal fun stateLabel(view: HomeView): String = view.visuals.label
 /** What TalkBack says of the C: what a tap will do, or the state when a tap does nothing now. */
 @Composable
 internal fun tapDescription(view: HomeView): String = when (view.visuals.tap) {
-    Tap.Start -> stringResource(R.string.home_vpn_on)
-    Tap.Stop -> stringResource(R.string.home_vpn_off)
+    Tap.Start -> stringResource(if (view.proxy) R.string.proxy_on else R.string.home_vpn_on)
+    Tap.Stop -> stringResource(if (view.proxy) R.string.proxy_off else R.string.home_vpn_off)
     Tap.Captcha -> stringResource(R.string.home_captcha_solve)
-    Tap.Resume -> stringResource(R.string.home_vpn_resume)
-    Tap.Nothing -> if (view.state is ConnectionState.Stopping) stringResource(R.string.home_vpn_stopping) else stateLabel(view)
+    Tap.Resume -> stringResource(if (view.proxy) R.string.proxy_resume else R.string.home_vpn_resume)
+    Tap.Nothing -> when {
+        view.state !is ConnectionState.Stopping -> stateLabel(view)
+        view.proxy -> stringResource(R.string.proxy_stopping)
+        else -> stringResource(R.string.home_vpn_stopping)
+    }
 }
 
 /**

@@ -1280,7 +1280,11 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
         /** The switch. On makes the password where there is none to read, and keeps the one the other app was given. */
         internal fun writeProxyMode(prefs: MutablePreferences, on: Boolean, encrypt: (String) -> String, decrypt: (String?) -> String?) {
             prefs[PROXY_MODE] = on
-            if (on && decrypt(prefs[PROXY_PASSWORD]).isNullOrEmpty()) prefs[PROXY_PASSWORD] = encrypt(ProxyMode.newPassword())
+            if (on && decrypt(prefs[PROXY_PASSWORD]).isNullOrEmpty()) renewProxyPassword(prefs, encrypt)
+        }
+
+        internal fun renewProxyPassword(prefs: MutablePreferences, encrypt: (String) -> String) {
+            prefs[PROXY_PASSWORD] = encrypt(ProxyMode.newPassword())
         }
 
         /** The Wi-Fi rules as stored (P3 B6a-2). */
@@ -4260,6 +4264,15 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
     val proxyMode: Flow<Boolean> = dataStore.data.map { it[PROXY_MODE] ?: false }.distinctUntilChanged()
 
     internal suspend fun proxyAccess(): ProxyAccess? = readProxy(dataStore.data.first(), secureStore::decrypt)
+
+    /** [proxyAccess] as it changes, for «Настройки»; read again only when one of its three keys did. */
+    internal val proxyNow: Flow<ProxyAccess?> = dataStore.data.distinctUntilChanged { was, now ->
+        was[PROXY_MODE] == now[PROXY_MODE] && was[PROXY_PORT] == now[PROXY_PORT] && was[PROXY_PASSWORD] == now[PROXY_PASSWORD]
+    }.map { readProxy(it, secureStore::decrypt) }
+
+    internal suspend fun saveNewProxyPassword() {
+        dataStore.edit { renewProxyPassword(it, secureStore::encrypt) }
+    }
 
     internal suspend fun saveProxyMode(on: Boolean) {
         dataStore.edit { writeProxyMode(it, on, secureStore::encrypt, secureStore::decrypt) }

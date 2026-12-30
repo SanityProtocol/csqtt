@@ -132,7 +132,10 @@ internal fun RoutesTab(auth: TunnelAuthSnapshot, epoch: Int, left: MutableMap<St
     // the run, when it is this profile's: its DNS is this profile's to show
     val run = LocalRun.current?.takeIf { it.profile == profile }
     val view = stored
-    if (view == null) {
+    // «Только прокси»: which apps go here and what the local network does is the other app's. The stored choices stay
+    val proxyStored by shell.proxyMode.collectAsStateWithLifecycle(initialValue = null)
+    val proxy = proxyStored == true
+    if (view == null || proxyStored == null) {
         Spacer(Modifier.fillMaxSize())
         return
     }
@@ -174,7 +177,7 @@ internal fun RoutesTab(auth: TunnelAuthSnapshot, epoch: Int, left: MutableMap<St
             if (rule != null && view.forced) {
                 // the same rows, each opening the list to add to
                 Card(flush = true) {
-                    RuleRow(Icons.phone, stringResource(R.string.routes_apps), forcedSub(ServerList.APPS, rule, view.added)) { nav.open(Routes.routesApps(profile)) }
+                    AppsRow(forcedSub(ServerList.APPS, rule, view.added), proxy) { nav.open(Routes.routesApps(profile)) }
                     RuleRow(Icons.globe, stringResource(R.string.routes_domains), forcedSub(ServerList.DOMAINS, rule, view.added), divided = true) {
                         nav.open(Routes.routesList(profile, ips = false))
                     }
@@ -184,10 +187,10 @@ internal fun RoutesTab(auth: TunnelAuthSnapshot, epoch: Int, left: MutableMap<St
                     if (rule.templateDomains) RuListRow(on = true, whitelist = rule.domainsOnlyListed, count = ruCount, locked = true, onChange = {})
                 }
             } else if (rule != null && view.onServer) {
-                ServerRules(rule, ruCount) { kind -> nav.open(Routes.serverList(profile, kind)) }
+                ServerRules(rule, ruCount, proxy) { kind -> nav.open(Routes.serverList(profile, kind)) }
             } else {
                 OwnRules(
-                    view, ruCount,
+                    view, ruCount, proxy,
                     onApps = { nav.open(Routes.routesApps(profile)) },
                     onDomains = { nav.open(Routes.routesList(profile, ips = false)) },
                     onIps = { nav.open(Routes.routesList(profile, ips = true)) },
@@ -200,11 +203,14 @@ internal fun RoutesTab(auth: TunnelAuthSnapshot, epoch: Int, left: MutableMap<St
             )
             Card(gap = 4.dp) {
                 SwitchRow(
-                    stringResource(R.string.routes_lan), view.lanBypass, { on -> write { store.saveLanBypass(on) } },
-                    sub = stringResource(R.string.routes_lan_sub), enabled = view.fixed.lan == null,
+                    stringResource(R.string.routes_lan), view.lanBypass && !proxy, { on -> write { store.saveLanBypass(on) } },
+                    sub = stringResource(if (proxy) R.string.proxy_routes_lan else R.string.routes_lan_sub),
+                    enabled = view.fixed.lan == null && !proxy, dim = proxy,
                 )
-                if (view.fixed.lan != null) LockedLine()
-                Text(stringResource(R.string.routes_lan_server), style = Type.sub, color = Csq.colors.muted)
+                if (!proxy) {
+                    if (view.fixed.lan != null) LockedLine()
+                    Text(stringResource(R.string.routes_lan_server), style = Type.sub, color = Csq.colors.muted)
+                }
             }
             Card(flush = true) {
                 RuleRow(Icons.copy, stringResource(R.string.routes_copy), null) { nav.open(Routes.copyRules(profile)) }
@@ -214,6 +220,13 @@ internal fun RoutesTab(auth: TunnelAuthSnapshot, epoch: Int, left: MutableMap<St
     }
 }
 
+/** «Приложения», grey with the reason under «Только прокси». */
+@Composable
+private fun AppsRow(sub: String?, proxy: Boolean, onClick: (() -> Unit)?) = RuleRow(
+    Icons.phone, stringResource(R.string.routes_apps), if (proxy) stringResource(R.string.proxy_routes_apps) else sub,
+    dim = proxy, onClick = onClick.takeIf { !proxy },
+)
+
 /** A rules card's row: what kind of rule it is, its summary, and the way into it ([onClick]; none for a row to read). */
 @Composable
 private fun RuleRow(
@@ -222,6 +235,7 @@ private fun RuleRow(
     sub: String?,
     divided: Boolean = false,
     mark: String? = null,
+    dim: Boolean = false,
     onClick: (() -> Unit)?,
 ) {
     val colors = Csq.colors
@@ -235,7 +249,7 @@ private fun RuleRow(
     ) {
         KindMark(icon, mark)
         Column(Modifier.weight(1f)) {
-            Text(title, style = Type.bodyStrong, color = colors.text)
+            Text(title, style = Type.bodyStrong, color = if (dim) colors.muted else colors.text)
             if (sub != null) Text(sub, style = Type.sub, color = colors.muted)
         }
         if (onClick != null) Icon(Icons.chevronRight, contentDescription = null, modifier = Modifier.size(18.dp), tint = colors.faint)
@@ -257,6 +271,7 @@ internal fun KindMark(icon: ImageVector?, mark: String? = null) {
 private fun OwnRules(
     view: RoutesView,
     ruCount: Int,
+    proxy: Boolean,
     onApps: () -> Unit,
     onDomains: () -> Unit,
     onIps: () -> Unit,
@@ -286,7 +301,7 @@ private fun OwnRules(
         else -> stringResource(R.string.routes_except, ips)
     }
     Card(flush = true) {
-        RuleRow(Icons.phone, stringResource(R.string.routes_apps), appsSub, onClick = onApps)
+        AppsRow(appsSub, proxy, onApps)
         RuleRow(Icons.globe, stringResource(R.string.routes_domains), domainsSub, divided = true, onClick = onDomains)
         RuleRow(null, stringResource(R.string.routes_ips), ipsSub, divided = true, mark = "IP", onClick = onIps)
         RuListRow(on = routing.templateDomainsEnabled, whitelist = routing.domainIsWhitelist, count = ruCount, locked = false, onChange = onRuList)
@@ -298,7 +313,7 @@ private fun OwnRules(
  * ([onOpen] with [ServerList]'s kind), «Не настроено» opens nothing, the RU list's switch is the server's, locked.
  */
 @Composable
-private fun ServerRules(rule: ServerRoutingRule, ruCount: Int, onOpen: (String) -> Unit) {
+private fun ServerRules(rule: ServerRoutingRule, ruCount: Int, proxy: Boolean, onOpen: (String) -> Unit) {
     fun sub(white: Boolean, count: Int, listed: Boolean = count > 0) = when {
         !listed -> null
         white -> R.string.routes_only to count
@@ -308,8 +323,8 @@ private fun ServerRules(rule: ServerRoutingRule, ruCount: Int, onOpen: (String) 
     val domains = sub(rule.domainsIsWhite, rule.domains.size)
     val ips = sub(rule.ipIsWhite, rule.ips.size)
     Card(flush = true) {
-        RuleRow(
-            Icons.phone, stringResource(R.string.routes_apps), apps?.let { stringResource(it.first, it.second) } ?: stringResource(R.string.routes_all_tunnel),
+        AppsRow(
+            apps?.let { stringResource(it.first, it.second) } ?: stringResource(R.string.routes_all_tunnel), proxy,
             onClick = { onOpen(ServerList.APPS) }.takeIf { rule.packages.isNotEmpty() },
         )
         RuleRow(

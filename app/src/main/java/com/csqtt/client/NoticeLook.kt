@@ -9,6 +9,7 @@ import androidx.compose.ui.graphics.toArgb
 import com.csqtt.client.ui.design.DarkPalette
 import com.csqtt.client.ui.design.LightPalette
 import com.csqtt.client.ui.design.Tone
+import com.csqtt.client.ui.design.proxyInk
 
 /**
  * How the system's surfaces — the notifications, the tile, the widget — show a state (P3 B6b-3, F-Notifications,
@@ -30,11 +31,11 @@ internal fun noticeTone(state: ConnectionState): Tone = connectionVisuals(state)
  * still has a light shade). Androids that draw the small icon show it; the operator's draws the launcher icon (§0 item 25,
  * «Keep as built»).
  */
-internal fun toneColor(context: Context, tone: Tone): Int {
+internal fun toneColor(context: Context, tone: Tone, proxy: Boolean = false): Int {
     val night = (context.resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES
     val palette = if (night) DarkPalette else LightPalette
     return when (tone) {
-        Tone.Working -> palette.accent
+        Tone.Working -> if (proxy) proxyInk(palette).fill else palette.accent
         // «Главная»'s roundel and the board draw off on «track» (the review's F5)
         Tone.Off -> palette.track
         Tone.NeedsYou -> palette.warn
@@ -76,6 +77,10 @@ internal data class TunnelNotice(
     val captcha: Boolean,
     val paused: Boolean,
     val publicTitle: String? = null,
+    /** A run of «Только прокси»: its colour at work. */
+    val proxy: Boolean = false,
+    /** The action that opens the guide: its word («Как исключить»), null for none. */
+    val guide: String? = null,
 )
 
 /**
@@ -93,6 +98,37 @@ internal fun tunnelNoticeFor(
     running: Int,
     work: Pair<String, String>? = null,
     wifi: String? = null,
+    proxy: Boolean = false,
+    /** Why a proxy run waits though the phone has a network. */
+    waits: PhysicalNetworkPauseReason? = null,
+): TunnelNotice {
+    val notice = vpnNoticeFor(state, line, shown, running, work, wifi)
+    if (!proxy) return notice
+    val own = when {
+        state is ConnectionState.WaitingForNetwork && waits != null -> {
+            val blocked = waits == PhysicalNetworkPauseReason.BLOCKED
+            notice.copy(
+                text = if (blocked) PROXY_BLOCKED_LINE else PROXY_OTHER_VPN_LINE, tone = Tone.NeedsYou,
+                guide = if (blocked) "Как настроить" else "Как исключить",
+            )
+        }
+        state == ConnectionState.PausedOnWifi -> notice.copy(text = proxyWords(WIFI_PAUSE_LINE))
+        state == ConnectionState.WaitingForServer -> notice.copy(text = proxyWords(SERVER_WAIT_LINE))
+        state == ConnectionState.PausedForWork -> notice.copy(text = proxyWords(notice.text))
+        else -> notice
+    }
+    return own.copy(title = "$PROXY_WORD · ${own.title}", publicTitle = own.publicTitle?.let { "$PROXY_WORD · $it" }, proxy = true)
+}
+
+private const val PROXY_WORD = "Прокси"
+internal const val PROXY_OTHER_VPN_LINE = "CSQTT идёт через другой VPN. Исключите его в том VPN."
+internal const val PROXY_BLOCKED_LINE = "Android не пускает CSQTT в сеть. Если в другом VPN включено «Блокировать соединения без VPN», выключите."
+
+/** «VPN вернётся…» of a proxy run. */
+private fun proxyWords(line: String): String = if (line.startsWith("VPN ")) PROXY_WORD + line.removePrefix("VPN") else line
+
+private fun vpnNoticeFor(
+    state: ConnectionState, line: String, shown: Int, running: Int, work: Pair<String, String>?, wifi: String?,
 ): TunnelNotice {
     val tone = noticeTone(state)
     return when (state) {

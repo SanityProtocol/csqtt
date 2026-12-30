@@ -1,5 +1,6 @@
 package com.csqtt.client.ui.profiles
 
+import com.csqtt.client.ui.settings.modeText
 import android.view.HapticFeedbackConstants
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.animateIntAsState
@@ -208,7 +209,7 @@ internal fun profileActs(look: Boolean = false, afterPick: (ProfileEntry) -> Uni
                         deploying = owners.deploy.busy.value,
                     )
                     when (refused) {
-                        DeleteRefusal.Running -> messages.show(context.getString(R.string.profile_delete_running))
+                        DeleteRefusal.Running -> messages.show(context.modeText(R.string.profile_delete_running, R.string.proxy_profile_delete_running))
                         DeleteRefusal.Deploying -> messages.show(context.getString(R.string.profile_delete_deploying))
                         null -> nav.open(Routes.profileDelete(entry.index))
                     }

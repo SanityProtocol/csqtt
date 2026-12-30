@@ -1,5 +1,6 @@
 package com.csqtt.client
 
+import com.csqtt.client.ui.settings.modeText
 import android.annotation.SuppressLint
 import android.content.Context
 import android.content.Intent
@@ -329,7 +330,7 @@ private fun CaptchaScreen(
                     }
                 }
             }
-            TextBtn(stringResource(R.string.captcha_cancel_stop), onCancelAndStop, Modifier.align(Alignment.CenterHorizontally), danger = true)
+            TextBtn(modeText(R.string.captcha_cancel_stop, R.string.proxy_captcha_cancel_stop), onCancelAndStop, Modifier.align(Alignment.CenterHorizontally), danger = true)
         }
     }
 }

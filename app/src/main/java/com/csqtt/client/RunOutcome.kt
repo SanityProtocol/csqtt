@@ -102,7 +102,12 @@ internal object StopCause {
         if (error == "port_busy") "Порт $port занят другим приложением" else "Порт $port не открылся"
 
     /** Card p3-proxy-run: this phone can no longer read the proxy's password, and without one the port is not opened. */
-    const val PROXY_PASSWORD = "Пароль прокси не читается: выключите и включите «Только прокси»"
+    const val PROXY_PASSWORD = "Пароль прокси не читается"
+
+    private val proxyPortCause = Regex("Порт (\\d+) (занят другим приложением|не открылся)")
+
+    /** The port a [proxyPort] stop was about, null for any other stop. */
+    fun proxyPortOf(cause: String): Int? = proxyPortCause.matchEntire(cause)?.groupValues?.get(1)?.toIntOrNull()
 
     /** B6: the server refused this phone: the password's other devices fill its limit, none silent long enough to give way. */
     const val DEVICE_LIMIT = "Достигнут лимит устройств для этого пароля. Отключите VPN на другом устройстве, подождите " +

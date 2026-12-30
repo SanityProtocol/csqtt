@@ -100,6 +100,9 @@ internal fun SettingsScreen(close: () -> Unit) {
             }
         }
 
+        Section(stringResource(R.string.proxy_section))
+        Card(gap = 0.dp) { ProxyRows() }
+
         if (ShareManager.supported) {
             Section(stringResource(R.string.share_section))
             Card(gap = 0.dp) { ShareRow() }
@@ -178,7 +181,11 @@ private fun ShareRow() {
     val nav = LocalNav.current
     val offered by store.shareEnabled.collectAsStateWithLifecycle(initialValue = null)
     val setUp by store.shareKeyKept.collectAsStateWithLifecycle(initialValue = false)
-    offered?.let { on ->
+    val proxy by store.proxyMode.collectAsStateWithLifecycle(initialValue = null)
+    if (proxy == null) return
+    offered?.let { stored ->
+        // «Только прокси» leaves no VPN to share: the stored choice comes back with the VPN
+        val on = stored && proxy == false
         SwitchRow(
             stringResource(R.string.share_title),
             checked = on,
@@ -187,7 +194,8 @@ private fun ShareRow() {
                 TunnelManager.scope.launch { ShareManager.enable(asked) }
                 if (!asked && setUp && ShareManager.usbDebugging) nav.open(Routes.shareAsk(ShareAsk.OFF))
             },
-            sub = stringResource(if (on) R.string.share_row_on else R.string.share_row_off),
+            sub = stringResource(if (proxy == true) R.string.proxy_share_off else if (on) R.string.share_row_on else R.string.share_row_off),
+            enabled = proxy == false, dim = proxy == true,
             onInfo = { nav.open(Routes.info(InfoTopic.SHARE)) },
         )
     }

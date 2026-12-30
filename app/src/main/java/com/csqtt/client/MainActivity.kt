@@ -63,6 +63,8 @@ class MainActivity : ComponentActivity() {
         const val EXTRA_MESSAGES = "com.csqtt.client.MESSAGES"
         /** «Раздать VPN»: the notification that the phone is set up, or is not, was tapped. */
         const val EXTRA_SHARE_SETUP = "com.csqtt.client.SHARE_SETUP"
+        /** «Как исключить» of the notification of «Только прокси»: its guide. */
+        const val EXTRA_PROXY_GUIDE = "com.csqtt.client.PROXY_GUIDE"
 
         @Volatile
         var activeActivities = 0
@@ -142,6 +144,7 @@ class MainActivity : ComponentActivity() {
             openTab(intent)
             openMessages(intent)
             openShare(intent)
+            openProxyGuide(intent)
         }
 
         TunnelManager.initObservers(this)
@@ -258,6 +261,7 @@ class MainActivity : ComponentActivity() {
         openTab(intent)
         openMessages(intent)
         openShare(intent)
+        openProxyGuide(intent)
     }
 
     /** [EXTRA_SHARE_SETUP], read once: the set-up over «Главная», which looks at the phone anew. */
@@ -266,6 +270,13 @@ class MainActivity : ComponentActivity() {
         intent.removeExtra(EXTRA_SHARE_SETUP)
         nav.select(Tab.Home)
         openShareSetup(nav)
+    }
+
+    /** [EXTRA_PROXY_GUIDE], read once. */
+    private fun openProxyGuide(intent: Intent?) {
+        if (intent?.getBooleanExtra(EXTRA_PROXY_GUIDE, false) != true) return
+        intent.removeExtra(EXTRA_PROXY_GUIDE)
+        nav.open(Routes.proxyGuide())
     }
 
     /** [EXTRA_MESSAGES], read once: a recreate must not open the list again. */

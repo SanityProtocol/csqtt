@@ -1,5 +1,6 @@
 package com.csqtt.client.ui.profiles
 
+import com.csqtt.client.ui.settings.modeText
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -341,7 +342,7 @@ internal fun SubEditSheet(key: String, close: () -> Unit) {
             Btn(
                 stringResource(R.string.action_delete),
                 {
-                    if (tunnelOn(subscription)) messages.show(context.getString(R.string.sub_delete_running))
+                    if (tunnelOn(subscription)) messages.show(context.modeText(R.string.sub_delete_running, R.string.proxy_sub_delete_running))
                     else nav.open(Routes.subDelete(subscription.url))
                 },
                 modifier = Modifier.weight(1f).fillMaxHeight(), kind = BtnKind.Danger, icon = Icons.trash,
@@ -426,7 +427,7 @@ internal fun SubDeleteDialog(key: String, close: () -> Unit) {
                     TunnelManager.scope.launch(Dispatchers.Main) {
                         // the tunnel may have started on one of its nodes while the question stood
                         if (tunnelOn(subscription)) {
-                            messages.show(context.getString(R.string.sub_delete_running))
+                            messages.show(context.modeText(R.string.sub_delete_running, R.string.proxy_sub_delete_running))
                         } else {
                             val removed = store.clearSubscription(subscription.url)
                             messages.show(context.getString(R.string.sub_deleted, name), context.getString(R.string.action_restore)) {

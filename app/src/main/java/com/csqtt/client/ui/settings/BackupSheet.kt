@@ -130,7 +130,7 @@ internal fun BackupSheet(close: () -> Unit) {
                 // a full copy replaces everything: it asks first, and never while a run owns the store — running, starting,
                 // stopping or paused (the review's F2: LinkImport's rule)
                 if (LinkImport.tunnelBusy()) {
-                    say(context.getString(R.string.backup_vpn_on), ok = false)
+                    say(context.modeText(R.string.backup_vpn_on, R.string.proxy_backup_vpn_on), ok = false)
                 } else {
                     // kept encrypted off the main thread: a file may be 2 MiB (the review's F10); a keystore that fails says so
                     // (F7)
@@ -406,7 +406,7 @@ internal fun RestoreConfirmDialog(id: String, close: () -> Unit) {
                 {
                     // a run may have started, or be paused, while the question stood (the review's F2: LinkImport's rule)
                     if (LinkImport.tunnelBusy()) {
-                        refused = context.getString(R.string.backup_vpn_on)
+                        refused = context.modeText(R.string.backup_vpn_on, R.string.proxy_backup_vpn_on)
                     } else {
                         working = true
                         TunnelManager.scope.launch(Dispatchers.Main) {

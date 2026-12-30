@@ -37,7 +37,15 @@ internal sealed interface HomeNotice {
         val toVk: Boolean = false,
         /** Card p3-dion-account: the stopped run was «Свой звонок» — its provider stops speak of the own call. */
         val own: Boolean = false,
+        /** «Только прокси»: its port did not open — «Взять порт N»; [portTaken]: another app holds the old one. */
+        val takePort: Int? = null,
+        val portTaken: Boolean = false,
+        /** «Только прокси»: the phone lost the password — «Создать пароль». */
+        val newPassword: Boolean = false,
     ) : HomeNotice
+
+    /** «Только прокси» waits for a network of its own: csqtt goes through the other VPN, or Android blocks it ([blocked]). */
+    data class ProxyWaits(val blocked: Boolean) : HomeNotice
 
     /** VK asks for a check before the run can go on. */
     data object Captcha : HomeNotice
@@ -128,6 +136,9 @@ internal fun homeNotices(
     ownCall: Boolean = false,
     /** S9: the newest unread message of any profile's server, if one is. */
     message: ProfileMessage? = null,
+    /** «Только прокси» is the mode a tap would start or the run is in: its stops offer their way out only then. */
+    proxy: Boolean = false,
+    proxyWaits: PhysicalNetworkPauseReason? = null,
 ): List<HomeNotice> = buildList {
     if (!notificationsEnabled) add(HomeNotice.NotificationsOff)
     for (question in questions) {
@@ -154,8 +165,14 @@ internal fun homeNotices(
                 toServer = StopCause.providerStop(state.reason) && !(StopCause.toVkHelps(state.reason) && vkHas) && serverOffers,
                 toVk = StopCause.toVkHelps(state.reason) && vkHas,
                 own = ownCall && StopCause.providerStop(state.reason),
+                takePort = StopCause.proxyPortOf(state.reason)?.takeIf { proxy }?.let(ProxyMode::nextPort),
+                portTaken = proxy && StopCause.proxyPortOf(state.reason)?.let { state.reason == StopCause.proxyPort("port_busy", it) } == true,
+                newPassword = proxy && state.reason == StopCause.PROXY_PASSWORD,
             ),
         )
+    }
+    if (state is ConnectionState.WaitingForNetwork && proxy && proxyWaits != null) {
+        add(HomeNotice.ProxyWaits(blocked = proxyWaits == PhysicalNetworkPauseReason.BLOCKED))
     }
     if (state is ConnectionState.PausedForWork && pausedFor != null) add(HomeNotice.PausedFor(pausedFor))
     if (state is ConnectionState.CaptchaNeeded) add(HomeNotice.Captcha)
@@ -268,6 +285,14 @@ internal object TunnelStart {
             true,
         )
     }
+}
+
+/** The line under a stop of «Только прокси»: what its button does. Null for any other stop. Both layouts read it. */
+internal fun proxyStopText(notice: HomeNotice.Stopped): Int? = when {
+    notice.newPassword -> R.string.proxy_stop_password_text
+    notice.takePort == null -> null
+    notice.portTaken -> R.string.proxy_stop_taken_text
+    else -> R.string.proxy_stop_closed_text
 }
 
 /**

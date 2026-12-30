@@ -89,7 +89,12 @@ internal fun SwitchRow(
     enabled: Boolean = true,
     /** A «?» beside the title, that explains the switch (SettingRow's). */
     onInfo: (() -> Unit)? = null,
+    /** Under [sub]: what still works another way until a reconnect. */
+    note: String? = null,
+    /** The setting does not act now, and [sub] says why: its title is grey. */
+    dim: Boolean = false,
 ) {
+    val ink = if (dim) Csq.colors.muted else Csq.colors.text
     Row(
         modifier = modifier
             .fillMaxWidth()
@@ -100,14 +105,15 @@ internal fun SwitchRow(
     ) {
         Column(Modifier.weight(1f)) {
             if (onInfo == null) {
-                Text(title, style = Type.body, color = Csq.colors.text)
+                Text(title, style = Type.body, color = ink)
             } else {
                 Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text(title, style = Type.body, color = Csq.colors.text, modifier = Modifier.weight(1f, fill = false))
+                    Text(title, style = Type.body, color = ink, modifier = Modifier.weight(1f, fill = false))
                     IconBtn(Icons.help, stringResource(R.string.setting_about, title), onInfo, small = true, tint = Csq.colors.faint)
                 }
             }
             if (sub != null) Text(sub, style = Type.sub, color = Csq.colors.muted)
+            if (note != null) Text(note, style = Type.sub.copy(fontWeight = FontWeight.SemiBold), color = Csq.colors.warn)
         }
         Toggle(checked, enabled)
     }

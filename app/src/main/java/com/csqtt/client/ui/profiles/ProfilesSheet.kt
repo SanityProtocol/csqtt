@@ -1,5 +1,6 @@
 package com.csqtt.client.ui.profiles
 
+import com.csqtt.client.ui.settings.modeText
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -150,7 +151,7 @@ internal fun ProfilesSheet(close: () -> Unit, look: Boolean = false) {
         // true where a tap picks (the operator, 2026-11-29: «it's still true - tapping on a connection does reconnect»)
         if (!look) {
             Text(
-                stringResource(R.string.profiles_foot), style = Type.sub, color = Csq.colors.muted, textAlign = TextAlign.Center,
+                modeText(R.string.profiles_foot, R.string.proxy_profiles_foot), style = Type.sub, color = Csq.colors.muted, textAlign = TextAlign.Center,
                 modifier = Modifier.fillMaxWidth(),
             )
         }

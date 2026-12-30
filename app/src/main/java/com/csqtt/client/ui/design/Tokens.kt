@@ -73,6 +73,18 @@ internal val DarkDynamic = DynamicInk(
 /** «Динамически»'s colours on the theme [palette] is. */
 internal fun dynamicInk(palette: Palette): DynamicInk = if (palette.isDark) DarkDynamic else LightDynamic
 
+/**
+ * «Только прокси» in place of the accent, on «Главная», in the notification and the widget: [text] of the state and the links,
+ * [fill] of the badge and the glow, [ring] of the round button.
+ */
+@Immutable
+internal class ProxyInk(val text: Color, val fill: Color, val ring: Color)
+
+private val LightProxy = ProxyInk(text = Color(0xFF5B3FD0), fill = Color(0xFF6A3DE8), ring = Color(0xFF6A3DE8))
+private val DarkProxy = ProxyInk(text = Color(0xFFB9A2FF), fill = Color(0xFF7A52EA), ring = Color(0xFFB9A2FF))
+
+internal fun proxyInk(palette: Palette): ProxyInk = if (palette.isDark) DarkProxy else LightProxy
+
 /** The terminal (logs, the deploy log) and the in-app message keep their own ground in both themes. */
 internal object Ink {
     val termBg = Color(0xFF0E1013)

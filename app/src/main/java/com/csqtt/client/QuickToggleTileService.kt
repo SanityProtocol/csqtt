@@ -88,7 +88,7 @@ class QuickToggleTileService : TileService() {
                 return
             }
             tile.apply {
-                label = CsqttConstants.General.APP_NAME
+                label = if (TunnelManager.proxyShown.value) getString(R.string.proxy_app_name) else CsqttConstants.General.APP_NAME
                 // the system tints a tile's icon: the one-colour C, a pause sign while paused (the operator, 2026-12-11:
                 // a tile takes no colour of its own, its icon says the pause)
                 icon = Icon.createWithResource(this@QuickToggleTileService, tileIconFor(connection))

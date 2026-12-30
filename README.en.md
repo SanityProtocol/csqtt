@@ -149,6 +149,17 @@ up on it. The phone needs Android 13 or newer; no root.
 
 The icon can be removed: «Настройки» (Settings) → «Раздать VPN» (Share VPN).
 
+## Proxy only: CSQTT beside another VPN
+
+If another app runs the VPN on your phone, CSQTT can give it a spare way out: a SOCKS5 proxy on the phone itself.
+
+1. Turn on «Настройки» (Settings) → «Только прокси» (Proxy only) and connect.
+2. In the other app, add a SOCKS5 server with the address, port, login and password from CSQTT's settings. Turn on UDP if there is a switch for it.
+3. Put it last in a group that switches over by itself, checked every 5 minutes or less often.
+4. Exclude CSQTT from that VPN. "Block connections without VPN" in the phone's settings must be off.
+
+The other app protects the phone: while it is off, apps go online without a VPN. SOCKS5 has no password for UDP: a hostile app on the same phone can spoil a call or video and send its own data through your tunnel, but it cannot read yours.
+
 ## Updates
 
 The app checks for a new version by itself and offers its release page («Настройки» → «Обновления», Settings →

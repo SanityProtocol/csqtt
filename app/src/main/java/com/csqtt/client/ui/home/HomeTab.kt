@@ -1,5 +1,10 @@
 package com.csqtt.client.ui.home
 
+import com.csqtt.client.ProxyMode
+import com.csqtt.client.ProxyNote
+import com.csqtt.client.ui.settings.copyProxy
+import com.csqtt.client.ui.shell.STOP_WAIT_MS
+import kotlinx.coroutines.withTimeoutOrNull
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
@@ -110,6 +115,9 @@ internal class HomeView(
     /** Card p3-share-screens: room is kept for the icon of «Раздать VPN»; [shareIcon] once it is known to be offered. */
     val shareRoom: Boolean = false,
     val shareIcon: (@Composable (Modifier) -> Unit)? = null,
+    /** «Только прокси»: the run's mode, or with no run the one a tap starts ([TunnelManager.proxyShown]). */
+    val proxy: Boolean = false,
+    val proxyNote: ProxyNote? = null,
 )
 
 /** Whether «Раздать VPN» is offered, as «Главная» last read it: its room is not kept and given back each time the tab opens. */
@@ -154,6 +162,11 @@ internal class HomeActions(
     val openMessages: () -> Unit = {},
     /** S9: «Прочитано» — the message leaves «Главная»; the next unread one takes its place. */
     val readMessage: (ProfileMessage) -> Unit = {},
+    /** «Только прокси»: its guide; «Скопировать всё»; «Взять порт N» and «Создать пароль», which store and start. */
+    val proxyGuide: () -> Unit = {},
+    val copyProxy: () -> Unit = {},
+    val takePort: (Int) -> Unit = {},
+    val newProxyPassword: () -> Unit = {},
 )
 
 /**
@@ -222,6 +235,20 @@ internal fun HomeTab(
     val shareOffered by store.shareEnabled.collectAsStateWithLifecycle(initialValue = lastShareOffered)
     SideEffect { lastShareOffered = shareOffered }
 
+    val proxy by TunnelManager.proxyShown.collectAsStateWithLifecycle()
+    val front by TunnelManager.front.collectAsStateWithLifecycle()
+    val proxyClient by TunnelManager.proxyClient.collectAsStateWithLifecycle()
+    val proxyNews by TunnelManager.proxyNews.collectAsStateWithLifecycle()
+    val proxyWaits by TunnelManager.waitsFor.collectAsStateWithLifecycle()
+    fun changeProxyAndStart(port: Int?) {
+        TunnelManager.scope.launch(Dispatchers.Main) {
+            ProxyMode.change(store, port)
+            // a start is refused during the short wait after a stop
+            withTimeoutOrNull(STOP_WAIT_MS) { TunnelManager.cooldownActive.first { !it } } ?: return@launch
+            if (!TunnelManager.currentConnectionState().powerIsOn) start.tap()
+        }
+    }
+
     val view = HomeView(
         state = state,
         visuals = connectionVisuals(state, cooldown, configurationValid = start.blocker == null),
@@ -250,6 +277,8 @@ internal fun HomeTab(
                 connectionLinkCalls,
                 com.csqtt.client.ui.tunnel.ServerAccounts.states[connectionProfile]?.status?.offersServerCalls == true,
             ),
+            proxy = proxy,
+            proxyWaits = proxyWaits,
         ),
         actions = HomeActions(
             tap = start.tap,
@@ -351,11 +380,18 @@ internal fun HomeTab(
                     ServerMessageNotice.cancel(context.applicationContext)
                 }
             },
+            proxyGuide = { nav.open(Routes.proxyGuide()) },
+            copyProxy = { copyProxy(context.applicationContext, store, owners.messages) },
+            takePort = { port -> changeProxyAndStart(port) },
+            newProxyPassword = { changeProxyAndStart(null) },
         ),
         moves = settled && motion,
         loaded = start.loaded,
-        shareRoom = ShareManager.supported && shareOffered != false,
-        shareIcon = if (ShareManager.supported && shareOffered == true) { modifier -> HomeShareIcon(start, modifier) } else null,
+        // a run of «Только прокси» has no VPN to share; a VPN run keeps its icon until the reconnect ends its sharing
+        shareRoom = ShareManager.supported && shareOffered != false && !proxy,
+        shareIcon = if (ShareManager.supported && shareOffered == true && !proxy) { modifier -> HomeShareIcon(start, modifier) } else null,
+        proxy = proxy,
+        proxyNote = ProxyMode.note(state, front, proxyClient, proxyNews),
     )
     when (layout) {
         HomeLayout.One -> HomeOne(view)

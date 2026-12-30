@@ -1,5 +1,6 @@
 package com.csqtt.client.ui.shell
 
+import com.csqtt.client.ui.settings.modeText
 import android.Manifest
 import android.content.Context
 import android.content.Intent
@@ -60,7 +61,7 @@ internal fun rememberVpnStart(): VpnStart {
     // what a start starts is the connection, whichever profile «Туннель» is showing (card p3-list-notes)
     val store = remember(context) { connectionStore(context) }
     val fillSettings = stringResource(R.string.home_fill_settings)
-    val startRefused = stringResource(R.string.home_start_refused)
+    val startRefused = modeText(R.string.home_start_refused, R.string.proxy_home_start_refused)
     val vpnDenied = stringResource(R.string.home_vpn_denied)
     // a start asked for before the VPN question is still wanted when the screen was made again while Android asked (U4)
     val afterConsent = rememberSaveable { mutableStateOf<AfterConsent?>(null) }

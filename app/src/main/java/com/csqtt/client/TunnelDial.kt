@@ -101,8 +101,8 @@ internal object TunnelDial {
         if (silent != null && server in silent) return null
         val answer = dialler(host.trim('[', ']'), port)
         val said = when (answer) {
-            is Dialled.Open -> "через VPN"
-            Dialled.NoVpn -> "напрямую (VPN сейчас не подключён)"
+            is Dialled.Open -> through()
+            Dialled.NoVpn -> "напрямую (${if (TunnelManager.proxyRun) "туннель" else "VPN"} сейчас не подключён)"
             is Dialled.Failed -> "напрямую (${reason(answer.error)})"
         }
         core?.say("dial_$what", "[СЕТЬ] $what: $said", answer == Dialled.NoVpn)
@@ -110,13 +110,16 @@ internal object TunnelDial {
         return answer as? Dialled.Open
     }
 
+    /** In a run of «Только прокси» the phone's VPN is another app's. */
+    private fun through(): String = if (TunnelManager.proxyRun) "через туннель" else "через VPN"
+
     internal fun reason(error: String): String = when (error) {
-        "timeout" -> "через VPN сервер не ответил"
-        "refused" -> "через VPN сервер отказал в соединении"
-        "name" -> "через VPN имя сервера не найдено"
+        "timeout" -> "${through()} сервер не ответил"
+        "refused" -> "${through()} сервер отказал в соединении"
+        "name" -> "${through()} имя сервера не найдено"
         "no_ipv4" -> "у сервера только адрес IPv6"
         "private" -> "сервер в локальной сети"
-        else -> "через VPN не вышло"
+        else -> "${through()} не вышло"
     }
 
     private fun name(host: String, port: Int) = "${host.lowercase()}:$port"

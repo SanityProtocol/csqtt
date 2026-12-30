@@ -1,5 +1,6 @@
 package com.csqtt.client.ui.profiles
 
+import com.csqtt.client.ui.settings.modeText
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
@@ -178,7 +179,7 @@ internal fun LinkImportDialog(id: String, close: () -> Unit) {
                 Choice(
                     stringResource(R.string.link_update, known.sameName),
                     when {
-                        !plan.update -> stringResource(R.string.link_update_running)
+                        !plan.update -> modeText(R.string.link_update_running, R.string.proxy_link_update_running)
                         // card p3-link-titles (Q1 «Б»): the profile takes the link's title — said before it is taken
                         known.sameTakes != null -> stringResource(R.string.link_update_sub_title, known.sameTakes)
                         else -> stringResource(R.string.link_update_sub)

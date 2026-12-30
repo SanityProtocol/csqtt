@@ -662,6 +662,24 @@ object TunnelManager {
     /** The run is one of «Только прокси» (card p3-proxy-run): the phone's VPN is another app's. */
     internal val proxyRun: Boolean get() = currentParams?.proxy != null
 
+    /** The run's front end for the screens, set with the run ([installRun]); null with no run. */
+    internal val front = MutableStateFlow<RunFront?>(null)
+
+    @Volatile
+    private var proxyStored = false
+
+    /** What the screens, the tile and the widget show as «Прокси»: the run's own mode, with no run the stored switch. */
+    internal val proxyShown = MutableStateFlow(false)
+
+    private fun publishFront() {
+        proxyShown.value = front.value?.let { it.proxy != null } ?: proxyStored
+    }
+
+    internal val proxyNews = MutableStateFlow<ProxyNews?>(null)
+
+    /** Another app logged in to the port in this run: «Ждёт другое приложение» is over. */
+    internal val proxyClient = MutableStateFlow(false)
+
     /** A VPN run is being replaced by one of «Только прокси»: the other app may take the VPN before the core is replaced. */
     @Volatile
     private var proxyNext = false
@@ -683,6 +701,9 @@ object TunnelManager {
         currentRead = read
         startSwitched = false
         currentParams = params
+        front.value = params?.let { RunFront(it.proxy) }
+        proxyClient.value = false
+        publishFront()
         proxyNext = false
         reconnecting.value = false
         serverFallbackOn.value = params?.serverFallback == true
@@ -1501,7 +1522,14 @@ object TunnelManager {
             is TunnelEventParser.Event.Identity -> noteVkIdentity(event, identity)
             is TunnelEventParser.Event.Dial -> TunnelDial.answered(event)
             is TunnelEventParser.Event.Proxy -> currentParams?.proxy?.takeIf { isCurrent(identity) }?.let { proxy ->
-                if (event.error == null) onProxyListening() else handleCriticalError(StopCause.proxyPort(event.error, proxy.port), identity)
+                when {
+                    event.client -> {
+                        proxyClient.value = true
+                        if (proxyNews.value?.access == proxy) proxyNews.value = null
+                    }
+                    event.error == null -> onProxyListening()
+                    else -> handleCriticalError(StopCause.proxyPort(event.error, proxy.port), identity)
+                }
             }
             is TunnelEventParser.Event.Provider -> {
                 identity.providerSwitched = true
@@ -2007,7 +2035,13 @@ object TunnelManager {
             SettingsStore(appContext, ProfileScope.Run).forcedAdditions.collect { added -> withContext(Dispatchers.Main) { useForcedAdditions(added) } }
         }
         scope.launch {
-            connectionState.map { it.label }.distinctUntilChanged().collect {
+            SettingsStore(appContext).proxyMode.collect { on ->
+                proxyStored = on
+                publishFront()
+            }
+        }
+        scope.launch {
+            combine(connectionState, proxyShown) { state, proxy -> state.label to proxy }.distinctUntilChanged().collect {
                 try {
                     VpnWidgetProvider.updateAllWidgets(appContext)
                     android.service.quicksettings.TileService.requestListeningState(
@@ -2240,6 +2274,9 @@ object TunnelManager {
         stopping.value = false
         starting.value = false
         activeWorkers.value = 0
+        // no run is left whose mode the screens would show; the service's own end comes up to a minute later
+        front.value = null
+        publishFront()
     }
 
     // B6: this install's device key, read once a process at its first start (a key that cannot be read leaves the core

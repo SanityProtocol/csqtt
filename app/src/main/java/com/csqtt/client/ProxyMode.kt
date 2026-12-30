@@ -12,7 +12,48 @@ data class ProxyAccess(val port: Int, val password: String) {
     override fun toString(): String = "ProxyAccess(port=$port)"
 }
 
+/**
+ * What another app has to be told after a stop's button or «Новый пароль»: [access] is what the port opens with from then on. In
+ * memory only; over once that app logs in with it.
+ */
+internal data class ProxyNews(val access: ProxyAccess, val port: Boolean)
+
+/** The line under «Подключено» of a proxy run no other app has logged in to yet. */
+internal sealed interface ProxyNote {
+    data object Waits : ProxyNote
+    data class NewPort(val port: Int) : ProxyNote
+    data object NewPassword : ProxyNote
+}
+
+/** The run that is on: its front end, [proxy] null for the phone's VPN. */
+internal data class RunFront(val proxy: ProxyAccess?)
+
 internal object ProxyMode {
+    const val HOST = "127.0.0.1"
+    const val LOGIN = "csqtt"
+
+    /** All four in one line, as other apps take a SOCKS5 server from the clipboard. */
+    fun line(access: ProxyAccess): String = "socks5://$LOGIN:${access.password}@$HOST:${access.port}"
+
+    /** The port a stop offers in place of [port]. */
+    fun nextPort(port: Int): Int = if (port in PORTS.first until PORTS.last) port + 1 else PORT
+
+    fun note(state: ConnectionState, front: RunFront?, client: Boolean, news: ProxyNews?): ProxyNote? {
+        val run = front?.proxy
+        return when {
+            run == null || client || state !is ConnectionState.Connected -> null
+            news?.access != run -> ProxyNote.Waits
+            news.port -> ProxyNote.NewPort(run.port)
+            else -> ProxyNote.NewPassword
+        }
+    }
+
+    /** Stores another [port], or with none a new password, and keeps what the other app has to be told. */
+    suspend fun change(store: SettingsStore, port: Int? = null) {
+        if (port != null) store.saveProxyPort(port) else store.saveNewProxyPassword()
+        TunnelManager.proxyNews.value = store.proxyAccess()?.let { ProxyNews(it, port = port != null) }
+    }
+
     /** C-S-Q-T-T on a phone's keypad. */
     const val PORT = 27788
     val PORTS = 1024..65535

@@ -28,6 +28,9 @@ import com.csqtt.client.ui.settings.BackupSheet
 import com.csqtt.client.ui.settings.LicenceScreen
 import com.csqtt.client.ui.settings.LicencesScreen
 import com.csqtt.client.ui.settings.MonitorSheet
+import com.csqtt.client.ui.settings.ProxyGuideSheet
+import com.csqtt.client.ui.settings.ProxyInfoSheet
+import com.csqtt.client.ui.settings.ProxyPasswordDialog
 import com.csqtt.client.ui.settings.RestoreConfirmDialog
 import com.csqtt.client.ui.settings.SettingsScreen
 import com.csqtt.client.ui.settings.WhatsNewSheet
@@ -141,6 +144,11 @@ internal object Routes {
     const val SHARE_SETUP = "share-setup"
     const val SHARE = "share"
     const val SHARE_ASK = "share-ask"
+
+    // «Только прокси» (card p3-proxy-screens): its «?», its guide, «Новый пароль»
+    const val PROXY_INFO = "proxy-info"
+    const val PROXY_GUIDE = "proxy-guide"
+    const val PROXY_PASSWORD = "proxy-password"
 
     /** A run's question that is no offer of an installation's: «Создать новый», and «Исправить» a problem of the box. */
     const val CONFIRM_CREATE = "create"
@@ -271,7 +279,7 @@ internal object Routes {
     fun copyRules(profile: Int) = Dest(COPY_RULES, Layer.Sheet, profile.toString())
 
     /** The sheets and dialogs that are parts of a screen: they close with it when a tab is shown (NavModel.select). */
-    val screenParts = setOf(WIFI_RULES, WIFI_ADD, BACKUP, WHATS_NEW, MONITOR)
+    val screenParts = setOf(WIFI_RULES, WIFI_ADD, BACKUP, WHATS_NEW, MONITOR, PROXY_INFO, PROXY_GUIDE, PROXY_PASSWORD)
 
     /** «Настройки»: a screen over the tabs, opened by the header's gear. */
     fun settings() = Dest(SETTINGS, Layer.Screen)
@@ -292,6 +300,10 @@ internal object Routes {
     fun share() = Dest(SHARE, Layer.Sheet)
     /** [topic] of [com.csqtt.client.ui.share.ShareAsk]. */
     fun shareAsk(topic: String) = Dest(SHARE_ASK, Layer.Dialog, topic)
+
+    fun proxyInfo() = Dest(PROXY_INFO, Layer.Sheet)
+    fun proxyGuide() = Dest(PROXY_GUIDE, Layer.Sheet)
+    fun proxyPassword() = Dest(PROXY_PASSWORD, Layer.Dialog)
 
     /** «Восстановить полную копию?» of the file [PendingRestore] keeps under [id] (U4). */
     fun restoreConfirm(id: String) = Dest(RESTORE_CONFIRM, Layer.Dialog, id)
@@ -358,6 +370,9 @@ internal object Routes {
         SHARE_SETUP to { _, close -> ShareSetupScreen(close) },
         SHARE to { _, close -> ShareSheet(close) },
         SHARE_ASK to { dest, close -> ShareAskDialog(dest.arg, close) },
+        PROXY_INFO to { _, close -> ProxyInfoSheet(close) },
+        PROXY_GUIDE to { _, close -> ProxyGuideSheet(close) },
+        PROXY_PASSWORD to { _, close -> ProxyPasswordDialog(close) },
     )
 
     /** Set by instrumented tests only: routes of their own beside the app's. */

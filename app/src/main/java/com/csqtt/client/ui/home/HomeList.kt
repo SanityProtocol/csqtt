@@ -1,5 +1,6 @@
 package com.csqtt.client.ui.home
 
+import com.csqtt.client.proxyStopText
 import androidx.annotation.VisibleForTesting
 import androidx.compose.animation.animateContentSize
 import androidx.compose.foundation.background
@@ -147,7 +148,7 @@ internal fun HomeList(view: HomeView) {
     val firstFrame = remember(context) { FirstFrame(context) }
     val shape = "${LocalConfiguration.current.screenWidthDp}x${density.density}x${density.fontScale}"
     val kept = remember(shape) { firstFrame.homeListRoom(shape) }
-    val stateRest = rememberStateRest()
+    val stateRest = rememberStateRest(view.proxy)
     // what is lost without notifications is said before anything else, and stays until it is put right
     val (first, rest) = view.notices.partition { it is HomeNotice.NotificationsOff }
     // the room above the C: most of it is the notifications card's when that is there, and goes with that card's motion
@@ -279,6 +280,7 @@ private fun ListNotice(notice: HomeNotice, view: HomeView) {
             else if (notice.cause == StopCause.NO_VK_LINKS) stringResource(R.string.home_no_vk_links_text)
             // card p3-dion (D34, D35, D42): what helps, under the cause, for the button it has
             else if (providerStopText(notice) != null) stringResource(providerStopText(notice)!!)
+            else if (proxyStopText(notice) != null) stringResource(proxyStopText(notice)!!)
             else if (notice.cause == StopCause.VK_SIGN_IN) stringResource(R.string.home_stopped_no_account) else notice.refused?.let { refused ->
                 val at = noticeTime(refused.refusedAt)
                 if (refused.userId.isEmpty()) stringResource(R.string.home_stopped_refused, at)
@@ -289,7 +291,7 @@ private fun ListNotice(notice: HomeNotice, view: HomeView) {
             // a start refused for no account started nothing, so the logs have nothing of it (the canvas's no-account card:
             // «Войти в VK» alone)
             // D24 (card p3-teams-links): the «no VK Teams link works» stop has no «Логи» — its two ways out instead
-            if (notice.cause != StopCause.VK_SIGN_IN && notice.cause != StopCause.SERVER_UNREACHABLE && !notice.links) {
+            if (notice.cause != StopCause.VK_SIGN_IN && notice.cause != StopCause.SERVER_UNREACHABLE && !notice.links && !notice.portTaken && !notice.newPassword) {
                 Btn(stringResource(R.string.home_stopped_logs), actions.openLogs, small = true)
             }
             if (notice.links) Btn(stringResource(R.string.tunnel_owner_hashes), { actions.openLinks(StopCause.linksKind(notice.cause)) }, small = true)
@@ -307,9 +309,17 @@ private fun ListNotice(notice: HomeNotice, view: HomeView) {
             if (notice.toOwnCall) Btn(stringResource(R.string.home_to_own_call), actions.toOwnCall, kind = BtnKind.Primary, small = true)
             if (notice.toServer) Btn(stringResource(R.string.home_to_server), actions.toServer, kind = BtnKind.Primary, small = true)
             if (notice.toVk) Btn(stringResource(R.string.home_choose_vk), actions.toVk, kind = BtnKind.Primary, small = true)
+            notice.takePort?.let { port -> Btn(stringResource(R.string.proxy_take_port, port), { actions.takePort(port) }, kind = BtnKind.Primary, small = true) }
+            if (notice.newPassword) Btn(stringResource(R.string.proxy_create_password), actions.newProxyPassword, kind = BtnKind.Primary, small = true)
             if (notice.vkSignIn) Btn(stringResource(R.string.home_stopped_vk), actions.vkSignIn, kind = BtnKind.Primary, small = true)
             if (notice.vkChoose) Btn(stringResource(R.string.home_stopped_choose), actions.vkChoose, kind = BtnKind.Primary, small = true)
             if (notice.appSettings) Btn(stringResource(R.string.home_app_settings), actions.appSettings, kind = BtnKind.Primary, small = true)
+        }
+        is HomeNotice.ProxyWaits -> NoticeCard(
+            Icons.alert, colors.warn, stringResource(if (notice.blocked) R.string.proxy_blocked else R.string.proxy_other_vpn),
+            stringResource(if (notice.blocked) R.string.proxy_blocked_text else R.string.proxy_other_vpn_text), ground = colors.warnSoft,
+        ) {
+            Btn(stringResource(if (notice.blocked) R.string.proxy_note_how else R.string.proxy_other_vpn_how), actions.proxyGuide, small = true)
         }
         is HomeNotice.WifiOffer -> NoticeCard(Icons.wifi, colors.accentText, WifiCopy.offer(notice.network), WifiCopy.OFFER_QUESTION, ground = colors.accentSoft) {
             TextBtn(stringResource(R.string.home_wifi_later), { actions.wifiAnswer(notice.network, null) })

@@ -98,8 +98,8 @@ object TunnelEventParser {
         data class Provider(val provider: String, val reason: String) : Event()
         data object TunLost : Event()
 
-        /** «Только прокси»: the port listens, or [error] says why it does not. */
-        data class Proxy(val error: String? = null) : Event()
+        /** «Только прокси»: the port listens, or [error] says why it does not; [client]: another app logged in, the first of the run. */
+        data class Proxy(val error: String? = null, val client: Boolean = false) : Event()
     }
 
     fun parse(line: String): Event? {
@@ -158,7 +158,7 @@ object TunnelEventParser {
             "PROXY" -> when {
                 payload.has("error") -> Event.Proxy(payload.optString("error"))
                 payload.has("listening") -> Event.Proxy()
-                // the first login of a run, for the screens
+                payload.optBoolean("client") -> Event.Proxy(client = true)
                 else -> null
             }
             "DIAL" -> {
