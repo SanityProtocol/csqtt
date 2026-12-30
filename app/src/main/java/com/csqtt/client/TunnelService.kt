@@ -772,11 +772,11 @@ class TunnelService : Service() {
             val own = OwnNetwork()
             // the first answer now, before the start looks for a network: the callback's comes a moment later
             own.sees(vpn = goesThroughVpn())
-            val callback = if (Build.VERSION.SDK_INT >= 28) ownNetworkCallback(own) else vpnCallback(own)
+            val callback = if (Build.VERSION.SDK_INT >= 29) ownNetworkCallback(own) else vpnCallback(own)
             ownNetworkCallback = callback
             holdForOtherVpn(own.waitsFor)
             runCatching {
-                if (Build.VERSION.SDK_INT >= 28) {
+                if (Build.VERSION.SDK_INT >= 29) {
                     connectivityManager.registerDefaultNetworkCallback(callback)
                 } else {
                     val vpns = NetworkRequest.Builder().addTransportType(NetworkCapabilities.TRANSPORT_VPN)
@@ -795,8 +795,9 @@ class TunnelService : Service() {
     }
 
     /**
-     * Android 8: whether its default callback follows this app's network or the system's could not be found out, so it is not
-     * asked. Each VPN that comes or goes is a reason to ask which network this app is on, once Android has settled it.
+     * Android 8 and 9, which do not say that a network is blocked: whether Android 8's default callback follows this app's
+     * network or the system's could not be found out, so it is not asked. Each VPN that comes or goes is a reason to ask which
+     * network this app is on, once Android has settled it.
      */
     private fun vpnCallback(own: OwnNetwork) = object : ConnectivityManager.NetworkCallback() {
         override fun onAvailable(network: Network) = look()

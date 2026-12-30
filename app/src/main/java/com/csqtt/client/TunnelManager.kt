@@ -2449,6 +2449,8 @@ object TunnelManager {
         activeScope.launch {
             delay(STARTUP_DIAGNOSTIC_MS)
             if (!isCurrent(identity) || activeWorkers.value > 0) return@launch
+            // paused because the other app's VPN is in the way: neither VK nor the server is the reason
+            if (waitsFor.value != null) return@launch
             when (identity.startupProgress.stage()) {
                 TunnelStartupStage.WAITING_FOR_CREDENTIALS -> updateProcessLog(
                     identity,

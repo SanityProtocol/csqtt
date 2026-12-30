@@ -119,6 +119,8 @@ class ProxyRunTest {
         assertTrue(manager.contains("stopVpn = { if (!proxyRun) stopVpnInterface("))
         assertTrue("our interface goes before the core starts", manager.contains("        if (params.proxy != null) {\n            leaveVpn(context)\n"))
         assertTrue(manager.contains("if (event.error == null) onProxyListening() else handleCriticalError("))
+        assertTrue(manager.contains("configured = tunconfThisProcess.value,"))
+        assertTrue("a core that starts during the wait is paused", manager.contains("ProxyMode.startPaused(waits = { waitsFor.value != null }, gate = pausedForNoNetwork)"))
 
         val service = File(sources, "TunnelService.kt").readText()
         // a start, and what a restore begins: each follows this app's own network by the mode it read
