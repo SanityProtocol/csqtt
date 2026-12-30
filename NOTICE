@@ -45,6 +45,10 @@ The client core's userspace TCP/IP stack is netstack-smoltcp, vendored in rust-c
 - netstack-smoltcp 0.2.4, https://github.com/cavivie/netstack-smoltcp, Copyright (c) 2024 cavivie and netstack-smoltcp
   Contributors, under the MIT License or the Apache License 2.0 (rust-client/vendor/netstack-smoltcp/).
 
+The TCP connections the client core opens and answers itself stand on smoltcp, vendored in rust-client/vendor/ and changed there:
+- smoltcp 0.14.0, https://github.com/smoltcp-rs/smoltcp, Copyright (C) smoltcp contributors, under the BSD Zero Clause License
+  (rust-client/vendor/smoltcp/LICENSE-0BSD.txt).
+
 The client core's DPI split (rust-client/dpi_split.rs) is ported from Gooby, https://github.com/Endlad2/Gooby,
 Copyright 2026 Gooby contributors, under the Apache License 2.0. Its LICENSE and NOTICE ship as
 app/src/main/assets/licenses/Gooby-LICENSE.txt and Gooby-NOTICE.txt; the file's header says what changed.

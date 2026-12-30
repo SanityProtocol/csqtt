@@ -64,7 +64,7 @@ class AboutLinksTest {
     @Test
     fun `the shipped licences lose no word, and their notices keep their header lines`() {
         val files = assets().listFiles()!!.sortedBy { it.name }
-        assertEquals(14, files.size)
+        assertEquals(15, files.size)
         for (file in files) {
             val text = file.readText()
             val words = { t: String -> t.split(Regex("\\s+")).filter(String::isNotEmpty).sorted() }
