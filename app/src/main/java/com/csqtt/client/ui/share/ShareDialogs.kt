@@ -35,11 +35,16 @@ import kotlinx.coroutines.launch
 /** The questions of «Раздать VPN», by the route's argument. */
 internal object ShareAsk {
     const val BY_HAND = "by-hand"
+    /** The same without the helper, which any phone may end. */
+    const val ALONE = "alone"
+
+    /** [ALONE], of a hotspot that is on and goes past the VPN. */
+    const val STRAYED = "strayed"
     const val NOT_ALLOWED = "not-allowed"
     const val WIFI = "wifi"
-    /** The hotspot stayed on without the helper: its devices are in the VPN. */
+    /** The hotspot stayed on past the sharing's end: its devices have no internet. */
     const val LEFT = "left"
-    /** It stayed on without csqtt too: they go past it. */
+    /** It stayed on without csqtt: they go past the VPN. */
     const val PAST = "past"
     /** The feature was switched off. */
     const val OFF = "off"
@@ -61,6 +66,7 @@ internal fun ShareWords() {
         when (word) {
             ShareWord.Shared -> messages.show(text(R.string.share_said_on), text(R.string.share_adjust)) { nav.open(Routes.share()) }
             ShareWord.ByHand -> nav.open(Routes.shareAsk(ShareAsk.BY_HAND))
+            ShareWord.ByHandAlone -> nav.open(Routes.shareAsk(ShareAsk.ALONE))
             ShareWord.Idle -> messages.show(text(R.string.share_said_idle))
             ShareWord.HotspotOff -> messages.show(text(R.string.share_said_hotspot_off))
             ShareWord.NeedsWifi -> nav.open(Routes.shareAsk(ShareAsk.WIFI))
@@ -109,18 +115,22 @@ internal fun ShareAskDialog(topic: String, close: () -> Unit) {
     val state by ShareManager.state.collectAsStateWithLifecycle()
     // the question goes once what it asks about is over: the hotspot was switched on, or off, in the phone's settings
     val over = when (topic) {
-        ShareAsk.BY_HAND -> state != ShareState.ByHand
-        ShareAsk.LEFT -> (state as? ShareState.Lost)?.past != false
-        ShareAsk.PAST -> (state as? ShareState.Lost)?.past != true
+        ShareAsk.BY_HAND, ShareAsk.ALONE -> state !is ShareState.ByHand
+        ShareAsk.LEFT -> (state as? ShareState.Off)?.left != true
+        ShareAsk.PAST -> state !is ShareState.Lost
         else -> false
     }
     LaunchedEffect(over) { if (over) close() }
     if (over) return
     ShareAskBody(
-        topic,
+        if (topic == ShareAsk.ALONE && (state as? ShareState.ByHand)?.strayed == true) ShareAsk.STRAYED else topic,
         dismiss = {
             // the sharing waits for the hotspot only as long as it is asked for
-            if (topic == ShareAsk.BY_HAND) ShareManager.off()
+            if (topic == ShareAsk.BY_HAND || topic == ShareAsk.ALONE) {
+                // this window has just said it
+                if ((state as? ShareState.ByHand)?.strayed == true) ShareNews.outsideSaid = true
+                ShareManager.off()
+            }
             close()
             if (topic == ShareAsk.NOT_ALLOWED && ShareManager.usbDebugging) nav.open(Routes.shareAsk(ShareAsk.OFF))
         },
@@ -130,11 +140,6 @@ internal fun ShareAskDialog(topic: String, close: () -> Unit) {
                 SharePages.debugging(context)
             } else SharePages.openHotspot(context)
         },
-        again = {
-            close()
-            ShareNews.ask.value = true
-            nav.select(Tab.Home)
-        },
         logs = {
             close()
             nav.select(Tab.Logs)
@@ -143,9 +148,11 @@ internal fun ShareAskDialog(topic: String, close: () -> Unit) {
 }
 
 @Composable
-internal fun ShareAskBody(topic: String, dismiss: () -> Unit, setting: () -> Unit = {}, again: () -> Unit = {}, logs: () -> Unit = {}) {
+internal fun ShareAskBody(topic: String, dismiss: () -> Unit, setting: () -> Unit = {}, logs: () -> Unit = {}) {
     val (title, text) = when (topic) {
         ShareAsk.BY_HAND -> R.string.share_by_hand_title to R.string.share_by_hand_text
+        ShareAsk.ALONE -> R.string.share_by_hand_title to R.string.share_alone_text
+        ShareAsk.STRAYED -> R.string.share_outside to R.string.share_strayed_text
         ShareAsk.NOT_ALLOWED -> R.string.share_not_allowed_title to R.string.share_not_allowed_text
         ShareAsk.WIFI -> R.string.share_wifi_title to R.string.share_wifi_text
         ShareAsk.LEFT -> R.string.share_left_title to R.string.share_left_text
@@ -158,14 +165,12 @@ internal fun ShareAskBody(topic: String, dismiss: () -> Unit, setting: () -> Uni
             when (topic) {
                 ShareAsk.WIFI -> Unit
                 ShareAsk.NOT_ALLOWED -> TextBtn(stringResource(R.string.share_not_allowed_logs), logs)
-                ShareAsk.LEFT -> TextBtn(stringResource(R.string.share_open_setting), setting)
-                ShareAsk.PAST -> TextBtn(stringResource(R.string.share_later), dismiss)
-                ShareAsk.BY_HAND -> TextBtn(stringResource(R.string.action_cancel), dismiss)
+                ShareAsk.LEFT, ShareAsk.PAST -> TextBtn(stringResource(R.string.share_later), dismiss)
+                ShareAsk.BY_HAND, ShareAsk.ALONE, ShareAsk.STRAYED -> TextBtn(stringResource(R.string.action_cancel), dismiss)
                 else -> TextBtn(stringResource(R.string.action_understood), dismiss)
             }
             when (topic) {
                 ShareAsk.WIFI, ShareAsk.NOT_ALLOWED -> Btn(stringResource(R.string.action_understood), dismiss, kind = BtnKind.Primary)
-                ShareAsk.LEFT -> Btn(stringResource(R.string.share_again), again, kind = BtnKind.Primary)
                 else -> Btn(stringResource(R.string.share_open_setting), setting, kind = BtnKind.Primary)
             }
         },

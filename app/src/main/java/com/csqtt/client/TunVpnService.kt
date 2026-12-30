@@ -402,6 +402,7 @@ class TunVpnService : VpnService() {
     private fun stopVpn() {
         sendJob?.cancel()
         sendJob = null
+        ShareManager.vpnEnds()
         synchronized(interfaceLock) {
             try {
                 vpnInterface?.close()

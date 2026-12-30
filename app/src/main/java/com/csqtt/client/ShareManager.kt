@@ -27,6 +27,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -39,11 +40,14 @@ import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
+import java.lang.reflect.Proxy
+import java.util.concurrent.Executor
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.coroutines.resume
 
@@ -62,6 +66,19 @@ internal object ShareManager {
     private val helper = MutableStateFlow<HelperLink?>(null)
     private val network = MutableStateFlow<Network?>(null)
     private val hotspotOn = MutableStateFlow<Boolean?>(null)
+
+    /** See [ShareWorld.phoneNetworks]. */
+    private val phoneNetworks = MutableStateFlow(emptySet<Network>())
+
+    /** See [ShareWorld.others]. */
+    private val others = MutableStateFlow(false)
+
+    /** Android tells csqtt the way out ([listen]). */
+    private val hears = MutableStateFlow(false)
+
+    /** The network a hotspot goes out through, by Android's word to any app ([listen]). */
+    private val upstream = MutableStateFlow<Network?>(null)
+    private val way = combine(upstream, network, ::wayOf).stateIn(scope, SharingStarted.Eagerly, ShareWay.None)
     private val resolvers = MutableStateFlow<List<String>>(emptyList())
     private val starts = Mutex()
 
@@ -96,7 +113,8 @@ internal object ShareManager {
     private val mutableTrial = MutableStateFlow<ShareTrial?>(null)
     private lateinit var app: Context
     private val store by lazy { SettingsStore(app) }
-    private val engine by lazy { ShareEngine(Phone()) }
+    private val phone by lazy { Phone() }
+    private val engine by lazy { ShareEngine(phone) }
     private val never = MutableStateFlow<ShareState>(ShareState.Off())
 
     /**
@@ -108,8 +126,47 @@ internal object ShareManager {
     /** The set-up's check: null until one is asked for. */
     val trial: StateFlow<ShareTrial?> = mutableTrial
 
-    /** A hotspot is on that csqtt did not start: its guests go past the VPN. */
-    val outside: Flow<Boolean> by lazy { combine(hotspotOn, state) { on, state -> on == true && state is ShareState.Off }.distinctUntilChanged() }
+    /** A hotspot is on that is not in our network: its guests go past the VPN. */
+    val outside: Flow<Boolean> by lazy {
+        combine(hotspotOn, state, network, way, TunnelManager.proxyShown) { on, state, ours, way, proxy ->
+            on == true && state is ShareState.Off && (ours == null || way == ShareWay.Other) && !proxy
+        }.distinctUntilChanged()
+    }
+
+    /** Said away from csqtt too ([ShareNews.watch]): while the VPN is off a hotspot is the user's own business. */
+    private val past: Flow<Boolean> by lazy {
+        combine(
+            combine(hotspotOn, network, way, hears) { on, ours, way, hears -> on == true && (way == ShareWay.Other || ours == null && !hears) },
+            state, phone.vpn, store.shareEnabled, store.shareKeyKept, ::goesPast,
+        ).distinctUntilChanged()
+    }
+
+    internal fun goesPast(outOfOurs: Boolean, state: ShareState, vpn: Boolean, enabled: Boolean, paired: Boolean) =
+        outOfOurs && vpn && enabled && paired && (state is ShareState.Off || state is ShareState.ByHand && state.strayed)
+
+    /** Switched off and on again the hotspot would be shared. */
+    suspend fun helpsAgain(): Boolean = supported && (helper.value?.alive?.value == true || network.value != null && phone.standsFirst())
+
+    /** Devices stand behind the phone, by any of its ways to share: they would reach the debugging's port. */
+    private val guests = combine(hotspotOn, others) { on, others -> on == true || others }
+
+    /** Nobody shares or is about to. */
+    private val idle by lazy {
+        combine(guests, engine.state, engine.wanted) { guests, state, wanted -> !guests && !wanted && (state as? ShareState.Off)?.left == false }
+    }
+
+    /** «Только прокси» has no VPN to share, and where a phone does not say the way out no hotspot by hand can be told to be shared. */
+    internal fun offers(enabled: Boolean, proxy: Boolean, hears: Boolean) = enabled && !proxy && hears
+
+    /** A run that is on, is coming or waits in a Wi-Fi network: a hotspot switched on by hand is to find the way ready. */
+    internal fun asksForWay(running: Boolean, starting: Boolean, stopping: Boolean, paused: Boolean, offered: Boolean) =
+        offered && (paused || (running || starting) && !stopping)
+
+    private fun wayOf(way: Network?, ours: Network?): ShareWay = when (way) {
+        null -> ShareWay.None
+        ours -> ShareWay.Ours
+        else -> ShareWay.Other
+    }
 
     /** Sharing is asked for: the Wi-Fi pause does not act meanwhile. */
     val holdsVpn: Boolean get() = supported && ::app.isInitialized && engine.isWanted
@@ -149,12 +206,18 @@ internal object ShareManager {
 
     private fun global(name: String) = Settings.Global.getInt(app.contentResolver, name, 0) == 1
 
+    /**
+     * The Wi-Fi network the phone has joined. Android 16 lists the phone's own hotspot too, as a Wi-Fi network not meant for
+     * internet: it refuses debugging there, and a helper asked for over it would only cost the user half a minute. A joined
+     * network whose internet does not work counts.
+     */
     @Suppress("DEPRECATION")
     @SuppressLint("MissingPermission")
     private fun wifi(): Network? {
         val connectivity = app.getSystemService(ConnectivityManager::class.java) ?: return null
         return connectivity.allNetworks.firstOrNull { connectivity.getNetworkCapabilities(it)?.let { caps ->
-            caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) && !caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)
+            caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) && !caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN) &&
+                caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
         } == true }
     }
 
@@ -208,9 +271,23 @@ internal object ShareManager {
             !supported || !store.shareEnabled.first() -> ShareEnd.NotSetUp
             helper.value?.alive?.value == true -> null
             store.shareKey() != null && comesBack() -> null
-            else -> startShareHelper(Start(attended)).also { if (it == ShareEnd.NeedsWifi) sayNoHelper() }
+            else -> bring(Start(attended)).also { if (it == ShareEnd.NeedsWifi) sayNoHelper() }
         }
     }
+
+    private suspend fun bring(start: Start): ShareEnd? {
+        // the network it was asked about: the phone may have left it by the end
+        val mark = wifi()?.let(::markOf)
+        val end = coroutineScope {
+            val guard = if (start.attended) null else launch { guests.collect { if (it) start.wirelessBack() } }
+            startShareHelper(start).also { guard?.cancel() }
+        }
+        if (mark == null) return end
+        if (!start.attended && start.asked) store.forgetShareWifi(mark) else if (end == null) store.keepShareWifi(mark)
+        return end
+    }
+
+    private fun markOf(wifi: Network) = runCatching { app.getSystemService(ConnectivityManager::class.java)?.getLinkProperties(wifi)?.let(::wifiMark) }.getOrNull()
 
     /** A helper that was there may be gone for a reason only the phone knows: what tells them apart. */
     private fun sayNoHelper() {
@@ -246,27 +323,40 @@ internal object ShareManager {
 
     /**
      * The phone ended the helper. Started again at once it is there when sharing is asked for, away from any Wi-Fi too; but
-     * never where Android would come up with its question about the network, and not over and over on a phone that ends each.
+     * never where Android would come up with its question about the network, and ten minutes apart on a phone that ends each.
      */
     private fun helperGone(lived: Long) {
         // the start under way sees it itself
         if (starts.isLocked) return
-        say("gone", "Телефон остановил помощника, он работал ${lived / 60_000} мин")
+        say(
+            "gone",
+            "Телефон остановил помощника, он работал ${lived / 60_000} мин" +
+                if (engine.state.value is ShareState.On) ". Раздача идёт дальше, точку доступа теперь включают и выключают в настройках телефона" else "",
+        )
         scope.launch {
             delay(AGAIN_AFTER_MS)
-            val now = SystemClock.elapsedRealtime()
-            val again = startsAgain(
-                idle = engine.state.value is ShareState.Off && !engine.isWanted,
-                granted = granted(Manifest.permission.WRITE_SECURE_SETTINGS),
-                debugging = global(Settings.Global.DEVELOPMENT_SETTINGS_ENABLED) && global(Settings.Global.ADB_ENABLED),
-                sameWifi = unasked != null && unasked == wifi(),
-                since = if (startedByItself == Long.MIN_VALUE) null else now - startedByItself,
-            )
-            if (!again) return@launch
-            startedByItself = now
-            wakeHelper(attended = false)?.let { say("again", "Помощник сам не запустился: ${it.log}") }
+            startByItself(sameWifi = unasked != null && unasked == wifi())
         }
     }
+
+    /** True: a helper came, or it was too soon for one. */
+    private suspend fun startByItself(sameWifi: Boolean): Boolean {
+        val since = sinceByItself()
+        val again = startsAgain(
+            idle = idle.first(),
+            granted = granted(Manifest.permission.WRITE_SECURE_SETTINGS),
+            debugging = global(Settings.Global.DEVELOPMENT_SETTINGS_ENABLED) && global(Settings.Global.ADB_ENABLED),
+            sameWifi = sameWifi,
+            since = since,
+        )
+        if (!again) return since != null && since < AGAIN_EVERY_MS
+        startedByItself = SystemClock.elapsedRealtime()
+        val failed = wakeHelper(attended = false) ?: return true
+        say("again", "Помощник сам не запустился: ${failed.log}")
+        return false
+    }
+
+    private fun sinceByItself() = if (startedByItself == Long.MIN_VALUE) null else SystemClock.elapsedRealtime() - startedByItself
 
     /** [since]: the last start nobody asked for; null: there was none. */
     internal fun startsAgain(idle: Boolean, granted: Boolean, debugging: Boolean, sameWifi: Boolean, since: Long?): Boolean =
@@ -308,13 +398,61 @@ internal object ShareManager {
             // system may send it, and does so from a process a closed receiver does not hear
             ContextCompat.registerReceiver(app, object : BroadcastReceiver() {
                 override fun onReceive(context: Context, intent: Intent) {
-                    val on = wifiIsShared(intent.getStringArrayListExtra("tetherArray").orEmpty())
+                    val shared = intent.getStringArrayListExtra("tetherArray").orEmpty()
+                    val on = wifiIsShared(shared)
                     hotspotOn.value = on
+                    others.value = othersAreShared(shared)
                     // here and not where it is shown: the screen may be away as it goes
-                    if (!on) ShareNews.outsideSaid = false
+                    if (!on) ShareNews.hotspotGone()
                 }
             }, IntentFilter("android.net.conn.TETHER_STATE_CHANGED"), ContextCompat.RECEIVER_EXPORTED)
+            runCatching { watchNetworks() }
+            runCatching { listen() }.onFailure { say("deaf", "Телефон не говорит, куда ведёт точка доступа") }
+            launch { ShareNews.watch(app, past) }
+            bringHelperBack(
+                lacks = combine(phone.runAsked, idle, helper, phoneNetworks) { asked, idle, hands, _ -> if (asked && idle && hands == null) wifi() else null },
+                waits = { maxOf(AGAIN_AFTER_MS, AGAIN_EVERY_MS - (sinceByItself() ?: AGAIN_EVERY_MS)) },
+                known = { here -> markOf(here)?.let { store.isShareWifi(it) } == true },
+                start = { startByItself(sameWifi = true) },
+            )
         }
+    }
+
+    @SuppressLint("WrongConstant", "MissingPermission")
+    private fun watchNetworks() {
+        val request = NetworkRequest.Builder().addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET).build()
+        app.getSystemService(ConnectivityManager::class.java).registerNetworkCallback(request, object : ConnectivityManager.NetworkCallback() {
+            override fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) {
+                // mobile data kept alive beside a Wi-Fi network counts: it takes over as that one goes
+                if (!caps.hasTransport(TRANSPORT_TEST)) phoneNetworks.update { it + network }
+            }
+
+            override fun onLost(network: Network) = phoneNetworks.update { it - network }
+        })
+    }
+
+    /**
+     * Android tells any app that may look at the networks' state where a hotspot goes out (TetheringService asks for
+     * ACCESS_NETWORK_STATE alone); the class is open to apps and only missing from the SDK's stubs.
+     */
+    private fun listen() {
+        val type = Class.forName("android.net.TetheringManager\$TetheringEventCallback")
+        val ear = Proxy.newProxyInstance(type.classLoader, arrayOf(type)) { self, method, args ->
+            when (method.name) {
+                "hashCode" -> System.identityHashCode(self)
+                "equals" -> self === args?.firstOrNull()
+                "toString" -> type.simpleName
+                "onUpstreamChanged" -> {
+                    upstream.value = args?.firstOrNull() as? Network
+                    // said at once, of no hotspot too
+                    hears.value = true
+                    null
+                }
+                else -> null
+            }
+        }
+        Class.forName("android.net.TetheringManager").getMethod("registerTetheringEventCallback", Executor::class.java, type)
+            .invoke(app.getSystemService("tethering"), Executor { it.run() }, ear)
     }
 
     /** From [ShareProvider], on the helper's word; perhaps before [begin]. */
@@ -353,7 +491,17 @@ internal object ShareManager {
     }
 
     /** The core is started: the shared network goes to it before the VPN's own; null when nothing is shared. */
-    fun coreStarted(): Job? = link?.let { link -> scope.launch { link.give(resolvers.value, RESTART_MS) } }
+    fun coreStarted(): Job? = link?.takeIf { it.carried }?.let { link -> scope.launch { link.again(resolvers.value) } }
+
+    /**
+     * The VPN's interface is about to close. A computer at the phone's cable is in our network: that one goes first, as Android
+     * 13 looks for another way out while the VPN goes, and never again for a network of ours that goes later.
+     */
+    fun vpnEnds() {
+        // a VPN that ends unasked: the network goes after it, and the main thread is not held up
+        if (!supported || !others.value || hotspotOn.value == true || network.value == null || phone.vpn.value) return
+        runBlocking { withTimeoutOrNull(OTHERS_LEAVE_MS) { network.first { it == null } } }
+    }
 
     /** The resolvers the tunnel uses now: the guests' names go to them. */
     fun resolvers(list: List<String>) {
@@ -363,8 +511,9 @@ internal object ShareManager {
     }
 
     /** Of the interfaces the phone shares its internet on, one is a Wi-Fi hotspot's: their names differ by phone, a cable's and Bluetooth's do not. */
-    internal fun wifiIsShared(interfaces: List<String>): Boolean =
-        interfaces.any { name -> OTHER_SHARES.none { name.startsWith(it) } }
+    internal fun wifiIsShared(interfaces: List<String>): Boolean = interfaces.any { !isOther(it) }
+    internal fun othersAreShared(interfaces: List<String>): Boolean = interfaces.any(::isOther)
+    private fun isOther(name: String) = OTHER_SHARES.any { name.startsWith(it) }
 
     private fun granted(permission: String) = ContextCompat.checkSelfPermission(app, permission) == PackageManager.PERMISSION_GRANTED
 
@@ -391,14 +540,7 @@ internal object ShareManager {
         }
 
         override fun hotspot(on: Boolean, devices: Int, way: Network?) {
-            hotspot.value = HotspotView(
-                on, devices,
-                when (way) {
-                    null -> ShareWay.None
-                    network.value -> ShareWay.Ours
-                    else -> ShareWay.Other
-                },
-            )
+            hotspot.value = HotspotView(on, devices, wayOf(way, network.value))
         }
 
         override fun started(code: Int) {
@@ -440,15 +582,25 @@ internal object ShareManager {
 
     private class Phone : ShareWorld {
         private val connectivity = app.getSystemService(ConnectivityManager::class.java)
-        private var asked: ConnectivityManager.NetworkCallback? = null
+        private var held: ConnectivityManager.NetworkCallback? = null
 
         // a run of «Только прокси» has no VPN to share
         override val vpn = combine(TunnelManager.running, TunnelManager.stopping, TunnelManager.autoPausedForWifi, TunnelManager.front) { running, stopping, paused, front ->
             running && !stopping && !paused && front?.proxy == null
         }.stateIn(scope, SharingStarted.Eagerly, false)
+        override val runAsked = combine(
+            TunnelManager.running, TunnelManager.starting, TunnelManager.stopping, TunnelManager.autoPausedForWifi,
+            // from the start's first moment: nothing is made ready in a run of «Только прокси»
+            combine(store.shareEnabled, TunnelManager.proxyShown, hears, ::offers),
+            ::asksForWay,
+        )
+            .stateIn(scope, SharingStarted.Eagerly, false)
         override val helper: StateFlow<ShareHands?> get() = ShareManager.helper
         override val network = ShareManager.network.map { it != null }.stateIn(scope, SharingStarted.Eagerly, false)
         override val hotspotOn: StateFlow<Boolean?> get() = ShareManager.hotspotOn
+        override val way: StateFlow<ShareWay> get() = ShareManager.way
+        override val others: StateFlow<Boolean> get() = ShareManager.others
+        override val phoneNetworks: StateFlow<Set<Any>> get() = ShareManager.phoneNetworks
         override val stopWhenIdle: Flow<Boolean> get() = store.shareStopWhenIdle
 
         override suspend fun bringHelper(): ShareEnd? = wakeHelper()
@@ -474,7 +626,7 @@ internal object ShareManager {
                 }
             }
             if (runCatching { connectivity.requestNetwork(request, callback) }.isFailure) return false
-            asked = callback
+            held = callback
             val first = openStandingFirst(
                 now = SystemClock::elapsedRealtime,
                 open = {
@@ -493,7 +645,7 @@ internal object ShareManager {
         }
 
         /** Whether whoever asks of all networks is told of ours before the one the phone itself uses. */
-        private suspend fun standsFirst(): Boolean {
+        override suspend fun standsFirst(): Boolean {
             val ours = ShareManager.network.value ?: return true
             var ear: ConnectivityManager.NetworkCallback? = null
             try {
@@ -506,7 +658,6 @@ internal object ShareManager {
                                 if (network == ours) {
                                     if (waiting.isActive) waiting.resume(!other)
                                 } else if (caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
-                                    caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_FOREGROUND) &&
                                     !caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)
                                 ) other = true
                             }
@@ -523,12 +674,13 @@ internal object ShareManager {
             }
         }
 
-        override suspend fun giveCore(): Boolean = link?.give(resolvers.value, CORE_MS) == true
+        override suspend fun giveCore(): Boolean = link?.give(resolvers.value) == true
+        override suspend fun dropCore() { link?.letGo() }
 
         /** Whole, also where the start that makes it anew is ended by a tap. */
         override suspend fun closeNetwork() = withContext(NonCancellable) {
-            val callback = asked ?: return@withContext
-            asked = null
+            val callback = held ?: return@withContext
+            held = null
             ShareManager.helper.value?.unshare()
             runCatching { connectivity.unregisterNetworkCallback(callback) }
             link?.close()
@@ -580,18 +732,29 @@ internal object ShareManager {
 
         private var sharedSince = false
 
+        /** The hotspot stayed on past the last sharing's end. */
+        private var left = false
+
         override fun changed(state: ShareState) {
             val trying = mutableTrial.value?.over == false
             when (state) {
                 is ShareState.On -> if (!sharedSince) say("on", "Точка доступа раздаёт VPN")
-                ShareState.ByHand -> say("by_hand", "Телефон не даёт включить точку доступа: её включает пользователь")
+                is ShareState.ByHand -> say(
+                    "by_hand",
+                    if (state.strayed) "Телефон повёл точку доступа мимо VPN: её нужно выключить и включить снова"
+                    else if (state.alone) "Помощника нет: точку доступа включает пользователь" else "Телефон не даёт включить точку доступа: её включает пользователь",
+                )
                 is ShareState.Lost -> say(
                     "lost",
-                    if (state.past) "Точка доступа осталась включённой без CSQTT: подключённые к ней выходят мимо VPN, выключите её в настройках телефона"
-                    else "Точка доступа могла остаться включённой, а выключить её CSQTT не может: выключите её в настройках телефона" + state.lacks?.let { ". Раздать снова не вышло: ${it.log}" }.orEmpty(),
+                    "Точка доступа осталась включённой без CSQTT: подключённые к ней выходят мимо VPN, выключите её в настройках телефона" +
+                        state.lacks?.let { ". Раздать снова не вышло: ${it.log}" }.orEmpty(),
                     error = true,
                 )
-                is ShareState.Off -> if (trying) {
+                is ShareState.Off -> if (state.left) {
+                    say("off", "Раздача выключена, точка доступа ещё включена: её устройства без интернета" + state.why?.let { ". Причина: ${it.log}" }.orEmpty())
+                } else if (left) {
+                    say("off", "Точка доступа выключена")
+                } else if (trying) {
                     say("trial", "Проба: ${Build.MANUFACTURER} ${Build.MODEL}, Android ${Build.VERSION.RELEASE} — ${state.why?.log ?: "прервана"}", state.why != ShareEnd.Worked)
                 } else {
                     say("off", "Раздача ${if (sharedSince) "остановлена" else "не началась"}: ${state.why?.log ?: "выключена пользователем"}")
@@ -599,7 +762,8 @@ internal object ShareManager {
                 ShareState.Starting, ShareState.Stopping -> Unit
             }
             if (state is ShareState.On) sharedSince = true else if (state is ShareState.Off) sharedSince = false
-            if (trying && state is ShareState.Off) mutableTrial.value = ShareTrial(over = true, end = state.why)
+            left = (state as? ShareState.Off)?.left == true
+            if (trying && state is ShareState.Off) mutableTrial.value = ShareTrial(over = true, end = if (state.left) ShareEnd.StillOn else state.why)
             if (trying && state is ShareState.Lost) mutableTrial.value = ShareTrial(over = true, end = state.lacks ?: ShareEnd.StillOn)
             // the set-up opens on it and does not try the same again at once: Android would ask the same question twice
             val lacks = if (trying) null else (state as? ShareState.Off)?.why ?: (state as? ShareState.Lost)?.lacks
@@ -620,13 +784,19 @@ internal object ShareManager {
 
         override fun onWifi() = ShareManager.onWifi()
 
+        @Volatile
         private var switchedOn = false
+
+        /** Android came up with its question. */
+        var asked = false
+            private set
 
         override fun debugging() = global(WIRELESS)
 
         /** In a Wi-Fi network new to it the phone puts the switch back, asks the user, and switches it on at their «yes». */
         override suspend fun wirelessOn() {
             if (!granted(Manifest.permission.WRITE_SECURE_SETTINGS) || global(WIRELESS)) return
+            if (!attended && guests.first()) return
             if (!runCatching { Settings.Global.putInt(app.contentResolver, WIRELESS, 1) }.getOrDefault(false)) return
             switchedOn = true
             unasked = null
@@ -634,6 +804,9 @@ internal object ShareManager {
                 unasked = wifi()
                 return
             }
+            // the phone left the Wi-Fi, and that is what switched it off
+            if (!onWifi()) return
+            asked = true
             say("asks", "Телефон спрашивает, разрешить ли отладку в этой сети Wi-Fi")
             becomes(true, ANSWER_MS)
         }
@@ -645,6 +818,8 @@ internal object ShareManager {
         }
 
         override suspend fun connectPort(): Int? {
+            // a hotspot that came on while the phone asked its question
+            if (!attended && guests.first()) return null
             if (!becomes(true, SWITCH_MS)) return null
             val seen = ShareAdb.Seen()
             val port = ShareAdb.connectPort(app, seen)
@@ -688,11 +863,10 @@ internal object ShareManager {
     private const val LOCAL_NETWORK_SDK = 37
     const val LOCAL_NETWORK = "android.permission.ACCESS_LOCAL_NETWORK"
     private const val ACTION_IDLE = "com.csqtt.client.SHARE_IDLE"
-    private val OTHER_SHARES = listOf("usb", "rndis", "ncm", "bt-pan", "eth")
+    /** The last one: Android's own virtual machine, its Linux terminal. */
+    private val OTHER_SHARES = listOf("usb", "rndis", "ncm", "bt-pan", "eth", "avf_tap")
     private const val START_MS = 25_000L
     private const val NETWORK_MS = 10_000L
-    private const val CORE_MS = 15_000L
-    private const val RESTART_MS = 5_000L
     private const val ORDER_MS = 1_000L
     private const val LOOK_MS = 100L
     private const val PUT_BACK_MS = 1_000L
@@ -706,5 +880,6 @@ internal object ShareManager {
     private const val SETTLE_MS = 5_000L
     private const val AWAKE_MS = 30_000L
     private const val LEFT_MS = 5_000L
+    private const val OTHERS_LEAVE_MS = 1_000L
     private const val JUST_PAIRED_MS = 15_000L
 }

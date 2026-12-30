@@ -29,7 +29,9 @@ class ShareBoot : BroadcastReceiver() {
         when (intent.action) {
             // not the job's own network condition: under csqtt's VPN a job sees that VPN alone, and waits until it is off
             Intent.ACTION_BOOT_COMPLETED -> runCatching {
-                val wifi = NetworkRequest.Builder().addTransportType(NetworkCapabilities.TRANSPORT_WIFI).build()
+                // the phone's own hotspot is no such network: it has no internet
+                val wifi = NetworkRequest.Builder().addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
+                    .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET).build()
                 context.getSystemService(ConnectivityManager::class.java)?.registerNetworkCallback(wifi, onWifi(context))
             }.onFailure { ShareManager.notWoken(it.toString()) }
             // Android says it once and forgets the request

@@ -10,6 +10,7 @@ import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.intPreferencesKey
 import androidx.datastore.preferences.core.longPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
+import androidx.datastore.preferences.core.stringSetPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -616,6 +617,7 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
         private val SHARE_KEY = stringPreferencesKey("share_key")
         /** The hotspot's name and password as the user typed them, on a phone that does not give them. */
         private val SHARE_NET = stringPreferencesKey("share_net")
+        private val SHARE_WIFIS = stringSetPreferencesKey("share_wifis")
         // the phone's boot count while a hotspot csqtt started may be on; absent: none is
         private val SHARE_HOTSPOT_BOOT = intPreferencesKey("share_hotspot_boot")
         // P3 B6a-2 (§1.7): where the auto-pause acts — two lists and what any other network gets
@@ -1264,7 +1266,7 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
                 // carries them only when asked
                 WIFI_PAUSE, WIFI_NO_PAUSE, WIFI_UNKNOWN,
                 // this phone's: whether it can share, its own debugging's key, and a hotspot that may be on
-                SHARE_ENABLED, SHARE_KEY, SHARE_NET, SHARE_HOTSPOT_BOOT,
+                SHARE_ENABLED, SHARE_KEY, SHARE_NET, SHARE_WIFIS, SHARE_HOTSPOT_BOOT,
                 // this phone's too: another app on it was set up with them
                 PROXY_MODE, PROXY_PORT, PROXY_PASSWORD,
             ).mapTo(HashSet()) { it.name }
@@ -4299,7 +4301,23 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
     internal suspend fun shareKey(): String? = secureStore.decrypt(dataStore.data.first()[SHARE_KEY])
 
     internal suspend fun saveShareKey(key: String?) {
-        dataStore.edit { prefs -> if (key == null) prefs.remove(SHARE_KEY) else prefs[SHARE_KEY] = secureStore.encrypt(key) }
+        dataStore.edit { prefs ->
+            if (key != null) prefs[SHARE_KEY] = secureStore.encrypt(key) else {
+                prefs.remove(SHARE_KEY)
+                prefs.remove(SHARE_WIFIS)
+            }
+        }
+    }
+
+    /** The Wi-Fi networks where the helper has been started ([wifiMark]). */
+    internal suspend fun isShareWifi(mark: String): Boolean = mark in dataStore.data.first()[SHARE_WIFIS].orEmpty()
+
+    internal suspend fun keepShareWifi(mark: String) {
+        if (!isShareWifi(mark)) dataStore.edit { it[SHARE_WIFIS] = it[SHARE_WIFIS].orEmpty() + mark }
+    }
+
+    internal suspend fun forgetShareWifi(mark: String) {
+        if (isShareWifi(mark)) dataStore.edit { it[SHARE_WIFIS] = it[SHARE_WIFIS].orEmpty() - mark }
     }
 
     /** Typed once for the QR code; encrypted, and in no copy of the settings. */

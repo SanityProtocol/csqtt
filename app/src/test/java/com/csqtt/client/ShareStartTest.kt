@@ -1,6 +1,7 @@
 package com.csqtt.client
 
 import android.content.Context
+import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asFlow
@@ -10,6 +11,7 @@ import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.currentTime
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
@@ -61,6 +63,12 @@ class ShareStartTest {
         ask("startsAgain") { ShareManager.startsAgain(true, true, true, true, null) }
         ask("waitForHelper") { assertFalse(ShareManager.waitForHelper(0, flowOf(0), flowOf(null))) }
         ask("wifiIsShared") { ShareManager.wifiIsShared(emptyList()) }
+        ask("offers") { ShareManager.offers(enabled = true, proxy = false, hears = true) }
+        ask("othersAreShared") { ShareManager.othersAreShared(emptyList()) }
+        ask("goesPast") { ShareManager.goesPast(true, ShareState.Off(), vpn = true, enabled = true, paired = true) }
+        ask("vpnEnds") { ShareManager.vpnEnds() }
+        ask("helpsAgain") { assertFalse(ShareManager.helpsAgain()) }
+        ask("asksForWay") { ShareManager.asksForWay(running = true, starting = false, stopping = false, paused = false, offered = true) }
         assertEquals(emptyMap<String, String>(), asked.filterValues { it.isNotEmpty() })
         // a member that comes later is asked here too
         val all = ShareManager::class.java.declaredMethods.filter { Modifier.isPublic(it.modifiers) && !it.isSynthetic }.map { it.name.substringBefore('$') }
@@ -71,8 +79,11 @@ class ShareStartTest {
     fun aWifiHotspotAmongWhatThePhoneShares() {
         for (name in listOf("wlan0", "wlan1", "wlan2", "swlan0", "ap0", "ap_br_wlan1", "softap0"))
             assertEquals(name, true, ShareManager.wifiIsShared(listOf(name)))
-        for (name in listOf("rndis0", "usb0", "ncm0", "bt-pan", "eth0"))
+        for (name in listOf("rndis0", "usb0", "ncm0", "bt-pan", "eth0", "avf_tap_fixed")) {
             assertEquals(name, false, ShareManager.wifiIsShared(listOf(name)))
+            assertEquals(name, true, ShareManager.othersAreShared(listOf("wlan1", name)))
+        }
+        assertEquals(false, ShareManager.othersAreShared(listOf("wlan1", "ap0")))
         assertEquals(true, ShareManager.wifiIsShared(listOf("ncm0", "wlan2")))
         assertEquals(false, ShareManager.wifiIsShared(emptyList()))
     }
@@ -239,6 +250,112 @@ class ShareStartTest {
         assertFalse(ShareManager.startsAgain(idle = true, granted = true, debugging = false, sameWifi = true, since = null))
         // another network: Android would ask about it out of nowhere
         assertFalse(ShareManager.startsAgain(idle = true, granted = true, debugging = true, sameWifi = false, since = null))
+    }
+
+    /** With the VPN off, or sharing never set up, a hotspot is the user's own business. */
+    @Test
+    fun whichHotspotIsSaidToGoPast() {
+        fun past(out: Boolean = true, state: ShareState = ShareState.Off(), vpn: Boolean = true, enabled: Boolean = true, paired: Boolean = true) =
+            ShareManager.goesPast(out, state, vpn, enabled, paired)
+        assertTrue(past())
+        assertTrue(past(state = ShareState.ByHand(alone = true, strayed = true)))
+        assertFalse(past(out = false))
+        assertFalse(past(vpn = false))
+        assertFalse(past(enabled = false))
+        assertFalse(past(paired = false))
+        for (state in listOf(ShareState.Starting, ShareState.ByHand(alone = true), ShareState.On(null, null, null), ShareState.Stopping, ShareState.Lost())) assertFalse("$state", past(state = state))
+    }
+
+    /** The Wi-Fi is lost during a start: the next try must not switch the debugging on over mobile data. */
+    @Test
+    fun aStartThatLosesTheWifi() = runTest {
+        val phone = Phone(AdbAnswer.Result.NoAnswer)
+        var on = 0
+        val leaving = object : ShareStartWorld by phone {
+            override suspend fun wirelessOn() { on++ }
+            override suspend fun start(port: Int, key: String) = phone.start(port, key).also { phone.wifi = false }
+        }
+        assertEquals(ShareEnd.NeedsWifi, startShareHelper(leaving))
+        assertEquals(1, on)
+        assertEquals(1, phone.asked.size)
+    }
+
+    /** Home from a drive: in a Wi-Fi network where a helper was started before. */
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test
+    fun theHelperComesBackAtHome() = runTest {
+        val lacks = MutableStateFlow<String?>(null)
+        var waits = 3_000L
+        var comes = false
+        val starts = mutableListOf<Long>()
+        val work = launch { bringHelperBack(lacks, { waits }, { it.startsWith("home") }) { starts += testScheduler.currentTime; comes } }
+        advanceTimeBy(60_000)
+        lacks.value = "home 1"
+        advanceTimeBy(2_000)
+        assertEquals(emptyList<Long>(), starts)
+        // gone again at once, or the helper came another way
+        lacks.value = null
+        advanceTimeBy(60_000)
+        assertEquals(emptyList<Long>(), starts)
+        lacks.value = "home 1"
+        advanceTimeBy(3_100)
+        assertEquals(1, starts.size)
+        // none came: a phone that wants none is not fought with
+        lacks.value = null
+        advanceTimeBy(1_000)
+        lacks.value = "home 1"
+        advanceTimeBy(3_600_000)
+        assertEquals(1, starts.size)
+        // a network where none was started, then home again, sooner than another start may come
+        lacks.value = "cafe"
+        advanceTimeBy(60_000)
+        assertEquals(1, starts.size)
+        waits = 300_000
+        lacks.value = "home 2"
+        advanceTimeBy(299_000)
+        assertEquals(1, starts.size)
+        advanceTimeBy(2_000)
+        assertEquals(2, starts.size)
+        // one came, and the cable was pulled out soon after: another, as soon as one may be started again
+        comes = true
+        lacks.value = "home 3"
+        advanceTimeBy(301_000)
+        assertEquals(3, starts.size)
+        lacks.value = null
+        advanceTimeBy(1_000)
+        lacks.value = "home 3"
+        advanceTimeBy(299_000)
+        assertEquals(3, starts.size)
+        advanceTimeBy(2_000)
+        assertEquals(4, starts.size)
+        work.cancel()
+    }
+
+    @Test
+    fun whatTellsAWifiFromAnother() {
+        val home = wifiMark(listOf("192.168.1.1"), "192.168.1.1", "lan")
+        assertEquals(home, wifiMark(listOf("192.168.1.1"), "192.168.1.1", "lan"))
+        assertEquals(4, setOf(home, wifiMark(listOf("192.168.0.1"), "192.168.1.1", "lan"), wifiMark(listOf("192.168.1.1"), "192.168.1.2", "lan"), wifiMark(listOf("192.168.1.1"), "192.168.1.1", null)).size)
+        assertEquals(null, wifiMark(emptyList(), "192.168.1.1", null))
+        assertFalse(home!!.contains("192"))
+    }
+
+    /** Nothing is made ready in a run of «Только прокси», from its start to its end. */
+    @Test
+    fun whichRunsAskForTheWay() {
+        fun asks(running: Boolean = false, starting: Boolean = false, stopping: Boolean = false, paused: Boolean = false, enabled: Boolean = true, proxy: Boolean = false) =
+            ShareManager.asksForWay(running, starting, stopping, paused, ShareManager.offers(enabled, proxy, hears = true))
+        for (proxy in listOf(false, true)) {
+            assertEquals(!proxy, asks(starting = true, proxy = proxy))
+            assertEquals(!proxy, asks(running = true, proxy = proxy))
+            assertEquals(!proxy, asks(paused = true, proxy = proxy))
+            assertEquals(!proxy, asks(running = true, stopping = true, paused = true, proxy = proxy))
+        }
+        assertFalse(asks())
+        assertFalse(asks(running = true, stopping = true))
+        assertFalse(asks(running = true, enabled = false))
+        // a phone that does not say where a hotspot goes
+        assertFalse(ShareManager.offers(enabled = true, proxy = false, hears = false))
     }
 
     @Test

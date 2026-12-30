@@ -20,9 +20,13 @@ class ShareHotspotTest {
 
     private class Phone(private val scope: TestScope) : ShareWorld {
         override val vpn = MutableStateFlow(true)
+        override val runAsked = MutableStateFlow(false)
         override val helper = MutableStateFlow<Hands?>(null)
         override val network = MutableStateFlow(false)
         override val hotspotOn = MutableStateFlow<Boolean?>(null)
+        override val way = MutableStateFlow(ShareWay.None)
+        override val phoneNetworks = MutableStateFlow<Set<Any>>(setOf("home"))
+        override val others = MutableStateFlow(false)
         override val stopWhenIdle = MutableStateFlow(true)
         val next = Hands(this)
         var ap = Ap.Off
@@ -49,7 +53,9 @@ class ShareHotspotTest {
             return true
         }
 
+        override suspend fun standsFirst() = true
         override suspend fun giveCore() = true
+        override suspend fun dropCore() {}
         override suspend fun closeNetwork() {
             network.value = false
             look()
@@ -65,7 +71,8 @@ class ShareHotspotTest {
 
         private fun say(on: Boolean) {
             hotspotOn.value = on
-            if (next.alive.value) next.hotspot.value = if (on) HotspotView(true, 0, if (network.value) ShareWay.Ours else ShareWay.Other) else HotspotView()
+            way.value = if (!on) ShareWay.None else if (network.value) ShareWay.Ours else ShareWay.Other
+            if (next.alive.value) next.hotspot.value = HotspotView(on, 0, way.value)
         }
 
         fun begin() {
@@ -144,11 +151,12 @@ class ShareHotspotTest {
             phone.next.alive.value = false
             advanceTimeBy(60_000)
             assertEquals(Ap.On, phone.ap)
-            assertEquals(ShareState.Lost(past = false), engine.state.value)
+            // the hotspot it had begun to switch on is shared without it
+            assertTrue("${engine.state.value}", (engine.state.value as? ShareState.On)?.let { it.devices == null } == true)
             assertTrue(phone.network.value)
             phone.end()
-            advanceTimeBy(12_000)
-            assertEquals(ShareState.Off(ShareEnd.HelperGone), engine.state.value)
+            advanceTimeBy(20_000)
+            assertEquals(ShareState.Off(ShareEnd.HotspotOff), engine.state.value)
             assertFalse(phone.network.value)
         }
     }

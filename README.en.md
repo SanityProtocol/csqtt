@@ -138,9 +138,13 @@ up on it. The phone needs Android 13 or newer; no root.
   debugging and a 6-digit code. The phone has to be on a Wi-Fi network for this. CSQTT then checks whether sharing works
   on this phone; some phones do not allow it.
 - **Every day.** A tap on the icon turns sharing on and off; a long press opens the QR code and the network's name and
-  password. If the phone does not let apps turn the hotspot on, CSQTT asks you to do it.
-- **After a restart** the phone has to join a known Wi-Fi network once; some phones also after a cable to a car or a
-  computer. Some phones turn wireless debugging off then: CSQTT asks you to turn it on again, with no code this time.
+  password. If the phone does not let apps turn the hotspot on, CSQTT asks you to do it. With sharing set up and the VPN
+  on, a hotspot you turn on in the phone's settings shares the VPN too. If the phone sends it past the VPN, CSQTT warns
+  you: turn it off and on again.
+- **After a restart** the phone has to join a known Wi-Fi network once. Some phones turn wireless debugging off then:
+  CSQTT asks you to turn it on again, with no code this time.
+- **In the car.** Sharing goes on when you plug in a cable. But on some phones, while it is plugged in, you have to turn
+  the hotspot on and off in the phone's settings. Turn the VPN on before you plug in the cable.
 - **USB debugging stays on:** sharing does not work without it. A new computer can connect to the phone only with your
   permission. If you stop using sharing, turn it off in the phone's settings.
 - **If CSQTT closes while sharing,** the hotspot may stay on, and its devices then reach the internet without the VPN.

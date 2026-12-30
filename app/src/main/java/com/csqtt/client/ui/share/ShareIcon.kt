@@ -104,18 +104,18 @@ internal fun HomeShareIcon(start: HomeStart, modifier: Modifier = Modifier) {
     ShareIcon(
         shareLook(state, outside),
         onTap = {
-            when (val now = ShareManager.state.value) {
+            when (ShareManager.state.value) {
                 is ShareState.Off -> if (start.loaded) begin()
-                is ShareState.On, ShareState.Starting, ShareState.ByHand -> ShareManager.off()
+                is ShareState.On, ShareState.Starting, is ShareState.ByHand -> ShareManager.off()
                 ShareState.Stopping -> Unit
-                is ShareState.Lost -> nav.open(Routes.shareAsk(if (now.past) ShareAsk.PAST else ShareAsk.LEFT))
+                is ShareState.Lost -> nav.open(Routes.shareAsk(ShareAsk.PAST))
             }
         },
         onLong = {
             TunnelManager.scope.launch(Dispatchers.Main) {
                 val now = ShareManager.state.value
                 when {
-                    now is ShareState.Lost -> nav.open(Routes.shareAsk(if (now.past) ShareAsk.PAST else ShareAsk.LEFT))
+                    now is ShareState.Lost -> nav.open(Routes.shareAsk(ShareAsk.PAST))
                     now is ShareState.Off && ShareManager.missing() != null -> openShareSetup(nav)
                     else -> nav.open(Routes.share())
                 }
@@ -134,14 +134,13 @@ internal fun ShareIcon(look: ShareLook, onTap: () -> Unit, onLong: () -> Unit, m
         ShareLook.Off -> stringResource(R.string.share_state_off)
         ShareLook.Turning -> stringResource(R.string.share_state_turning)
         ShareLook.Outside -> stringResource(R.string.share_outside)
-        ShareLook.Left -> stringResource(R.string.share_left_title)
         is ShareLook.On -> sharedLine(look.devices)
     }
     val (ground, ink) = when (look) {
         ShareLook.Off -> Color.Transparent to colors.text
         ShareLook.Turning -> Color.Transparent to colors.accentText
         ShareLook.Outside -> colors.warnSoft to colors.warn
-        is ShareLook.On, ShareLook.Left -> colors.accentSoft to colors.accentText
+        is ShareLook.On -> colors.accentSoft to colors.accentText
     }
     Box(modifier.minimumInteractiveComponentSize()) {
         Box(
@@ -151,7 +150,6 @@ internal fun ShareIcon(look: ShareLook, onTap: () -> Unit, onLong: () -> Unit, m
                     onClickLabel = stringResource(
                         when (look) {
                             is ShareLook.On, ShareLook.Turning -> R.string.share_stop
-                            ShareLook.Left -> R.string.share_details
                             ShareLook.Off, ShareLook.Outside -> R.string.share_title
                         },
                     ),
@@ -168,7 +166,7 @@ internal fun ShareIcon(look: ShareLook, onTap: () -> Unit, onLong: () -> Unit, m
             Icon(Icons.hotspot, contentDescription = null, modifier = Modifier.size(22.dp), tint = ink)
         }
         // beside the clipped circle; the description has the number already
-        if (look is ShareLook.On && look.devices > 0) {
+        if (look is ShareLook.On && look.devices != null && look.devices > 0) {
             CountPill(
                 look.devices.toString(), ink = colors.accentText, ground = colors.surface, least = 20.dp, edge = colors.accent,
                 modifier = Modifier.align(Alignment.TopEnd).offset(x = 4.dp, y = (-3).dp).clearAndSetSemantics {},
@@ -178,8 +176,11 @@ internal fun ShareIcon(look: ShareLook, onTap: () -> Unit, onLong: () -> Unit, m
 }
 
 @Composable
-internal fun sharedLine(devices: Int): String =
-    if (devices == 0) stringResource(R.string.share_state_on_nobody) else pluralText(R.plurals.share_state_on, devices)
+internal fun sharedLine(devices: Int?): String = when (devices) {
+    null -> stringResource(R.string.share_state_on)
+    0 -> stringResource(R.string.share_state_on_nobody)
+    else -> pluralText(R.plurals.share_state_on, devices)
+}
 
 /** Half a ring that goes round, as fast as the app's loader. */
 @Composable

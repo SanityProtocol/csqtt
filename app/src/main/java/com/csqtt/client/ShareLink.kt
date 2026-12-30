@@ -17,13 +17,30 @@ import kotlinx.coroutines.withContext
 internal class ShareLink(private val tun: ParcelFileDescriptor) {
     private val turn = Mutex()
     private var socket: LocalSocket? = null
+
+    /** Set before the turn is waited for: a [give] that waits for its core ends on it. */
+    @Volatile
     private var closed = false
 
-    /** Hands the network to the core that runs now, asking for [forMs] until it answers. */
-    suspend fun give(resolvers: List<String>, forMs: Long): Boolean = withContext(Dispatchers.IO) {
+    /** The core is to have the network: a core that starts again is given it anew. */
+    @Volatile
+    var carried = false
+        private set
+
+    /**
+     * Hands the network to the core that runs now, asking until it answers: with «Свой звонок» a core opens its door only
+     * once it is signed in to VK. False: the network was closed or let go meanwhile.
+     */
+    suspend fun give(resolvers: List<String>): Boolean {
+        carried = true
+        return again(resolvers)
+    }
+
+    /** [give] for a core that has started again, where one is to have the network at all. */
+    suspend fun again(resolvers: List<String>): Boolean = withContext(Dispatchers.IO) {
         turn.withLock {
-            val until = System.nanoTime() + forMs * 1_000_000
-            while (!closed) {
+            var pause = FIRST_PAUSE_MS
+            while (!closed && carried) {
                 val next = LocalSocket()
                 if (runCatching { send(next, resolvers) }.getOrDefault(false)) {
                     socket?.let { runCatching { it.close() } }
@@ -31,11 +48,25 @@ internal class ShareLink(private val tun: ParcelFileDescriptor) {
                     return@withLock true
                 }
                 runCatching { next.close() }
-                if (System.nanoTime() >= until) break
-                delay(50)
+                delay(pause)
+                pause = (pause * 5 / 4).coerceAtMost(LAST_PAUSE_MS)
             }
             false
         }
+    }
+
+    /** The guests' packets go nowhere from now on; the network stands. */
+    suspend fun letGo() {
+        carried = false
+        turn.withLock {
+            // given again meanwhile
+            if (!carried) hangUp()
+        }
+    }
+
+    private fun hangUp() {
+        socket?.let { runCatching { it.close() } }
+        socket = null
     }
 
     private fun send(socket: LocalSocket, resolvers: List<String>): Boolean {
@@ -48,15 +79,18 @@ internal class ShareLink(private val tun: ParcelFileDescriptor) {
     }
 
     /** The core lets the network go, and so does csqtt: with the last descriptor its interface goes too. */
-    suspend fun close() = turn.withLock {
+    suspend fun close() {
         closed = true
-        socket?.let { runCatching { it.close() } }
-        socket = null
-        runCatching { tun.close() }
-        Unit
+        turn.withLock {
+            hangUp()
+            runCatching { tun.close() }
+        }
     }
 
     companion object {
+        private const val FIRST_PAUSE_MS = 50L
+        private const val LAST_PAUSE_MS = 500L
+
         /** The core's `-share-uds`. */
         const val SOCKET = "csqtt_share_uds"
 

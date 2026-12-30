@@ -2,6 +2,7 @@ package com.csqtt.client
 
 import androidx.datastore.preferences.core.mutablePreferencesOf
 import androidx.datastore.preferences.core.stringPreferencesKey
+import androidx.datastore.preferences.core.stringSetPreferencesKey
 import com.csqtt.client.ui.share.qrOf
 import com.google.zxing.BarcodeFormat
 import com.google.zxing.BinaryBitmap
@@ -25,11 +26,13 @@ class ShareScreensTest {
     fun theIcon() {
         assertEquals(ShareLook.Off, shareLook(ShareState.Off(), outside = false))
         assertEquals(ShareLook.Outside, shareLook(ShareState.Off(ShareEnd.Idle), outside = true))
-        for (state in listOf(ShareState.Starting, ShareState.ByHand, ShareState.Stopping)) assertEquals(ShareLook.Turning, shareLook(state, outside = true))
+        for (state in listOf(ShareState.Starting, ShareState.ByHand(), ShareState.ByHand(alone = true), ShareState.Stopping)) assertEquals(ShareLook.Turning, shareLook(state, outside = true))
         assertEquals(ShareLook.On(3), shareLook(on.copy(devices = 3), outside = false))
-        // with csqtt alive the devices of a lost hotspot are in the VPN; with csqtt gone they were not
-        assertEquals(ShareLook.Left, shareLook(ShareState.Lost(past = false), outside = false))
-        assertEquals(ShareLook.Outside, shareLook(ShareState.Lost(past = true), outside = false))
+        // without the helper nobody counts the devices
+        assertEquals(ShareLook.On(null), shareLook(on.copy(devices = null), outside = false))
+        // a hotspot left on in our network is no sharing; the one of a csqtt that died goes past the VPN
+        assertEquals(ShareLook.Off, shareLook(ShareState.Off(left = true), outside = false))
+        assertEquals(ShareLook.Outside, shareLook(ShareState.Lost(), outside = false))
     }
 
     private fun said(vararg states: ShareState, trial: Boolean = false) = ShareTeller().let { teller -> states.map { teller.next(it, trial) } }
@@ -40,6 +43,9 @@ class ShareScreensTest {
             listOf(null, ShareWord.Shared, null, null, null, null, ShareWord.Shared),
             said(ShareState.Starting, on, on.copy(devices = 1), ShareState.Stopping, ShareState.Off(), ShareState.Starting, on),
         )
+        // the helper goes and comes: nothing is said
+        assertEquals(listOf(ShareWord.Shared, null, null), said(on, on.copy(devices = null), on.copy(devices = 2)))
+        assertEquals(listOf(ShareWord.ByHand, ShareWord.ByHandAlone), said(ShareState.ByHand()) + said(ShareState.ByHand(alone = true)))
     }
 
     @Test
@@ -66,31 +72,37 @@ class ShareScreensTest {
 
     @Test
     fun aHotspotLeftOn() {
-        assertEquals(ShareWord.Left, said(on, ShareState.Stopping, ShareState.Lost(past = false)).last())
-        assertEquals(ShareWord.LeftPast, said(ShareState.Lost(past = true)).last())
+        val left = ShareState.Off(left = true)
+        assertEquals(ShareWord.Left, said(on, ShareState.Stopping, left).last())
+        assertEquals("whatever ended it", ShareWord.Left, said(on, ShareState.Stopping, left.copy(why = ShareEnd.VpnOff)).last())
+        assertEquals("a check too: nobody else says it", ShareWord.Left, said(ShareState.Starting, ShareState.Stopping, left, trial = true).last())
+        assertEquals(ShareWord.LeftPast, said(ShareState.Lost()).last())
         // the user has switched it off by hand, or takes it back with a tap
-        assertNull(said(on, ShareState.Lost(past = false), ShareState.Off(ShareEnd.HelperGone)).last())
-        assertEquals(ShareWord.Shared, said(ShareState.Lost(past = true), ShareState.Starting, on).last())
+        assertNull(said(on, left, ShareState.Off()).last())
+        assertNull(said(ShareState.Lost(), ShareState.Off(ShareEnd.HelperGone)).last())
+        for (before in listOf(left, ShareState.Lost())) assertEquals(ShareWord.Shared, said(before, ShareState.Starting, on).last())
         // and the next end is said again
-        assertEquals(ShareWord.NotStarted, said(ShareState.Lost(past = true), ShareState.Off(ShareEnd.HelperGone), ShareState.Starting, ShareState.Off(ShareEnd.NoCore)).last())
+        for (before in listOf(left, ShareState.Lost())) {
+            assertEquals(ShareWord.NotStarted, said(before, ShareState.Off(), ShareState.Starting, ShareState.Off(ShareEnd.NoCore)).last())
+            assertEquals(ShareWord.Left, said(before, ShareState.Starting, on, ShareState.Stopping, left).last())
+        }
     }
 
     @Test
     fun aHotspotLeftOnThatCannotBeTakenBackSaysWhy() {
-        for (past in listOf(true, false)) for ((lacks, word) in mapOf(
+        for ((lacks, word) in mapOf(
             ShareEnd.NeedsWifi to ShareWord.NeedsWifi, ShareEnd.NeedsDebugging to ShareWord.SetUp, ShareEnd.NotSetUp to ShareWord.SetUp,
         )) {
-            val again = arrayOf(ShareState.Lost(past), ShareState.Starting, ShareState.Stopping, ShareState.Lost(past, lacks))
+            val again = arrayOf(ShareState.Lost(), ShareState.Starting, ShareState.Stopping, ShareState.Lost(lacks))
             assertEquals("$lacks", word, said(*again).last())
             // each time it is asked for
-            assertEquals("$lacks", word, said(*again, ShareState.Starting, ShareState.Stopping, ShareState.Lost(past, lacks)).last())
+            assertEquals("$lacks", word, said(*again, ShareState.Starting, ShareState.Stopping, ShareState.Lost(lacks)).last())
         }
-        // the set-up's check of such a phone: the set-up says it, unless the check itself lost the hotspot
+        // the set-up's check of such a phone: the set-up says it
         val teller = ShareTeller()
-        teller.next(ShareState.Lost(past = false), trial = false)
+        teller.next(ShareState.Lost(), trial = false)
         teller.next(ShareState.Starting, trial = true)
-        assertNull(teller.next(ShareState.Lost(past = false, lacks = ShareEnd.NeedsWifi), trial = true))
-        assertEquals(ShareWord.Left, said(ShareState.Starting, ShareState.Stopping, ShareState.Lost(past = false), trial = true).last())
+        assertNull(teller.next(ShareState.Lost(ShareEnd.NeedsWifi), trial = true))
     }
 
     @Test
@@ -235,10 +247,10 @@ class ShareScreensTest {
 
     @Test
     fun theTypedNetworkIsInNoCopyOfTheSettings() {
-        val kept = mutablePreferencesOf(stringPreferencesKey("share_net") to "enc:MyPhone\nk7mw4qzt", stringPreferencesKey("theme_mode") to "dark")
+        val kept = mutablePreferencesOf(stringPreferencesKey("share_net") to "enc:MyPhone\nk7mw4qzt", stringSetPreferencesKey("share_wifis") to setOf("a1b2c3"), stringPreferencesKey("theme_mode") to "dark")
         val json = StoreBackup.encode(kept, serverSecrets = true, decrypt = { it?.removePrefix("enc:") }, exportedAt = 1L)
         assertTrue("theme_mode" in json)
-        for (part in listOf("share_net", "k7mw4qzt", "MyPhone")) assertFalse(part, part in json)
+        for (part in listOf("share_net", "k7mw4qzt", "MyPhone", "share_wifis", "a1b2c3")) assertFalse(part, part in json)
     }
 
     @Test

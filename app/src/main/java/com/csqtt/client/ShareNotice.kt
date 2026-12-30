@@ -25,6 +25,8 @@ import kotlinx.coroutines.flow.transformLatest
 internal object ShareNews {
     const val CHANNEL_ID = "csqtt_share_v1"
     private const val NOTICE_ID = 13
+    private const val PAST_ID = 14
+    private const val PAST_LASTS_MS = 3_000L
     private const val OUTSIDE_LASTS_MS = 1_000L
 
     private val teller = ShareTeller()
@@ -38,6 +40,31 @@ internal object ShareNews {
     @Volatile
     var outsideSaid = false
 
+    /** The notification of it was shown, or csqtt was in front and said it there. */
+    @Volatile
+    private var pastSaid = false
+
+    fun hotspotGone() {
+        outsideSaid = false
+        pastSaid = false
+    }
+
+    /** A hotspot that goes past the VPN is said while csqtt is not in front too, once for each; what is said goes as it is over. */
+    @OptIn(ExperimentalCoroutinesApi::class)
+    suspend fun watch(context: Context, past: Flow<Boolean>) {
+        past.transformLatest {
+            if (it) delay(PAST_LASTS_MS)
+            emit(it)
+        }.collect {
+            if (!it) context.getSystemService(NotificationManager::class.java)?.cancel(PAST_ID)
+            else if (!pastSaid) {
+                pastSaid = true
+                val text = if (ShareManager.helpsAgain()) R.string.share_strayed_text else R.string.share_notice_past
+                if (!MainActivity.isForeground) runCatching { post(context, PAST_ID, R.string.share_outside, text) }
+            }
+        }
+    }
+
     /** Android's word of a hotspot that goes off comes a moment after the sharing's end. */
     @OptIn(ExperimentalCoroutinesApi::class)
     val outside: Flow<Boolean> by lazy {
@@ -50,7 +77,12 @@ internal object ShareNews {
     fun changed(context: Context, state: ShareState, trial: Boolean) {
         val word = teller.next(state, trial)
         if (word != null || state !is ShareState.On) waiting.value = word
-        if (state is ShareState.Lost && !MainActivity.isForeground) runCatching { post(context, state) } else cancel(context)
+        when {
+            MainActivity.isForeground -> cancel(context)
+            state is ShareState.Lost -> runCatching { post(context, NOTICE_ID, R.string.share_outside, R.string.share_notice_past) }
+            (state as? ShareState.Off)?.left == true -> runCatching { post(context, NOTICE_ID, R.string.share_left_title, R.string.share_left_text) }
+            else -> cancel(context)
+        }
     }
 
     /** True for the one who says it. */
@@ -67,31 +99,24 @@ internal object ShareNews {
         return CHANNEL_ID
     }
 
-    private fun post(context: Context, state: ShareState.Lost) {
+    private fun post(context: Context, id: Int, title: Int, text: Int) {
         val open = PendingIntent.getActivity(
             context, 0, Intent(context, MainActivity::class.java), PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
         )
         val notice = NotificationCompat.Builder(context, channel(context))
             .setSmallIcon(R.drawable.ic_stat_c)
             .setColor(toneColor(context, Tone.NeedsYou))
-            .noticeShape(
-                context,
-                context.getString(if (state.past) R.string.share_outside else R.string.share_left_title),
-                context.getString(if (state.past) R.string.share_notice_past else R.string.share_notice_left),
-                null,
-            )
+            .noticeShape(context, context.getString(title), context.getString(text), null)
             .setContentIntent(open)
             .setLocalOnly(true)
-            .apply {
-                if (state.past) addAction(
-                    0, context.getString(R.string.share_open_setting),
-                    PendingIntent.getActivity(
-                        context, 1, SharePages.hotspot(context), PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
-                    ),
-                )
-            }
+            .addAction(
+                0, context.getString(R.string.share_open_setting),
+                PendingIntent.getActivity(
+                    context, 1, SharePages.hotspot(context), PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+                ),
+            )
             .build()
-        context.getSystemService(NotificationManager::class.java)?.notify(NOTICE_ID, notice)
+        context.getSystemService(NotificationManager::class.java)?.notify(id, notice)
     }
 
     private fun cancel(context: Context) {
@@ -100,7 +125,9 @@ internal object ShareNews {
 
     /** «раздача: 2 устройства» of the tunnel's notification; null: nothing is shared. */
     fun line(context: Context): String? = (ShareManager.state.value as? ShareState.On)?.let {
-        if (it.devices == 0) context.getString(R.string.share_notice_on) else russianPlural(context, R.plurals.share_notice_devices, it.devices)
+        // null: not counted
+        if (it.devices == null || it.devices == 0) context.getString(R.string.share_notice_on)
+        else russianPlural(context, R.plurals.share_notice_devices, it.devices)
     }
 }
 

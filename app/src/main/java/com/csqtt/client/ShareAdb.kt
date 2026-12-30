@@ -291,9 +291,10 @@ internal suspend fun startShareHelper(world: ShareStartWorld): ShareEnd? {
 
 private suspend fun tryShareHelper(world: ShareStartWorld): ShareEnd? {
     val key = world.key() ?: return ShareEnd.NotSetUp
-    if (!world.onWifi()) return ShareEnd.NeedsWifi
     var failure = ShareEnd.HelperFailed
     repeat(START_TRIES) {
+        // before each try: it may be lost meanwhile, and the debugging is not switched on over mobile data
+        if (!world.onWifi()) return ShareEnd.NeedsWifi
         world.wirelessOn()
         val port = world.connectPort() ?: return when {
             !world.onWifi() -> ShareEnd.NeedsWifi

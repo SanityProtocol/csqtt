@@ -62,6 +62,7 @@ import com.csqtt.client.ui.components.SwitchRow
 import com.csqtt.client.ui.components.TextBtn
 import com.csqtt.client.ui.design.Csq
 import com.csqtt.client.ui.design.Icons
+import com.csqtt.client.ui.design.Shape
 import com.csqtt.client.ui.design.Type
 import com.csqtt.client.ui.shell.LocalNav
 import com.csqtt.client.ui.shell.LocalOwners
@@ -124,7 +125,7 @@ private fun copyPlain(context: Context, text: String): Boolean = runCatching {
 @Composable
 internal fun shareSubtitle(state: ShareState): String = when (state) {
     is ShareState.On -> sharedLine(state.devices)
-    ShareState.Starting, ShareState.ByHand -> stringResource(R.string.share_sheet_starting)
+    ShareState.Starting, is ShareState.ByHand -> stringResource(R.string.share_sheet_starting)
     ShareState.Stopping -> stringResource(R.string.share_sheet_stopping)
     is ShareState.Off, is ShareState.Lost -> stringResource(R.string.share_sheet_off)
 }
@@ -160,7 +161,10 @@ internal fun ShareSheetBody(state: ShareState, typed: TypedNet?, stops: Boolean?
             }
         }
     }
-    stops?.let { SwitchRow(stringResource(R.string.share_idle), it, acts.stops, sub = stringResource(R.string.share_idle_sub)) }
+    // without the helper nobody counts the devices, and the hotspot is the phone's own to switch
+    val alone = state is ShareState.On && state.devices == null
+    if (alone) AloneNote()
+    if (!alone) stops?.let { SwitchRow(stringResource(R.string.share_idle), it, acts.stops, sub = stringResource(R.string.share_idle_sub)) }
     when {
         state is ShareState.On && given == null && typed?.net != null && !fixing ->
             LinkRow(stringResource(R.string.share_fix), stringResource(R.string.share_fix_sub), Icons.pencil) { fixing = true }
@@ -170,6 +174,15 @@ internal fun ShareSheetBody(state: ShareState, typed: TypedNet?, stops: Boolean?
     }
     if (state is ShareState.Off) Btn(stringResource(R.string.share_title), acts.on, Modifier.fillMaxWidth(), kind = BtnKind.Primary, icon = Icons.hotspot)
     else Btn(stringResource(R.string.share_stop), acts.off, Modifier.fillMaxWidth(), enabled = state != ShareState.Stopping)
+}
+
+@Composable
+private fun AloneNote() = Row(
+    Modifier.fillMaxWidth().background(Csq.colors.raised, Shape.card).padding(horizontal = 16.dp, vertical = 14.dp),
+    horizontalArrangement = Arrangement.spacedBy(12.dp),
+) {
+    Icon(Icons.hotspot, contentDescription = null, modifier = Modifier.size(22.dp), tint = Csq.colors.muted)
+    Text(stringResource(R.string.share_alone_note), style = Type.fact, color = Csq.colors.text)
 }
 
 /** A phone that does not say its hotspot's name and password: they are typed once, and the QR code is there from then on. */

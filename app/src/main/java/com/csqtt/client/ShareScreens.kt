@@ -10,24 +10,23 @@ internal sealed interface ShareLook {
     data object Off : ShareLook
     /** On its way on or off. */
     data object Turning : ShareLook
-    data class On(val devices: Int) : ShareLook
-    /** On without the helper: its devices are in the VPN, and nobody counts them. */
-    data object Left : ShareLook
+    /** [devices]: null while nobody counts them. */
+    data class On(val devices: Int?) : ShareLook
     /** A hotspot is on whose devices go past the VPN. */
     data object Outside : ShareLook
 }
 
 internal fun shareLook(state: ShareState, outside: Boolean): ShareLook = when (state) {
     is ShareState.On -> ShareLook.On(state.devices)
-    ShareState.Starting, ShareState.ByHand, ShareState.Stopping -> ShareLook.Turning
-    is ShareState.Lost -> if (state.past) ShareLook.Outside else ShareLook.Left
+    ShareState.Starting, is ShareState.ByHand, ShareState.Stopping -> ShareLook.Turning
+    is ShareState.Lost -> ShareLook.Outside
     is ShareState.Off -> if (outside) ShareLook.Outside else ShareLook.Off
 }
 
 /** What is said, once, of a change: a short message or a question. */
 internal enum class ShareWord {
-    Shared, ByHand, Idle, HotspotOff, NeedsWifi, SetUp, NotStarted, Stopped, NotAllowed,
-    /** The hotspot may be on without csqtt's hand on it: its devices in the VPN, or past it. */
+    Shared, ByHand, ByHandAlone, Idle, HotspotOff, NeedsWifi, SetUp, NotStarted, Stopped, NotAllowed,
+    /** The hotspot is on without csqtt's hand on it: its devices have no internet, or go past the VPN. */
     Left, LeftPast,
 }
 
@@ -43,25 +42,24 @@ internal class ShareTeller {
     fun next(state: ShareState, trial: Boolean): ShareWord? {
         val word = when (state) {
             is ShareState.On -> ShareWord.Shared.takeIf { !shared }
-            ShareState.ByHand -> ShareWord.ByHand
+            is ShareState.ByHand -> if (state.alone) ShareWord.ByHandAlone else ShareWord.ByHand
             is ShareState.Lost -> when {
                 // the set-up is in front and says what is missing
                 trial && told -> null
                 !trial && state.lacks != null -> ended(state.lacks, trial = false)
-                state.past -> ShareWord.LeftPast
-                else -> ShareWord.Left
+                else -> ShareWord.LeftPast
             }
             ShareState.Starting, ShareState.Stopping -> null
-            // the user has just switched the lost hotspot off: they know
-            is ShareState.Off -> if (lost) null else ended(state.why, trial)
+            // the user has just switched the hotspot that was left on off: they know
+            is ShareState.Off -> if (state.left) ShareWord.Left else if (lost) null else ended(state.why, trial)
         }
         shared = when (state) {
             is ShareState.On -> true
             is ShareState.Off -> false
             else -> shared
         }
-        lost = state is ShareState.Lost
-        if (lost) told = true else if (state is ShareState.Off || state is ShareState.On) told = false
+        lost = state is ShareState.Lost || (state as? ShareState.Off)?.left == true
+        if (state is ShareState.Lost) told = true else if (state is ShareState.Off || state is ShareState.On) told = false
         return word
     }
 

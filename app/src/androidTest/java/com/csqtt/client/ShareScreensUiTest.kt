@@ -28,13 +28,16 @@ import com.csqtt.client.ShellTestKit.recreateFromSavedStateAlone
 import com.csqtt.client.ShellTestKit.savedStateBytes
 import com.csqtt.client.ui.shell.Routes
 import com.csqtt.client.ui.shell.Tab
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Assume.assumeTrue
 import org.junit.Before
@@ -119,8 +122,9 @@ class ShareScreensUiTest {
                     ShareState.On(0, "сеть", "12345678") to "Раздаётся, никто не подключён",
                     ShareState.On(2, "сеть", "12345678") to "Раздаётся, подключено 2 устройства",
                     ShareState.On(5, "сеть", "12345678") to "Раздаётся, подключено 5 устройств",
-                    ShareState.Lost(past = true) to "Точка доступа раздаёт интернет без VPN",
-                    ShareState.Lost(past = false) to "Раздача остановлена",
+                    ShareState.On(null, "сеть", "12345678") to "Раздаётся",
+                    ShareState.Lost() to "Точка доступа раздаёт интернет без VPN",
+                    ShareState.Off(left = true) to "Раздача выключена",
                     ShareState.Off() to "Раздача выключена",
                 )) {
                     show(state)
@@ -179,6 +183,12 @@ class ShareScreensUiTest {
             show(ShareState.On(0, "Открытая", ""))
             wait("Открытая")
             assertFalse(shown("Пароль"))
+            // without the helper: nothing to count, and the switch that needs the count is away
+            val alone = "Точку доступа сейчас можно включить и выключить только в настройках телефона."
+            assertTrue(shown("Выключать без устройств") && !shown(alone))
+            show(ShareState.On(null, "Открытая", ""))
+            wait(alone)
+            assertTrue(shown("Остановить раздачу") && !shown("Выключать без устройств"))
             show(ShareState.Off())
             wait("Выключено")
             assertTrue(compose.onAllNodes(hasContentDescription("QR-код сети Wi-Fi")).fetchSemanticsNodes().isEmpty())
@@ -242,26 +252,39 @@ class ShareScreensUiTest {
             wait("VPN раздаётся. Чтобы настроить, удерживайте значок")
             compose.onNode(hasText("Настроить") and hasClickAction()).performClick()
             wait("Остановить раздачу")
-            // the helper is gone: the sheet goes, the question stands through a recreate, and goes when the hotspot does
-            comes(ShareState.Lost(past = false))
-            wait("Раздать снова")
-            assertFalse("the sheet of a sharing that is lost", shown("Остановить раздачу"))
+            // switched off without the helper: the sheet goes, the question stands through a recreate, and goes when the hotspot does
+            val left = "Осталось выключить точку доступа в настройках телефона: сам CSQTT сейчас этого не может. Подключённые к ней устройства уже без интернета."
             comes(ShareState.Stopping)
-            comes(ShareState.Lost(past = false, lacks = ShareEnd.NeedsWifi))
-            wait("Нужна сеть Wi-Fi")
-            compose.onNode(hasText("Понятно") and hasClickAction()).performClick()
-            comes(ShareState.Stopping)
-            comes(ShareState.Lost(past = false))
-            wait("Раздать снова")
+            comes(ShareState.Off(left = true))
+            wait(left)
+            assertFalse("the sheet of a sharing that is over", shown("Остановить раздачу"))
             scenario.recreateFromSavedStateAlone()
-            wait("Раздать снова")
-            comes(ShareState.Off(ShareEnd.HelperGone))
-            gone("Раздать снова")
-            comes(ShareState.Lost(past = true))
+            wait(left)
+            comes(ShareState.Off())
+            gone(left)
+            comes(ShareState.Stopping)
+            comes(ShareState.Off(left = true))
+            wait(left)
+            compose.onNode(hasText("Позже") and hasClickAction()).performClick()
+            gone(left)
+            val alone = "Сам CSQTT сейчас этого не может. Включите её в настройках телефона, и она будет раздавать VPN."
+            comes(ShareState.ByHand(alone = true))
+            wait(alone)
+            // it is on and goes past the VPN: the same question asks for the other thing
+            comes(ShareState.ByHand(alone = true, strayed = true))
+            wait("Выключите её в настройках телефона и включите снова.")
+            wait("Точка доступа раздаёт интернет без VPN")
+            gone(alone)
+            comes(ShareState.ByHand(alone = true))
+            wait(alone)
+            comes(ShareState.On(null, null, null))
+            gone(alone)
+            comes(ShareState.Off())
+            comes(ShareState.Lost())
             wait("Она раздаёт интернет без VPN: CSQTT закрылся, а точка доступа осталась включённой.")
             comes(ShareState.Off(ShareEnd.HelperGone))
             gone("Она раздаёт интернет без VPN: CSQTT закрылся, а точка доступа осталась включённой.")
-            comes(ShareState.ByHand)
+            comes(ShareState.ByHand())
             wait("Включите точку доступа")
             compose.onNode(hasText("Отмена") and hasClickAction()).performClick()
             gone("Включите точку доступа")
@@ -310,13 +333,49 @@ class ShareScreensUiTest {
         }
     }
 
+    /** One that goes past the VPN is said once, and no more as it is over. */
+    @Test
+    fun aHotspotPastTheVpnIsANotificationWhileTheAppIsAway() = runBlocking {
+        val manager = context.getSystemService(android.app.NotificationManager::class.java)
+        fun notice() = manager.activeNotifications.firstOrNull { it.notification.channelId == ShareNews.CHANNEL_ID }?.notification
+        val past = MutableStateFlow(true)
+        val watch = launch(Dispatchers.Default) { ShareNews.watch(context, past) }
+        try {
+            ShareNews.hotspotGone()
+            compose.waitUntil(8_000) { notice() != null }
+            assertEquals("Точка доступа раздаёт интернет без VPN", notice()?.extras?.getCharSequence(android.app.Notification.EXTRA_TITLE)?.toString())
+            assertEquals(listOf("Открыть настройку"), notice()?.actions?.map { it.title.toString() })
+            past.value = false
+            compose.waitUntil(5_000) { notice() == null }
+            past.value = true
+            SystemClock.sleep(5_000)
+            assertNull("said of this hotspot already", notice())
+            past.value = false
+            SystemClock.sleep(500)
+            ShareNews.hotspotGone()
+            past.value = true
+            compose.waitUntil(8_000) { notice() != null }
+        } finally {
+            past.value = false
+            compose.waitUntil(5_000) { notice() == null }
+            watch.cancel()
+        }
+    }
+
     @Test
     fun aHotspotLeftOnIsANotificationWhileTheAppIsAway() {
         val manager = context.getSystemService(android.app.NotificationManager::class.java)
         fun notice() = manager.activeNotifications.firstOrNull { it.notification.channelId == ShareNews.CHANNEL_ID }?.notification
-        comes(ShareState.Lost(past = true))
+        fun says(extra: String) = notice()?.extras?.getCharSequence(extra)?.toString()
+        comes(ShareState.Off(left = true))
+        compose.waitUntil(5_000) { says(android.app.Notification.EXTRA_TITLE) == "Раздача выключена" }
+        assertTrue(says(android.app.Notification.EXTRA_TEXT).orEmpty().startsWith("Осталось выключить точку доступа"))
+        assertEquals(listOf("Открыть настройку"), notice()?.actions?.map { it.title.toString() })
+        comes(ShareState.Off())
+        compose.waitUntil(5_000) { notice() == null }
+        comes(ShareState.Lost())
         compose.waitUntil(5_000) { notice() != null }
-        assertEquals("Точка доступа раздаёт интернет без VPN", notice()?.extras?.getCharSequence(android.app.Notification.EXTRA_TITLE)?.toString())
+        assertEquals("Точка доступа раздаёт интернет без VPN", says(android.app.Notification.EXTRA_TITLE))
         assertEquals(listOf("Открыть настройку"), notice()?.actions?.map { it.title.toString() })
         // the app says it itself as it comes to the front
         ActivityScenario.launch(MainActivity::class.java).use {
