@@ -7098,7 +7098,7 @@ async fn run_password_janitor_cycle(app: &Arc<App>) {
             if !db.passwords.get(&password).is_some_and(is_expired) {
                 continue;
             }
-            db.passwords.remove(&password);
+            db.remove_password(&password);
             app.db_persistence.submit(db.clone());
         }
         app.derived_keys.remove(&password);
@@ -7134,6 +7134,24 @@ pub async fn password_janitor(app: Arc<App>) {
         timer.tick().await;
         run_password_janitor_cycle(&app).await;
     }
+}
+
+/// Hot-reload `passwords` from `csqtt.db`, refresh live credentials, and drop sessions
+/// for removed, deactivated, or expired keys without restarting the server.
+pub async fn reload_passwords(app: &Arc<App>) -> Result<crate::model::PasswordReloadReport> {
+    let report = {
+        let mut db = db_write(app).await?;
+        crate::model::reload_passwords_from_sqlite(&app.config_dir, &mut db)?
+    };
+    if report.changed() {
+        for password in &report.disconnected {
+            app.derived_keys.remove(password);
+            drop_password_sessions(app, password);
+        }
+        refresh_credentials(app).await?;
+        cut_expired_password_sessions(app).await;
+    }
+    Ok(report)
 }
 
 #[cfg(test)]

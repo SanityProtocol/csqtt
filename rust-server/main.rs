@@ -1587,6 +1587,7 @@ async fn async_main() -> Result<()> {
         tokio::spawn(swgpanel_desired_loop(app.clone(), desired));
     } else {
         tokio::spawn(protocol::password_janitor(app.clone()));
+        tokio::spawn(standalone_sighup_loop(app.clone()));
     }
     tokio::spawn(password_epoch_sweeper(app.clone()));
     tokio::spawn(ice_count_heartbeat(app.clone()));
@@ -1868,6 +1869,44 @@ struct SwgDesiredPw {
     app_routing: Option<SwgAppRouting>,
 }
 
+// In standalone mode (without --desired), SIGHUP reloads passwords from csqtt.db in-place.
+async fn standalone_sighup_loop(app: Arc<App>) {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        let Ok(mut sighup) = signal(SignalKind::hangup()) else {
+            eprintln!("[SIGNAL] SIGHUP handler unavailable");
+            return;
+        };
+        loop {
+            if sighup.recv().await.is_none() {
+                break;
+            }
+            match protocol::reload_passwords(&app).await {
+                Ok(report) => log_event(
+                    &app,
+                    "INFO",
+                    "RELOAD",
+                    &format!(
+                        "SIGHUP passwords reloaded: +{} ~{} -{}",
+                        report.added, report.updated, report.removed
+                    ),
+                ),
+                Err(error) => log_event(
+                    &app,
+                    "WARN",
+                    "RELOAD",
+                    &format!("SIGHUP password reload failed: {error:#}"),
+                ),
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = app;
+    }
+}
+
 // Watch desired.json and reconcile on start, on SIGHUP, and on mtime change (3s poll). desired.json is the
 // panel's INPUT (sole writer); the csqtt.db store is csqtt's OUTPUT (sole writer) → no write race.
 async fn swgpanel_desired_loop(app: Arc<App>, path: std::path::PathBuf) {
@@ -1999,7 +2038,7 @@ async fn swgpanel_reconcile_desired(app: &Arc<App>, path: &std::path::Path) -> O
                 .cloned(),
         );
         for k in &removed {
-            db.passwords.remove(k);
+            db.remove_password(k);
             changed = true;
         }
         // add new / update the panel-owned fields (never ip / up_bytes / down_bytes — csqtt owns those). In file

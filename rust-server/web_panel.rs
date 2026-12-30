@@ -2203,7 +2203,7 @@ async fn clients_create(
         if request.vk_token && owner_hashes(&db, &group_id).trim().is_empty() {
             return (StatusCode::BAD_REQUEST, OWNER_HASHES_FIRST).into_response();
         }
-        db.passwords.retain(|_, entry| !is_expired(entry));
+        db.retain_passwords(|_, entry| !is_expired(entry));
 
         let client_name = if request.name.trim().is_empty() {
             model::generate_unique_client_name(model::existing_client_names_in_scope(
@@ -2444,6 +2444,29 @@ async fn client_toggle(State(state): State<WebState>, Path(password): Path<Strin
     StatusCode::OK.into_response()
 }
 
+async fn passwords_reload(State(state): State<WebState>) -> Response {
+    match crate::protocol::reload_passwords(&state.app).await {
+        Ok(report) => (
+            StatusCode::OK,
+            Json(serde_json::json!({
+                "ok": true,
+                "added": report.added,
+                "updated": report.updated,
+                "removed": report.removed,
+            })),
+        )
+            .into_response(),
+        Err(error) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({
+                "ok": false,
+                "error": format!("{error:#}"),
+            })),
+        )
+            .into_response(),
+    }
+}
+
 async fn client_unbind(State(state): State<WebState>, Path(password): Path<String>) -> Response {
     crate::protocol::drop_password_sessions(&state.app, &password);
     crate::protocol::forget_idle_password_epoch(&state.app, &password);
@@ -2453,7 +2476,7 @@ async fn client_unbind(State(state): State<WebState>, Path(password): Path<Strin
 async fn client_delete(State(state): State<WebState>, Path(password): Path<String>) -> Response {
     let revision = {
         let mut db = state.app.db.write().await;
-        if db.passwords.remove(&password).is_none() {
+        if db.remove_password(&password).is_none() {
             return StatusCode::NOT_FOUND.into_response();
         };
         state.app.derived_keys.remove(&password);
@@ -3309,9 +3332,9 @@ async fn groups_delete(State(state): State<WebState>, Path(id): Path<String>) ->
             return StatusCode::NOT_FOUND.into_response();
         }
         let mut deleted = Vec::new();
-        db.passwords.retain(|pwd, entry| {
+        db.retain_passwords(|pwd, entry| {
             if entry.group_id == id {
-                deleted.push(pwd.clone());
+                deleted.push(pwd.to_owned());
                 false
             } else {
                 true
@@ -4161,7 +4184,7 @@ async fn api_clients_batch_delete(
     let revision = {
         let mut db = state.app.db.write().await;
         for pwd in &req.passwords {
-            if db.passwords.remove(pwd).is_some() {
+            if db.remove_password(pwd).is_some() {
                 state.app.derived_keys.remove(pwd);
                 deleted += 1;
             }
@@ -4723,7 +4746,7 @@ async fn group_admin_client_delete(
     if entry.group_id != group_id {
         return (StatusCode::FORBIDDEN, "forbidden").into_response();
     }
-    db.passwords.remove(&password);
+    db.remove_password(&password);
     let snapshot = db.clone();
     drop(db);
     state.app.db_persistence.submit(snapshot);
@@ -6101,6 +6124,7 @@ fn web_router(app: &Arc<App>) -> Router {
         .route("/api/vk-account", get(vk_account_get).post(vk_account_post).delete(vk_account_delete))
         .route("/api/dion-account", get(dion_account_get).post(dion_account_post).delete(dion_account_delete))
         .route("/api/clients", get(clients_get).post(clients_create))
+        .route("/api/passwords/reload", post(passwords_reload))
         .route(
             "/api/clients/{password}",
             get(client_get).post(client_update).delete(client_delete),

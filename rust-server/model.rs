@@ -148,7 +148,7 @@ impl RoutingRule {
     }
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct PasswordEntry {
     #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -479,6 +479,10 @@ pub struct Database {
     /// `--desired`, swg-panel's (desired.json `notices`); tables `notices` and `notice_acks`
     #[serde(default)]
     pub notices: BTreeMap<String, Notice>,
+    /// Passwords explicitly removed in-process so `write_database_snapshot` only deletes those rows
+    /// and never wipes passwords inserted externally into `csqtt.db`.
+    #[serde(default, skip)]
+    pub deleted_passwords: BTreeSet<String>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -1779,7 +1783,7 @@ fn write_database_snapshot(connection: &mut Connection, db: &Database) -> Result
         )
         .context("write counters")?;
     for password in existing_row_keys(&transaction, "SELECT password FROM passwords")? {
-        if !db.passwords.contains_key(&password) {
+        if !db.passwords.contains_key(&password) && db.deleted_passwords.contains(&password) {
             transaction
                 .execute(
                     "DELETE FROM passwords WHERE password = ?1",
@@ -2107,62 +2111,7 @@ fn read_database_snapshot(config_dir: &Path) -> Result<Database> {
         db.main_down_bytes = down_bytes;
     }
     {
-        let mut select = connection
-            .prepare(
-                "SELECT password, ip, expires_at, down_bytes, up_bytes,
-                        vk_hash, ports, is_deactivated, name, vk_hashes, vk_token_enabled,
-                        dtls_port, wg_port, local_port, group_id, routing_rule_id, sub_uuid, workers, device_limit,
-                        old_app_at, clock_off_at, wrap_at
-                 FROM passwords",
-            )
-            .context("prepare passwords select")?;
-        let mut rows = select.query([]).context("read passwords")?;
-        while let Some(row) = rows.next()? {
-            let password: String = row.get(0).context("read password key")?;
-            let ip: String = row.get(1).unwrap_or_default();
-            let sub_uuid: String = row.get(16).unwrap_or_default();
-            let workers: Option<u32> = row
-                .get::<_, Option<i64>>(17)
-                .ok()
-                .flatten()
-                .and_then(|w| (3..=100).contains(&w).then_some(w as u32));
-            let device_limit: Option<u32> = row
-                .get::<_, Option<i64>>(18)
-                .ok()
-                .flatten()
-                .and_then(|limit| u32::try_from(limit).ok())
-                .filter(|limit| DEVICE_LIMIT_RANGE.contains(limit));
-            let entry = PasswordEntry {
-                ip,
-                expires_at: row.get(2).context("read password expires_at")?,
-                down_bytes: row.get(3).context("read password down_bytes")?,
-                up_bytes: row.get(4).context("read password up_bytes")?,
-                vk_hash: row.get(5).context("read password vk_hash")?,
-                ports: row.get(6).context("read password ports")?,
-                is_deactivated: row
-                    .get::<_, i64>(7)
-                    .context("read password is_deactivated")?
-                    != 0,
-                name: row.get(8).context("read password name")?,
-                vk_hashes: row.get(9).context("read password vk_hashes")?,
-                vk_token_enabled: row
-                    .get::<_, i64>(10)
-                    .context("read password vk_token_enabled")?
-                    != 0,
-                dtls_port: row.get(11).context("read password dtls_port")?,
-                wg_port: row.get(12).context("read password wg_port")?,
-                local_port: row.get(13).context("read password local_port")?,
-                group_id: row.get(14).unwrap_or_default(),
-                routing_rule_id: row.get(15).unwrap_or_default(),
-                sub_uuid,
-                workers,
-                device_limit,
-                old_app_at: row.get::<_, Option<i64>>(19).ok().flatten(),
-                clock_off_at: row.get::<_, Option<i64>>(20).ok().flatten(),
-                wrap_at: row.get::<_, Option<i64>>(21).ok().flatten(),
-            };
-            db.passwords.insert(password, entry);
-        }
+        db.passwords = read_passwords_table(&connection)?;
         let mut names_by_group: std::collections::HashMap<
             String,
             std::collections::HashSet<String>,
@@ -2676,6 +2625,175 @@ pub fn save_database(config_dir: &Path, db: &Database) -> Result<()> {
     write_database_snapshot(&mut connection, db)?;
     write_client_count(config_dir, db.passwords.len());
     Ok(())
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct PasswordReloadReport {
+    pub added: usize,
+    pub updated: usize,
+    pub removed: usize,
+    #[serde(skip)]
+    pub disconnected: Vec<String>,
+}
+
+impl PasswordReloadReport {
+    pub fn changed(&self) -> bool {
+        self.added > 0 || self.updated > 0 || self.removed > 0
+    }
+}
+
+impl Database {
+    /// Remove a password from memory and mark it so the next snapshot save deletes it from SQLite.
+    pub fn remove_password(&mut self, password: &str) -> Option<PasswordEntry> {
+        let removed = self.passwords.remove(password);
+        if removed.is_some() {
+            self.deleted_passwords.insert(password.to_owned());
+        }
+        removed
+    }
+
+    /// Retain passwords matching `keep` and mark every dropped key for deletion from SQLite.
+    pub fn retain_passwords<F>(&mut self, mut keep: F)
+    where
+        F: FnMut(&str, &mut PasswordEntry) -> bool,
+    {
+        let deleted_passwords = &mut self.deleted_passwords;
+        self.passwords.retain(|password, entry| {
+            let kept = keep(password, entry);
+            if !kept {
+                deleted_passwords.insert(password.clone());
+            }
+            kept
+        });
+    }
+}
+
+fn read_passwords_table(connection: &Connection) -> Result<BTreeMap<String, PasswordEntry>> {
+    let mut select = connection
+        .prepare(
+            "SELECT password, ip, expires_at, down_bytes, up_bytes,
+                    vk_hash, ports, is_deactivated, name, vk_hashes, vk_token_enabled,
+                    dtls_port, wg_port, local_port, group_id, routing_rule_id, sub_uuid, workers, device_limit,
+                    old_app_at, clock_off_at, wrap_at
+             FROM passwords",
+        )
+        .context("prepare passwords select")?;
+    let mut rows = select.query([]).context("read passwords")?;
+    let mut passwords = BTreeMap::new();
+    while let Some(row) = rows.next()? {
+        let password: String = row.get(0).context("read password key")?;
+        let ip: String = row.get(1).unwrap_or_default();
+        let sub_uuid: String = row.get(16).unwrap_or_default();
+        let workers: Option<u32> = row
+            .get::<_, Option<i64>>(17)
+            .ok()
+            .flatten()
+            .and_then(|w| (3..=100).contains(&w).then_some(w as u32));
+        let device_limit: Option<u32> = row
+            .get::<_, Option<i64>>(18)
+            .ok()
+            .flatten()
+            .and_then(|limit| u32::try_from(limit).ok())
+            .filter(|limit| DEVICE_LIMIT_RANGE.contains(limit));
+        let entry = PasswordEntry {
+            ip,
+            expires_at: row.get(2).context("read password expires_at")?,
+            down_bytes: row.get(3).context("read password down_bytes")?,
+            up_bytes: row.get(4).context("read password up_bytes")?,
+            vk_hash: row.get(5).context("read password vk_hash")?,
+            ports: row.get(6).context("read password ports")?,
+            is_deactivated: row
+                .get::<_, i64>(7)
+                .context("read password is_deactivated")?
+                != 0,
+            name: row.get(8).context("read password name")?,
+            vk_hashes: row.get(9).context("read password vk_hashes")?,
+            vk_token_enabled: row
+                .get::<_, i64>(10)
+                .context("read password vk_token_enabled")?
+                != 0,
+            dtls_port: row.get(11).context("read password dtls_port")?,
+            wg_port: row.get(12).context("read password wg_port")?,
+            local_port: row.get(13).context("read password local_port")?,
+            group_id: row.get(14).unwrap_or_default(),
+            routing_rule_id: row.get(15).unwrap_or_default(),
+            sub_uuid,
+            workers,
+            device_limit,
+            old_app_at: row.get::<_, Option<i64>>(19).ok().flatten(),
+            clock_off_at: row.get::<_, Option<i64>>(20).ok().flatten(),
+            wrap_at: row.get::<_, Option<i64>>(21).ok().flatten(),
+        };
+        passwords.insert(password, entry);
+    }
+    Ok(passwords)
+}
+
+/// Reload `passwords` from `csqtt.db` into memory without restarting the server.
+/// External additions, edits, and deletions are applied while preserving the higher
+/// `up_bytes`/`down_bytes` traffic counter for existing keys.
+pub fn reload_passwords_from_sqlite(
+    config_dir: &Path,
+    db: &mut Database,
+) -> Result<PasswordReloadReport> {
+    let db_path = config_dir.join(DATABASE_FILE);
+    if !db_path.is_file() {
+        bail!("SQLite database not found at {}", db_path.display());
+    }
+    let _guard = DATABASE_SAVE_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let connection = open_database_connection(config_dir)?;
+    let disk_passwords = read_passwords_table(&connection)?;
+    drop(connection);
+    drop(_guard);
+
+    let mut report = PasswordReloadReport::default();
+    let now_ts = now();
+    let removed_keys: Vec<String> = db
+        .passwords
+        .keys()
+        .filter(|password| !disk_passwords.contains_key(*password))
+        .cloned()
+        .collect();
+    for password in removed_keys {
+        db.passwords.remove(&password);
+        db.deleted_passwords.remove(&password);
+        report.removed += 1;
+        report.disconnected.push(password);
+    }
+
+    for (password, mut incoming) in disk_passwords {
+        db.deleted_passwords.remove(&password);
+        match db.passwords.get_mut(&password) {
+            None => {
+                db.passwords.insert(password, incoming);
+                report.added += 1;
+            }
+            Some(existing) => {
+                incoming.up_bytes = existing.up_bytes.max(incoming.up_bytes);
+                incoming.down_bytes = existing.down_bytes.max(incoming.down_bytes);
+                if incoming.sub_uuid.trim().is_empty() && !existing.sub_uuid.trim().is_empty() {
+                    incoming.sub_uuid = existing.sub_uuid.clone();
+                }
+                if incoming.ip.trim().is_empty() && !existing.ip.trim().is_empty() {
+                    incoming.ip = existing.ip.clone();
+                }
+                if *existing != incoming {
+                    let newly_disabled = !existing.is_deactivated && incoming.is_deactivated;
+                    let newly_expired = incoming.expires_at > 0 && incoming.expires_at <= now_ts;
+                    *existing = incoming;
+                    report.updated += 1;
+                    if newly_disabled || newly_expired {
+                        report.disconnected.push(password);
+                    }
+                }
+            }
+        }
+    }
+
+    write_client_count(config_dir, db.passwords.len());
+    Ok(report)
 }
 
 fn write_traffic(connection: &mut Connection, traffic: &TrafficSnapshot) -> Result<()> {
@@ -3916,7 +4034,7 @@ mod tests {
         save_database(&directory, &database).expect("save database");
         assert_eq!(std::fs::metadata(&file).unwrap().ino(), written);
         // the panel's changes go through the persistence queue: a snapshot moves the count, traffic alone does not
-        database.passwords.remove("first-client-password");
+        database.remove_password("first-client-password");
         let mut connection = None;
         super::persist_database_update(
             &directory,
@@ -4097,6 +4215,114 @@ mod tests {
         assert!(reloaded.notices["grp"].acks.is_empty());
         assert!(!reloaded.notices.contains_key("two"));
         assert_eq!(acks(&reloaded, "all"), ["masha", "oleg"]);
+        let _ = std::fs::remove_dir_all(directory);
+    }
+
+    #[test]
+    fn save_database_preserves_externally_added_passwords_and_deletes_explicit_removals() {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let directory = std::env::temp_dir().join(format!("csqtt-ext-pw-save-{unique}"));
+        let mut db = Database::default();
+        db.passwords.insert(
+            "initial-pw".to_owned(),
+            PasswordEntry {
+                name: "Initial".to_owned(),
+                ..Default::default()
+            },
+        );
+        save_database(&directory, &db).expect("save initial database");
+
+        // Simulate an external tool inserting a new password directly into SQLite.
+        let conn = rusqlite::Connection::open(directory.join(super::DATABASE_FILE)).unwrap();
+        conn.execute(
+            "INSERT INTO passwords (password, ip, expires_at, down_bytes, up_bytes, vk_hash, ports,
+                is_deactivated, name, vk_hashes, vk_token_enabled, dtls_port, wg_port, local_port)
+             VALUES ('external-pw', '10.66.67.9', 0, 0, 0, '', '', 0, 'External', '', 0, 0, 0, 0)",
+            [],
+        )
+        .expect("insert external password");
+        drop(conn);
+
+        // Removing `initial-pw` explicitly deletes it, while `external-pw` must remain intact.
+        assert!(db.remove_password("initial-pw").is_some());
+        save_database(&directory, &db).expect("save after explicit removal");
+
+        let reloaded = load_database(&directory).expect("reload database");
+        assert!(!reloaded.passwords.contains_key("initial-pw"));
+        assert!(reloaded.passwords.contains_key("external-pw"));
+        assert_eq!(reloaded.passwords["external-pw"].name, "External");
+        let _ = std::fs::remove_dir_all(directory);
+    }
+
+    #[test]
+    fn reload_passwords_from_sqlite_merges_external_changes_and_preserves_traffic() {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let directory = std::env::temp_dir().join(format!("csqtt-reload-pw-{unique}"));
+        let mut db = Database::default();
+        db.passwords.insert(
+            "keep-pw".to_owned(),
+            PasswordEntry {
+                ip: "10.66.67.3".to_owned(),
+                name: "Keep".to_owned(),
+                sub_uuid: "sub-keep".to_owned(),
+                up_bytes: 500,
+                down_bytes: 900,
+                ..Default::default()
+            },
+        );
+        db.passwords.insert(
+            "drop-pw".to_owned(),
+            PasswordEntry {
+                ip: "10.66.67.4".to_owned(),
+                name: "Drop".to_owned(),
+                ..Default::default()
+            },
+        );
+        save_database(&directory, &db).expect("save initial database");
+
+        let conn = rusqlite::Connection::open(directory.join(super::DATABASE_FILE)).unwrap();
+        // Add one password externally.
+        conn.execute(
+            "INSERT INTO passwords (password, ip, expires_at, down_bytes, up_bytes, vk_hash, ports,
+                is_deactivated, name, vk_hashes, vk_token_enabled, dtls_port, wg_port, local_port, workers)
+             VALUES ('new-pw', '10.66.67.5', 0, 10, 20, '', '', 0, 'NewUser', '', 0, 0, 0, 0, 8)",
+            [],
+        )
+        .expect("insert new password");
+        // Update keep-pw externally (lower traffic counters, blank sub_uuid, deactivate it).
+        conn.execute(
+            "UPDATE passwords SET name = 'KeepUpdated', is_deactivated = 1, up_bytes = 100, down_bytes = 200, sub_uuid = ''
+             WHERE password = 'keep-pw'",
+            [],
+        )
+        .expect("update keep-pw");
+        // Delete drop-pw externally.
+        conn.execute("DELETE FROM passwords WHERE password = 'drop-pw'", [])
+            .expect("delete drop-pw");
+        drop(conn);
+
+        let report = super::reload_passwords_from_sqlite(&directory, &mut db)
+            .expect("reload passwords from sqlite");
+        assert_eq!(report.added, 1);
+        assert_eq!(report.updated, 1);
+        assert_eq!(report.removed, 1);
+        assert!(report.disconnected.contains(&"drop-pw".to_owned()));
+        assert!(report.disconnected.contains(&"keep-pw".to_owned()));
+
+        assert!(!db.passwords.contains_key("drop-pw"));
+        assert_eq!(db.passwords["new-pw"].name, "NewUser");
+        assert_eq!(db.passwords["new-pw"].workers, Some(8));
+        assert_eq!(db.passwords["keep-pw"].name, "KeepUpdated");
+        assert!(db.passwords["keep-pw"].is_deactivated);
+        assert_eq!(db.passwords["keep-pw"].up_bytes, 500);
+        assert_eq!(db.passwords["keep-pw"].down_bytes, 900);
+        assert_eq!(db.passwords["keep-pw"].sub_uuid, "sub-keep");
         let _ = std::fs::remove_dir_all(directory);
     }
 }
