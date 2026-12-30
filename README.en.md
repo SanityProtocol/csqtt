@@ -140,7 +140,9 @@ up on it. The phone needs Android 13 or newer; no root.
 - **Every day.** A tap on the icon turns sharing on and off; a long press opens the QR code and the network's name and
   password. If the phone does not let apps turn the hotspot on, CSQTT asks you to do it. With sharing set up and the VPN
   on, a hotspot you turn on in the phone's settings shares the VPN too. If the phone sends it past the VPN, CSQTT warns
-  you: turn it off and on again.
+  you: turn it off and on again. On OnePlus, OPPO and realme phones CSQTT may sometimes ask you to turn on wireless
+  debugging; it shows there how to let it do this itself. If CSQTT cannot turn the hotspot off itself after the screen was
+  locked, set “Default USB configuration” in the developer options to “Charging only” or “No data transfer”.
 - **After a restart** the phone has to join a known Wi-Fi network once. Some phones turn wireless debugging off then:
   CSQTT asks you to turn it on again, with no code this time.
 - **In the car.** Sharing goes on when you plug in a cable. But on some phones, while it is plugged in, you have to turn

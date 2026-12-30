@@ -14,6 +14,7 @@ import android.net.LinkProperties
 import android.net.Network
 import android.net.NetworkCapabilities
 import android.net.NetworkRequest
+import android.os.BatteryManager
 import android.os.Build
 import android.os.PowerManager
 import android.os.Process
@@ -197,6 +198,7 @@ internal object ShareManager {
         nearby = nearbyGranted(),
         forgot = forgot,
         itself = granted(Manifest.permission.WRITE_SECURE_SETTINGS),
+        keeps = keepsRight(Build.MANUFACTURER.orEmpty()),
     )
 
     /** USB debugging was switched on for the helper and is still on. */
@@ -330,13 +332,25 @@ internal object ShareManager {
         if (starts.isLocked) return
         say(
             "gone",
-            "Телефон остановил помощника, он работал ${lived / 60_000} мин" +
+            "Телефон остановил помощника, он работал ${lived / 60_000} мин: ${helperEnd().words()}" +
                 if (engine.state.value is ShareState.On) ". Раздача идёт дальше, точку доступа теперь включают и выключают в настройках телефона" else "",
         )
+        // the phone may end csqtt next, and this line is the only word of why
+        LogTail.requestSave()
         scope.launch {
             delay(AGAIN_AFTER_MS)
             startByItself(sameWifi = unasked != null && unasked == wifi())
         }
+    }
+
+    private fun helperEnd(): HelperEnd {
+        val battery = app.registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
+        return HelperEnd(
+            cable = (battery?.getIntExtra(BatteryManager.EXTRA_PLUGGED, 0) ?: 0) and BatteryManager.BATTERY_PLUGGED_WIRELESS.inv() != 0,
+            usbDebugging = usbDebugging,
+            developer = global(Settings.Global.DEVELOPMENT_SETTINGS_ENABLED),
+            screen = app.getSystemService(PowerManager::class.java)?.isInteractive == true,
+        )
     }
 
     /** True: a helper came, or it was too soon for one. */

@@ -204,6 +204,37 @@ class ShareScreensTest {
     }
 
     @Test
+    fun aPhoneThatKeepsTheRightIsToldHowToGiveIt() {
+        val off = ShareFacts(developer = true, wifi = true, wireless = false, paired = true, notifications = true, nearby = true, keeps = true)
+        assertTrue(shareSetup(off, null).hint)
+        // not where csqtt has the right, not in the first set-up, not on another maker's phone, and not once the debugging is on
+        val on = ShareTrial(over = true, end = ShareEnd.NoAnswer)
+        assertFalse(shareSetup(off.copy(itself = true), on).hint)
+        assertEquals(current, shareSetup(off.copy(itself = true), on).wireless)
+        assertFalse(shareSetup(off.copy(paired = false), null).hint)
+        assertFalse(shareSetup(off.copy(keeps = false), null).hint)
+        assertFalse(shareSetup(off.copy(wireless = true), null).hint)
+        for (maker in listOf("OnePlus", "OPPO", "realme")) assertTrue(maker, keepsRight(maker))
+        for (maker in listOf("Google", "samsung", "Xiaomi", "")) assertFalse(maker, keepsRight(maker))
+    }
+
+    @Test
+    fun theHelpersEndIsSaidWithThePhoneAsItWas() {
+        assertEquals(
+            "кабель подключён, отладка по USB выключена, режим разработчика включён, экран выключен",
+            HelperEnd(cable = true, usbDebugging = false, developer = true, screen = false).words(),
+        )
+        assertEquals(
+            "кабель не подключён, отладка по USB включена, режим разработчика выключен, экран включён",
+            HelperEnd(cable = false, usbDebugging = true, developer = false, screen = true).words(),
+        )
+        assertEquals(
+            "кабель подключён, отладка по USB включена, режим разработчика выключен, экран выключен",
+            HelperEnd(cable = true, usbDebugging = true, developer = false, screen = false).words(),
+        )
+    }
+
+    @Test
     fun whatCsqttSwitchesOnItselfIsNotAskedFor() {
         val off = ShareFacts(developer = true, wifi = true, wireless = false, paired = true, notifications = true, nearby = true, itself = true)
         assertEquals(SetupEnd.Checking, shareSetup(off, null).end)

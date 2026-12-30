@@ -1727,6 +1727,12 @@
     <string name="info_share">К точке доступа телефона подключаются другие устройства: телевизор, ноутбук, ещё один телефон. Их интернет идёт через VPN, настраивать на них ничего не нужно.</string>
     <string name="info_share_icon">Раздачу включает и выключает значок точки доступа на «Главной». Долгое нажатие открывает QR-код, имя и пароль сети.</string>
     <string name="info_share_left">Раздача заканчивается вместе с VPN. Если остановить CSQTT в настройках телефона во время раздачи, точка доступа может остаться включённой, и её устройства выйдут в интернет без VPN.</string>
+    <string name="info_share_itself_title">Чтобы CSQTT включал её сам</string>
+    <string name="info_share_itself">Телефон не разрешает это CSQTT. Разрешить можно один раз:</string>
+    <string name="info_share_itself_1">1. В самом конце настроек для разработчиков включите «Disable system optimization» или «Disable permission monitoring». Если такой настройки нет, переключите телефон на английский.</string>
+    <string name="info_share_itself_2">2. Включите отладку по Wi-Fi и вернитесь в CSQTT.</string>
+    <string name="info_share_itself_3">3. Когда раздача заработает, выключите настройку из пункта 1: с ней защита телефона слабее.</string>
+    <string name="info_share_itself_usb">Если CSQTT просит об этом после каждой блокировки экрана, выберите в тех же настройках «Конфигурация USB по умолчанию» → «Только зарядка».</string>
     <string name="share_state_off">Раздача выключена</string>
     <string name="share_state_turning">Раздача включается или выключается</string>
     <string name="share_state_on">Раздаётся</string>
@@ -1736,6 +1742,7 @@
     <string name="share_stop">Остановить раздачу</string>
     <string name="share_now">Раздать сейчас</string>
     <string name="share_open_setting">Открыть настройку</string>
+    <string name="share_itself">Как не включать её каждый раз</string>
     <string name="share_said_on">VPN раздаётся. Чтобы настроить, удерживайте значок</string>
     <string name="share_adjust">Настроить</string>
     <string name="share_said_idle">Раздача выключена: 5 минут никто не подключался</string>

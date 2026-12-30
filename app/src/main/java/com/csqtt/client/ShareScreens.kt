@@ -107,7 +107,12 @@ internal data class ShareFacts(
     val forgot: Boolean = false,
     /** csqtt may switch the debugging on: the phone gave it the right. */
     val itself: Boolean = false,
+    /** The phone's maker keeps that right from csqtt until the user allows it ([keepsRight]). */
+    val keeps: Boolean = false,
 )
+
+/** Phones whose system refuses the shell's grants while their own developer switch stands as it came. */
+internal fun keepsRight(maker: String) = maker.lowercase() in setOf("oneplus", "oppo", "realme")
 
 internal enum class SetupMark { Done, Current, Waiting }
 
@@ -132,6 +137,8 @@ internal data class ShareSetup(
     val forgot: Boolean = false,
     /** With [SetupEnd.Again]. */
     val miss: CheckMiss = CheckMiss.Other,
+    /** The debugging is asked for again and again on this phone, and the user can end that. */
+    val hint: Boolean = false,
 )
 
 internal fun shareSetup(facts: ShareFacts, trial: ShareTrial?): ShareSetup {
@@ -145,7 +152,10 @@ internal fun shareSetup(facts: ShareFacts, trial: ShareTrial?): ShareSetup {
     val wireless = facts.wireless || facts.itself && facts.paired && facts.wifi && trial?.end !in DEBUGGING_ENDS
     return when {
         !facts.developer -> ShareSetup(SetupMark.Current, SetupMark.Waiting, code, again = facts.paired)
-        !wireless -> ShareSetup(SetupMark.Done, SetupMark.Current, code, SetupEnd.NoWifi.takeIf { !facts.wifi }, again = facts.paired)
+        !wireless -> ShareSetup(
+            SetupMark.Done, SetupMark.Current, code, SetupEnd.NoWifi.takeIf { !facts.wifi },
+            again = facts.paired, hint = facts.paired && facts.keeps && !facts.itself,
+        )
         // a phone that was set up can lack the permission alone: updated to Android 17, or the user took it back
         !facts.paired || !facts.nearby -> ShareSetup(
             SetupMark.Done, SetupMark.Done, SetupMark.Current,
@@ -176,6 +186,12 @@ internal fun trialIsStale(facts: ShareFacts, trial: ShareTrial?): Boolean {
         else -> trial?.end in DEBUGGING_ENDS + ShareEnd.NeedsWifi + ShareEnd.NotSetUp &&
             SetupMark.Current in listOf(setup.developer, setup.wireless, setup.code)
     }
+}
+
+/** The phone as csqtt hears of the helper's end, at once unless Android holds csqtt still: any of these can be why. */
+internal data class HelperEnd(val cable: Boolean, val usbDebugging: Boolean, val developer: Boolean, val screen: Boolean) {
+    fun words() = "кабель ${if (cable) "подключён" else "не подключён"}, отладка по USB ${if (usbDebugging) "включена" else "выключена"}, " +
+        "режим разработчика ${if (developer) "включён" else "выключен"}, экран ${if (screen) "включён" else "выключен"}"
 }
 
 /** The hotspot's name and password; an open one has an empty password. */

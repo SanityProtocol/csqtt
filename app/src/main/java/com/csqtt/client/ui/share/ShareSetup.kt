@@ -11,6 +11,7 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -39,10 +40,12 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.core.app.ActivityCompat
 import androidx.core.app.NotificationManagerCompat
@@ -74,7 +77,9 @@ import com.csqtt.client.ui.design.Icons
 import com.csqtt.client.ui.design.Shape
 import com.csqtt.client.ui.design.Type
 import com.csqtt.client.ui.shell.LocalNav
+import com.csqtt.client.ui.shell.Routes
 import com.csqtt.client.ui.shell.Tab
+import com.csqtt.client.ui.tunnel.InfoTopic
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
@@ -162,6 +167,7 @@ internal fun ShareSetupScreen(close: () -> Unit) {
                     beginPairing()
                     SharePages.wireless(context)
                 },
+                itself = { nav.open(Routes.info(InfoTopic.SHARE_ITSELF)) },
                 share = {
                     ShareNews.ask.value = true
                     nav.select(Tab.Home)
@@ -196,6 +202,8 @@ internal class ShareSetupActs(
     val check: () -> Unit = {},
     /** The debugging is to be switched off and on. */
     val restart: () -> Unit = {},
+    /** How csqtt may be let switch the debugging on itself. */
+    val itself: () -> Unit = {},
     val share: () -> Unit = {},
 )
 
@@ -219,6 +227,7 @@ internal fun ShareSetupBody(setup: ShareSetup, acts: ShareSetupActs) {
             StepText(stringResource(if (setup.again) R.string.share_step2_text_again else R.string.share_step2_text))
             SystemLine(stringResource(R.string.share_step2_line), stringResource(R.string.share_step2_line_sub), switch = true)
             StepButton(stringResource(R.string.share_open_setting), acts.wireless)
+            if (setup.hint) StepLink(stringResource(R.string.share_itself), acts.itself)
         }
         if (withCode) SetupStep(3, setup.code, stringResource(if (setup.code == SetupMark.Done) R.string.share_step3_done else R.string.share_step3), last = true) {
             when (setup.needs) {
@@ -304,6 +313,13 @@ private fun StepText(text: String) = Text(text, style = Type.fact, color = Csq.c
 
 @Composable
 private fun StepButton(text: String, onClick: () -> Unit) = Btn(text, onClick, Modifier.fillMaxWidth(), kind = BtnKind.Primary)
+
+/** Under the step's button; at a large font it wraps, where a TextBtn would cut it. */
+@Composable
+private fun StepLink(text: String, onClick: () -> Unit) = Text(
+    text, style = Type.button, color = Csq.colors.accentText, textAlign = TextAlign.Center,
+    modifier = Modifier.fillMaxWidth().clip(Shape.pill).clickable(role = Role.Button, onClick = onClick).padding(horizontal = 12.dp, vertical = 10.dp),
+)
 
 /** A line of the phone's own settings, as it is to be looked for there; framed, and no control of ours. */
 @Composable

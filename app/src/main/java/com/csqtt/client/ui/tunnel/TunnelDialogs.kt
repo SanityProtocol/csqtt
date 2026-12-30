@@ -63,6 +63,9 @@ internal object InfoTopic {
 
     /** «Раздать VPN» of «Настройки» (card p3-share-screens). */
     const val SHARE = "share"
+
+    /** Its set-up on a phone that keeps csqtt from switching the debugging on (card p3-share-hint). */
+    const val SHARE_ITSELF = "share-itself"
 }
 
 /**
@@ -166,6 +169,8 @@ internal fun InfoDialog(topic: String, close: () -> Unit) {
         InfoTopic.PAUSE -> R.string.server_pause to listOf(R.string.info_pause)
         InfoTopic.WIFI -> R.string.wifi_title to listOf(if (proxy) R.string.proxy_info_wifi else R.string.info_wifi, R.string.info_wifi_lists, R.string.info_wifi_location)
         InfoTopic.SHARE -> R.string.share_title to listOf(R.string.info_share, R.string.info_share_icon, R.string.info_share_left)
+        InfoTopic.SHARE_ITSELF -> R.string.info_share_itself_title to
+            listOf(R.string.info_share_itself, R.string.info_share_itself_1, R.string.info_share_itself_2, R.string.info_share_itself_3, R.string.info_share_itself_usb)
         else -> {
             LaunchedEffect(Unit) { close() }
             return
