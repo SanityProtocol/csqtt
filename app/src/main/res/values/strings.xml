@@ -719,7 +719,7 @@
     <string name="home_server_unreachable_text">Из этой сети не получить звонки VK с сервера. Подключитесь к другой сети или войдите в VK.</string>
     <string name="server_paste_expiring">Это временный токен: через сутки сервер перестал бы раздавать звонки. Нужен постоянный или cookie</string>
     <string name="server_account_title">Аккаунт VK сервера</string>
-    <string name="server_account_none">Нет. Сервер входит в звонки гостем — аккаунт не нужен.</string>
+    <string name="server_account_none">Нет. Сервер входит в звонки гостем. Аккаунт нужен, чтобы создавать и проверять ссылки VK, и как запасной, если VK не пустит гостя.</string>
     <string name="server_account_broken">Не работает: войдите заново</string>
     <string name="server_account_unreachable">Панель сервера не ответила</string>
     <string name="server_account_asking">Спрашиваем панель сервера…</string>
@@ -782,10 +782,10 @@
     <string name="tunnel_hashes_received_on">Обновлены сервером %1$s</string>
     <string name="tunnel_accept_hint">Если все ссылки на звонки перестанут работать, нужна новая ссылка подключения с сервера.</string>
     <plurals name="server_account_spare">
-        <item quantity="one">id %1$s · запасной, не используется · выдан %2$d логин</item>
-        <item quantity="few">id %1$s · запасной, не используется · выдано %2$d логина</item>
-        <item quantity="many">id %1$s · запасной, не используется · выдано %2$d логинов</item>
-        <item quantity="other">id %1$s · запасной, не используется · выдано %2$d логинов</item>
+        <item quantity="one">id %1$s · запасной · выдан %2$d логин</item>
+        <item quantity="few">id %1$s · запасной · выдано %2$d логина</item>
+        <item quantity="many">id %1$s · запасной · выдано %2$d логинов</item>
+        <item quantity="other">id %1$s · запасной · выдано %2$d логинов</item>
     </plurals>
     <plurals name="server_account_used">
         <item quantity="one">id %1$s · используется: VK не пускает гостей · выдан %2$d логин</item>
@@ -894,6 +894,11 @@
     <string name="hashes_make_teams_no_answer">Ссылка не создана: VK Teams не ответил. Попробуйте ещё раз.</string>
     <string name="hashes_make_teams_wait">Ссылка не создана: VK Teams просит подождать. Попробуйте через минуту.</string>
     <string name="hashes_make_teams_refused">Ссылка не создана: VK Teams отказал. Попробуйте позже.</string>
+    <string name="hashes_make_vk_no_answer">Ссылка не создана: VK не ответил. Попробуйте ещё раз.</string>
+    <string name="hashes_make_vk_wait">Ссылка не создана: VK просит подождать. Попробуйте через несколько минут.</string>
+    <string name="hashes_make_vk_refused">Ссылка не создана: VK отказал. Попробуйте позже.</string>
+    <string name="hashes_make_vk_account">Ссылка не создана: VK не принял аккаунт. Нажмите «+», чтобы выбрать другой.</string>
+    <string name="hashes_make_vk_confirm">Ссылка не создана: VK просит подтвердить аккаунт. Подтвердите его на сайте VK и попробуйте ещё раз.</string>
     <string name="hashes_make_dion_no_answer">Комната не создана: Dion не ответил. Попробуйте ещё раз.</string>
     <string name="hashes_make_dion_refused">Комната не создана: Dion отказал. Попробуйте позже.</string>
     <string name="hashes_make_changed">Ссылка не сохранена: список подключений изменился. Попробуйте ещё раз.</string>
@@ -916,7 +921,8 @@
     <string name="hashes_remove">Убрать</string>
     <string name="hashes_return">Вернуть</string>
     <string name="hashes_own">Свои ссылки</string>
-    <string name="hashes_own_hint">Как получить: в VK — Звонки → Создать звонок → Скопировать ссылку. Окно звонка можно закрыть — только не нажимайте «Завершить».</string>
+    <string name="hashes_own_make">«+» создаёт звонок от вашего аккаунта VK. VK может ограничить аккаунт: лучше отдельный, не основной. Сколько живёт ссылка, решает VK. Перестала работать — создайте новую.</string>
+    <string name="hashes_own_hint">Или в самом VK: Звонки → Создать звонок → Скопировать ссылку. Окно звонка можно закрыть, только не нажимайте «Завершить».</string>
     <string name="hashes_check_sign_in">Войдите в VK, чтобы проверить</string>
     <string name="hashes_limit">Подключение берёт первые %1$d ссылок этого вида: сначала ссылки сервера, потом ваши.</string>
     <!-- card p3-phone-2 (D6; the operator, 2026-12-16 «Build as drawn»): the three tabs, each its own top text -->
@@ -988,7 +994,7 @@
     <string name="risk_title">Внимание!</string>
     <string name="risk_danger_title">Опасно!</string>
     <string name="risk_sign_in_title">Вход в VK</string>
-    <string name="risk_sign_in">Приложение повторяет шаги сайта VK и входит в звонки от имени вашего аккаунта. VK может принять это за автоматические действия и ограничить аккаунт. Если не хотите рисковать основным аккаунтом, создайте отдельный аккаунт VK для этих целей.</string>
+    <string name="risk_sign_in">Приложение повторяет шаги сайта VK, создаёт звонки и входит в них от имени вашего аккаунта. VK может принять это за автоматические действия и ограничить аккаунт. Если не хотите рисковать основным аккаунтом, создайте отдельный аккаунт VK для этих целей.</string>
     <string name="risk_streams_over_plain">Это больше рекомендуемого: %1$d потоков на один звонок VK при рекомендуемых до %2$d. Каждые десять потоков — ещё одно подключение к звонку с вашего телефона: чем их больше на одном звонке, тем вероятнее капча и отказы VK.</string>
     <string name="risk_srtp_wrap">Без DTLS туннель меньше похож на звонок: сеть, которая проверяет звонки, может его заметить. И ключи берутся из пароля и не меняются — кто узнает пароль, прочтёт и записанный раньше трафик. Выбирайте, только если с DTLS-SRTP туннель не подключается.</string>
     <string name="risk_streams_danger_plain">Опасная нагрузка: %1$d потоков на один звонок VK — больше %2$d. VK может отказывать в подключении и часто просить капчу. Уменьшите число потоков.</string>

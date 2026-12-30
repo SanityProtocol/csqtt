@@ -62,8 +62,7 @@ class LinkMakerTest {
     }
 
     @Test
-    fun `a VK call has no way yet, and no profile is no place for a link`() {
-        assertFalse(LinkMaker.begin(3, LinkKind.Vk, 0, { error("not asked") }) { true })
+    fun `no profile is no place for a link`() {
         assertFalse(LinkMaker.begin(-1, LinkKind.Teams, 0, { error("not asked") }) { true })
         assertTrue(lines.isEmpty())
     }
@@ -137,15 +136,56 @@ class LinkMakerTest {
 
     @Test
     fun `the core's one event is read, and any other line is not`() {
-        assertEquals(LinkMaker.Result.Link(link), TeamsLinkCore.read("""__CSQTT_EVENT__|TEAMS_LINK|{"link":"$link"}"""))
+        assertEquals(LinkMaker.Result.Link(link), LinkCore.Teams.read("""__CSQTT_EVENT__|TEAMS_LINK|{"link":"$link"}"""))
         assertEquals(
             LinkMaker.Result.None(LinkMaker.Why.NoAnswer, "нет ответа (x)"),
-            TeamsLinkCore.read("""__CSQTT_EVENT__|TEAMS_LINK|{"detail":"нет ответа (x)","why":"no_answer"}"""),
+            LinkCore.Teams.read("""__CSQTT_EVENT__|TEAMS_LINK|{"detail":"нет ответа (x)","why":"no_answer"}"""),
         )
-        assertEquals(LinkMaker.Why.Wait, (TeamsLinkCore.read("""__CSQTT_EVENT__|TEAMS_LINK|{"why":"wait"}""") as LinkMaker.Result.None).why)
+        assertEquals(LinkMaker.Why.Wait, (LinkCore.Teams.read("""__CSQTT_EVENT__|TEAMS_LINK|{"why":"wait"}""") as LinkMaker.Result.None).why)
         // a link that is no VK Teams link is never taken for one
-        assertEquals(LinkMaker.Why.Refused, (TeamsLinkCore.read("""__CSQTT_EVENT__|TEAMS_LINK|{"link":"https://example.com/x"}""") as LinkMaker.Result.None).why)
-        assertNull(TeamsLinkCore.read("[VK TEAMS] Создатель гостевого звонка не вышел: ответа нет"))
-        assertNull(TeamsLinkCore.read("__CSQTT_EVENT__|TEAMS_LINK|not json"))
+        assertEquals(LinkMaker.Why.Refused, (LinkCore.Teams.read("""__CSQTT_EVENT__|TEAMS_LINK|{"link":"https://example.com/x"}""") as LinkMaker.Result.None).why)
+        assertNull(LinkCore.Teams.read("[VK TEAMS] Создатель гостевого звонка не вышел: ответа нет"))
+        assertNull(LinkCore.Teams.read("__CSQTT_EVENT__|TEAMS_LINK|not json"))
+    }
+
+    @Test
+    fun `a VK call is asked for once, and only the ordinary sign-in's answer loses the account`() = runBlocking {
+        val minted = SettingsStore.FreshToken.Minted("c")
+        val dead = SettingsStore.FreshToken.Refused(VkRefusal.TokenDead)
+        val notTaken = LinkMaker.Result.None(LinkMaker.Why.Account, "5")
+        var asked = 0
+        suspend fun press(calls: SettingsStore.FreshToken?, ordinary: SettingsStore.FreshToken?, answer: LinkMaker.Result): LinkMaker.Result {
+            asked = 0
+            return LinkMaker.vkCall({ calls }, { ordinary ?: error("not asked") }) { asked++; answer }
+        }
+        fun why(result: LinkMaker.Result) = (result as LinkMaker.Result.None).why
+        assertEquals(LinkMaker.Result.Link("h"), press(minted, null, LinkMaker.Result.Link("h")))
+        assertEquals(1, asked)
+        assertEquals("a lost answer is not asked again", LinkMaker.Why.NoAnswer, why(press(minted, null, LinkMaker.Result.None(LinkMaker.Why.NoAnswer))))
+        assertEquals(1, asked)
+        assertEquals("signed in still", LinkMaker.Why.Refused, why(press(minted, minted, notTaken)))
+        assertEquals("the sign-in has ended", LinkMaker.Why.Account, why(press(minted, dead, notTaken)))
+        assertEquals("a pasted token has no other to ask", LinkMaker.Why.Account, why(press(SettingsStore.FreshToken.Held("t"), null, notTaken)))
+        // no token, no call
+        assertEquals(LinkMaker.Why.Account, why(press(dead, null, notTaken)))
+        assertEquals(LinkMaker.Why.NoAnswer, why(press(SettingsStore.FreshToken.Unavailable("x"), null, notTaken)))
+        assertEquals(LinkMaker.Why.Refused, why(press(null, null, notTaken)))
+        assertEquals(0, asked)
+    }
+
+    @Test
+    fun `the VK core's answer is the call's hash or why there is none`() {
+        val hash = "Vv2Ww3Xx4Yy5Zz6Aa7Bb8"
+        assertEquals(LinkMaker.Result.Link(hash), LinkCore.Vk.read("""__CSQTT_EVENT__|VK_LINK|{"link":"$hash"}"""))
+        assertEquals("a call of VK's among the links", LinkKind.Vk, LinkKind.of(hash))
+        for ((word, why) in mapOf(
+            "no_answer" to LinkMaker.Why.NoAnswer, "wait" to LinkMaker.Why.Wait, "refused" to LinkMaker.Why.Refused,
+            "account" to LinkMaker.Why.Account, "confirm" to LinkMaker.Why.Confirm,
+        )) {
+            assertEquals(word, LinkMaker.Result.None(why, "d"), LinkCore.Vk.read("""__CSQTT_EVENT__|VK_LINK|{"why":"$word","detail":"d"}"""))
+        }
+        // two links in one, or another kind's answer, is no VK link
+        assertEquals(LinkMaker.Why.Refused, (LinkCore.Vk.read("""__CSQTT_EVENT__|VK_LINK|{"link":"$hash,$hash"}""") as LinkMaker.Result.None).why)
+        assertNull(LinkCore.Vk.read("""__CSQTT_EVENT__|TEAMS_LINK|{"link":"$link"}"""))
     }
 }

@@ -342,6 +342,16 @@ pub fn join_hash(value: &str) -> Option<&str> {
     Some(trimmed.rsplit('/').next().unwrap_or(trimmed))
 }
 
+/// A call's hash in the form VK gives one.
+fn is_hash(text: &str) -> bool {
+    (16..=128).contains(&text.len()) && text.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+}
+
+/// The hash a VK link names, or the bare hash; None for anything else.
+pub fn link_hash(link: &str) -> Option<&str> {
+    join_hash(link.split(['?', '#']).next()?).filter(|hash| is_hash(hash))
+}
+
 /// The web token of a `login.vk.ru/?act=web_token` answer: the token, its end (unix s) and the account's user id; None
 /// when the cookies sign no one in.
 pub fn web_token_of(value: &Value) -> Option<(String, u64, String)> {
@@ -353,6 +363,84 @@ pub fn web_token_of(value: &Value) -> Option<(String, u64, String)> {
     let expires = data.get("expires").and_then(json_scalar_string).and_then(|value| value.parse().ok()).unwrap_or(0);
     let user_id = data.get("user_id").and_then(json_scalar_string).unwrap_or_default();
     Some((token, expires, user_id))
+}
+
+// ---------------------------------------------------------------- «Создать ссылку»: the account's own call with a link
+
+/// `messages.getCallPreview` (M9): whether a link's call is there, asked with an account's token; it joins nothing.
+pub fn call_preview_endpoint() -> String {
+    format!("https://api.vk.ru/method/messages.getCallPreview?v={PREVIEW_API_VERSION}&client_id={VK_APP_ID}")
+}
+
+pub fn call_preview_fields(token: &str, hash: &str) -> Vec<(String, String)> {
+    let link = format!("https://vk.com/call/join/{hash}");
+    owned(&[("access_token", token), ("link", link.as_str())])
+}
+
+/// VK's Calls site (calls.vk.ru) as an app of VK's: the web token `calls.start` takes (the ordinary web app's is refused).
+pub const CALLS_APP_ID: u64 = 51542479;
+
+pub fn call_start_endpoint() -> String {
+    format!("https://api.vk.ru/method/calls.start?v={PREVIEW_API_VERSION}")
+}
+
+/// `calls.start` as the Calls site plans a call: in an hour, an hour long, never again. The link works at once, and
+/// past the planned end. SEND IT ONCE: each request VK reads makes a call, so a lost answer is not asked again.
+pub fn call_start_fields(token: &str, now: u64) -> Vec<(String, String)> {
+    let time = (now + 3600).to_string();
+    owned(&[
+        ("access_token", token),
+        ("name", "Созвон"),
+        ("time", &time),
+        ("duration", "3600"),
+        ("recurrence_rule", "never"),
+    ])
+}
+
+/// Why a press made no link: `why` is the word the app and the panels read, `detail` the log's (never the link or a token).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NoLink {
+    /// `no_answer`, `wait`, `refused`, `account` (VK did not take the account), `confirm` (its owner is to confirm it)
+    pub why: &'static str,
+    pub detail: String,
+}
+
+impl NoLink {
+    pub fn new(why: &'static str, detail: impl Into<String>) -> Self {
+        Self { why, detail: detail.into() }
+    }
+}
+
+/// The hash of the call `calls.start` made, out of its answer (`null`: none, or no JSON).
+pub fn call_started(status: u16, value: &Value) -> Result<String, NoLink> {
+    match status {
+        429 => return Err(NoLink::new("wait", "HTTP 429")),
+        500.. => return Err(NoLink::new("no_answer", format!("HTTP {status}"))),
+        200..=299 => {}
+        _ => return Err(NoLink::new("refused", format!("HTTP {status}"))),
+    }
+    if value.is_null() {
+        return Err(NoLink::new("no_answer", "calls.start: ответ не JSON"));
+    }
+    let (why, code, message) = match Answer::of(value, Site::Vk) {
+        Answer::Ok => {
+            let link = value.get("response").and_then(|response| response.get("join_link")).and_then(Value::as_str);
+            return link
+                .and_then(join_hash)
+                .filter(|hash| is_hash(hash))
+                .map(str::to_owned)
+                .ok_or_else(|| NoLink::new("refused", "calls.start: нет join_link"));
+        }
+        Answer::Captcha => return Err(NoLink::new("refused", "calls.start: VK просит капчу")),
+        Answer::RateLimited(code, message) => ("wait", code, message),
+        Answer::Unusable(17, message) => ("confirm", 17, message),
+        Answer::StaleToken(code, message) | Answer::Unusable(code, message) => ("account", code, message),
+        Answer::GuestClosed(code, message)
+        | Answer::DeadCall(code, message)
+        | Answer::StaleSession(code, message)
+        | Answer::Other(code, message) => ("refused", code, message),
+    };
+    Err(NoLink::new(why, format!("calls.start: {code} {message}")))
 }
 
 // ---------------------------------------------------------------- the TURN login an answer carries
@@ -450,6 +538,31 @@ mod tests {
         assert_eq!(web_token_of(&okay), Some(("vk1.a.x".to_owned(), 1764889911, "12345".to_owned())));
         assert_eq!(web_token_of(&serde_json::json!({"type": "error", "error_info": "unauthorized"})), None);
         assert_eq!(web_token_of(&serde_json::json!({"type": "okay", "data": {"access_token": ""}})), None);
+    }
+
+    #[test]
+    fn a_planned_call_is_asked_as_the_calls_site_asks_and_its_hash_is_read() {
+        assert_eq!(call_start_endpoint(), "https://api.vk.ru/method/calls.start?v=5.199");
+        assert_eq!(
+            form(&call_start_fields("t", 1_000)),
+            "access_token=t&name=%D0%A1%D0%BE%D0%B7%D0%B2%D0%BE%D0%BD&time=4600&duration=3600&recurrence_rule=never"
+        );
+        let made = serde_json::json!({"response": {"call_id": "x", "join_link": "https://vk.ru/call/join/Vv2Ww3Xx4Yy5Zz6Aa7Bb8-_"}});
+        assert_eq!(call_started(200, &made), Ok("Vv2Ww3Xx4Yy5Zz6Aa7Bb8-_".to_owned()));
+        for no_link in [serde_json::json!({"response": {}}), serde_json::json!({"response": {"join_link": "https://vk.ru/call/join/a,b"}})] {
+            assert_eq!(call_started(200, &no_link).unwrap_err().why, "refused");
+        }
+    }
+
+    #[test]
+    fn each_refusal_of_a_planned_call_has_its_word() {
+        let why = |status: u16, value: &Value| call_started(status, value).unwrap_err().why;
+        let error = |code: i64| serde_json::json!({"error": {"error_code": code, "error_msg": "m"}});
+        assert_eq!([429, 500, 502, 403].map(|status| why(status, &Value::Null)), ["wait", "no_answer", "no_answer", "refused"]);
+        assert_eq!(why(200, &Value::Null), "no_answer");
+        assert_eq!([6, 9, 29].map(|code| why(200, &error(code))), ["wait"; 3]);
+        assert_eq!([4, 5, 18, 27, 28].map(|code| why(200, &error(code))), ["account"; 5]);
+        assert_eq!([17, 14, 10, 15].map(|code| why(200, &error(code))), ["confirm", "refused", "refused", "refused"]);
     }
 
     #[test]

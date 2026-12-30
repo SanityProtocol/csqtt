@@ -224,6 +224,12 @@ impl Events {
         self.emit("TEAMS_LINK", || payload);
     }
 
+    /// Card p3-vk-link: the hash of the one VK call a press made, or why there is none (main.rs `run_make_vk_link`); never
+    /// written to «Логи», as a `TEAMS_LINK` is not.
+    pub fn vk_link(&self, payload: serde_json::Value) {
+        self.emit("VK_LINK", || payload);
+    }
+
     /// Card p3-share-pairing: how a job with the phone's Wireless debugging ended (adb.rs). A pairing's holds the key: the
     /// app never writes this event to «Логи».
     pub fn adb(&self, payload: serde_json::Value) {

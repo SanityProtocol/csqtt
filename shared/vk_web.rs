@@ -36,6 +36,8 @@ pub const VK: Page = Page { origin: "https://vk.ru", referer: "https://vk.ru/" }
 /// VK's site on a phone: VK sends a mobile browser from vk.ru to m.vk.ru, and every VK request of real Chrome Android 134
 /// came from it (24 of 24 in the measurement's capture, none from vk.ru).
 pub const VK_MOBILE: Page = Page { origin: "https://m.vk.ru", referer: "https://m.vk.ru/" };
+/// VK's Calls site, which makes the account's planned call (card p3-vk-link; measured 2026-12-28 and 12-29).
+pub const VK_CALLS: Page = Page { origin: "https://calls.vk.ru", referer: "https://calls.vk.ru/" };
 /// DION's web client (card p3-dion): a guest's and the server account's requests to api.dion.vc.
 pub const DION: Page = Page { origin: "https://dion.vc", referer: "https://dion.vc/" };
 /// VK ID, the captcha's page.

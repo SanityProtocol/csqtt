@@ -1522,6 +1522,11 @@ async fn settings_get(State(state): State<WebState>) -> impl IntoResponse {
         "dns_secondary": secondary,
         "auto_restart_interval_hours": db.auto_restart_interval_hours(),
         "vk_hashes": vk_hashes,
+        // card p3-vk-link: the server's own alone, without a client's shown in their place
+        "own_vk_hashes": &db.vk_hashes,
+        // and what VK last said of each that was checked since the start: whether its call is there, and when
+        "vk_links_checked": crate::teams_links::vk_links(&db.vk_hashes).into_iter()
+            .filter_map(|link| Some((link, state.app.vk.vk_checked_at(link)?))).collect::<std::collections::BTreeMap<_, _>>(),
         "vk_calls": db.vk_calls(),
         // card p3-link-titles: «Название подключения», the template in force (`{client}` = «Имя клиента»)
         "link_title": db.link_title_template(),
@@ -1655,12 +1660,22 @@ async fn vk_account_delete(State(state): State<WebState>) -> Response {
     Json(status).into_response()
 }
 
-/// Card p3-links-server: the owner's press makes one VK Teams link or a new Dion room; 422 says why not. In a task of its own: a
+/// Card p3-links-server: the owner's press makes one VK Teams link, a new Dion room or a VK link; 422 says why not. In a task of its own: a
 /// page closed meanwhile never leaves a link that is made and not kept.
 async fn call_link_make(State(state): State<WebState>, Json(wanted): Json<crate::teams_links::Wanted>) -> Response {
     let made = tokio::spawn(async move { crate::teams_links::made(&state.app, &wanted).await }).await;
     match made {
         Ok(Ok(url)) => Json(serde_json::json!({ "url": url })).into_response(),
+        Ok(Err(why)) => (StatusCode::UNPROCESSABLE_ENTITY, why).into_response(),
+        Err(error) => (StatusCode::INTERNAL_SERVER_ERROR, format!("{error}")).into_response(),
+    }
+}
+
+/// Card p3-vk-link: «Проверить» at the owner's VK links; the settings carry what VK said of each, 422 why not all were asked. In a task
+/// of its own as [call_link_make]: a page closed meanwhile never cuts off a mint of the account's token.
+async fn call_links_check(State(state): State<WebState>) -> Response {
+    match tokio::spawn(async move { crate::teams_links::vk_checked(&state.app).await }).await {
+        Ok(Ok(())) => StatusCode::NO_CONTENT.into_response(),
         Ok(Err(why)) => (StatusCode::UNPROCESSABLE_ENTITY, why).into_response(),
         Err(error) => (StatusCode::INTERNAL_SERVER_ERROR, format!("{error}")).into_response(),
     }
@@ -6413,6 +6428,7 @@ fn web_router(app: &Arc<App>) -> Router {
         .route("/api/vk-account", get(vk_account_get).post(vk_account_post).delete(vk_account_delete))
         .route("/api/dion-account", get(dion_account_get).post(dion_account_post).delete(dion_account_delete))
         .route("/api/call-links", post(call_link_make).delete(call_link_remove))
+        .route("/api/call-links/check", post(call_links_check))
         .route("/api/clients", get(clients_get).post(clients_create))
         .route(
             "/api/clients/{password}",
@@ -9506,7 +9522,7 @@ const PANEL_HTML: &str = concat!(
                     <h3>Аккаунт VK сервера</h3>
                     <span class="btns"><button class="ib sm" type="button" aria-label="Как получить аккаунт VK" title="Как получить аккаунт VK" onclick="document.getElementById('vkAccountInfoDlg').showModal()"><svg class="ic" aria-hidden="true"><use href="#i-help"></use></svg></button></span>
                 </div>
-                <span class="s" id="vkAccountState">Нет. Сервер входит в звонки гостем — аккаунт не нужен.</span>
+                <span class="s" id="vkAccountState">Нет. Сервер входит в звонки гостем. Аккаунт нужен, чтобы создавать и проверять ссылки VK, и как запасной, если VK не пустит гостя.</span>
                 <!-- card p3-vk-url (the operator, 2026-12-16: «paste the entire URL», as csq-socks; layout B): the VK sign-in csq-socks
                      uses, clickable, opened apart from the panel (target=_blank, rel=noopener noreferrer — beside the panel's own
                      Referrer-Policy: no-referrer); the whole address it ends on goes as «cookies» and the server takes the token out
@@ -9523,7 +9539,7 @@ const PANEL_HTML: &str = concat!(
                     <button class="btn btn-tonal btn-sm" id="vkAccountSaveBtn" onclick="saveVkAccount()">Сохранить</button>
                     <button class="btn btn-sm" id="vkAccountRemoveBtn" style="display: none;" onclick="removeVkAccount()">Убрать</button>
                 </div>
-                <span class="s" id="vkAccountNote">Запасной путь для «С сервера»: сервер войдёт через этот аккаунт, если VK закроет вход гостям. Хранится на сервере зашифрованным, в резервную копию попадает только с паролем.</span>
+                <span class="s" id="vkAccountNote">Запасной путь для «С сервера»: сервер войдёт через этот аккаунт, если VK закроет вход гостям. Им же сервер создаёт и проверяет ссылки VK. Хранится на сервере зашифрованным, в резервную копию попадает только с паролем.</span>
             </div>
             <div class="card">
                 <h3>Ссылки VK</h3>
@@ -9534,7 +9550,16 @@ const PANEL_HTML: &str = concat!(
                 </div>
                 <div class="input-group">
                     <label for="hubVkHashesInput">Ссылки VK сервера (через запятую)</label>
-                    <input id="hubVkHashesInput" placeholder="hash1,hash2,...,hash6" onchange="autoSaveHubVkHashes()" onblur="autoSaveHubVkHashes()">
+                    <input id="hubVkHashesInput" placeholder="hash1,hash2,...,hash6" oninput="renderVkLinkMake()" onchange="autoSaveHubVkHashes()" onblur="autoSaveHubVkHashes()">
+                </div>
+                <!-- card p3-vk-link: the server's VK account makes one and checks them; renderVkLinkMake. The buttons are never drawn
+                     anew: the field saves itself as one is pressed, and the press would be lost -->
+                <div id="vkLinkMake" style="display: flex; flex-direction: column; gap: 8px;">
+                    <div class="btns">
+                        <button class="btn btn-tonal btn-sm" type="button" id="vkLinkBtn" disabled onclick="makeCallLink('vk')"><svg class="ic" aria-hidden="true"><use href="#i-plus"></use></svg><span>Ссылка VK</span></button>
+                        <button class="btn btn-sm" type="button" id="vkCheckBtn" disabled onclick="checkVkLinks()">Проверить</button>
+                    </div>
+                    <div id="vkLinkSaid" style="display: flex; flex-direction: column; gap: 8px;"></div>
                 </div>
                 <div class="btns">
                     <button class="btn btn-tonal btn-sm" onclick="applyHubVkHashesDirect()">Записать выбранным</button>
@@ -12565,6 +12590,7 @@ const PANEL_HTML: &str = concat!(
 
             const hashesInput = document.getElementById('hubVkHashesInput');
             if (hashesInput) hashesInput.value = sharedVkHashes || '';
+            renderVkLinkMake();
             setLimit('hubWorkersInput', 0);
             setLimit('hubDeviceLimitInput', 0);
             const selectAll = document.getElementById('hubSelectAll');
@@ -12679,6 +12705,11 @@ const PANEL_HTML: &str = concat!(
         const MOST_TEAMS_LINKS = 6; // teams_links.rs MOST
         let linkMaking = ''; // the kind being made: the buttons wait
         let linkWhy = '';    // why the last press made nothing: until the links change or an account is given
+        const checkedAgo = (at) => {
+            if (!at) return 'ещё не проверена';
+            const minutes = Math.max(0, Math.round((Date.now() / 1000 - at) / 60));
+            return minutes < 1 ? 'проверена только что' : minutes < 60 ? `проверена ${minutes} мин назад` : `проверена ${Math.round(minutes / 60)} ч назад`;
+        };
         function renderTeamsLinks() {
             const body = document.getElementById('teamsLinksBody');
             if (!body || !lastCalls) return;
@@ -12691,17 +12722,11 @@ const PANEL_HTML: &str = concat!(
             // card p3-dion: the server's Dion room goes to phones beside its Teams links, under «По ссылкам» alone
             const room = dionRoom && dionRoom.url ? dionRoom : null;
             const list = room ? teams.concat(room) : teams;
-            const now = Date.now() / 1000;
-            const ago = (at) => {
-                if (!at) return 'ещё не проверена';
-                const minutes = Math.max(0, Math.round((now - at) / 60));
-                return minutes < 1 ? 'проверена только что' : minutes < 60 ? `проверена ${minutes} мин назад` : `проверена ${Math.round(minutes / 60)} ч назад`;
-            };
             const row = (link, i) => `<div style="display: flex; align-items: center; gap: 8px; margin-top: 8px;">`
                 + `<span class="mono" style="flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;">${esc(link.url)}</span>`
                 + `<button class="ib sm" type="button" onclick="copyTeamsLink(${i})" title="Копировать" aria-label="Копировать"><svg class="ic" aria-hidden="true"><use href="#i-copy"></use></svg></button>`
                 + (link === room ? '' : `<button class="btn btn-sm" type="button" onclick="removeTeamsLink(${i})">Убрать</button>`)
-                + `</div><span class="s">${ago(link.checked)}</span>`;
+                + `</div><span class="s">${checkedAgo(link.checked)}</span>`;
             const none = vkAccount && vkAccount.guests === 'closed' && !soon
                 ? '<span class="s" style="color: var(--warn);">Пока нет: VK не пускает гостей. Сервер попробует снова через час.</span>'
                 : '<span class="s">Пока нет: сервер создаёт их.</span>';
@@ -12725,25 +12750,107 @@ const PANEL_HTML: &str = concat!(
                     : 'Для комнаты Dion нужен аккаунт Dion сервера.'));
             teamsLinksShown = list.map((link) => link.url);
         }
+        // «Ссылки VK» (card p3-vk-link): one more VK link, made by the server's VK account and put into the field above it, and what VK
+        // says of those in the field, asked with the same account
+        const linksOf = (text) => String(text || '').split(',').map((s) => s.trim()).filter(Boolean);
+        let vkLinkWhy = '';  // as linkWhy, for this card
+        function renderVkLinkMake() {
+            const make = document.getElementById('vkLinkBtn');
+            const check = document.getElementById('vkCheckBtn');
+            const box = document.getElementById('vkLinkSaid');
+            const input = document.getElementById('hubVkHashesInput');
+            if (!make || !check || !box || !input || !lastCalls) return;
+            const works = !!lastCalls.vk_account && lastCalls.vk_account.state === 'ok';
+            const typed = linksOf(input.value).length;
+            const full = typed >= 6; // teams_links.rs MOST
+            const making = linkMaking === 'vk';
+            const checking = linkMaking === 'vk-check';
+            const links = linksOf(lastCalls.own_vk_hashes);
+            const said = lastCalls.vk_links_checked || {};
+            // what is typed while the link is made would be saved over it
+            input.disabled = making || checking;
+            make.disabled = !works || full || !!linkMaking;
+            make.querySelector('svg').style.display = making ? 'none' : '';
+            make.querySelector('span').textContent = making ? 'Создаём…' : 'Ссылка VK';
+            // a client's links, shown for want of the server's, are not saved as the server's by a check
+            const clients = !links.length && input.value.trim() === sharedVkHashes;
+            check.disabled = !works || !typed || clients || !!linkMaking;
+            check.textContent = checking ? 'Проверяем…' : 'Проверить';
+            const note = (text, danger) => `<span class="s"${danger ? ' style="color: var(--danger);"' : ''}>${esc(text)}</span>`;
+            // each link by its beginning, as the field shows it, once VK has said something of one of them
+            box.innerHTML = (links.some((link) => said[link]) ? links.map((link) => `<div style="display: flex; align-items: baseline; gap: 8px;">`
+                    + `<span class="mono" style="flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;">${esc(link)}</span>`
+                    + (said[link] ? `<span class="s"${said[link][0] ? '' : ' style="color: var(--danger);"'}>${said[link][0] ? 'работает' : 'не работает'}, ${checkedAgo(said[link][1])}</span>`
+                        : '<span class="s">ещё не проверена</span>') + '</div>').join('') : '')
+                + (vkLinkWhy ? note(vkLinkWhy, true) : '')
+                + (!works ? note('Чтобы создать или проверить ссылку VK, задайте «Аккаунт VK сервера» выше.')
+                    : full ? note('Больше шести ссылок VK телефон не берёт. Чтобы создать новую, уберите одну.')
+                    : note('Звонок создаст аккаунт VK сервера. VK может ограничить аккаунт: лучше отдельный, не личный.'));
+        }
+        // the VK links as the server holds them now, into their field: never over what is typed there and not saved
+        function takeVkLinks(text) {
+            const input = document.getElementById('hubVkHashesInput');
+            if (!text || text === sharedVkHashes) return;
+            if (input && input.value.trim() === sharedVkHashes) input.value = text;
+            sharedVkHashes = text;
+            vkLinkWhy = '';
+            renderHubClientsList();
+        }
         // one press, one link; nothing here is sent again by itself. The server goes on when the page stops waiting
         async function makeCallLink(kind) {
             if (linkMaking) return;
             const room = lastCalls && lastCalls.dion_room;
+            const vk = kind === 'vk';
+            const why = (text) => { if (vk) vkLinkWhy = text; else linkWhy = text; };
             linkMaking = kind;
-            linkWhy = '';
+            why('');
             renderTeamsLinks();
+            renderVkLinkMake();
             try {
+                // the field as typed is saved first: the new link goes after what it holds
+                if (vk && !(await autoSaveHubVkHashes(true))) {
+                    linkMaking = '';
+                    why('Ссылка не создана: в поле выше — не ссылки VK. Исправьте его и попробуйте ещё раз.');
+                    renderTeamsLinks();
+                    renderVkLinkMake();
+                    return;
+                }
                 const wanted = kind === 'dion' ? { kind, instead_of: (room && room.url) || '' } : { kind };
                 const r = await api('/api/call-links', { method: 'POST', body: JSON.stringify(wanted), signal: longSignal(60000) });
-                if (!r.ok) linkWhy = (await r.text()) || 'Ссылка не создана.';
+                const said = r.ok ? '' : (await r.text()) || 'Ссылка не создана.';
+                why(said);
                 // the reason stays over this read, whatever else it brings: linkMaking is still set
                 await refreshTeamsLinks().catch(() => {});
+                why(said);
             } catch (e) {
-                linkWhy = 'Сервер не ответил. Если ссылка создана, она появится здесь.';
+                why('Сервер не ответил. Если ссылка создана, она появится здесь.');
                 for (const later of [0, 10000, 40000]) setTimeout(refreshTeamsLinks, later);
             }
             linkMaking = '';
             renderTeamsLinks();
+            renderVkLinkMake();
+        }
+        // «Проверить»: the field as typed is saved first, so what is seen is what is asked about
+        async function checkVkLinks() {
+            if (linkMaking) return;
+            linkMaking = 'vk-check';
+            vkLinkWhy = '';
+            renderTeamsLinks();
+            renderVkLinkMake();
+            let said = '';
+            try {
+                if (await autoSaveHubVkHashes()) {
+                    const r = await api('/api/call-links/check', { method: 'POST', signal: longSignal(180000) });
+                    said = r.ok ? '' : (await r.text()) || 'Ссылки не проверены.';
+                    await refreshTeamsLinks().catch(() => {});
+                } else said = 'Не проверено: в поле выше — не ссылки VK. Исправьте его и попробуйте ещё раз.';
+            } catch (e) {
+                said = 'Сервер не ответил. Попробуйте ещё раз.';
+            }
+            linkMaking = '';
+            vkLinkWhy = said;
+            renderTeamsLinks();
+            renderVkLinkMake();
         }
         async function removeTeamsLink(i) {
             const url = teamsLinksShown[i];
@@ -12763,7 +12870,9 @@ const PANEL_HTML: &str = concat!(
         async function refreshTeamsLinks() {
             const r = await api('/api/settings');
             if (!r.ok) return;
-            renderCalls(await r.json());
+            const x = await r.json();
+            takeVkLinks(x.own_vk_hashes || '');
+            renderCalls(x);
         }
 
         // card p3-dion: the cards of «Звонки» drawn from one /api/settings answer — the Dion account first (whether it
@@ -12964,6 +13073,9 @@ const PANEL_HTML: &str = concat!(
         // Teams guests, the account is the reserve when VK closes guest entry): its state, the paste of a token or cookie,
         // «Убрать»; «С сервера» is offered while guests or the account give logins
         function renderVkAccount(st) {
+            // card p3-vk-link: the account given or removed, or not taken by VK, switches the button of «Ссылки VK»
+            if (lastCalls) lastCalls.vk_account = st;
+            renderVkLinkMake();
             const state = (st && st.state) || 'none';
             const guests = (st && st.guests) || 'ok';
             const issued = (st && st.issued) || 0;
@@ -12976,13 +13088,13 @@ const PANEL_HTML: &str = concat!(
                     line.textContent = 'id ' + (st.user_id || '—') + ' · используется: VK не пускает гостей · выдано ' + issued + ' ' + loginsWord(issued) + vkCaptchaText(st.captcha);
                     line.style.color = 'var(--warn)';
                 } else if (state === 'ok') {
-                    line.textContent = 'id ' + (st.user_id || '—') + ' · запасной, не используется · выдано ' + issued + ' ' + loginsWord(issued) + vkCaptchaText(st.captcha);
+                    line.textContent = 'id ' + (st.user_id || '—') + ' · запасной · выдано ' + issued + ' ' + loginsWord(issued) + vkCaptchaText(st.captcha);
                     line.style.color = st.captcha ? 'var(--warn)' : '';
                 } else if (state === 'broken') {
                     line.textContent = vkRefusedText(st.refused);
                     line.style.color = 'var(--danger)';
                 } else {
-                    line.textContent = 'Нет. Сервер входит в звонки гостем — аккаунт не нужен.';
+                    line.textContent = 'Нет. Сервер входит в звонки гостем. Аккаунт нужен, чтобы создавать и проверять ссылки VK, и как запасной, если VK не пустит гостя.';
                     line.style.color = '';
                 }
             }
@@ -12994,10 +13106,10 @@ const PANEL_HTML: &str = concat!(
             if (remove) remove.style.display = state === 'none' ? 'none' : '';
             const note = document.getElementById('vkAccountNote');
             if (note) note.textContent = state !== 'ok'
-                ? 'Запасной путь для «С сервера»: сервер войдёт через этот аккаунт, если VK закроет вход гостям. Хранится на сервере зашифрованным, в резервную копию попадает только с паролем.'
+                ? 'Запасной путь для «С сервера»: сервер войдёт через этот аккаунт, если VK закроет вход гостям. Им же сервер создаёт и проверяет ссылки VK. Хранится на сервере зашифрованным, в резервную копию попадает только с паролем.'
                 : used
-                    ? 'Сервер вернётся к гостям сам, как только VK снова их пустит. Хранится на сервере зашифрованным, в резервную копию попадает только с паролем.'
-                    : 'Для «С сервера»: сервер войдёт через этот аккаунт, только если VK закроет вход гостям. Хранится на сервере зашифрованным, в резервную копию попадает только с паролем.';
+                    ? 'Сервер вернётся к гостям сам, как только VK снова их пустит. Им же сервер создаёт и проверяет ссылки VK. Хранится на сервере зашифрованным, в резервную копию попадает только с паролем.'
+                    : 'Для «С сервера»: сервер войдёт через этот аккаунт, только если VK закроет вход гостям. Им же сервер создаёт и проверяет ссылки VK. Хранится на сервере зашифрованным, в резервную копию попадает только с паролем.';
             // card p3-dion: either provider is the other's reserve, so a working Dion account offers it too
             const offered = guests === 'ok' || state === 'ok' || dionWorksNow;
             const option = document.getElementById('vkCallsServerOption');
@@ -13045,6 +13157,7 @@ const PANEL_HTML: &str = concat!(
             if (button) button.disabled = false;
             if (r.ok) {
                 if (input) input.value = '';
+                vkLinkWhy = '';
                 renderVkAccount(await r.json());
                 showToast('Аккаунт VK сервера задан');
             } else {
@@ -13064,17 +13177,20 @@ const PANEL_HTML: &str = concat!(
             }
         }
 
-        async function autoSaveHubVkHashes() {
+        // `own`: a client's links shown for want of the server's are saved as the server's too («Ссылка VK» puts its link after them)
+        async function autoSaveHubVkHashes(own = false) {
             const input = document.getElementById('hubVkHashesInput');
             const raw = input ? input.value.trim() : '';
-            if (raw === sharedVkHashes) return true;
+            if (raw === (own && lastCalls ? lastCalls.own_vk_hashes || '' : sharedVkHashes)) return true;
             const r = await api('/api/settings', {
                 method: 'POST',
                 body: JSON.stringify({ vk_hashes: raw })
             });
             if (r.ok) {
                 sharedVkHashes = raw;
+                if (lastCalls) lastCalls.own_vk_hashes = raw;
                 renderHubClientsList();
+                renderVkLinkMake();
                 return true;
             }
             return false;
@@ -15038,6 +15154,7 @@ pub(crate) mod tests {
         // without an account
         assert_eq!(PANEL_HTML.matches("Хранится на сервере зашифрованным, в резервную копию попадает только с паролем.").count(), 6);
         for state in ["'Сервер вернётся к гостям сам, как только VK снова их пустит.", "'Для «С сервера»: сервер войдёт через этот аккаунт, только если VK закроет вход гостям."] {
+            let state = format!("{state} Им же сервер создаёт и проверяет ссылки VK.");
             assert!(PANEL_HTML.contains(&format!("{state} Хранится на сервере зашифрованным, в резервную копию попадает только с паролем.'")), "{state}");
         }
         // what the dialog promises, the server takes: both names of Dion's access cookie, and a whole Cookie header for VK
@@ -15608,6 +15725,7 @@ pub(crate) mod tests {
             set(&[
                 "/api/backup",
                 "/api/call-links",
+                "/api/call-links/check",
                 "/api/clients",
                 "/api/clients/{}",
                 "/api/clients/{}/toggle",
@@ -15896,6 +16014,8 @@ pub(crate) mod tests {
                 "autoSaveHubVkHashes",
                 "changeUpdateInterval",
                 "checkRestore",
+                "checkVkLinks",
+                "renderVkLinkMake",
                 "clearGroupSearch",
                 "clearHubSearch",
                 "clearLogs",

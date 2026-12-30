@@ -4950,6 +4950,29 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
         }
     }
 
+    /**
+     * A token the account [key] plans a call with (card p3-vk-link): the Calls site's, minted from its cookies, whose rotated
+     * ones are kept as [freshVkToken] keeps them; a pasted token is used as it is. The Calls site saying «not signed in» does
+     * not mark the account: the ordinary mint is asked, and its answer decides. Null: the account is signed in, and the Calls
+     * site gives it no token.
+     */
+    internal suspend fun callsVkToken(key: String): FreshToken? = withContext(Dispatchers.IO) {
+        val cookies = VkAccounts.cookies(dataStore.data.first()[VK_ACCOUNTS].orEmpty(), key, secureStore::decrypt)
+        if (cookies.isEmpty()) return@withContext freshVkToken(key)
+        when (val mint = VkWebToken.mint(cookies, VkWebToken.App.Calls)) {
+            is VkWebToken.Mint.Minted -> {
+                dataStore.edit { prefs ->
+                    val now = prefs[VK_ACCOUNTS].orEmpty()
+                    val stored = VkAccounts.cookies(now, key, secureStore::decrypt).ifEmpty { return@edit }
+                    prefs[VK_ACCOUNTS] = VkAccounts.rotated(now, key, secureStore.encrypt(VkWebToken.merge(stored, mint.setCookies)))
+                }
+                FreshToken.Minted(mint.token)
+            }
+            is VkWebToken.Mint.Refused -> freshVkToken(key).takeIf { it !is FreshToken.Minted }
+            is VkWebToken.Mint.Failed -> FreshToken.Unavailable(mint.reason)
+        }
+    }
+
     /** «Аккаунт VK сервера»: [profile]'s panel and the certificate it is trusted with; null for a profile that holds none. */
     internal suspend fun serverPanelWithCert(profile: Int): Pair<ServerPanel, SubscriptionCertRecord?>? = withContext(Dispatchers.IO) {
         val prefs = dataStore.data.first()

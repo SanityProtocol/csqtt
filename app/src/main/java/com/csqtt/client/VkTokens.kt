@@ -95,6 +95,14 @@ internal object VkAccounts {
         return root.toString()
     }
 
+    /** The account [key]'s cookies with what a mint for another of VK's apps rotated: its own token stays the one it held. */
+    fun rotated(json: String, key: String, encryptedCookies: String): String {
+        val root = parse(json)
+        val entry = root.optJSONObject(key) ?: return json
+        entry.put("c", encryptedCookies)
+        return root.toString()
+    }
+
     /** The cookies of the account [key], as [decrypt] reads them; "" for a pasted token, an account not there, or one unreadable. */
     fun cookies(json: String, key: String, decrypt: (String?) -> String?): String {
         val sealed = parse(json).optJSONObject(key)?.optString("c").orEmpty().ifEmpty { return "" }

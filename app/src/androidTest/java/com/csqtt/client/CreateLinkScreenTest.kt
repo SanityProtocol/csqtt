@@ -4,6 +4,7 @@ import androidx.compose.ui.test.hasContentDescription
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.isSelectable
 import androidx.compose.ui.test.junit4.v2.createEmptyComposeRule
+import androidx.compose.ui.test.onLast
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
@@ -24,7 +25,7 @@ import org.junit.Test
 import org.junit.runner.RunWith
 
 /**
- * Card p3-create-links on the device: «+» in every empty field of «VK Teams» and «Dion» — the link lands in the field it was
+ * Card p3-create-links on the device (VK's: card p3-vk-link): «+» in every empty field of each tab — the link lands in the field it was
  * pressed in and is stored at once, «Отмена» leaves it, a failure stands under its field; «Потоки на ссылку» with no VK
  * link that works says so.
  */
@@ -39,6 +40,8 @@ class CreateLinkScreenTest {
         private const val VK = "CreateLinkVk_0123456789"
         private const val HELD = "https://calls.myteam.mail.ru/join/CreateLinkHeld012345"
         private const val MADE = "https://calls.myteam.mail.ru/join/CreateLinkMade543210"
+        private const val HASH = "CreateLinkVkMade_543210"
+        private const val VK_ID = "1107000015"
         private const val FAILED = "Ссылка не создана: VK Teams не ответил. Попробуйте ещё раз."
     }
 
@@ -50,11 +53,15 @@ class CreateLinkScreenTest {
     private val slot by lazy { SettingsStore(context, ProfileScope.Fixed(SLOT)) }
     private val realMake = LinkMaker.make
     private var dionBefore: Pair<String?, String?> = null to null
+    private var vkBefore = emptyList<Removed>()
+    private var riskAnsweredBefore = false
 
     @Before
     fun aConnectionByLinks() = runBlocking {
         dionBefore = store.dionAccountsStash()
         store.dionAccountsRestore(null to null)
+        riskAnsweredBefore = store.autoJsRiskAcknowledged.first()
+        vkBefore = store.vkAccounts.first().map { store.removeVkAccount(it.key) }
         store.clearProfile(SLOT)
         store.saveProfileConnectionSettings(SLOT, peer = "203.0.113.15", serverPeerPort = 46000, connectionPassword = "pw-fifteen", workersPerHash = 20)
         store.pickConnection(SLOT)
@@ -67,6 +74,9 @@ class CreateLinkScreenTest {
     fun restore(): Unit = runBlocking {
         LinkMaker.make = realMake
         store.dionAccountsRestore(dionBefore)
+        store.vkAccounts.first().forEach { store.removeVkAccount(it.key) }
+        vkBefore.asReversed().forEach { store.restoreRemoved(it) }
+        store.saveAutoJsRiskAcknowledged(riskAnsweredBefore)
         store.deleteProfile(SLOT)
     }
 
@@ -103,10 +113,6 @@ class CreateLinkScreenTest {
             compose.waitUntil(5_000) { has("Очистить ссылку 3") && shown("VK Teams 2") }
             assertTrue("the field between stays empty", has("Создать ссылку 2"))
             assertEquals(setOf(VK, HELD, MADE), stored().toSet())
-            // VK has none
-            compose.onNode(hasText("VK 1") and isSelectable()).performClick()
-            compose.waitUntil(5_000) { has("Вставить в ссылку 2") }
-            assertFalse(has("Создать ссылку 2"))
             compose.onNodeWithText("Отмена").performScrollTo().performClick()
             compose.waitUntil(5_000) { shown("Ссылки на звонки · 3") }
             assertEquals(setOf(VK, HELD, MADE), stored().toSet())
@@ -162,6 +168,40 @@ class CreateLinkScreenTest {
             compose.onNodeWithText("Сохранить").performScrollTo().performClick()
             compose.waitUntil(5_000) { shown("Ссылки на звонки · 3") }
             assertEquals(setOf(VK, HELD, MADE), stored().toSet())
+        }
+    }
+
+    /** Card p3-vk-link: the risk stands on the tab; no account: the sign-in's question; one VK did not take: the accounts. */
+    @Test
+    fun aVkLinkIsMadeByTheSelectedAccountAndWithNoneTheSignInOpens() {
+        LinkMaker.make = { _, _ -> error("no account to make a call with") }
+        runBlocking { store.saveAutoJsRiskAcknowledged(false) }
+        ActivityScenario.launch(MainActivity::class.java).use {
+            compose.waitUntil(10_000) { shown("Туннель") }
+            compose.onNodeWithText("Туннель").performClick()
+            openSheet(2)
+            compose.onNode(hasText("VK 1") and isSelectable()).performClick()
+            compose.waitUntil(5_000) { has("Создать ссылку 2") }
+            assertTrue(shown("VK может ограничить аккаунт: лучше отдельный, не основной.", substring = true))
+            press("Создать ссылку 2")
+            compose.waitUntil(10_000) { shown("создаёт звонки и входит в них от имени вашего аккаунта", substring = true) }
+            assertFalse(LinkMaker.state.value is LinkMaker.State.Making || LinkMaker.state.value is LinkMaker.State.Failed)
+            compose.onAllNodes(hasText("Отмена")).onLast().performClick()
+            compose.waitUntil(5_000) { !shown("создаёт звонки и входит в них", substring = true) }
+            runBlocking { slot.saveVkAccessToken("vk1.a." + "k".repeat(60), VK_ID) }
+            LinkMaker.make = { _, _ -> LinkMaker.Result.None(LinkMaker.Why.Account) }
+            compose.waitForIdle()
+            press("Создать ссылку 2")
+            compose.waitUntil(5_000) { shown("VK не принял аккаунт", substring = true) }
+            press("Создать ссылку 2")
+            compose.waitUntil(5_000) { shown("Аккаунты VK") }
+            androidx.test.espresso.Espresso.pressBack()
+            compose.waitUntil(5_000) { !shown("Аккаунты VK") && has("Создать ссылку 2") }
+            assertFalse(shown("VK не принял аккаунт", substring = true))
+            LinkMaker.make = { _, _ -> LinkMaker.Result.Link(HASH) }
+            press("Создать ссылку 2")
+            compose.waitUntil(5_000) { has("Очистить ссылку 2") && shown("VK 2") }
+            assertEquals(setOf(VK, HELD, HASH), stored().toSet())
         }
     }
 

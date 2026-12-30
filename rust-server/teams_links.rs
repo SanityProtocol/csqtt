@@ -9,6 +9,7 @@
 //! (`HASHES`'s `teams`), never among its VK hashes: an app before this card would take them for VK hashes.
 
 use crate::dion_server::{Dion, Fail};
+use crate::vk_calls::NoLink;
 use crate::vk_server::{GuestFail, VkServer};
 use crate::vk_teams::Refusal;
 use std::sync::Arc;
@@ -22,8 +23,8 @@ const AGAIN: [Duration; 4] = [Duration::from_secs(60), Duration::from_secs(180),
 pub const KEEP: usize = 2;
 /// The most it holds, the owner's «Создать» included (card p3-links-server): what a phone's link and its core take.
 pub const MOST: usize = 6;
-/// A press does not wait out a pause of the guest gate longer than this: it says so instead.
-const PRESS_WAITS: Duration = Duration::from_secs(5);
+/// A press does not wait out a pause of its gate (the guests' or the VK account's) longer than this: it says so instead.
+pub(crate) const PRESS_WAITS: Duration = Duration::from_secs(5);
 
 /// The store's links, whole, in order.
 pub fn stored(value: &str) -> Vec<String> {
@@ -209,16 +210,20 @@ pub enum Wanted {
         #[serde(default)]
         instead_of: String,
     },
+    /// Card p3-vk-link: a call of the server's VK account, its hash put among the owner's VK links («Ссылки VK»).
+    Vk,
 }
 
 /// Makes the link and keeps it: its whole URL, or the words of why not.
 pub async fn made(app: &Arc<crate::App>, wanted: &Wanted) -> Result<String, String> {
-    if app.db.read().await.vk_calls != crate::model::VK_CALLS_HASHES {
+    // the owner's VK links are his under every way, as their field is
+    if *wanted != Wanted::Vk && app.db.read().await.vk_calls != crate::model::VK_CALLS_HASHES {
         return Err("Ссылки нужны, только пока «Звонки» — «По ссылкам».".to_owned());
     }
     match wanted {
         Wanted::Teams => teams_made(app).await,
         Wanted::Dion { instead_of } => dion_made(app, instead_of).await,
+        Wanted::Vk => vk_made(app).await,
     }
 }
 
@@ -277,6 +282,82 @@ async fn dion_made(app: &Arc<crate::App>, instead_of: &str) -> Result<String, St
     let link = crate::dion::link_of(&room);
     written(room_kept(app, room).await)?;
     Ok(link)
+}
+
+/// The owner's VK links, as `vk_hashes` keeps them.
+pub(crate) fn vk_links(value: &str) -> Vec<&str> {
+    value.split(',').map(str::trim).filter(|link| !link.is_empty()).collect()
+}
+
+/// A VK link as the panels take it.
+pub(crate) fn vk_link_of(hash: &str) -> String {
+    format!("https://vk.ru/call/join/{hash}")
+}
+
+async fn vk_made(app: &Arc<crate::App>) -> Result<String, String> {
+    // two presses one after another: the second sees the first's link among the six
+    let _one = app.vk.vk_making.lock().await;
+    let full = || format!("У сервера уже {MOST} ссылок VK: сначала уберите одну.");
+    if vk_links(&app.db.read().await.vk_hashes).len() >= MOST {
+        return Err(full());
+    }
+    let hash = app.vk.vk_link_made().await.map_err(|no| {
+        eprintln!("[VK SERVER] Ссылка VK по кнопке не создана: {}", no.detail);
+        match no.why {
+            "no_answer" => "Ссылка не создана: VK не ответил. Попробуйте ещё раз.",
+            "wait" => "Ссылка не создана: VK просит подождать. Попробуйте через несколько минут.",
+            "account" => "Ссылка не создана: VK не принял аккаунт сервера. Задайте другой.",
+            "confirm" => "Ссылка не создана: VK просит подтвердить аккаунт. Подтвердите его на сайте VK и попробуйте ещё раз.",
+            _ => "Ссылка не создана: VK отказал. Попробуйте позже.",
+        }
+        .to_owned()
+    })?;
+    let revision = {
+        let mut db = app.db.write().await;
+        let mut links = vk_links(&db.vk_hashes);
+        if links.len() >= MOST {
+            return Err(full());
+        }
+        links.push(&hash);
+        db.vk_hashes = links.join(",");
+        app.db_persistence.submit(db.clone())
+    };
+    written(app.db_persistence.wait(revision).await)?;
+    Ok(vk_link_of(&hash))
+}
+
+/// The owner's press on «Проверить»: their VK links asked one after another, and one VK does not find once more before it is said to
+/// be dead; the words of why VK did not say of all of them, or none.
+pub async fn vk_checked(app: &Arc<crate::App>) -> Result<(), String> {
+    let links: Vec<String> = vk_links(&app.db.read().await.vk_hashes).into_iter().map(str::to_owned).collect();
+    let (says, mut cut) = app.vk.vk_links_checked(&links).await;
+    let of = |letter: char| links.iter().zip(says.chars()).filter(|(_, said)| *said == letter).map(|(link, _)| link.clone()).collect::<Vec<_>>();
+    of('a').iter().for_each(|link| app.vk.vk_link_seen(link, true));
+    let lost = of('d');
+    let mut unsaid = says.contains('u');
+    if cut.is_none() && !lost.is_empty() {
+        tokio::time::sleep(crate::vk_server::CHECK_SPACING).await;
+        let (again, stopped) = app.vk.vk_links_checked(&lost).await;
+        lost.iter().zip(again.chars()).filter(|(_, said)| *said != 'u').for_each(|(link, said)| app.vk.vk_link_seen(link, said == 'a'));
+        unsaid |= again.contains('u');
+        cut = stopped;
+    }
+    if cut.is_none() && links.iter().any(|link| crate::vk_calls::link_hash(link).is_none()) {
+        return Err("Не проверено: в поле выше — не ссылки VK. Исправьте его и попробуйте ещё раз.".to_owned());
+    }
+    if unsaid && cut.is_none() {
+        cut = Some(NoLink::new("no_answer", "getCallPreview: ни да, ни нет"));
+    }
+    cut.map_or(Ok(()), |no| {
+        eprintln!("[VK SERVER] Ссылки VK проверены не все: {}", no.detail);
+        Err(match no.why {
+            "wait" => "Проверено не всё: VK просит подождать. Попробуйте через несколько минут.",
+            "account" => "Проверено не всё: VK не принял аккаунт сервера. Задайте другой.",
+            "confirm" => "Проверено не всё: VK просит подтвердить аккаунт. Подтвердите его на сайте VK и попробуйте ещё раз.",
+            _ => "Проверено не всё: VK не ответил. Попробуйте ещё раз.",
+        }
+        .to_owned())
+    })
 }
 
 /// «Убрать»: the link is no longer handed out (it works on for a phone that holds it). Below [KEEP] the keeper makes another at
@@ -359,7 +440,7 @@ pub async fn keeper(app: Arc<crate::App>) {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use crate::vk_server::tests::{Script, dir, guest_server};
+    use crate::vk_server::tests::{Script, dir, given_cookies, guest_server, minted, planned};
     use serde_json::json;
 
     /// One pass, put on the list it began with: the links then, and whether they changed.
@@ -502,6 +583,62 @@ pub(crate) mod tests {
         let _ = std::fs::remove_dir_all(&app.config_dir);
     }
 
+    /// Card p3-vk-link: under any way, after the links the owner has, six at most; its words name what VK said.
+    #[tokio::test(start_paused = true)]
+    async fn a_press_adds_one_vk_link_to_the_owners_up_to_six() {
+        let script = Arc::new(Script::default());
+        let app = app_on(&script);
+        assert!(made(&app, &Wanted::Vk).await.unwrap_err().contains("не принял аккаунт сервера"));
+        app.vk.give(given_cookies(&script)).await.unwrap();
+        app.db.write().await.vk_hashes = "ownerhash0123456,ownerhash0123457".into();
+        for n in 3..=MOST {
+            script.answer("web_token", minted(777));
+            script.answer("calls.start", planned(&format!("made-hash-012345{n}")));
+            assert_eq!(made(&app, &Wanted::Vk).await, Ok(format!("https://vk.ru/call/join/made-hash-012345{n}")));
+        }
+        let six = "ownerhash0123456,ownerhash0123457,made-hash-0123453,made-hash-0123454,made-hash-0123455,made-hash-0123456";
+        assert_eq!(app.db.read().await.vk_hashes, six);
+        let sent = script.methods().len();
+        assert!(made(&app, &Wanted::Vk).await.unwrap_err().contains("уже 6"));
+        assert_eq!(script.methods().len(), sent, "nothing is asked of VK for a seventh");
+        app.db.write().await.vk_hashes = String::new();
+        script.answer("web_token", minted(777));
+        assert!(made(&app, &Wanted::Vk).await.unwrap_err().contains("VK не ответил"));
+        assert_eq!(app.db.read().await.vk_hashes, "");
+        let _ = std::fs::remove_dir_all(&app.config_dir);
+    }
+
+    /// Card p3-vk-link, «Проверить»: a link is said to be dead once VK did not find it twice.
+    #[tokio::test(start_paused = true)]
+    async fn a_press_on_check_asks_a_dead_link_once_more() {
+        let script = Arc::new(Script::default());
+        let app = app_on(&script);
+        app.db.write().await.vk_hashes = "alive-0123456789,dead-01234567890,once-01234567890".into();
+        assert!(vk_checked(&app).await.unwrap_err().contains("не принял аккаунт сервера"));
+        app.vk.give(given_cookies(&script)).await.unwrap();
+        let answer = |code: i64| {
+            let said = if code == 0 { json!({"response": {}}) } else { json!({"error": {"error_code": code, "error_msg": "m"}}) };
+            script.answer("messages.getCallPreview", said);
+        };
+        let seen = || ["alive-0123456789", "dead-01234567890", "once-01234567890"].map(|link| app.vk.vk_checked_at(link).map(|(alive, _)| alive));
+        [0, 951, 951, 951, 0].into_iter().for_each(answer);
+        assert_eq!((vk_checked(&app).await, seen()), (Ok(()), [Some(true), Some(false), Some(true)]));
+        // the second look says neither: said, and what was known stays
+        [0, 951, 0, 1].into_iter().for_each(answer);
+        assert!(vk_checked(&app).await.unwrap_err().contains("VK не ответил"));
+        assert_eq!(seen(), [Some(true), Some(false), Some(true)]);
+        // an entry that is no call's hash is never asked about
+        app.db.write().await.vk_hashes = "alive-0123456789,не-ссылка-на-звонок".into();
+        answer(0);
+        assert!(vk_checked(&app).await.unwrap_err().contains("не ссылки VK"));
+        app.db.write().await.vk_hashes = "alive-0123456789,dead-01234567890,once-01234567890".into();
+        // cut short before the second look: what was known of the link stays
+        [0, 951, 951, 9].into_iter().for_each(answer);
+        assert!(vk_checked(&app).await.unwrap_err().contains("просит подождать"));
+        assert_eq!(seen(), [Some(true), Some(false), Some(true)]);
+        let _ = std::fs::remove_dir_all(&app.config_dir);
+    }
+
     #[tokio::test(start_paused = true)]
     async fn a_press_makes_one_new_room_and_a_page_that_is_behind_gets_the_one_there_is() {
         let script = Arc::new(Script::default());
@@ -626,9 +763,10 @@ pub(crate) mod tests {
     fn a_page_asks_by_kind() {
         let wanted = |value: serde_json::Value| serde_json::from_value::<Wanted>(value).ok();
         assert_eq!(wanted(json!({"kind": "teams"})), Some(Wanted::Teams));
+        assert_eq!(wanted(json!({"kind": "vk"})), Some(Wanted::Vk));
         assert_eq!(wanted(json!({"kind": "dion"})), Some(Wanted::Dion { instead_of: String::new() }));
         assert_eq!(wanted(json!({"kind": "dion", "instead_of": "x"})), Some(Wanted::Dion { instead_of: "x".into() }));
-        assert_eq!(wanted(json!({"kind": "vk"})), None);
+        assert_eq!(wanted(json!({"kind": "other"})), None);
     }
 
     #[tokio::test(start_paused = true)]

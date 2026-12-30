@@ -29,9 +29,10 @@
 use crate::dion_server::Dion;
 use crate::protocol::DeviceKey;
 use crate::turn_logins::{self, Login, Logins, refusal};
-use crate::vk_calls::{self, Answer, Gate, Site};
+use crate::vk_calls::{self, Answer, Gate, NoLink, Site};
 use crate::vk_http::{Http, Reply};
 use crate::vk_teams::{self, Refusal};
+use crate::vk_web::{Page, VK_CALLS};
 use anyhow::{Context, Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -87,6 +88,13 @@ pub(crate) const SEALED_FILE: &str = "vk-account.sealed";
 const LOGINS_FILE: &str = "vk-logins.sealed";
 /// The account mint's words for VK's 429: the mint's caller reads it as a limit ([Refused::Limited]).
 const MINT_LIMITED: &str = "VK просит подождать";
+/// And its words when VK says the cookies sign no one in, or gives no token for another reason.
+const MINT_SIGNED_OUT: &str = "вход в VK закончился";
+const MINT_NO_TOKEN: &str = "VK не выдал токен";
+/// Between two links of a check: a person looking through them, never a burst.
+pub(crate) const CHECK_SPACING: Duration = Duration::from_millis(1500);
+/// VK's answer about one link: whoever pressed is waiting.
+const CHECK_WAITS: Duration = Duration::from_secs(20);
 /// The live test's switch (card p3-teams-guests, M-T11 (c)): `off` — the server tries no guest, as if VK had closed them.
 pub const GUESTS_ENV: &str = "CSQTT_VK_GUESTS";
 /// A guest that got no answer (20 s at most, three tries a request) is not asked again for this long while the server
@@ -586,6 +594,10 @@ pub struct VkServer {
     pub teams_soon: std::sync::atomic::AtomicBool,
     /// When each of the server's VK Teams links was last joined by its check (in memory: a pass runs at start)
     teams_checked: StdMutex<HashMap<String, u64>>,
+    /// The owner's press on «Ссылка VK» being answered ([crate::teams_links]): one at a time
+    pub(crate) vk_making: tokio::sync::Mutex<()>,
+    /// What the last check found of each VK link, by its hash: whether its call was there, and when (in memory)
+    vk_checked: StdMutex<HashMap<String, (bool, u64)>>,
 }
 
 #[derive(Default)]
@@ -669,6 +681,8 @@ impl VkServer {
             teams_wake: tokio::sync::Notify::new(),
             teams_soon: std::sync::atomic::AtomicBool::new(false),
             teams_checked: StdMutex::new(HashMap::new()),
+            vk_making: tokio::sync::Mutex::new(()),
+            vk_checked: StdMutex::new(HashMap::new()),
         }
     }
 
@@ -748,7 +762,7 @@ impl VkServer {
             if cookies.contains(['\r', '\n']) {
                 bail!("cookie с переводом строки");
             }
-            let (token, _until, user_id, rotated) = self.mint_from(&cookies).await?;
+            let (token, _until, user_id, rotated) = self.mint_from(&cookies, vk_calls::VK_APP_ID, None).await?;
             account.cookies = rotated;
             account.user_id = user_id;
             Some((token, now_secs()))
@@ -798,9 +812,14 @@ impl VkServer {
     }
 
     async fn post(&self, url: &str, fields: &[(String, String)], cookie: Option<&str>) -> Result<Reply> {
+        self.post_from(None, url, fields, cookie).await
+    }
+
+    /// The same, from `page` (None: VK's site).
+    async fn post_from(&self, page: Option<Page>, url: &str, fields: &[(String, String)], cookie: Option<&str>) -> Result<Reply> {
         let mut last = None;
         for attempt in 0..3u64 {
-            match self.http.post(url, vk_calls::form(fields), cookie).await {
+            match self.http.post(url, vk_calls::form(fields), cookie, page).await {
                 // VK asked to wait: said as its rate limit, so the gate holds every fetch (as the core reads a 429)
                 Ok(reply) if reply.status == 429 => {
                     return Ok(Reply {
@@ -818,15 +837,11 @@ impl VkServer {
         Err(last.unwrap_or_else(|| anyhow!("запрос к VK не выполнен")))
     }
 
-    /// A web token from `cookies`: (token, its end, the user id, the cookies with the rotated ones merged).
-    async fn mint_from(&self, cookies: &str) -> Result<(String, u64, String, String)> {
-        let reply = self
-            .post(
-                vk_calls::WEB_TOKEN_ENDPOINT,
-                &vk_calls::owned(&[("version", "1"), ("app_id", "6287487"), ("access_token", "")]),
-                Some(cookies),
-            )
-            .await?;
+    /// A web token of VK's web app `app`, asked from its `page`, from `cookies`: (token, its end, the user id, the cookies with
+    /// the rotated ones merged).
+    async fn mint_from(&self, cookies: &str, app: u64, page: Option<Page>) -> Result<(String, u64, String, String)> {
+        let fields = vk_calls::owned(&[("version", "1"), ("app_id", &app.to_string()), ("access_token", "")]);
+        let reply = self.post_from(page, vk_calls::WEB_TOKEN_ENDPOINT, &fields, Some(cookies)).await?;
         if reply.status == 429 {
             // VK asked to wait: the next mint waits out the gate's pause, never asks again at once (the verify of F10)
             let pause = self.gate.hold();
@@ -840,9 +855,9 @@ impl VkServer {
                 .map(Value::to_string)
                 .unwrap_or_default();
             if info.to_ascii_lowercase().contains("unauthorized") {
-                bail!("VK не принял cookie: вход в VK закончился");
+                bail!("VK не принял cookie: {MINT_SIGNED_OUT}");
             }
-            bail!("VK не выдал токен: {}", info.chars().take(80).collect::<String>());
+            bail!("{MINT_NO_TOKEN}: {}", info.chars().take(80).collect::<String>());
         };
         Ok((token, until, user_id, merge_cookies(cookies, &reply.set_cookies)))
     }
@@ -875,6 +890,8 @@ impl VkServer {
     /// The account's token for a request: a pasted one as it is; for cookies, the last minted while it is fresh, else
     /// a new mint (its rotated cookies kept). `stale`: the token VK just called stale — mint past it.
     async fn token(&self, stale: Option<&str>) -> Result<String, Refused> {
+        // the account is read once its turn has come: a mint before this one has rotated the cookies
+        let mut held = self.token.lock().await;
         let account = self.account().filter(|account| account.refused.is_empty()).ok_or(Refused::NoAccount)?;
         if account.cookies.is_empty() {
             if stale == Some(account.token.as_str()) {
@@ -883,37 +900,194 @@ impl VkServer {
             }
             return Ok(account.token);
         }
-        let mut held = self.token.lock().await;
         if let Some((token, minted)) = held.as_ref()
             && now_secs() < minted + TOKEN_REMINT_SECS
             && stale != Some(token.as_str())
         {
             return Ok(token.clone());
         }
-        match self.mint_from(&account.cookies).await {
-            Ok((token, _until, _user, rotated)) => {
-                {
-                    let mut kept = crate::lock_unpoison(&self.account);
-                    if let Some(kept) = kept.as_mut()
-                        && kept.cookies == account.cookies
-                    {
-                        kept.cookies = rotated;
-                        if let Err(error) = self.store.save(kept) {
-                            eprintln!("[VK SERVER] Новые cookie не записаны: {error:#}");
-                        }
-                    }
-                }
+        match self.mint_kept(&account, vk_calls::VK_APP_ID, None).await {
+            Ok(token) => {
                 *held = Some((token.clone(), now_secs()));
                 Ok(token)
             }
-            Err(error) if error.to_string().contains("вход в VK закончился") => {
-                self.refuse_account("вход в VK закончился".to_owned());
+            Err(error) if error.to_string().contains(MINT_SIGNED_OUT) => {
+                self.refuse_account(MINT_SIGNED_OUT.to_owned());
                 Err(Refused::NoAccount)
             }
             // card p3-dion (the review's F11): VK's limit holds the gate — never the reserve's turn (D30)
             Err(error) if error.to_string().contains(MINT_LIMITED) => Err(Refused::Limited(format!("{error:#}"))),
             Err(error) => Err(Refused::Busy(format!("{error:#}"))),
         }
+    }
+
+    /// A token minted from `account`'s cookies, the rotated ones kept. Its caller holds [Self::token]'s lock: two mints at once
+    /// would each rotate the same cookies.
+    async fn mint_kept(&self, account: &Account, app: u64, page: Option<Page>) -> Result<String> {
+        let (token, _until, _user, rotated) = self.mint_from(&account.cookies, app, page).await?;
+        let mut kept = crate::lock_unpoison(&self.account);
+        if let Some(kept) = kept.as_mut()
+            && kept.cookies == account.cookies
+        {
+            kept.cookies = rotated;
+            if let Err(error) = self.store.save(kept) {
+                eprintln!("[VK SERVER] Новые cookie не записаны: {error:#}");
+            }
+        }
+        Ok(token)
+    }
+
+    /// «Создать ссылку» (card p3-vk-link): one planned call of the server's account, as VK's Calls site plans it, and its hash. One
+    /// press, one `calls.start`: it is sent once, because a lost answer may be a call made. Never waits out a pause of VK's.
+    pub(crate) async fn vk_link_made(&self) -> Result<String, NoLink> {
+        if !self.account_works() {
+            return Err(NoLink::new("account", "рабочего аккаунта VK у сервера нет"));
+        }
+        let wait = self.gate.wait();
+        if wait > crate::teams_links::PRESS_WAITS {
+            return Err(NoLink::new("wait", format!("пауза VK, ещё {} с", wait.as_secs())));
+        }
+        self.gate.pass().await;
+        let (token, signed_in) = self.calls_token().await?;
+        let body = vk_calls::form(&vk_calls::call_start_fields(&token, now_secs()));
+        let reply = match self.http.post(&vk_calls::call_start_endpoint(), body, None, Some(VK_CALLS)).await {
+            Ok(reply) => reply,
+            Err(error) => return Err(NoLink::new("no_answer", format!("calls.start: {error:#}"))),
+        };
+        let made = vk_calls::call_started(reply.status, &reply.body);
+        match (&made, Answer::of(&reply.body, Site::Vk)) {
+            (Ok(_), _) => self.gate.succeeded(),
+            (Err(_), _) if reply.status == 429 => {
+                self.gate.hold();
+            }
+            // held for the account's other requests too, as any of its answers of this kind
+            (Err(_), answer @ (Answer::RateLimited(..) | Answer::Captcha)) => {
+                self.fail(answer);
+            }
+            (Err(no), _) if no.why == "account" && signed_in => return Err(self.account_said(no.detail.clone()).await),
+            _ => {}
+        }
+        made
+    }
+
+    /// The token `calls.start` takes, and whether a sign-in's cookies gave it: VK's Calls site's, minted anew; a pasted one as it is.
+    async fn calls_token(&self) -> Result<(String, bool), NoLink> {
+        let error = {
+            let _one = self.token.lock().await;
+            let gone = || NoLink::new("account", "рабочего аккаунта VK у сервера нет");
+            let account = self.account().filter(|account| account.refused.is_empty()).ok_or_else(gone)?;
+            if account.cookies.is_empty() {
+                return Ok((account.token, false));
+            }
+            match self.mint_kept(&account, vk_calls::CALLS_APP_ID, Some(VK_CALLS)).await {
+                Ok(token) => return Ok((token, true)),
+                Err(error) => format!("{error:#}"),
+            }
+        };
+        Err(if error.contains(MINT_SIGNED_OUT) {
+            self.account_said(error).await
+        } else if error.contains(MINT_LIMITED) {
+            NoLink::new("wait", error)
+        } else if error.contains(MINT_NO_TOKEN) {
+            NoLink::new("refused", error)
+        } else {
+            NoLink::new("no_answer", error)
+        })
+    }
+
+    /// VK's Calls site did not take the account. That alone ends nothing: the account is asked for its ordinary token anew, and
+    /// that answer decides, as it does for a login.
+    async fn account_said(&self, detail: String) -> NoLink {
+        let held = self.token.lock().await.as_ref().map(|(token, _)| token.clone());
+        match self.token(held.as_deref()).await {
+            Err(Refused::NoAccount) => NoLink::new("account", detail),
+            _ => NoLink::new("refused", detail),
+        }
+    }
+
+    /// Card p3-vk-link: what VK says of each of `links` (a hash, or any link that ends in one), a letter a link in their order: `a`
+    /// the call is there, `d` VK says it is not, `u` anything else — and why the rest was not asked, if it was not. Asked with the
+    /// server's account and joining nothing, one after another, [CHECK_SPACING] apart. An answer that VK does not take the
+    /// account strikes nothing: a login's own request finds that out.
+    pub(crate) async fn vk_links_checked(&self, links: &[String]) -> (String, Option<NoLink>) {
+        let mut says = String::new();
+        let mut cut = None;
+        for link in links {
+            let Some(hash) = vk_calls::link_hash(link) else {
+                says.push('u');
+                continue;
+            };
+            if !says.is_empty() {
+                tokio::time::sleep(CHECK_SPACING).await;
+            }
+            match self.vk_link_says(hash).await {
+                Ok(said) => says.push(said),
+                Err(no) => {
+                    cut = Some(no);
+                    break;
+                }
+            }
+        }
+        says.extend(std::iter::repeat_n('u', links.len() - says.len()));
+        (says, cut)
+    }
+
+    /// One link's letter; an error stops the check.
+    async fn vk_link_says(&self, hash: &str) -> Result<char, NoLink> {
+        let wait = self.gate.wait();
+        if wait > crate::teams_links::PRESS_WAITS {
+            return Err(NoLink::new("wait", format!("пауза VK, ещё {} с", wait.as_secs())));
+        }
+        self.gate.pass().await;
+        let refused = |refused: Refused| match refused {
+            Refused::Limited(why) => NoLink::new("wait", why),
+            Refused::Busy(why) => NoLink::new("no_answer", why),
+            Refused::NoAccount | Refused::Devices => NoLink::new("account", "рабочего аккаунта VK у сервера нет"),
+        };
+        let mut token = self.token(None).await.map_err(refused)?;
+        let mut renewed = self.account().is_none_or(|account| account.cookies.is_empty());
+        loop {
+            let (endpoint, fields) = (vk_calls::call_preview_endpoint(), vk_calls::call_preview_fields(&token, hash));
+            // the request's tries alone are bounded: a mint cut off would lose the cookies it rotated
+            let reply = match tokio::time::timeout(CHECK_WAITS, self.post(&endpoint, &fields, None)).await {
+                Ok(Ok(reply)) => reply,
+                Ok(Err(error)) => return Err(NoLink::new("no_answer", format!("getCallPreview: {error:#}"))),
+                Err(_) => return Err(NoLink::new("no_answer", "getCallPreview: ответа нет")),
+            };
+            return match Answer::of(&reply.body, Site::Vk) {
+                Answer::Ok if (200..300).contains(&reply.status) && reply.body.get("response").is_some() => {
+                    self.gate.succeeded();
+                    Ok('a')
+                }
+                Answer::DeadCall(..) => Ok('d'),
+                Answer::Unusable(17, message) => Err(NoLink::new("confirm", format!("getCallPreview: 17 {message}"))),
+                Answer::StaleToken(..) if !renewed => {
+                    renewed = true;
+                    token = self.token(Some(&token)).await.map_err(refused)?;
+                    continue;
+                }
+                Answer::StaleToken(code, message) | Answer::Unusable(code, message) => {
+                    Err(NoLink::new("account", format!("getCallPreview: {code} {message}")))
+                }
+                answer @ (Answer::RateLimited(..) | Answer::Captcha) => {
+                    self.fail(answer);
+                    Err(NoLink::new("wait", "getCallPreview: VK просит подождать"))
+                }
+                Answer::Ok | Answer::GuestClosed(..) | Answer::StaleSession(..) | Answer::Other(..) => Ok('u'),
+            };
+        }
+    }
+
+    /// What a press on «Проверить» found of `link`.
+    pub fn vk_link_seen(&self, link: &str, alive: bool) {
+        if let Some(hash) = vk_calls::link_hash(link) {
+            crate::lock_unpoison(&self.vk_checked).insert(hash.to_owned(), (alive, now_secs()));
+        }
+    }
+
+    /// When a VK link was last checked since the server started, and whether its call was there; None: not yet, or VK did not say.
+    pub fn vk_checked_at(&self, link: &str) -> Option<(bool, u64)> {
+        crate::lock_unpoison(&self.vk_checked).get(vk_calls::link_hash(link)?).copied()
     }
 
     /// What a non-Ok answer means for the server.
@@ -1690,6 +1864,8 @@ pub(crate) mod tests {
     pub(crate) struct Script {
         answers: StdMutex<VecDeque<(String, Value, Vec<String>)>>,
         pub(crate) sent: StdMutex<Vec<(String, String, Option<String>)>>,
+        /// The page each of [Self::sent] came from ("": VK's site)
+        pub(crate) pages: StdMutex<Vec<&'static str>>,
         /// VK Teams, as a healthy one answers unless a queued answer (None: a transport failure) says otherwise
         guest_answers: StdMutex<VecDeque<(String, Option<(u16, Value)>)>>,
         pub(crate) guest_sent: StdMutex<Vec<(String, String)>>,
@@ -1760,12 +1936,12 @@ pub(crate) mod tests {
             self.answers.lock().unwrap().push_back((method.to_owned(), value, Vec::new()));
         }
 
-        fn answer_with_cookies(&self, method: &str, value: Value, cookies: &[&str]) {
+        pub(crate) fn answer_with_cookies(&self, method: &str, value: Value, cookies: &[&str]) {
             self.answers.lock().unwrap().push_back((method.to_owned(), value, cookies.iter().map(|c| c.to_string()).collect()));
         }
 
         /// An HTTP status with no JSON body (a 429, a 5xx).
-        fn answer_status(&self, method: &str, status: u16) {
+        pub(crate) fn answer_status(&self, method: &str, status: u16) {
             self.answers.lock().unwrap().push_back((method.to_owned(), serde_json::json!({"__status": status}), Vec::new()));
         }
 
@@ -1894,10 +2070,13 @@ pub(crate) mod tests {
             })
         }
 
-        fn post<'a>(&'a self, url: &'a str, body: String, cookie: Option<&'a str>) -> BoxFuture<'a, Result<Reply>> {
+        fn post<'a>(&'a self, url: &'a str, body: String, cookie: Option<&'a str>, page: Option<Page>) -> BoxFuture<'a, Result<Reply>> {
             Box::pin(async move {
                 let method = method_of(url, &body);
+                self.0.pages.lock().unwrap().push(page.map_or("", |page| page.origin));
                 self.0.sent.lock().unwrap().push((method.clone(), body, cookie.map(str::to_owned)));
+                // as a real answer: whoever waits for a lock gets to it meanwhile
+                tokio::task::yield_now().await;
                 let mut answers = self.0.answers.lock().unwrap();
                 let at = answers.iter().position(|(name, _, _)| *name == method).with_context(|| format!("no answer for {method}"))?;
                 let (_, body, set_cookies) = answers.remove(at).unwrap();
@@ -1932,7 +2111,7 @@ pub(crate) mod tests {
         dir
     }
 
-    fn minted(user: u64) -> Value {
+    pub(crate) fn minted(user: u64) -> Value {
         serde_json::json!({"type": "okay", "data": {"access_token": "vk1.a.web", "expires": 1, "user_id": user}})
     }
 
@@ -2769,6 +2948,155 @@ pub(crate) mod tests {
         assert!(vk.issue("pw", DeviceKey::Id(1), 10, Asker::Connected).await.is_err());
         let sent = script.guest_field("vchat.startConversation", 0, "conversationId").unwrap();
         assert_eq!(script.guest_field("vchat.hangupConversation", 0, "conversationId").unwrap(), sent);
+    }
+
+    /// A planned call's answer with its link.
+    pub(crate) fn planned(hash: &str) -> Value {
+        serde_json::json!({"response": {"call_id": "c", "join_link": format!("https://vk.ru/call/join/{hash}")}})
+    }
+
+    fn signed_out() -> Value {
+        serde_json::json!({"type": "error", "error_info": "unauthorized"})
+    }
+
+    fn vk_error(code: i64) -> Value {
+        serde_json::json!({"error": {"error_code": code, "error_msg": "m"}})
+    }
+
+    const HASH: &str = "Vv2Ww3Xx4Yy5Zz6Aa7Bb8-_";
+
+    /// Card p3-vk-link: the Calls site's own token, from its page, then one planned call; the cookies the mint rotated are kept, also
+    /// for a mint that waited for this one.
+    #[tokio::test(start_paused = true)]
+    async fn a_vk_link_is_planned_from_the_calls_site_with_the_accounts_cookies() {
+        let script = Arc::new(Script::default());
+        let vk = server(&dir("link"), &script);
+        assert_eq!(vk.vk_link_made().await.unwrap_err().why, "account");
+        assert!(script.methods().is_empty(), "no account: nothing is asked");
+        vk.give(given_cookies(&script)).await.unwrap();
+        script.answer_with_cookies("web_token", minted(777), &["remixir=third; path=/"]);
+        script.answer("calls.start", planned(HASH));
+        script.answer_with_cookies("web_token", minted(777), &["remixir=fourth; path=/"]);
+        let (made, renewed) = tokio::join!(vk.vk_link_made(), vk.token(Some("vk1.a.web")));
+        assert_eq!((made.as_deref(), renewed.is_ok()), (Ok(HASH), true));
+        let sent = script.sent.lock().unwrap().clone();
+        let calls_site = sent.iter().position(|(method, body, _)| method == "web_token" && body.contains("app_id=51542479")).unwrap();
+        let start = sent.iter().position(|(method, _, _)| method == "calls.start").unwrap();
+        assert_eq!([calls_site, start].map(|at| script.pages.lock().unwrap()[at]), ["https://calls.vk.ru"; 2]);
+        assert_eq!(script.pages.lock().unwrap()[0], "", "the ordinary mint is VK's site's");
+        assert!(sent[start].1.contains("access_token=vk1.a.web") && sent[start].2.is_none(), "the token and no cookies");
+        // whichever mint went first, the other took the cookies it left
+        let mints: Vec<_> = sent.iter().filter(|(method, _, _)| method == "web_token").map(|(_, _, cookie)| cookie.clone().unwrap()).collect();
+        assert!(mints[1].contains("remixir=new") && mints[2].contains("remixir=third"), "{mints:?}");
+        assert!(vk.store.load().unwrap().unwrap().cookies.contains("remixir=fourth"));
+    }
+
+    /// One press, one `calls.start`: a lost answer or a 5xx may be a call made.
+    #[tokio::test(start_paused = true)]
+    async fn a_planned_call_whose_answer_is_lost_is_not_asked_again() {
+        for lost in [None, Some(502)] {
+            let script = Arc::new(Script::default());
+            let vk = server(&dir("link-lost"), &script);
+            vk.give(given_cookies(&script)).await.unwrap();
+            script.answer("web_token", minted(777));
+            if let Some(status) = lost {
+                script.answer_status("calls.start", status);
+            }
+            assert_eq!(vk.vk_link_made().await.unwrap_err().why, "no_answer");
+            assert_eq!(script.methods(), ["web_token", "web_token", "calls.start"], "{lost:?}");
+            assert_eq!(vk.status().state, "ok");
+        }
+    }
+
+    /// Card p3-vk-link, the check: a letter a link; only VK's «not found» is dead; what VK says of the account strikes nothing.
+    #[tokio::test(start_paused = true)]
+    async fn a_check_asks_link_by_link_and_only_vks_not_found_is_dead() {
+        let links = |hashes: &[&str]| hashes.iter().map(|hash| (*hash).to_owned()).collect::<Vec<_>>();
+        let script = Arc::new(Script::default());
+        let vk = server(&dir("check"), &script);
+        let (says, cut) = vk.vk_links_checked(&links(&["alive-0123456789"])).await;
+        assert_eq!((says.as_str(), cut.unwrap().why, script.methods().len()), ("u", "account", 0));
+        vk.give(given_cookies(&script)).await.unwrap();
+        let alive = || serde_json::json!({"response": {"call_id": "c"}});
+        [alive(), vk_error(951), vk_error(1), vk_error(960), serde_json::json!({})].into_iter().for_each(|answer| script.answer("messages.getCallPreview", answer));
+        let started = tokio::time::Instant::now();
+        let asked = links(&["https://vk.com/call/join/alive-0123456789?x=1", "https://vk.ru/call/join/invented-0123456/", "odd-012345678901", "short", "closed-012345678", "empty-0123456789"]);
+        let (says, cut) = vk.vk_links_checked(&asked).await;
+        assert_eq!((says.as_str(), cut), ("aduuuu", None));
+        assert!(started.elapsed() >= CHECK_SPACING * 4, "one after another, apart");
+        assert!(script.sent.lock().unwrap()[1].1.contains("join%2Falive-0123456789&") || script.sent.lock().unwrap()[1].1.ends_with("join%2Falive-0123456789"));
+        // a stale token is minted again, once, and the same link asked again
+        script.answer("messages.getCallPreview", vk_error(5));
+        script.answer("web_token", minted(777));
+        script.answer("messages.getCallPreview", alive());
+        assert_eq!(vk.vk_links_checked(&links(&["alive-0123456789"])).await, ("a".to_owned(), None));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_check_vk_cuts_short_keeps_what_it_has_and_asks_no_more() {
+        let asked: Vec<String> = (1..=3).map(|n| format!("hash-012345678901{n}")).collect();
+        for (answer, why) in [(Some(vk_error(9)), "wait"), (Some(vk_error(14)), "wait"), (Some(vk_error(18)), "account"), (Some(vk_error(17)), "confirm"), (None, "no_answer")] {
+            let script = Arc::new(Script::default());
+            let vk = server(&dir("check-cut"), &script);
+            vk.give(given_cookies(&script)).await.unwrap();
+            script.answer("messages.getCallPreview", serde_json::json!({"response": {}}));
+            answer.into_iter().for_each(|answer| script.answer("messages.getCallPreview", answer));
+            let (says, cut) = vk.vk_links_checked(&asked).await;
+            assert_eq!((says.as_str(), cut.unwrap().why, vk.status().state), ("auu", why, "ok"));
+            assert!(!script.sent.lock().unwrap().iter().any(|(_, body, _)| body.contains("0123456789013")), "the third is not asked");
+        }
+    }
+
+    /// The Calls site not taking the account does not end it: the ordinary token's answer does.
+    #[tokio::test(start_paused = true)]
+    async fn only_the_ordinary_sign_in_ends_the_account_a_link_was_refused() {
+        for at_mint in [true, false] {
+            let script = Arc::new(Script::default());
+            let vk = server(&dir("link-refused"), &script);
+            vk.give(given_cookies(&script)).await.unwrap();
+            for (ordinary, why, state) in [(minted(777), "refused", "ok"), (signed_out(), "account", "broken")] {
+                if at_mint {
+                    script.answer("web_token", signed_out());
+                } else {
+                    script.answer("web_token", minted(777));
+                    script.answer("calls.start", vk_error(5));
+                }
+                script.answer("web_token", ordinary);
+                assert_eq!((vk.vk_link_made().await.unwrap_err().why, vk.status().state), (why, state), "at the mint: {at_mint}");
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_pasted_token_is_used_as_it_is_and_a_link_it_is_refused_ends_nothing() {
+        let script = Arc::new(Script::default());
+        let vk = server(&dir("link-token"), &script);
+        script.answer("users.get", serde_json::json!({"response": [{"id": 5}]}));
+        let token = "vk1.a.abcdefghijklmnopqrstuvwxyz";
+        vk.give(Given { cookies: String::new(), token: token.into(), via: String::new() }).await.unwrap();
+        script.answer("calls.start", planned(HASH));
+        assert_eq!(vk.vk_link_made().await.as_deref(), Ok(HASH));
+        script.answer("calls.start", vk_error(5));
+        assert_eq!((vk.vk_link_made().await.unwrap_err().why, vk.status().state), ("account", "ok"));
+        assert_eq!(script.methods(), ["users.get", "calls.start", "calls.start"]);
+        assert!(script.sent.lock().unwrap()[1].1.contains(&format!("access_token={token}")));
+    }
+
+    /// VK's limit and its captcha hold the account's gate, and a press says so at once instead of waiting it out.
+    #[tokio::test(start_paused = true)]
+    async fn a_limit_on_a_planned_call_holds_the_account_and_the_next_press_says_so() {
+        for (answer, why, captcha) in [(vk_error(9), "wait", false), (serde_json::json!({"__status": 429}), "wait", false), (vk_error(14), "refused", true)] {
+            let script = Arc::new(Script::default());
+            let vk = server(&dir("link-limit"), &script);
+            vk.give(given_cookies(&script)).await.unwrap();
+            script.answer("web_token", minted(777));
+            script.answer("calls.start", answer);
+            assert_eq!(vk.vk_link_made().await.unwrap_err().why, why);
+            assert_eq!(vk.status().captcha.is_some(), captcha);
+            let sent = script.methods().len();
+            assert_eq!(vk.vk_link_made().await.unwrap_err().why, "wait");
+            assert_eq!(script.methods().len(), sent, "nothing is asked in the pause");
+        }
     }
 
     #[test]

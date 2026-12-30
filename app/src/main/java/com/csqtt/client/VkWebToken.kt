@@ -16,6 +16,13 @@ import java.net.URL
 internal object VkWebToken {
     const val URL = "https://login.vk.ru/?act=web_token"
     const val APP_ID = "6287487"
+
+    /** The web app of VK's a token is minted for, and its page: VK's site, or VK's Calls site, whose token alone plans a call (card p3-vk-link). */
+    enum class App(val id: String, val origin: String) {
+        Site(APP_ID, "https://vk.ru"),
+        Calls("51542479", "https://calls.vk.ru"),
+    }
+
     private const val TIMEOUT_MS = 15_000
 
     sealed class Mint {
@@ -32,7 +39,7 @@ internal object VkWebToken {
     }
 
     /** One mint with [cookies], the account's `login.vk.ru` cookie header. */
-    suspend fun mint(cookies: String, nowMs: Long = System.currentTimeMillis()): Mint = withContext(Dispatchers.IO) {
+    suspend fun mint(cookies: String, app: App = App.Site, nowMs: Long = System.currentTimeMillis()): Mint = withContext(Dispatchers.IO) {
         if (cookies.isBlank()) return@withContext Mint.Refused("нет cookies")
         var connection: HttpURLConnection? = null
         try {
@@ -44,12 +51,12 @@ internal object VkWebToken {
                 requestMethod = "POST"
                 doOutput = true
                 setRequestProperty("Cookie", cookies)
-                setRequestProperty("Origin", "https://vk.ru")
-                setRequestProperty("Referer", "https://vk.ru/")
+                setRequestProperty("Origin", app.origin)
+                setRequestProperty("Referer", "${app.origin}/")
                 setRequestProperty("Content-Type", "application/x-www-form-urlencoded")
                 setRequestProperty("User-Agent", USER_AGENT)
             }
-            val body = "version=1&app_id=$APP_ID&access_token="
+            val body = "version=1&app_id=${app.id}&access_token="
             connection.outputStream.use { it.write(body.toByteArray(Charsets.UTF_8)) }
             val code = connection.responseCode
             val text = runCatching {

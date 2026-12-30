@@ -67,6 +67,7 @@ mod vk_account;
 mod vk_calls;
 mod vk_guest;
 mod vk_js_calls;
+mod vk_link;
 #[path = "../shared/vk_teams.rs"]
 mod vk_teams;
 #[path = "../shared/vk_web.rs"]
@@ -208,6 +209,9 @@ struct Arguments {
     /// `TEAMS_LINK` event, no session
     #[arg(long = "make-teams-link", default_value_t = false)]
     make_teams_link: bool,
+    /// Card p3-vk-link: «Создать ссылку» on the VK tab — the account on stdin plans one call; a `VK_LINK` event, no session
+    #[arg(long = "make-vk-link", default_value_t = false)]
+    make_vk_link: bool,
     #[arg(long = "domain-routing", default_value_t = false)]
     domain_routing: bool,
     #[arg(long = "template-domains", default_value_t = false)]
@@ -331,6 +335,9 @@ async fn run(arguments: Arguments) -> Result<i32> {
     }
     if arguments.make_teams_link {
         return run_make_teams_link(&arguments).await;
+    }
+    if arguments.make_vk_link {
+        return run_make_vk_link(&arguments).await;
     }
     if arguments.adb {
         let cancel = CancellationToken::new();
@@ -1240,6 +1247,7 @@ fn normalize_cli_argument(argument: String) -> String {
         "ping",
         "adb",
         "make-teams-link",
+        "make-vk-link",
         "domain-routing",
         "template-domains",
         "domain-whitelist",
@@ -1415,6 +1423,21 @@ async fn run_make_teams_link(arguments: &Arguments) -> Result<i32> {
     Events::from_env().teams_link(match made {
         Ok(link) => serde_json::json!({"link": link}),
         Err(error) => serde_json::json!({"why": error.link_reason(), "detail": error.to_string()}),
+    });
+    Ok(EXIT_NORMAL)
+}
+
+/// «Создать ссылку» on the VK tab (card p3-vk-link): the account's token comes on stdin, as the links' check's does.
+async fn run_make_vk_link(arguments: &Arguments) -> Result<i32> {
+    let mut stdin = spawn_stdin_reader();
+    let bootstrap = read_vk_js_bootstrap(&mut stdin).await?;
+    let device_key = std::env::var(crate::protocol::DEVICE_KEY_ENV).unwrap_or_default();
+    let transport = vk_account::HttpTransport::new(&profiles::profile(&arguments.fingerprint, &device_key))?;
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |since| since.as_secs());
+    let made = vk_link::make(transport.web(), &bootstrap.token, now).await;
+    Events::from_env().vk_link(match made {
+        Ok(hash) => serde_json::json!({"link": hash}),
+        Err(none) => serde_json::json!({"why": none.why, "detail": none.detail}),
     });
     Ok(EXIT_NORMAL)
 }

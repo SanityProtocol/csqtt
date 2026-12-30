@@ -57,6 +57,10 @@ class VkWebTokenTest {
         assertEquals("t2", VkAccounts.token(list, "777", ::dec))
         assertEquals("p=2", VkAccounts.cookies(list, "777", ::dec))
         assertEquals("a mint changes nothing else of the entry", 9L, VkAccounts.entries(list).single().refusedAt)
+        // the Calls site's mint rotates the cookies alone: the token it gave is not the account's (card p3-vk-link)
+        val rotated = VkAccounts.rotated(list, "777", enc("p=3"))
+        assertEquals("p=3" to "t2", VkAccounts.cookies(rotated, "777", ::dec) to VkAccounts.token(rotated, "777", ::dec))
+        assertEquals(list, VkAccounts.rotated(list, "999", enc("p=4")))
         // a pasted token holds no cookies; an account gone meanwhile is not brought back by a mint
         val pasted = VkAccounts.put("", "888", enc("t"), 0L)
         assertEquals("", VkAccounts.cookies(pasted, "888", ::dec))

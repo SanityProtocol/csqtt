@@ -65,14 +65,19 @@ pub struct Gives {
     pub make: Option<Make>,
 }
 
-/// Card p3-links-server: a link the panel asks this server to make with its own account. `kind`: `dion`, a new room — for the
-/// panel to hand out, never the server's own room.
+/// Card p3-links-server: a link the panel asks this server to make with its own account, for the panel to hand out, never the
+/// server's own. `kind`: `dion`, a new room; `vk` (card p3-vk-link), a call of its VK account; `vk-check`, no new link but what VK
+/// says of each of `links`, [CHECK_MOST] at most.
 #[derive(Clone, Default, serde::Deserialize)]
 pub struct Make {
     pub id: String,
     #[serde(default)]
     pub kind: String,
+    #[serde(default)]
+    pub links: Vec<String>,
 }
+
+const CHECK_MOST: usize = 20;
 
 /// desired.json's `make_link`, a wrong shape ignored as a give's is.
 pub fn make_of(value: Option<&serde_json::Value>) -> Option<Make> {
@@ -87,21 +92,25 @@ pub fn make_of(value: Option<&serde_json::Value>) -> Option<Make> {
 }
 
 /// The row `made_link`: the last wish and its answer. Without `url` and `err` it is asked and not answered yet; it is on the
-/// disk before Dion is asked, so a restart in between finds it and answers `restarted` — a room may exist then, and a second
-/// one is never asked for by itself. `err` is a word for the panel to put in its own language: `no_answer`, `wait`, `sign_in`,
-/// `refused`, `restarted`, `no_disk`, `kind` (this server cannot make such a link).
+/// disk before Dion or VK is asked, so a restart in between finds it and answers `restarted` — a room or a call may exist then,
+/// and a second one is never asked for by itself. `err` is a word for the panel to put in its own language: `no_answer`, `wait`,
+/// `refused`, `restarted`, `no_disk`, `kind` (this server cannot make such a link); Dion's `sign_in`; VK's `account` (none, or
+/// VK did not take it) and `confirm` (VK asks its owner to confirm it). A check's answer is `states`, a letter a link ([VkServer::vk_links_checked]),
+/// with `err` beside it when VK cut it short.
 #[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Asked {
     pub id: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub url: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub states: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub err: String,
 }
 
 impl Asked {
     fn answered(&self) -> bool {
-        !self.url.is_empty() || !self.err.is_empty()
+        !self.url.is_empty() || !self.states.is_empty() || !self.err.is_empty()
     }
 }
 
@@ -178,6 +187,7 @@ pub async fn take(vk: &VkServer, kind: Kind, give: &Give) -> Taken {
 /// so the row changes only on an event. Keys in a fixed order (serde_json's map is sorted): equal states, equal text.
 /// Card p3-vk-url: VK's also says why VK refused the account (`refused`: its code and words) and when VK last asked it for a
 /// captcha (`captcha`, Unix s) — each set once by its event, so neither moves the row between events; swgPanel's sheet words them.
+/// Card p3-vk-link: and `makes` and `checks`, that this server can make a VK link and check them by `make_link` (an older one has no such keys).
 pub fn row(vk: &VkServer, kind: Kind, taken: &Taken) -> String {
     let (state, guests, user_id, refused, captcha) = match kind {
         Kind::Vk => {
@@ -199,6 +209,10 @@ pub fn row(vk: &VkServer, kind: Kind, taken: &Taken) -> String {
     }
     if let Some(at) = captcha {
         row.insert("captcha".into(), at.into());
+    }
+    if kind == Kind::Vk {
+        row.insert("makes".into(), 1.into());
+        row.insert("checks".into(), 1.into());
     }
     serde_json::Value::Object(row).to_string()
 }
@@ -241,33 +255,54 @@ impl Held {
     async fn make(&mut self, app: &Arc<App>, make: &Make) {
         if self.asked.id == make.id {
             if !self.asked.answered() {
-                self.answer(app, Asked { id: make.id.clone(), err: "restarted".into(), ..Asked::default() }).await;
+                self.answer(app, make, Asked { id: make.id.clone(), err: "restarted".into(), ..Asked::default() }).await;
             }
             return;
         }
-        if make.kind != "dion" {
-            return self.answer(app, Asked { id: make.id.clone(), err: "kind".into(), ..Asked::default() }).await;
+        if !matches!(make.kind.as_str(), "dion" | "vk" | "vk-check") {
+            return self.answer(app, make, Asked { id: make.id.clone(), err: "kind".into(), ..Asked::default() }).await;
         }
         if !self.keep(app, Asked { id: make.id.clone(), ..Asked::default() }).await {
-            return self.answer(app, Asked { id: make.id.clone(), err: "no_disk".into(), ..Asked::default() }).await;
+            return self.answer(app, make, Asked { id: make.id.clone(), err: "no_disk".into(), ..Asked::default() }).await;
         }
-        let answer = match app.vk.dion.room_made().await {
-            Ok(room) => Asked { id: make.id.clone(), url: crate::dion::link_of(&room), err: String::new() },
-            Err(fail) => {
-                eprintln!("[DION] Комната для swg не создана: {fail}");
-                Asked { id: make.id.clone(), url: String::new(), err: fail.why().into() }
+        if make.kind == "vk-check" {
+            let asked = Asked { id: make.id.clone(), ..Asked::default() };
+            if !(1..=CHECK_MOST).contains(&make.links.len()) {
+                return self.answer(app, make, Asked { err: "refused".into(), ..asked }).await;
+            }
+            let (says, cut) = app.vk.vk_links_checked(&make.links).await;
+            // nothing asked at all: the reason alone
+            let states = if says.contains(['a', 'd']) || cut.is_none() { says } else { String::new() };
+            return self.answer(app, make, Asked { states, err: cut.map_or("", |no| no.why).into(), ..asked }).await;
+        }
+        let (url, err) = if make.kind == "vk" {
+            match app.vk.vk_link_made().await {
+                Ok(hash) => (crate::teams_links::vk_link_of(&hash), ""),
+                Err(no) => {
+                    eprintln!("[VK SERVER] Ссылка VK для swg не создана: {}", no.detail);
+                    (String::new(), no.why)
+                }
+            }
+        } else {
+            match app.vk.dion.room_made().await {
+                Ok(room) => (crate::dion::link_of(&room), ""),
+                Err(fail) => {
+                    eprintln!("[DION] Комната для swg не создана: {fail}");
+                    (String::new(), fail.why())
+                }
             }
         };
-        self.answer(app, answer).await;
+        self.answer(app, make, Asked { id: make.id.clone(), url, err: err.into(), ..Asked::default() }).await;
     }
 
-    async fn answer(&mut self, app: &Arc<App>, answer: Asked) {
-        let (level, message) = if answer.err.is_empty() {
-            ("INFO", "Комната Dion создана (swg)".to_owned())
-        } else {
-            ("WARNING", format!("Ссылка для swg не создана: {}", answer.err))
+    async fn answer(&mut self, app: &Arc<App>, make: &Make, answer: Asked) {
+        let (module, made, not) = match make.kind.as_str() {
+            "vk-check" => ("VK", "Ссылки VK проверены (swg)", "Ссылки VK проверены не все (swg)"),
+            "vk" => ("VK", "Ссылка VK создана (swg)", "Ссылка для swg не создана"),
+            _ => ("DION", "Комната Dion создана (swg)", "Ссылка для swg не создана"),
         };
-        crate::log_event(app, level, "DION", &message);
+        let (level, message) = if answer.err.is_empty() { ("INFO", made.to_owned()) } else { ("WARNING", format!("{not}: {}", answer.err)) };
+        crate::log_event(app, level, module, &message);
         self.keep(app, answer).await;
     }
 
@@ -489,7 +524,7 @@ mod tests {
         assert_eq!(taken, Taken { given: "g1".into(), given_err: String::new() });
         assert_eq!((vk.status().state, vk.status().user_id.as_str(), vk.status().via.as_str()), ("ok", "777", "paste"));
         let row = row(&vk, Kind::Vk, &taken);
-        assert_eq!(row, r#"{"given":"g1","guests":"closed","state":"ok","user_id":"777"}"#);
+        assert_eq!(row, r#"{"checks":1,"given":"g1","guests":"closed","makes":1,"state":"ok","user_id":"777"}"#);
         assert!(!row.contains("secret") && !row.contains("issued") && !row.contains("via"), "{row}");
         assert_eq!(Taken::of_row(&row), taken, "read back after a restart");
         // VK refuses the next one: its words in the row, the account before it kept
@@ -508,7 +543,7 @@ mod tests {
         assert!(!super::row(&vk, Kind::Vk, &Taken::default()).contains("vk1.a."));
         // «Убрать»
         assert_eq!(take(&vk, Kind::Vk, &removal("g4")).await.given_err, "");
-        assert_eq!(super::row(&vk, Kind::Vk, &Taken::default()), r#"{"guests":"closed","state":"none"}"#);
+        assert_eq!(super::row(&vk, Kind::Vk, &Taken::default()), r#"{"checks":1,"guests":"closed","makes":1,"state":"none"}"#);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -528,7 +563,7 @@ mod tests {
         assert!(vk.issue("pw", DeviceKey::Legacy, 10, Asker::Connected).await.is_err());
         let at = vk.status().captcha.expect("VK asked for a captcha");
         let taken = Taken::default();
-        assert_eq!(row(&vk, Kind::Vk, &taken), format!(r#"{{"captcha":{at},"guests":"closed","state":"ok","user_id":"888"}}"#));
+        assert_eq!(row(&vk, Kind::Vk, &taken), format!(r#"{{"captcha":{at},"checks":1,"guests":"closed","makes":1,"state":"ok","user_id":"888"}}"#));
         assert_eq!(row(&vk, Kind::Vk, &taken), row(&vk, Kind::Vk, &taken), "no move between events");
         script.answer("messages.getCallToken", serde_json::json!({"error": {"error_code": 18, "error_msg": "User was deleted or banned"}}));
         assert!(vk.issue("pw", DeviceKey::Legacy, 10, Asker::Connected).await.is_err());
@@ -564,16 +599,16 @@ mod tests {
         let app = crate::web_panel::tests::router_app("");
         let mut held = Held::of(&app).await;
         held.look(&app, &Gives::default()).await;
-        assert_eq!(app.db.read().await.swg_vk_account, r#"{"guests":"ok","state":"none"}"#, "the state with no give");
+        assert_eq!(app.db.read().await.swg_vk_account, r#"{"checks":1,"guests":"ok","makes":1,"state":"none"}"#, "the state with no give");
         held.look(&app, &Gives { vk: Some(removal("r1")), ..Gives::default() }).await;
-        assert_eq!(app.db.read().await.swg_vk_account, r#"{"given":"r1","guests":"ok","state":"none"}"#);
+        assert_eq!(app.db.read().await.swg_vk_account, r#"{"checks":1,"given":"r1","guests":"ok","makes":1,"state":"none"}"#);
         // the same id with a sign-in now: not taken again (it would reach VK and be refused, and say so in the row)
         held.look(&app, &Gives { vk: Some(give("r1", "remixsid=s")), ..Gives::default() }).await;
-        assert_eq!(app.db.read().await.swg_vk_account, r#"{"given":"r1","guests":"ok","state":"none"}"#);
+        assert_eq!(app.db.read().await.swg_vk_account, r#"{"checks":1,"given":"r1","guests":"ok","makes":1,"state":"none"}"#);
         // a restart reads the last id back from the store
         let mut again = Held::of(&app).await;
         again.look(&app, &Gives { vk: Some(give("r1", "remixsid=s")), ..Gives::default() }).await;
-        assert_eq!(app.db.read().await.swg_vk_account, r#"{"given":"r1","guests":"ok","state":"none"}"#);
+        assert_eq!(app.db.read().await.swg_vk_account, r#"{"checks":1,"given":"r1","guests":"ok","makes":1,"state":"none"}"#);
         // nothing changed: no store write (the row in memory is the store's)
         app.db.write().await.swg_vk_account = "untouched".into();
         again.look(&app, &Gives::default()).await;
@@ -620,11 +655,57 @@ mod tests {
         Held::of(&app).await.look(&app, &wish("m4")).await;
         assert_eq!(app.db.read().await.swg_made_link, r#"{"id":"m4","err":"restarted"}"#);
         assert_eq!(rooms(), 2, "nothing asked again");
-        held.look(&app, &Gives { make: make_of(Some(&serde_json::json!({"id": "m5", "kind": "vk"}))), ..Gives::default() }).await;
+        held.look(&app, &Gives { make: make_of(Some(&serde_json::json!({"id": "m5", "kind": "teams"}))), ..Gives::default() }).await;
         assert_eq!(app.db.read().await.swg_made_link, r#"{"id":"m5","err":"kind"}"#);
         for bad in [serde_json::json!("dion"), serde_json::json!({"kind": "dion"}), serde_json::json!({"id": "", "kind": "dion"}), serde_json::Value::Null] {
             assert!(make_of(Some(&bad)).is_none(), "{bad}");
         }
+        let _ = std::fs::remove_dir_all(&app.config_dir);
+    }
+
+    /// Card p3-vk-link: a VK link the same way: one planned call an id, never another after a restart, and not among the owner's own.
+    #[tokio::test]
+    async fn a_wish_for_a_vk_link_is_one_planned_call_and_never_again_after_a_restart() {
+        use crate::vk_server::tests::{given_cookies, minted, planned};
+        let script = Arc::new(Script::default());
+        let app = crate::teams_links::tests::app_on(&script);
+        let wish = |id: &str| Gives { make: make_of(Some(&serde_json::json!({"id": id, "kind": "vk"}))), ..Gives::default() };
+        let calls = || script.methods().iter().filter(|method| *method == "calls.start").count();
+        let mut held = Held::of(&app).await;
+        held.look(&app, &wish("v1")).await;
+        assert_eq!(app.db.read().await.swg_made_link, r#"{"id":"v1","err":"account"}"#);
+        app.vk.give(given_cookies(&script)).await.unwrap();
+        script.answer("web_token", minted(777));
+        script.answer("calls.start", planned("Vv2Ww3Xx4Yy5Zz6Aa7Bb8-_"));
+        held.look(&app, &wish("v2")).await;
+        held.look(&app, &wish("v2")).await;
+        Held::of(&app).await.look(&app, &wish("v2")).await;
+        assert_eq!(app.db.read().await.swg_made_link, r#"{"id":"v2","url":"https://vk.ru/call/join/Vv2Ww3Xx4Yy5Zz6Aa7Bb8-_"}"#);
+        assert_eq!((calls(), app.db.read().await.vk_hashes.as_str()), (1, ""));
+        // the check: a letter a link, cut short or not; no list or too long a one asks nothing
+        let check = |id: &str, links: serde_json::Value| Gives { make: make_of(Some(&serde_json::json!({"id": id, "kind": "vk-check", "links": links}))), ..Gives::default() };
+        let row = async || app.db.read().await.swg_made_link.clone();
+        let two = serde_json::json!(["https://vk.ru/call/join/alive-0123456789", "https://vk.com/call/join/invented-0123456"]);
+        let dead = || serde_json::json!({"error": {"error_code": 951, "error_msg": "Call not found"}});
+        script.answer("messages.getCallPreview", serde_json::json!({"response": {}}));
+        script.answer("messages.getCallPreview", dead());
+        held.look(&app, &check("c1", two.clone())).await;
+        assert_eq!(row().await, r#"{"id":"c1","states":"ad"}"#);
+        script.answer("messages.getCallPreview", dead());
+        script.answer("messages.getCallPreview", serde_json::json!({"error": {"error_code": 6, "error_msg": "Too many requests per second"}}));
+        held.look(&app, &check("c2", two.clone())).await;
+        assert_eq!(row().await, r#"{"id":"c2","states":"du","err":"wait"}"#);
+        held.look(&app, &check("c3", two)).await;
+        assert_eq!(row().await, r#"{"id":"c3","err":"wait"}"#, "in VK's pause nothing is asked");
+        held.look(&app, &check("c4", serde_json::json!([]))).await;
+        assert_eq!(row().await, r#"{"id":"c4","err":"refused"}"#);
+        held.look(&app, &check("c5", serde_json::json!(vec!["alive-0123456789"; 21]))).await;
+        assert_eq!(row().await, r#"{"id":"c5","err":"refused"}"#);
+        // the server went down between the wish and VK's answer: a call may exist
+        app.db.write().await.swg_made_link = r#"{"id":"v3"}"#.into();
+        Held::of(&app).await.look(&app, &wish("v3")).await;
+        assert_eq!(app.db.read().await.swg_made_link, r#"{"id":"v3","err":"restarted"}"#);
+        assert_eq!(calls(), 1);
         let _ = std::fs::remove_dir_all(&app.config_dir);
     }
 

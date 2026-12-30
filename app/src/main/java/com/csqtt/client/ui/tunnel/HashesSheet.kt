@@ -119,6 +119,9 @@ internal fun HashesSheet(arg: String, close: () -> Unit) {
     val making by LinkMaker.state.collectAsStateWithLifecycle()
     val dionAccounts by store.dionAccounts.collectAsStateWithLifecycle(initialValue = emptyList())
     val dionSelected by store.dionSelected.collectAsStateWithLifecycle(initialValue = "")
+    // and a VK call its selected VK account
+    val vkAccounts by store.vkAccounts.collectAsStateWithLifecycle(initialValue = null)
+    val vkSelected by store.vkSelectedAccount.collectAsStateWithLifecycle(initialValue = null)
 
     // each tab's fields as typed: the stored links of its kind once the store has answered, then the user's edits. The
     // user's own links only: the server's never enter the saved state
@@ -249,9 +252,11 @@ internal fun HashesSheet(arg: String, close: () -> Unit) {
                 }
             }
         }
-        // the own ones under their heading on every sheet — an own server's too — and, for VK, how to make one
+        // the own ones under their heading on every sheet — an own server's too — and, for VK, what «+» does, what it risks for the
+        // account (the operator, 2026-12-30: a line always in sight), and how to make one by hand
         Section(stringResource(R.string.hashes_own))
         if (tab == LinkKind.Vk) {
+            Text(stringResource(R.string.hashes_own_make), style = Type.sub, color = colors.muted, modifier = Modifier.padding(start = 4.dp))
             Text(stringResource(R.string.hashes_own_hint), style = Type.sub, color = colors.muted, modifier = Modifier.padding(start = 4.dp))
         }
         val fields = tabs.getValue(tab)
@@ -261,15 +266,28 @@ internal fun HashesSheet(arg: String, close: () -> Unit) {
         val offset = LinkKind.entries.takeWhile { it != tab }.sumOf { tabs.getValue(it).size }
         val busy = making as? LinkMaker.State.Making
         val failed = (making as? LinkMaker.State.Failed)?.takeIf { it.profile == profile && it.kind == tab }
-        // «+»: a link for this field. With no Dion sign-in to make a room with, the way to one
+        // «+»: a link for this field. With no account to make a Dion room or a VK call with, the way to one
         val make = { index: Int ->
             stay()
-            val account = dionAccounts.firstOrNull { it.key == dionSelected }
-            if (tab != LinkKind.Dion || account?.signedIn(System.currentTimeMillis() / 1000) == true) {
-                LinkMaker.start(context, profile, tab, index)
-            } else {
-                save()
-                if (account == null && dionAccounts.isNotEmpty()) nav.open(Routes.dionAccounts(profile)) else openDionSignInForPhone(nav, profile)
+            when (tab) {
+                LinkKind.Teams -> LinkMaker.start(context, profile, tab, index)
+                LinkKind.Vk -> if (!vkSelected.isNullOrEmpty() && failed?.why != LinkMaker.Why.Account) {
+                    LinkMaker.start(context, profile, tab, index)
+                } else {
+                    save()
+                    // the account VK did not take is dealt with there: the next «+» makes a link
+                    LinkMaker.forget()
+                    if (vkAccounts.isNullOrEmpty()) openVkSignIn(nav, profile) else nav.open(Routes.vkAccounts(profile))
+                }
+                LinkKind.Dion -> {
+                    val account = dionAccounts.firstOrNull { it.key == dionSelected }
+                    if (account?.signedIn(System.currentTimeMillis() / 1000) == true) {
+                        LinkMaker.start(context, profile, tab, index)
+                    } else {
+                        save()
+                        if (account == null && dionAccounts.isNotEmpty()) nav.open(Routes.dionAccounts(profile)) else openDionSignInForPhone(nav, profile)
+                    }
+                }
             }
         }
         for (index in 0 until rows) {
@@ -300,8 +318,8 @@ internal fun HashesSheet(arg: String, close: () -> Unit) {
                 onChange = { raw -> edit(fields, index, raw) },
                 paste = { copiedText(context).takeIf { it.isNotBlank() }?.let { edit(fields, index, it) } },
                 making = busy?.let { it.profile == profile && it.kind == tab && it.field == index } == true,
-                // one at a time; a VK call has no way yet
-                make = if (busy == null && tab != LinkKind.Vk) ({ make(index) }) else null,
+                // one at a time; on the VK tab once the phone's accounts are read
+                make = if (busy == null && (tab != LinkKind.Vk || (vkAccounts != null && vkSelected != null))) ({ make(index) }) else null,
             )
         }
         // a kind past what the core takes (a link typed into another kind's tab): the first ones run
@@ -359,19 +377,26 @@ internal fun HashesSheet(arg: String, close: () -> Unit) {
 }
 
 /** Why «+» made no link, under its field. */
-private fun LinkMaker.Why.text(tab: LinkKind): Int = if (tab == LinkKind.Dion) {
-    when (this) {
+private fun LinkMaker.Why.text(tab: LinkKind): Int = when (tab) {
+    LinkKind.Dion -> when (this) {
         LinkMaker.Why.NoAnswer -> R.string.hashes_make_dion_no_answer
         LinkMaker.Why.SignIn -> R.string.hashes_make_dion_sign_in
         LinkMaker.Why.Changed -> R.string.hashes_make_changed
-        LinkMaker.Why.Wait, LinkMaker.Why.Refused -> R.string.hashes_make_dion_refused
+        LinkMaker.Why.Wait, LinkMaker.Why.Refused, LinkMaker.Why.Account, LinkMaker.Why.Confirm -> R.string.hashes_make_dion_refused
     }
-} else {
-    when (this) {
+    LinkKind.Vk -> when (this) {
+        LinkMaker.Why.NoAnswer -> R.string.hashes_make_vk_no_answer
+        LinkMaker.Why.Wait -> R.string.hashes_make_vk_wait
+        LinkMaker.Why.Changed -> R.string.hashes_make_changed
+        LinkMaker.Why.Account, LinkMaker.Why.SignIn -> R.string.hashes_make_vk_account
+        LinkMaker.Why.Confirm -> R.string.hashes_make_vk_confirm
+        LinkMaker.Why.Refused -> R.string.hashes_make_vk_refused
+    }
+    LinkKind.Teams -> when (this) {
         LinkMaker.Why.NoAnswer -> R.string.hashes_make_teams_no_answer
         LinkMaker.Why.Wait -> R.string.hashes_make_teams_wait
         LinkMaker.Why.Changed -> R.string.hashes_make_changed
-        LinkMaker.Why.Refused, LinkMaker.Why.SignIn -> R.string.hashes_make_teams_refused
+        LinkMaker.Why.Refused, LinkMaker.Why.SignIn, LinkMaker.Why.Account, LinkMaker.Why.Confirm -> R.string.hashes_make_teams_refused
     }
 }
 
