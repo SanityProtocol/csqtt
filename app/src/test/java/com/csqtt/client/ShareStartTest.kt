@@ -129,6 +129,14 @@ class ShareStartTest {
     }
 
     @Test
+    fun whoseTheSwitchIs() {
+        var on = false
+        assertEquals("off before: csqtt switches it off again", true, switchOn({ on }) { on = true; true })
+        assertEquals("on before: it stays the user's", false, switchOn({ on }) { on = true; true })
+        assertEquals("without the right", null, switchOn({ false }) { false })
+    }
+
+    @Test
     fun aStart() = runTest {
         val phone = Phone(AdbAnswer.Result.Done)
         assertNull(startShareHelper(phone))

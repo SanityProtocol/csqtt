@@ -837,9 +837,10 @@ internal object ShareManager {
         override suspend fun wirelessOn() {
             if (!granted(Manifest.permission.WRITE_SECURE_SETTINGS) || debugging() == Told.On) return
             if (!attended && guests.first()) return
-            if (!runCatching { Settings.Global.putInt(app.contentResolver, WIRELESS, 1) }.getOrDefault(false)) return
-            // one whose port was seen was on before, by the user's hand
-            switchedOn = switchedOn || wireless() != Told.On
+            val own = switchOn({ wireless() == Told.On }) {
+                runCatching { Settings.Global.putInt(app.contentResolver, WIRELESS, 1) }.getOrDefault(false)
+            } ?: return
+            switchedOn = switchedOn || own
             unasked = null
             // the phone's question cannot be told from the switch there: [connectPort] waits for the port
             if (debugging() == Told.Unknown) return
@@ -857,7 +858,10 @@ internal object ShareManager {
         private suspend fun becomes(on: Boolean, within: Long) = withTimeoutOrNull(within) { while ((debugging() == Told.On) != on) delay(LOOK_MS) } != null
 
         override fun wirelessBack() {
-            if (switchedOn && helper.value?.alive?.value != true) runCatching { Settings.Global.putInt(app.contentResolver, WIRELESS, 0) }
+            if (!switchedOn || helper.value?.alive?.value == true) return
+            runCatching { Settings.Global.putInt(app.contentResolver, WIRELESS, 0) }
+            // another app may take its port
+            debuggingPort = null
         }
 
         override suspend fun connectPort(): Int? {
@@ -890,7 +894,10 @@ internal object ShareManager {
             if (done and ShareHelper.SETTLED_USB_JUST_NOW != 0 && withTimeoutOrNull(SETTLE_MS) { hands.alive.first { !it } } != null) return false
             // off on a phone that keeps csqtt from switching it on as well (the operator, 2026-12-24): the next start asks the user for it
             val off = done and ShareHelper.SETTLED_USB != 0
-            if (off) hands.wirelessOff()
+            if (off) {
+                hands.wirelessOff()
+                debuggingPort = null
+            }
             say("helper", "Помощник запущен, отладка по Wi-Fi " + when {
                 off -> "больше не нужна и выключена"
                 else -> "остаётся включённой"

@@ -253,6 +253,12 @@ internal object ShareAdb {
     private const val GREET_MS = 1_000
 }
 
+/** Switches debugging on; true: it was off before, so csqtt switches it off again. Asked first: up to Android 16 the switch is the answer. */
+internal inline fun switchOn(isOn: () -> Boolean, write: () -> Boolean): Boolean? {
+    val was = isOn()
+    return if (write()) !was else null
+}
+
 /** What the helper's start needs of the phone; the tests put a fake here. */
 internal interface ShareStartWorld {
     /** The pairing's key; null: never paired. */

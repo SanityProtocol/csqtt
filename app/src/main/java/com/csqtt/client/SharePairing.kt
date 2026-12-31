@@ -157,7 +157,8 @@ class SharePairing : Service() {
         }
     }
 
-    private fun startHelper() {
+    /** [again]: a port that comes during the start may start it once more. */
+    private fun startHelper(again: Boolean = true) {
         show(PairingState.Starting)
         val before = lastPort
         working = scope.launch {
@@ -178,7 +179,7 @@ class SharePairing : Service() {
                     if (wirelessOn()) startHelper()
                 }
                 // its port, once announced, starts it again; it may have come during this start
-                ShareEnd.DebuggingUnseen -> if (lastPort != before) startHelper() else {
+                ShareEnd.DebuggingUnseen -> if (again && lastPort != before) startHelper(again = false) else {
                     wireless = false
                     show(PairingState.Looking)
                 }
