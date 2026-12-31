@@ -204,8 +204,9 @@ internal object ShareManager {
     /** USB debugging was switched on for the helper: whether it is still on. */
     val usbDebugging: Told get() = if (supported) told(Settings.Global.ADB_ENABLED) else Told.Off
 
-    /** The helper runs by the phone's debugging, and that by the developer options. */
-    private fun developer(): Told = if (helper.value?.alive?.value == true) Told.On else told(Settings.Global.DEVELOPMENT_SETTINGS_ENABLED)
+    /** Where the phone does not say: the helper runs by its debugging, and that by the developer options. */
+    private fun developer(): Told = told(Settings.Global.DEVELOPMENT_SETTINGS_ENABLED)
+        .let { if (it == Told.Unknown && helper.value?.alive?.value == true) Told.On else it }
 
     /** Wireless debugging: the port it announced ([watchDebugging]) tells what the phone does not. */
     fun wireless(): Told = if (!supported) Told.Off else told(WIRELESS).let { if (it == Told.Unknown && debuggingPort?.let(ShareAdb::taken) == true) Told.On else it }
@@ -837,7 +838,8 @@ internal object ShareManager {
             if (!granted(Manifest.permission.WRITE_SECURE_SETTINGS) || debugging() == Told.On) return
             if (!attended && guests.first()) return
             if (!runCatching { Settings.Global.putInt(app.contentResolver, WIRELESS, 1) }.getOrDefault(false)) return
-            switchedOn = true
+            // one whose port was seen was on before, by the user's hand
+            switchedOn = switchedOn || wireless() != Told.On
             unasked = null
             // the phone's question cannot be told from the switch there: [connectPort] waits for the port
             if (debugging() == Told.Unknown) return
@@ -864,7 +866,7 @@ internal object ShareManager {
             val hidden = debugging() == Told.Unknown
             if (!hidden && !becomes(true, SWITCH_MS)) return null
             val seen = ShareAdb.Seen()
-            val port = if (hidden && switchedOn) ShareAdb.connectPort(app, seen, ANSWER_MS) else ShareAdb.connectPort(app, seen)
+            val port = if (hidden && switchedOn) ShareAdb.connectPort(app, seen, ANSWER_MS + ShareAdb.PORT_MS) else ShareAdb.connectPort(app, seen)
             // one announced that does not answer is no sign any more: the set-up would try it again and again
             debuggingPort = port
             // no port after csqtt's own switch: the phone may be asking about this network, and is not to ask again by itself

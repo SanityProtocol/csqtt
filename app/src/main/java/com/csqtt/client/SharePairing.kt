@@ -159,6 +159,7 @@ class SharePairing : Service() {
 
     private fun startHelper() {
         show(PairingState.Starting)
+        val before = lastPort
         working = scope.launch {
             when (ShareManager.wakeHelper()) {
                 null -> {
@@ -176,8 +177,8 @@ class SharePairing : Service() {
                     show(PairingState.Looking)
                     if (wirelessOn()) startHelper()
                 }
-                // its port, once announced, starts it again
-                ShareEnd.DebuggingUnseen -> {
+                // its port, once announced, starts it again; it may have come during this start
+                ShareEnd.DebuggingUnseen -> if (lastPort != before) startHelper() else {
                     wireless = false
                     show(PairingState.Looking)
                 }

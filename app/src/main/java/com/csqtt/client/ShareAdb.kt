@@ -247,7 +247,7 @@ internal object ShareAdb {
 
     // the core gives a job 15 s, and as long again for the job to be handed over
     private const val JOB_MS = 25_000L
-    private const val PORT_MS = 10_000L
+    const val PORT_MS = 10_000L
     private const val QUIET_MS = 2_000L
     private const val LOOKERS = 4
     private const val GREET_MS = 1_000
