@@ -25,6 +25,8 @@ pub struct StackBuilder {
     stack_buffer_size: usize,
     udp_buffer_size: usize,
     tcp_buffer_size: usize,
+    device_buffer_size: usize,
+    strict: bool,
 
     tcp_recv_buffer_size: u32,
     tcp_send_buffer_size: u32,
@@ -41,6 +43,8 @@ impl Default for StackBuilder {
             stack_buffer_size: 1024,
             udp_buffer_size: 512,
             tcp_buffer_size: 512,
+            device_buffer_size: 2048,
+            strict: false,
 
             tcp_recv_buffer_size: 0x3FFF * 20,
             tcp_send_buffer_size: 0x3FFF * 20,
@@ -79,6 +83,20 @@ impl StackBuilder {
 
     pub fn tcp_buffer_size(mut self, size: usize) -> Self {
         self.tcp_buffer_size = size;
+        self
+    }
+
+    /// The queue between the TCP task and smoltcp's device.
+    pub fn device_buffer_size(mut self, size: usize) -> Self {
+        self.device_buffer_size = size;
+        self
+    }
+
+    /// csqtt: two things the runner else leaves to luck. smoltcp takes a frame only after the sockets made before it: on a runtime
+    /// of two threads or more a SYN can reach smoltcp before its own socket does, is reset, and the socket is left for another
+    /// connection. And a stream dropped before its end resets its peer, which else waits for data that never comes.
+    pub fn strict(mut self, strict: bool) -> Self {
+        self.strict = strict;
         self
     }
 
@@ -159,6 +177,8 @@ impl StackBuilder {
                 self.mtu,
                 self.tcp_recv_buffer_size,
                 self.tcp_send_buffer_size,
+                self.device_buffer_size,
+                self.strict,
             )?;
             (Some(tcp_runner), Some(tcp_listener))
         } else {

@@ -671,7 +671,7 @@ fn listen(port: u16) -> std::io::Result<TcpListener> {
 
 /// How many files the process may open: raised to [FILES] where the system lets it, else what it has (often 1,024).
 #[cfg(unix)]
-fn more_files() -> usize {
+pub(crate) fn more_files() -> usize {
     unsafe {
         let mut limit = std::mem::zeroed::<libc::rlimit>();
         if libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) != 0 {
@@ -685,7 +685,7 @@ fn more_files() -> usize {
 }
 
 #[cfg(not(unix))]
-fn more_files() -> usize {
+pub(crate) fn more_files() -> usize {
     FILES
 }
 

@@ -2,6 +2,11 @@ use anyhow::{Result, bail};
 use std::fs::File;
 use tokio_util::sync::CancellationToken;
 
+#[cfg(all(unix, not(target_os = "ios")))]
+const ACK_FLAGS: nix::sys::socket::MsgFlags = nix::sys::socket::MsgFlags::MSG_NOSIGNAL;
+#[cfg(target_os = "ios")]
+const ACK_FLAGS: nix::sys::socket::MsgFlags = nix::sys::socket::MsgFlags::empty();
+
 #[cfg(unix)]
 pub struct FdReceiver {
     listener: tokio::io::unix::AsyncFd<std::os::fd::OwnedFd>,
@@ -43,6 +48,12 @@ impl Connection {
 
 #[cfg(unix)]
 impl FdReceiver {
+    #[cfg(target_os = "ios")]
+    pub fn bind(_name: &str) -> Result<Self> {
+        bail!("no abstract unix sockets on iOS: the packets come through face.rs")
+    }
+
+    #[cfg(not(target_os = "ios"))]
     pub fn bind(name: &str) -> Result<Self> {
         use nix::errno::Errno;
         use nix::sys::socket::{
@@ -188,7 +199,7 @@ impl FdReceiver {
                                     let _ = send(
                                         connection.get_ref().as_raw_fd(),
                                         &[1],
-                                        MsgFlags::MSG_NOSIGNAL,
+                                        ACK_FLAGS,
                                     );
                                     got_file = Some((file, data[..length].to_vec()));
                                     break 'conn;

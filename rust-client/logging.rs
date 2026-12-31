@@ -488,6 +488,10 @@ fn writer_loop<Out: Write, Err: Write>(
 }
 
 static LOGGER: LazyLock<Logger> = LazyLock::new(|| {
+    #[cfg(feature = "ios")]
+    if let Some((events, words)) = crate::face::writers() {
+        return Logger::with_writers(events, words, PROTOCOL_CAPACITY, DIAGNOSTIC_CAPACITY);
+    }
     Logger::with_writers(
         io::stdout(),
         io::stderr(),

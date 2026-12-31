@@ -1,4 +1,4 @@
-#![allow(linker_messages)]
+//! The core. The program (program.rs) and, on the iPhone, the static library (face.rs) are its two fronts.
 
 mod adb;
 #[cfg(test)]
@@ -25,6 +25,8 @@ mod dion;
 #[path = "../shared/dtls.rs"]
 pub mod dtls;
 mod events;
+#[cfg(feature = "ios")]
+mod face;
 mod ice_stream;
 #[path = "../shared/ip_fragments.rs"]
 mod ip_fragments;
@@ -42,8 +44,10 @@ mod proxy;
 mod repair;
 #[path = "../shared/rtp_shape.rs"]
 mod rtp_shape;
+mod seats;
 mod server_watch;
 mod session;
+mod settings;
 mod share;
 mod sni;
 #[path = "../shared/spsc_ring.rs"]
@@ -247,7 +251,8 @@ struct Arguments {
 const DEFAULT_STREAMS_PER_HASH: usize = 3;
 const MAX_STREAMS_PER_HASH: usize = 10;
 
-fn main() {
+/// The program's whole life: ends the process.
+pub fn program() {
     std::panic::set_hook(Box::new(|info| {
         let msg = format!("[PANIC] Rust client task failed: {info}\n");
         #[cfg(unix)]
@@ -262,10 +267,14 @@ fn main() {
             let _ = stderr.flush();
         }
     }));
-    let mut arguments = Arguments::parse_from(normalized_arguments());
+    std::process::exit(run_to_end(Arguments::parse_from(normalized_arguments(std::env::args()))));
+}
+
+/// One run from its arguments to its exit code. A process has one: the core keeps its state in globals.
+fn run_to_end(mut arguments: Arguments) -> i32 {
     arguments.vk = resolve_vk_hashes(
         std::mem::take(&mut arguments.vk),
-        std::env::var(VK_HASHES_ENV).ok(),
+        settings::var(VK_HASHES_ENV),
     );
     let runtime = match build_runtime(runtime_worker_threads(
         arguments.workers,
@@ -274,11 +283,23 @@ fn main() {
         Ok(runtime) => runtime,
         Err(error) => {
             eprintln!("[ФАТАЛ] {error:#}");
-            std::process::exit(EXIT_FATAL);
+            return EXIT_FATAL;
         }
     };
     let exit_code = runtime.block_on(async {
-        match tokio::spawn(run(arguments)).await {
+        let running = tokio::spawn(run(arguments));
+        #[cfg(feature = "ios")]
+        let running = async {
+            let abort = running.abort_handle();
+            tokio::select! {
+                ended = running => ended,
+                _ = face::stopped_at_start() => {
+                    abort.abort();
+                    Ok(Ok(EXIT_NORMAL))
+                }
+            }
+        };
+        match running.await {
             Ok(Ok(code)) => code,
             Ok(Err(error)) => {
                 crate::log_error!("[ФАТАЛ] {error:#}");
@@ -292,7 +313,7 @@ fn main() {
     });
     runtime.shutdown_timeout(Duration::from_secs(2));
     let _ = logging::shutdown(Duration::from_secs(1));
-    std::process::exit(exit_code);
+    exit_code
 }
 
 fn build_runtime(default_worker_threads: usize) -> Result<tokio::runtime::Runtime> {
@@ -326,12 +347,18 @@ fn runtime_worker_threads_with_limit(
 }
 
 async fn run(arguments: Arguments) -> Result<i32> {
+    // the core's own lookups ask these too (dns.rs), in every mode
+    #[cfg(feature = "ios")]
+    dns_ask::set_network(&arguments.network_dns);
+    // the ping reads STOP itself, to give its relays back
+    #[cfg(feature = "ios")]
+    face::starting(!arguments.ping);
     if arguments.validate_vk_hashes {
         run_vk_hash_validation(&arguments).await?;
         return Ok(EXIT_NORMAL);
     }
     if arguments.ping {
-        let device_key = std::env::var(crate::protocol::DEVICE_KEY_ENV).unwrap_or_default();
+        let device_key = settings::var(crate::protocol::DEVICE_KEY_ENV).unwrap_or_default();
         let cancel = CancellationToken::new();
         let parent = start_parent_monitor(cancel.clone());
         let ended = ping::run(profiles::profile(&arguments.fingerprint, &device_key), Events::from_env(), cancel).await;
@@ -382,20 +409,20 @@ async fn run(arguments: Arguments) -> Result<i32> {
     let own_room = own_room_of(js_hash_mode, identity, &call_links.dion);
     let teams_first = links_way && identity != vk_guest::Identity::Account && !call_links.teams.is_empty();
     let own_identity = if js_hash_mode || links_way { identity } else { vk_guest::Identity::Account };
-    let password = std::env::var("CSQTT_PASSWORD").unwrap_or_default();
+    let password = settings::var("CSQTT_PASSWORD").unwrap_or_default();
     if password.is_empty() {
         bail!("[КЛИЕНТ] Нужен пароль в переменной CSQTT_PASSWORD");
     }
     // B6: the device id comes from the app's install key; a client without one (an old app, csq-socks) is the
     // password's one legacy device on the server
-    let device_key = std::env::var(crate::protocol::DEVICE_KEY_ENV).unwrap_or_default();
+    let device_key = settings::var(crate::protocol::DEVICE_KEY_ENV).unwrap_or_default();
     let device_id = crate::protocol::device_id(&device_key, &password);
     if device_id.is_none() && !device_key.trim().is_empty() {
         crate::log_error!(
             "[КЛИЕНТ] Ключ устройства не разобран (нужны 32 шестнадцатеричных знака): подключаемся без id устройства"
         );
     }
-    let proxy_password = std::env::var(proxy::PASSWORD_ENV).unwrap_or_default();
+    let proxy_password = settings::var(proxy::PASSWORD_ENV).unwrap_or_default();
     if arguments.proxy && proxy_password.is_empty() {
         // without one any app of the phone could use the tunnel
         bail!("[КЛИЕНТ] Нужен пароль прокси в переменной {}", proxy::PASSWORD_ENV);
@@ -410,11 +437,11 @@ async fn run(arguments: Arguments) -> Result<i32> {
     dns_ask::set_network(&arguments.network_dns);
     server_logins::KEEPS_FOR_NEXT.store(arguments.keep_server_logins, std::sync::atomic::Ordering::Relaxed);
     crate::protocol::OWNER_CONTROLS.store(
-        std::env::var(crate::protocol::OWNER_CONTROLS_ENV).is_ok_and(|value| value == "1"),
+        settings::var(crate::protocol::OWNER_CONTROLS_ENV).is_some_and(|value| value == "1"),
         std::sync::atomic::Ordering::Relaxed,
     );
     crate::protocol::CARRIES_NETWORKS.store(
-        std::env::var(crate::protocol::CARRIES_NETWORKS_ENV).is_ok_and(|value| value == "1"),
+        settings::var(crate::protocol::CARRIES_NETWORKS_ENV).is_some_and(|value| value == "1"),
         std::sync::atomic::Ordering::Relaxed,
     );
     // both ways run on the phone's VK account (plan VK-ACCOUNT-ENTRY §2): its token and the install's device id come
@@ -457,6 +484,9 @@ async fn run(arguments: Arguments) -> Result<i32> {
     };
     let cached_logins = if server_mode { read_turn_logins_bootstrap(&mut stdin).await? } else { None };
     let peer = resolve_peer(&arguments.peer).await?;
+    // «Свой звонок» may make its call from here on: it reads STOP when it has started, and leaves the call
+    #[cfg(feature = "ios")]
+    face::starting(!js_hash_mode);
     let mode = ObfsMode::parse(&arguments.obfs)?;
     let turn_transport = TurnTransportMode::parse(&arguments.turn_transport)?;
     let dpi_split = effective_dpi_split(
@@ -1229,8 +1259,8 @@ fn resolve_vk_hashes(flag: String, env: Option<String>) -> String {
     }
 }
 
-fn normalized_arguments() -> Vec<String> {
-    std::env::args().map(normalize_cli_argument).collect()
+fn normalized_arguments(given: impl Iterator<Item = String>) -> Vec<String> {
+    given.map(normalize_cli_argument).collect()
 }
 
 fn normalize_cli_argument(argument: String) -> String {
@@ -1299,6 +1329,10 @@ fn normalize_stdin_line(mut bytes: Vec<u8>) -> String {
 }
 
 fn spawn_stdin_reader() -> tokio::sync::mpsc::Receiver<StdinLine> {
+    #[cfg(feature = "ios")]
+    if let Some(commands) = face::commands() {
+        return commands;
+    }
     let (sender, receiver) = tokio::sync::mpsc::channel(STDIN_QUEUE_CAPACITY);
     std::thread::spawn(move || {
         let stdin = std::io::stdin();
@@ -1426,7 +1460,7 @@ fn route_token_answers(
 /// «Создать ссылку» on the VK Teams tab (card p3-create-links): one guest's call with a join link, hung up at once.
 async fn run_make_teams_link(arguments: &Arguments) -> Result<i32> {
     // the install's browser version, as on its runs
-    let device_key = std::env::var(crate::protocol::DEVICE_KEY_ENV).unwrap_or_default();
+    let device_key = settings::var(crate::protocol::DEVICE_KEY_ENV).unwrap_or_default();
     let transport = vk_account::HttpTransport::new(&profiles::profile(&arguments.fingerprint, &device_key))?;
     let cancel = CancellationToken::new();
     let parent = start_parent_monitor(cancel.clone());
@@ -1447,7 +1481,7 @@ async fn run_make_teams_link(arguments: &Arguments) -> Result<i32> {
 async fn run_make_vk_link(arguments: &Arguments) -> Result<i32> {
     let mut stdin = spawn_stdin_reader();
     let bootstrap = read_vk_js_bootstrap(&mut stdin).await?;
-    let device_key = std::env::var(crate::protocol::DEVICE_KEY_ENV).unwrap_or_default();
+    let device_key = settings::var(crate::protocol::DEVICE_KEY_ENV).unwrap_or_default();
     let transport = vk_account::HttpTransport::new(&profiles::profile(&arguments.fingerprint, &device_key))?;
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |since| since.as_secs());
     let (made, tries) = vk_link::make(transport.web(), &bootstrap.token, now).await;
@@ -1471,7 +1505,7 @@ async fn run_vk_hash_validation(arguments: &Arguments) -> Result<()> {
     let mut stdin = spawn_stdin_reader();
     let bootstrap = read_vk_js_bootstrap(&mut stdin).await?;
     // the install's browser version, as on its runs (the app hands the check its install key too)
-    let device_key = std::env::var(crate::protocol::DEVICE_KEY_ENV).unwrap_or_default();
+    let device_key = settings::var(crate::protocol::DEVICE_KEY_ENV).unwrap_or_default();
     let profile = profiles::profile(&arguments.fingerprint, &device_key);
     let account = vk_account::Account::connect(bootstrap, &profile, None)?;
     for (index, hash) in hashes.iter().enumerate() {
@@ -1495,7 +1529,7 @@ async fn run_vk_hash_validation(arguments: &Arguments) -> Result<()> {
                 "message": message
             }),
         };
-        println!("HASH_CHECK:{payload}");
+        crate::log_output!("HASH_CHECK:{payload}");
     }
     Ok(())
 }
@@ -1524,6 +1558,8 @@ fn start_control_input(
     proxy: Option<Arc<proxy::Proxy>>,
     mut stdin: tokio::sync::mpsc::Receiver<StdinLine>,
 ) -> tokio::task::JoinHandle<()> {
+    #[cfg(feature = "ios")]
+    face::starting(false);
     tokio::spawn(async move {
         let control_required = events.enabled();
         loop {
@@ -1610,6 +1646,11 @@ fn loggable_stdin_line(line: &str) -> &str {
 
 fn start_parent_monitor(cancel: CancellationToken) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
+        // the library's process is the system's own child
+        #[cfg(feature = "ios")]
+        if face::here().is_some() {
+            return cancel.cancelled().await;
+        }
         #[cfg(unix)]
         {
             let parent = unsafe { libc::getppid() };

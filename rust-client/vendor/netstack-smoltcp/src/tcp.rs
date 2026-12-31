@@ -73,6 +73,7 @@ impl TcpListenerRunner {
         sockets: HashMap<SocketHandle, SharedControl>,
         tcp_recv_buffer_size: u32,
         tcp_send_buffer_size: u32,
+        strict: bool,
     ) -> Runner {
         Runner::new(async move {
             let notify = Arc::new(Notify::new());
@@ -96,6 +97,7 @@ impl TcpListenerRunner {
                 iface_ingress_tx_avail,
                 sockets,
                 socket_rx,
+                strict,
             ));
             tokio::select! {
                 r1 = &mut h1 => {
@@ -208,9 +210,15 @@ impl TcpListenerRunner {
         iface_ingress_tx_avail: Arc<AtomicBool>,
         mut sockets: HashMap<SocketHandle, SharedControl>,
         mut socket_rx: Receiver<TcpSocketCreation>,
+        strict: bool,
     ) -> std::io::Result<()> {
         let mut socket_set = SocketSet::new(vec![]);
+        let mut aborted = Vec::new();
         loop {
+            if strict {
+                // counted before the sockets are taken: every frame counted has its socket among them
+                device.admit_queued();
+            }
             while let Ok(TcpSocketCreation { control, socket }) = socket_rx.try_recv() {
                 let handle = socket_set.add(socket);
                 sockets.insert(handle, control);
@@ -225,6 +233,15 @@ impl TcpListenerRunner {
                 trace!("VirtDevice::poll costed {}", Instant::now() - before_poll);
             }
 
+            // a socket forgets its peer when its reset is out; a full queue keeps both for the next poll
+            aborted.retain(|&socket_handle| {
+                let waits = socket_set.get::<TcpSocket>(socket_handle).remote_endpoint().is_some();
+                if !waits {
+                    socket_set.remove(socket_handle);
+                }
+                waits
+            });
+
             let mut sockets_to_remove = Vec::new();
 
             for (socket_handle, control) in sockets.iter() {
@@ -236,10 +253,11 @@ impl TcpListenerRunner {
                     || (matches!(control.send_state, TcpSocketState::Closed)
                         && matches!(control.recv_state, TcpSocketState::Closed))
                 {
-                    if socket.state() != TcpState::Closed {
+                    let ended = socket.state() == TcpState::Closed;
+                    if !ended {
                         socket.abort();
                     }
-                    sockets_to_remove.push(socket_handle);
+                    sockets_to_remove.push((socket_handle, ended));
 
                     control.send_state = TcpSocketState::Closed;
                     control.recv_state = TcpSocketState::Closed;
@@ -334,16 +352,20 @@ impl TcpListenerRunner {
                 }
             }
 
-            for socket_handle in sockets_to_remove {
+            for (socket_handle, ended) in sockets_to_remove {
                 sockets.remove(&socket_handle);
-                socket_set.remove(socket_handle);
+                if strict && !ended {
+                    aborted.push(socket_handle);
+                } else {
+                    socket_set.remove(socket_handle);
+                }
             }
 
             if iface_ingress_tx_avail.swap(false, Ordering::AcqRel) {
                 tokio::task::yield_now().await;
             } else {
                 let poll_delay = iface.poll_delay(before_poll, &socket_set);
-                if poll_delay.is_none() && sockets.is_empty() && !device.ingress_pending() {
+                if poll_delay.is_none() && sockets.is_empty() && aborted.is_empty() && !device.ingress_pending() {
                     // No socket and no pending fragment: nothing here runs on a timer. What can change that (an
                     // ingress packet, the SYN that creates a socket) calls notify_one, and a notify sent while we
                     // were polling is kept as a permit. The 5 ms re-poll below woke the runtime ~200 times a second
@@ -378,9 +400,11 @@ impl TcpListener {
         mtu: usize,
         tcp_recv_buffer_size: u32,
         tcp_send_buffer_size: u32,
+        device_buffer_size: usize,
+        strict: bool,
     ) -> std::io::Result<(Runner, Self)> {
         let (mut device, iface_ingress_tx, iface_ingress_tx_avail) =
-            VirtualDevice::new(stack_tx, mtu);
+            VirtualDevice::new(stack_tx, mtu, device_buffer_size);
         let iface = Self::create_interface(&mut device)?;
 
         let (stream_tx, stream_rx) = channel(256);
@@ -395,6 +419,7 @@ impl TcpListener {
             HashMap::new(),
             tcp_recv_buffer_size,
             tcp_send_buffer_size,
+            strict,
         );
 
         Ok((runner, Self { stream_rx }))

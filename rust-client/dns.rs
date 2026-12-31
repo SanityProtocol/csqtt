@@ -219,6 +219,32 @@ async fn multi_tier_lookup(host: &str) -> Result<DnsAnswer> {
 }
 
 async fn system_lookup(host: &str) -> Result<DnsAnswer> {
+    // inside a packet tunnel nobody promises which way the system's own question goes: the network's resolvers are asked as any
+    // other, by a socket of ours
+    #[cfg(feature = "ios")]
+    return network_lookup(host, crate::dns_ask::network()).await;
+    #[cfg(not(feature = "ios"))]
+    asked_of_the_system(host).await
+}
+
+#[cfg(feature = "ios")]
+async fn network_lookup(host: &str, servers: &[SocketAddr]) -> Result<DnsAnswer> {
+    for &server in servers {
+        for record in [DNS_A_RECORD, DNS_AAAA_RECORD] {
+            let id = rand::random::<u16>();
+            let query = build_query(host, id, record)?;
+            match timeout(DNS_TIMEOUT, query_dns_server(server, query, id)).await {
+                Ok(Ok(answer)) if !answer.addresses.is_empty() => return Ok(answer),
+                Ok(Ok(_)) => {}
+                _ => break,
+            }
+        }
+    }
+    bail!("DNS-серверы сети не дали ответа для {host}")
+}
+
+#[cfg(not(feature = "ios"))]
+async fn asked_of_the_system(host: &str) -> Result<DnsAnswer> {
     let mut addresses = Vec::new();
     for address in tokio::net::lookup_host((host, 0))
         .await
@@ -309,7 +335,8 @@ async fn query_tier(
 }
 
 async fn query_dns_server(server: SocketAddr, query: Vec<u8>, query_id: u16) -> Result<DnsAnswer> {
-    let socket = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0))
+    let any = if server.is_ipv4() { IpAddr::V4(Ipv4Addr::UNSPECIFIED) } else { IpAddr::V6(Ipv6Addr::UNSPECIFIED) };
+    let socket = UdpSocket::bind((any, 0))
         .await
         .context("создание UDP-сокета DNS")?;
     socket
@@ -518,6 +545,22 @@ pub async fn resolve_socket(address: &str) -> Result<SocketAddr> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "ios")]
+    #[tokio::test]
+    async fn the_networks_resolver_answers_where_the_system_would() {
+        let silent = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let servers = [silent.local_addr().unwrap(), server.local_addr().unwrap()];
+        tokio::spawn(async move {
+            let mut query = [0u8; 512];
+            let (_, from) = server.recv_from(&mut query).await.unwrap();
+            server.send_to(&answer_packet(u16::from_be_bytes([query[0], query[1]])), from).await.unwrap();
+        });
+        let answer = network_lookup("vk.ru", &servers).await.unwrap();
+        assert_eq!(answer.addresses, [IpAddr::V4(Ipv4Addr::new(77, 88, 8, 8))]);
+        assert!(network_lookup("vk.ru", &[]).await.is_err());
+    }
 
     fn answer_packet(query_id: u16) -> Vec<u8> {
         let mut packet = Vec::new();

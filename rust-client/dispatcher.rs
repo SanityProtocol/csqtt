@@ -28,6 +28,11 @@ use tokio::{
 };
 use tokio_util::sync::CancellationToken;
 
+/// What a removed tun answers a write.
+#[cfg(all(unix, not(target_os = "ios")))]
+const REMOVED_TUN: i32 = libc::EBADFD;
+#[cfg(target_os = "ios")]
+const REMOVED_TUN: i32 = libc::EBADF;
 #[cfg(unix)]
 const TUN_RX_BURST: usize = 32;
 #[cfg(unix)]
@@ -803,6 +808,18 @@ impl Dispatcher {
         #[cfg(not(unix))]
         let _ = share_uds;
 
+        #[cfg(feature = "ios")]
+        if let Some(face) = crate::face::here() {
+            // the iPhone's packets come by the library's calls, in the TUN's place
+            let start = |name, task: std::pin::Pin<Box<dyn Future<Output = ()> + Send>>| {
+                spawn_critical(name, dispatcher.cancel.clone(), dispatcher.termination.clone(), task)
+            };
+            let up = start("iOS uplink", Box::pin(face.send_up(dispatcher.clone(), stats.clone())));
+            let down = start("iOS downlink", Box::pin(face.take_down(dispatcher.clone(), stats)));
+            dispatcher.tasks.lock().await.extend([up, down]);
+            return Ok((dispatcher, "0".to_owned()));
+        }
+
         if let Some(proxy) = proxy {
             // card p3-proxy-core: the SOCKS5 port in the TUN's place
             let start = |name, task: std::pin::Pin<Box<dyn Future<Output = ()> + Send>>| {
@@ -1232,7 +1249,7 @@ impl Dispatcher {
     }
 
     #[inline(always)]
-    fn is_forwardable_packet(slice: &[u8]) -> bool {
+    pub(crate) fn is_forwardable_packet(slice: &[u8]) -> bool {
         if slice.len() < 20 {
             return false;
         }
@@ -1541,7 +1558,7 @@ impl Dispatcher {
     #[inline(always)]
     fn inspect_domain_routing(&self, packet: &PacketBuf) {
         let config = self.domain_routing.load();
-        if !config.enabled && !config.ip_routing_enabled {
+        if !config.enabled && !config.ip_routing_enabled && !crate::sni::CALL_SERVICES_DIRECT {
             return;
         }
         let slice = packet.as_slice();
@@ -1551,15 +1568,16 @@ impl Dispatcher {
                 self.dns_domain_map
                     .learn_forced(&domain, &ips, &config.forced_domains);
             }
-            if config.enabled
-                && !ips.is_empty()
-                && crate::sni::is_direct_domain_mode(
-                    &domain,
-                    config.is_whitelist,
-                    config.template_domains,
-                    &config.direct_domains,
-                    &config.forced_domains,
-                )
+            if !ips.is_empty()
+                && (crate::sni::is_call_service(&domain)
+                    || config.enabled
+                        && crate::sni::is_direct_domain_mode(
+                            &domain,
+                            config.is_whitelist,
+                            config.template_domains,
+                            &config.direct_domains,
+                            &config.forced_domains,
+                        ))
             {
                 self.direct_ips.rcu(|current| {
                     let mut updated = (**current).clone();
@@ -1579,14 +1597,15 @@ impl Dispatcher {
             self.dns_domain_map.insert(ip, sni.to_string());
             self.dns_domain_map
                 .learn_forced(sni, &[ip], &config.forced_domains);
-            if config.enabled
-                && crate::sni::is_direct_domain_mode(
-                    sni,
-                    config.is_whitelist,
-                    config.template_domains,
-                    &config.direct_domains,
-                    &config.forced_domains,
-                )
+            if (crate::sni::is_call_service(sni)
+                || config.enabled
+                    && crate::sni::is_direct_domain_mode(
+                        sni,
+                        config.is_whitelist,
+                        config.template_domains,
+                        &config.direct_domains,
+                        &config.forced_domains,
+                    ))
                 && !self.direct_ips.load().contains(&ip)
             {
                 self.direct_ips.rcu(|current| {
@@ -1732,6 +1751,12 @@ impl Dispatcher {
     /// `counted`: see [Self::send_to_workers]
     async fn dispatch_from(&self, mut packet: PacketBuf, counted: bool) {
         self.inspect_domain_routing(&packet);
+        #[cfg(feature = "ios")]
+        if let Some(relay) = &self.direct_relay
+            && self.workers.load().is_empty()
+        {
+            relay.ask_past_the_tunnel();
+        }
         if let Some(relay) = &self.direct_relay
             && relay.try_handle(&packet).await
         {
@@ -1891,7 +1916,7 @@ impl Dispatcher {
                     // EBADFD: the system removed the share tun, which wakes a writer's write and not a waiting reader
                     Err(error)
                         if is_dead_tun_error(&error)
-                            || (shared && error.raw_os_error() == Some(libc::EBADFD)) =>
+                            || (shared && error.raw_os_error() == Some(REMOVED_TUN)) =>
                     {
                         crate::log_error!("[TUN] Запись TUN: дескриптор мёртв: {error}");
                         return;
@@ -2046,7 +2071,7 @@ impl Dispatcher {
 }
 
 #[inline(always)]
-fn strip_legacy_downlink_prefix(packet: &mut PacketBuf) {
+pub(crate) fn strip_legacy_downlink_prefix(packet: &mut PacketBuf) {
     const LEGACY_PREFIX_LEN: usize = 24;
     let bytes = packet.as_slice();
     if !is_ip_packet(bytes)

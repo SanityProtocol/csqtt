@@ -300,6 +300,30 @@ pub fn is_direct_domain(sni: &str, template_domains: bool, direct_domains: &Doma
     is_domain_in_list(sni_trimmed, direct_domains)
 }
 
+/// Android keeps VK's, VK Teams' and Dion's apps out of the tunnel their calls carry; iOS cannot by app, so there their names
+/// always go direct, whatever the rules say.
+pub const CALL_SERVICES_DIRECT: bool = cfg!(feature = "ios");
+
+static CALL_SERVICES: LazyLock<Domains> = LazyLock::new(|| {
+    [
+        "vk.com", "vk.ru", "vk.me", "vk.cc", "vk.link", "vk.team", "vk.company", "vk.design", "vk-apps.com", "vk-apps.ru",
+        "vk-cdn.me", "vk-cdn.net", "cdn-vk.ru", "vk-portal.net", "vk-analytics.ru", "vkcache.com", "vkgo.app", "vklive.app",
+        "vkmessenger.app", "vkmessenger.com", "vkontakte.ru", "vkuser.net", "vkuseraudio.com", "vkuseraudio.net",
+        "vkuseraudio.ru", "vkusercdn.ru", "vkuserlive.net", "vkuserphoto.ru", "vkuservideo.com", "vkuservideo.net",
+        "vkuservideo.ru", "vkvideo.ru", "mvk.com", "mycdn.me", "okcdn.ru", "userapi.com",
+        // VK Teams
+        "myteam.mail.ru", "myteam.vmailru.net",
+        "dion.vc",
+    ]
+    .map(str::to_owned)
+    .to_vec()
+    .into()
+});
+
+pub fn is_call_service(name: &str) -> bool {
+    CALL_SERVICES_DIRECT && is_domain_in_list(name, &CALL_SERVICES)
+}
+
 /// `forced_domains` are the `!domain` entries (M-31), stored without the `!`: they never go direct.
 pub fn is_direct_domain_mode(
     sni: &str,
@@ -481,7 +505,7 @@ impl DnsDomainMap {
 
     /// Remembers `ips` as forced-tunnel when `domain` is a `!domain`. Nothing to do for an empty list.
     pub fn learn_forced(&self, domain: &str, ips: &[IpAddr], forced_domains: &Domains) {
-        if forced_domains.is_empty() || ips.is_empty() || !is_domain_in_list(domain, forced_domains) {
+        if forced_domains.is_empty() || ips.is_empty() || is_call_service(domain) || !is_domain_in_list(domain, forced_domains) {
             return;
         }
         if let Ok(mut forced) = self.forced_ips.write() {
@@ -514,8 +538,15 @@ impl DnsDomainMap {
                     map.clear();
                 }
             }
-            map.insert(ip, (domain, Instant::now()));
+            if !Self::keeps_call_service(&map, &ip, &domain) {
+                map.insert(ip, (domain, Instant::now()));
+            }
         }
+    }
+
+    /// An address of the call services stays theirs when another name is seen on it.
+    fn keeps_call_service(map: &HashMap<IpAddr, (String, Instant)>, ip: &IpAddr, domain: &str) -> bool {
+        CALL_SERVICES_DIRECT && map.get(ip).is_some_and(|(held, _)| is_call_service(held)) && !is_call_service(domain)
     }
 
     pub fn insert_multiple(&self, ips: &[IpAddr], domain: &str) {
@@ -532,7 +563,9 @@ impl DnsDomainMap {
             }
             let d = domain.to_string();
             for &ip in ips {
-                map.insert(ip, (d.clone(), now));
+                if !Self::keeps_call_service(&map, &ip, domain) {
+                    map.insert(ip, (d.clone(), now));
+                }
             }
         }
     }
@@ -545,9 +578,10 @@ impl DnsDomainMap {
         }
     }
 
+    /// Forgets every name but the call services', which no rule turns off.
     pub fn clear(&self) {
         if let Ok(mut map) = self.entries.write() {
-            map.clear();
+            map.retain(|_, (domain, _)| is_call_service(domain));
         }
         self.clear_forced();
     }

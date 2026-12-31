@@ -1056,6 +1056,16 @@ async fn driver_loop(runtime: DriverRuntime) {
     }
 }
 
+/// iOS refuses a packet (ENOBUFS) while the interface's queue is full, where Linux waits or drops it: it is lost, as any may be on
+/// the way, and is no reason to end the stream.
+pub(crate) fn lost_if_full(sent: std::io::Result<usize>) -> std::io::Result<usize> {
+    match sent {
+        #[cfg(target_os = "ios")]
+        Err(error) if error.raw_os_error() == Some(libc::ENOBUFS) => Ok(0),
+        sent => sent,
+    }
+}
+
 #[derive(Default)]
 struct UdpReceiveErrors {
     count: u32,
@@ -1471,10 +1481,7 @@ async fn pump_native(
         }
         match outbound {
             TurnOutbound::Udp(socket) => {
-                socket
-                    .send(&control[..length])
-                    .await
-                    .context("TURN control UDP send")?;
+                lost_if_full(socket.send(&control[..length]).await).context("TURN control UDP send")?;
             }
             TurnOutbound::Stream(writer) => writer.write_control(&control[..length]).await?,
         }

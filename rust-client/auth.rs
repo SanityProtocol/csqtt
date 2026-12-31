@@ -464,7 +464,7 @@ impl VkAuth {
     }
 
     async fn vk_calls_path(&self, link: &str, stream_id: usize) -> Result<TurnCredentials> {
-        if std::env::var("VK_SKIP_VKCALLS").as_deref() == Ok("1") {
+        if crate::settings::var("VK_SKIP_VKCALLS").as_deref() == Some("1") {
             bail!("step=preflight kind=skipped: disabled by VK_SKIP_VKCALLS=1");
         }
         let profile = self.profile.clone();
@@ -1059,7 +1059,7 @@ fn load_credentials(client_ids: &[String]) -> Vec<VkCredentials> {
     if !from_ids.is_empty() {
         return from_ids;
     }
-    if let Ok(value) = std::env::var("CSQTT_VK_CREDENTIALS") {
+    if let Some(value) = crate::settings::var("CSQTT_VK_CREDENTIALS") {
         let parsed: Vec<_> = value
             .split(',')
             .filter_map(|pair| pair.trim().split_once(':'))

@@ -53,7 +53,7 @@ impl Sub for Instant {
     }
 }
 
-#[cfg(any(target_os = "linux", target_os = "android"))]
+#[cfg(any(target_os = "linux", target_os = "android", target_os = "ios"))]
 fn clock(id: libc::clockid_t) -> Duration {
     let mut time = libc::timespec { tv_sec: 0, tv_nsec: 0 };
     // SAFETY: `time` is a valid timespec for the call to fill; both clocks exist on every kernel the app runs on
@@ -64,16 +64,18 @@ fn clock(id: libc::clockid_t) -> Duration {
 }
 
 /// The clock the relay's deadlines are kept on: the one that counts the phone's sleep.
+#[cfg(target_os = "ios")]
+const RELAY_CLOCK: libc::clockid_t = libc::CLOCK_MONOTONIC_RAW;
 #[cfg(any(target_os = "linux", target_os = "android"))]
 const RELAY_CLOCK: libc::clockid_t = libc::CLOCK_BOOTTIME;
 
-#[cfg(any(target_os = "linux", target_os = "android"))]
+#[cfg(any(target_os = "linux", target_os = "android", target_os = "ios"))]
 fn boot_time() -> Duration {
     clock(RELAY_CLOCK)
 }
 
 /// Elsewhere (a desktop build of the core) nothing sleeps under the tunnel: the monotonic clock.
-#[cfg(not(any(target_os = "linux", target_os = "android")))]
+#[cfg(not(any(target_os = "linux", target_os = "android", target_os = "ios")))]
 fn boot_time() -> Duration {
     static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
     START.get_or_init(std::time::Instant::now).elapsed()
@@ -141,10 +143,14 @@ impl Naps {
 }
 
 /// Sees the phone's sleeps for the process: [`sleeps`] moves and `slept` is called with each one's length.
-#[cfg(any(target_os = "linux", target_os = "android"))]
+#[cfg(any(target_os = "linux", target_os = "android", target_os = "ios"))]
 pub(crate) async fn watch_sleep(slept: impl Fn(Duration)) {
-    // all the time the phone has slept so far: what the boot clock counted and the monotonic one did not
-    let asleep = || boot_time().saturating_sub(clock(libc::CLOCK_MONOTONIC));
+    // all the time the phone has slept so far: what the boot clock counted and the one that stands still in a sleep did not
+    #[cfg(target_os = "ios")]
+    let awake = libc::CLOCK_UPTIME_RAW;
+    #[cfg(not(target_os = "ios"))]
+    let awake = libc::CLOCK_MONOTONIC;
+    let asleep = || boot_time().saturating_sub(clock(awake));
     watch(SLEEP_SEEN, asleep, slept).await;
 }
 
@@ -218,7 +224,21 @@ fn boot_timer(period: Duration) -> std::io::Result<tokio::io::unix::AsyncFd<std:
     tokio::io::unix::AsyncFd::with_interest(timer, tokio::io::Interest::READABLE)
 }
 
-#[cfg(not(any(target_os = "linux", target_os = "android")))]
+/// iOS has no timer on the clock that counts the sleep: tokio's stands still in it and fires within a period of the wake.
+#[cfg(target_os = "ios")]
+async fn watch(period: Duration, asleep: impl Fn() -> Duration, slept: impl Fn(Duration)) {
+    let sleeps = sleeps_seen();
+    let mut naps = Naps::new(asleep());
+    loop {
+        tokio::time::sleep(period).await;
+        if let Some(gap) = naps.tick(asleep()) {
+            slept(gap);
+            sleeps.send_modify(|count| *count += 1);
+        }
+    }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "android", target_os = "ios")))]
 pub(crate) async fn watch_sleep(_slept: impl Fn(Duration)) {}
 
 #[cfg(test)]

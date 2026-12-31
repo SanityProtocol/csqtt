@@ -78,7 +78,7 @@ fn version_roll(install_key: &str, family: Family, total: u32) -> u32 {
 /// CSQTT_LOCALES (Android's `LocaleList`, most preferred first); a run without it (csq-socks, an old app) sends the
 /// Russian phone's.
 pub fn accept_language() -> String {
-    crate::vk_web::accept_language(&std::env::var(LOCALES_ENV).unwrap_or_default())
+    crate::vk_web::accept_language(&crate::settings::var(LOCALES_ENV).unwrap_or_default())
 }
 
 pub const LOCALES_ENV: &str = "CSQTT_LOCALES";

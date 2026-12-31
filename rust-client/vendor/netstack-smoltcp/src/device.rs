@@ -16,21 +16,25 @@ pub(super) struct VirtualDevice {
     in_buf: Receiver<Vec<u8>>,
     out_buf: Sender<AnyIpPktFrame>,
     mtu: usize,
+    /// The frames smoltcp may take now; None: all.
+    admitted: Option<usize>,
 }
 
 impl VirtualDevice {
     pub(super) fn new(
         iface_egress_tx: Sender<AnyIpPktFrame>,
         mtu: usize,
+        buffer_size: usize,
     ) -> (Self, Sender<Vec<u8>>, Arc<AtomicBool>) {
         let iface_ingress_tx_avail = Arc::new(AtomicBool::new(false));
-        let (iface_ingress_tx, iface_ingress_rx) = channel(2048);
+        let (iface_ingress_tx, iface_ingress_rx) = channel(buffer_size);
         (
             Self {
                 in_buf_avail: iface_ingress_tx_avail.clone(),
                 in_buf: iface_ingress_rx,
                 out_buf: iface_egress_tx,
                 mtu,
+                admitted: None,
             },
             iface_ingress_tx,
             iface_ingress_tx_avail,
@@ -44,6 +48,11 @@ impl VirtualDevice {
     pub(super) fn ingress_pending(&self) -> bool {
         !self.in_buf.is_empty()
     }
+
+    /// Until the next call smoltcp takes only the frames queued now.
+    pub(super) fn admit_queued(&mut self) {
+        self.admitted = Some(self.in_buf.len());
+    }
 }
 
 impl Device for VirtualDevice {
@@ -51,9 +60,15 @@ impl Device for VirtualDevice {
     type TxToken<'a> = VirtualTxToken<'a>;
 
     fn receive(&mut self, _timestamp: Instant) -> Option<(Self::RxToken<'_>, Self::TxToken<'_>)> {
+        if self.admitted == Some(0) {
+            return None;
+        }
         let Ok(permit) = self.out_buf.try_reserve() else {
             return None;
         };
+        if let Some(admitted) = &mut self.admitted {
+            *admitted -= 1;
+        }
 
         match self.in_buf.try_recv() {
             Ok(buffer) => Some((Self::RxToken { buffer }, Self::TxToken { permit })),
@@ -118,7 +133,7 @@ mod tests {
     fn receive_keeps_in_buf_packet_when_out_buf_is_full() {
         let (out_tx, mut out_rx) = channel::<AnyIpPktFrame>(1);
         let (mut device, ingress_tx, in_buf_avail)
-            = VirtualDevice::new(out_tx.clone(), 1500);
+            = VirtualDevice::new(out_tx.clone(), 1500, 2048);
 
         out_tx.try_send(vec![0u8; 4]).unwrap();
 
@@ -141,11 +156,28 @@ mod tests {
     }
 
     #[test]
+    fn a_frame_queued_after_the_count_waits_for_the_next() {
+        let (out_tx, _out_rx) = channel::<AnyIpPktFrame>(8);
+        let (mut device, ingress_tx, in_buf_avail) = VirtualDevice::new(out_tx, 1500, 2048);
+        ingress_tx.try_send(b"one".to_vec()).unwrap();
+        device.admit_queued();
+        ingress_tx.try_send(b"two".to_vec()).unwrap();
+        in_buf_avail.store(true, Ordering::Release);
+        let mut taken = || device.receive(Instant::from_millis(0)).map(|(rx, _tx)| rx.consume(|frame| frame.to_vec()));
+        assert_eq!(taken().as_deref(), Some(&b"one"[..]));
+        assert_eq!(taken(), None);
+        // the runner looks again at once
+        assert!(in_buf_avail.load(Ordering::Acquire));
+        device.admit_queued();
+        assert!(device.receive(Instant::from_millis(0)).is_some());
+    }
+
+    #[test]
     fn ingress_pending_while_a_kept_frame_waits_for_egress() {
         // the runner parks on its idle Notify only with nothing queued: a frame `receive` kept because egress was
         // full must hold it on the timed re-poll, or it waits for the next ingress packet
         let (out_tx, mut out_rx) = channel::<AnyIpPktFrame>(1);
-        let (mut device, ingress_tx, _in_buf_avail) = VirtualDevice::new(out_tx.clone(), 1500);
+        let (mut device, ingress_tx, _in_buf_avail) = VirtualDevice::new(out_tx.clone(), 1500, 2048);
         assert!(!device.ingress_pending());
         out_tx.try_send(vec![0u8; 4]).unwrap();
         ingress_tx.try_send(b"payload".to_vec()).unwrap();

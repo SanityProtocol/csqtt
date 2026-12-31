@@ -1,15 +1,67 @@
-use crate::packet::{PacketBuf, PacketPool};
+use crate::{
+    packet::{PacketBuf, PacketPool},
+    seats::{Seat, Seated, Seats, given_away},
+};
 use arc_swap::ArcSwap;
 use socket2::SockRef;
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
-use std::sync::{Arc, OnceLock, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::Duration;
 use tokio::sync::{Semaphore, mpsc};
 use tokio_util::sync::CancellationToken;
 
 const MAX_CONCURRENT_DNS_QUERIES: usize = 256;
-const MAX_UDP_SESSIONS: usize = 4096;
+
+/// What the relay may hold. A TCP connection has four buffers of `tcp_buffer` in the stack and two of `copy_buffer` between the
+/// stack and its socket; its packets wait in `queue`, then in the stack's own `stack_queue` (into it, before its device, out of it).
+struct Limits {
+    tcp_buffer: u32,
+    copy_buffer: usize,
+    queue: usize,
+    stack_queue: Option<usize>,
+    /// None: as many as come.
+    tcp_connections: Option<usize>,
+    udp_sessions: usize,
+    udp_buffer: usize,
+    /// Past the bound the session silent for longest is closed; else a new one goes through the tunnel.
+    udp_closes_oldest: bool,
+    /// netstack-smoltcp's `strict`: no connection is reset by chance, and one given away is told so.
+    strict: bool,
+}
+
+#[cfg(not(feature = "ios"))]
+const LIMITS: Limits = Limits {
+    tcp_buffer: 65536,
+    copy_buffer: 65536,
+    queue: 10000,
+    stack_queue: None,
+    tcp_connections: None,
+    udp_sessions: 4096,
+    udp_buffer: 65536,
+    udp_closes_oldest: false,
+    strict: false,
+};
+
+/// iOS ends a packet tunnel past about 50 MB, all its memory counted.
+#[cfg(feature = "ios")]
+const LIMITS: Limits = Limits {
+    tcp_buffer: 16 * 1024,
+    copy_buffer: 8 * 1024,
+    queue: 512,
+    stack_queue: Some(256),
+    tcp_connections: Some(200),
+    udp_sessions: 256,
+    // a longer datagram fits no packet of the pool and is lost with a larger buffer too
+    udp_buffer: crate::packet::PACKET_CAPACITY,
+    udp_closes_oldest: true,
+    strict: true,
+};
+
+struct UdpSession {
+    socket: Arc<tokio::net::UdpSocket>,
+    seat: Option<Arc<Seat>>,
+}
 
 /// Bounded capacity of the direct-relay → TUN inbound hand-off. Keeps a slow
 /// TUN writer from letting smoltcp/DNS egress grow without limit and starve the
@@ -93,7 +145,10 @@ pub static PRERESOLVE_DOMAINS: &[&str] = &[
 ];
 
 async fn resolve_direct_domain(domain: &str) -> Vec<IpAddr> {
-    if let Ok(addrs) = tokio::net::lookup_host((domain, 443)).await {
+    // on iOS the core's own DNS alone (dns.rs, system_lookup)
+    if !cfg!(feature = "ios")
+        && let Ok(addrs) = tokio::net::lookup_host((domain, 443)).await
+    {
         let list: Vec<IpAddr> = addrs.map(|sa| sa.ip()).collect();
         if !list.is_empty() {
             return list;
@@ -224,7 +279,10 @@ pub struct DirectRelay {
     inbound_tx: mpsc::Sender<PacketBuf>,
     direct_pkt_tx: tokio::sync::mpsc::Sender<Vec<u8>>,
     active_tcp: Arc<RwLock<HashMap<(SocketAddr, SocketAddr), std::time::Instant>>>,
-    udp_sessions: Arc<RwLock<HashMap<SocketAddr, Arc<tokio::net::UdpSocket>>>>,
+    udp_sessions: Arc<RwLock<HashMap<SocketAddr, Arc<UdpSession>>>>,
+    udp_seats: Option<Arc<Seats>>,
+    /// When no DNS server answered a question past the tunnel.
+    dns_silent: Arc<Mutex<Option<std::time::Instant>>>,
     preresolve_generation: Arc<std::sync::atomic::AtomicU64>,
     shutdown: CancellationToken,
 }
@@ -270,17 +328,20 @@ impl DirectRelay {
             });
         }
 
-        let (stack_res, runner, _udp_sock, tcp_listener) =
-            netstack_smoltcp::StackBuilder::default()
-                .enable_tcp(true)
-                .enable_udp(false)
-                .enable_icmp(false)
-                .mtu(1500)
-                .tcp_recv_buffer_size(65536)
-                .tcp_send_buffer_size(65536)
-                .stack_buffer_size(4096)
-                .tcp_buffer_size(4096)
-                .build()?;
+        let mut stack = netstack_smoltcp::StackBuilder::default()
+            .enable_tcp(true)
+            .enable_udp(false)
+            .enable_icmp(false)
+            .mtu(1500)
+            .tcp_recv_buffer_size(LIMITS.tcp_buffer)
+            .tcp_send_buffer_size(LIMITS.tcp_buffer)
+            .stack_buffer_size(LIMITS.stack_queue.unwrap_or(4096))
+            .tcp_buffer_size(LIMITS.stack_queue.unwrap_or(4096))
+            .strict(LIMITS.strict);
+        if let Some(size) = LIMITS.stack_queue {
+            stack = stack.device_buffer_size(size);
+        }
+        let (stack_res, runner, _udp_sock, tcp_listener) = stack.build()?;
 
         if let Some(runner) = runner {
             let shutdown = shutdown.clone();
@@ -297,7 +358,7 @@ impl DirectRelay {
         }
 
         let (mut stack_sink, mut stack_stream) = futures::StreamExt::split(stack_res);
-        let (direct_pkt_tx, mut direct_pkt_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(10000);
+        let (direct_pkt_tx, mut direct_pkt_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(LIMITS.queue);
 
         let shutdown_ingress = shutdown.clone();
         tokio::spawn(async move {
@@ -355,6 +416,7 @@ impl DirectRelay {
 
         if let Some(mut listener) = tcp_listener {
             let shutdown_listener = shutdown.clone();
+            let seats = LIMITS.tcp_connections.map(Seats::new);
             tokio::spawn(async move {
                 use futures::StreamExt;
                 loop {
@@ -362,7 +424,7 @@ impl DirectRelay {
                         _ = shutdown_listener.cancelled() => break,
                         accepted = listener.next() => accepted,
                     };
-                    let Some((mut client_stream, local_addr, remote_addr)) = accepted else {
+                    let Some((client_stream, local_addr, remote_addr)) = accepted else {
                         break;
                     };
                     let key = (local_addr, remote_addr);
@@ -370,8 +432,11 @@ impl DirectRelay {
                         guard.insert(key, std::time::Instant::now());
                     }
                     let active_tcp_conn = active_tcp_c.clone();
+                    let seats = seats.clone();
+                    let seat = seats.as_ref().map(|seats| seats.take());
+                    let mut client_stream = Seated { stream: client_stream, seat: seat.clone() };
 
-                    tokio::spawn(async move {
+                    let relayed = async move {
                         let connect_res = tokio::time::timeout(
                             Duration::from_secs(5),
                             tokio::net::TcpStream::connect(remote_addr),
@@ -391,8 +456,8 @@ impl DirectRelay {
                             let _ = tokio::io::copy_bidirectional_with_sizes(
                                 &mut client_stream,
                                 &mut server_stream,
-                                65536,
-                                65536,
+                                LIMITS.copy_buffer,
+                                LIMITS.copy_buffer,
                             )
                             .await;
 
@@ -411,6 +476,16 @@ impl DirectRelay {
                         }
 
                         drop(client_stream);
+                    };
+                    tokio::spawn(async move {
+                        // given away: both ends drop, and the stack resets the app's connection
+                        tokio::select! {
+                            _ = given_away(seat.as_ref()) => {}
+                            _ = relayed => {}
+                        }
+                        if let (Some(seats), Some(seat)) = (&seats, &seat) {
+                            seats.leave(seat);
+                        }
                         if let Ok(mut guard) = active_tcp_conn.write() {
                             guard.remove(&key);
                         }
@@ -446,6 +521,8 @@ impl DirectRelay {
             direct_pkt_tx,
             active_tcp,
             udp_sessions: Arc::new(RwLock::new(HashMap::new())),
+            udp_seats: LIMITS.udp_closes_oldest.then(|| Seats::new(LIMITS.udp_sessions)),
+            dns_silent: Arc::default(),
             preresolve_generation,
             shutdown,
         })
@@ -462,6 +539,10 @@ impl DirectRelay {
                     .store(Arc::new(std::collections::HashSet::new()));
             }
             self.dns_domain_map.clear();
+            if crate::sni::CALL_SERVICES_DIRECT {
+                // a call may be open: what goes direct ends direct
+                return;
+            }
             if let Ok(mut guard) = self.active_tcp.write() {
                 guard.clear();
             }
@@ -522,13 +603,21 @@ impl DirectRelay {
         self.direct_ips.load().contains(ip)
     }
 
-    fn forward_direct_packet(&self, slice: &[u8]) {
-        let _ = self.direct_pkt_tx.try_send(slice.to_vec());
+    /// No stream is up: a name's question has no other way, whoever was silent before.
+    #[cfg(feature = "ios")]
+    pub fn ask_past_the_tunnel(&self) {
+        if let Ok(mut silent) = self.dns_silent.lock() {
+            *silent = None;
+        }
+    }
+
+    fn forward_direct_packet(&self, slice: &[u8]) -> bool {
+        self.direct_pkt_tx.try_send(slice.to_vec()).is_ok()
     }
 
     pub async fn try_handle(&self, packet: &PacketBuf) -> bool {
         let config = self.domain_routing.load();
-        if !config.enabled && !config.ip_routing_enabled {
+        if !config.enabled && !config.ip_routing_enabled && !crate::sni::CALL_SERVICES_DIRECT {
             return false;
         }
         let slice = packet.as_slice();
@@ -536,6 +625,14 @@ impl DirectRelay {
         if let Some((domain, is_resp, _)) = crate::sni::parse_ip_packet_dns(slice)
             && !is_resp
         {
+            // asked past the tunnel: answered near the phone, and while no stream is up
+            // where nobody answers there, through the tunnel for a while
+            if crate::sni::is_call_service(&domain)
+                && self.dns_silent.lock().is_ok_and(|since| since.is_none_or(|since| since.elapsed() > Duration::from_secs(300)))
+            {
+                self.handle_dns_query(slice, &domain, true);
+                return true;
+            }
             let is_local_dns = crate::sni::extract_dst_addr(slice)
                 .map(|a| is_local_or_private_ip(&a.ip()))
                 .unwrap_or(false)
@@ -667,6 +764,16 @@ impl DirectRelay {
             }
         }
 
+        // a SYN sent again: the stack holds its connection and answers by itself. A second one with the same ends would take the
+        // first one's place in `active_tcp` with it when it is closed
+        // later than that it is a new connection, whose ports an old one had
+        #[cfg(feature = "ios")]
+        if protocol == 6
+            && self.active_tcp.read().is_ok_and(|active| active.get(&key).is_some_and(|last| last.elapsed() < Duration::from_secs(10)))
+        {
+            return true;
+        }
+
         let domain = self.dns_domain_map.get(&dst_ip);
         let verdict = crate::sni::evaluate_route(
             &dst_ip,
@@ -682,15 +789,18 @@ impl DirectRelay {
         );
 
         // A `!domain` wins over an IP cached as direct earlier, and over a direct name seen later on the
-        // same IP (M-31).
+        // same IP (M-31). The call services' names are no `!domain`; a site that shares their address may be one.
+        let call_service = domain.as_deref().is_some_and(crate::sni::is_call_service);
         let forced = config.enabled
             && !config.forced_domains.is_empty()
             && (self.dns_domain_map.is_forced(&dst_ip)
-                || domain
+                || !call_service && domain
                     .as_deref()
                     .is_some_and(|d| crate::sni::is_domain_in_list(d, &config.forced_domains)));
         let is_candidate_direct = if forced {
             false
+        } else if call_service {
+            true
         } else if self.is_direct_ip(&dst_ip) {
             if config.ip_routing_enabled && config.ip_is_whitelist && !config.ip_rules.is_empty() {
                 !config.ip_rules.iter().any(|r| r.matches(&dst_ip))
@@ -718,7 +828,12 @@ impl DirectRelay {
             if let Ok(mut guard) = self.active_tcp.write() {
                 guard.insert(key, std::time::Instant::now());
             }
-            self.forward_direct_packet(slice);
+            if !self.forward_direct_packet(slice) && LIMITS.strict {
+                // the queue is full: the SYN's next try starts anew
+                if let Ok(mut guard) = self.active_tcp.write() {
+                    guard.remove(&key);
+                }
+            }
             return true;
         }
 
@@ -747,7 +862,7 @@ impl DirectRelay {
         }
         let payload = &udp_slice[8..udp_len];
 
-        let existing_sock = {
+        let existing = {
             if let Ok(guard) = self.udp_sessions.read() {
                 guard.get(&src_addr).cloned()
             } else {
@@ -755,8 +870,8 @@ impl DirectRelay {
             }
         };
 
-        let sock = if let Some(s) = existing_sock {
-            s
+        let session = if let Some(session) = existing {
+            session
         } else {
             let bind_addr = if dst_addr.is_ipv6() {
                 "[::]:0"
@@ -769,7 +884,6 @@ impl DirectRelay {
             let socket_ref = socket2::SockRef::from(&new_sock);
             let _ = socket_ref.set_recv_buffer_size(262144);
             let _ = socket_ref.set_send_buffer_size(262144);
-            let new_sock = Arc::new(new_sock);
 
             let mut guard = match self.udp_sessions.write() {
                 Ok(guard) => guard,
@@ -777,17 +891,21 @@ impl DirectRelay {
             };
             let registered = if let Some(existing) = guard.get(&src_addr).cloned() {
                 Some(existing)
-            } else if guard.len() >= MAX_UDP_SESSIONS {
+            } else if self.udp_seats.is_none() && guard.len() >= LIMITS.udp_sessions {
                 return false;
             } else {
-                guard.insert(src_addr, new_sock.clone());
                 None
             };
 
             match registered {
                 Some(existing) => existing,
                 None => {
-                    let sock_clone = new_sock.clone();
+                    let seat = self.udp_seats.as_ref().map(|seats| seats.take());
+                    let session = Arc::new(UdpSession { socket: Arc::new(new_sock), seat });
+                    guard.insert(src_addr, session.clone());
+                    drop(guard);
+                    let session_clone = session.clone();
+                    let seats = self.udp_seats.clone();
                     let inbound_tx = self.inbound_tx.clone();
                     let pool = self.pool.clone();
                     let sessions = self.udp_sessions.clone();
@@ -796,15 +914,19 @@ impl DirectRelay {
                     let shutdown = self.shutdown.clone();
 
                     tokio::spawn(async move {
-                        let mut buf = vec![0u8; 65536];
+                        let mut buf = vec![0u8; LIMITS.udp_buffer];
                         loop {
                             let recv_res = tokio::select! {
                                 _ = shutdown.cancelled() => break,
+                                _ = given_away(session_clone.seat.as_ref()) => break,
                                 recv_res = tokio::time::timeout(
                                     Duration::from_secs(120),
-                                    sock_clone.recv_from(&mut buf),
+                                    session_clone.socket.recv_from(&mut buf),
                                 ) => recv_res,
                             };
+                            if let (Some(seat), Ok(Ok(_))) = (&session_clone.seat, &recv_res) {
+                                seat.used();
+                            }
 
                             match recv_res {
                                 Ok(Ok((len, remote_addr))) => {
@@ -842,22 +964,28 @@ impl DirectRelay {
                                 _ => break,
                             }
                         }
+                        if let (Some(seats), Some(seat)) = (&seats, &session_clone.seat) {
+                            seats.leave(seat);
+                        }
                         if let Ok(mut guard) = sessions.write() {
                             let is_current = guard
                                 .get(&client_addr)
-                                .is_some_and(|current| Arc::ptr_eq(current, &sock_clone));
+                                .is_some_and(|current| Arc::ptr_eq(current, &session_clone));
                             if is_current {
                                 guard.remove(&client_addr);
                             }
                         }
                     });
 
-                    new_sock
+                    session
                 }
             }
         };
 
-        sock.send_to(payload, dst_addr).await.is_ok()
+        if let Some(seat) = &session.seat {
+            seat.used();
+        }
+        crate::turn::lost_if_full(session.socket.send_to(payload, dst_addr).await).is_ok()
     }
 
     fn handle_dns_query(&self, slice: &[u8], domain: &str, is_direct: bool) {
@@ -888,6 +1016,7 @@ impl DirectRelay {
         let inbound_tx = self.inbound_tx.clone();
         let pool = self.pool.clone();
         let domain_name = domain.to_string();
+        let dns_silent = self.dns_silent.clone();
 
         let Ok(permit) = dns_query_slots().clone().try_acquire_owned() else {
             return;
@@ -902,14 +1031,30 @@ impl DirectRelay {
             let upstreams = [
                 SocketAddr::new(IpAddr::V4(Ipv4Addr::new(77, 88, 8, 8)), 53),
                 SocketAddr::new(IpAddr::V4(Ipv4Addr::new(77, 88, 8, 1)), 53),
+            ];
+            // a network that lets no other DNS through
+            #[cfg(feature = "ios")]
+            let upstreams = upstreams.iter().chain(crate::dns_ask::network());
+            #[cfg(not(feature = "ios"))]
+            let upstreams = upstreams.iter();
+            let upstreams = upstreams.copied().chain([
                 SocketAddr::new(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)), 53),
                 SocketAddr::new(IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8)), 53),
-            ];
+            ]);
             let mut resp_buf = [0u8; 4096];
             let mut resp_len = 0;
+            let mut asked = false;
+            #[cfg(feature = "ios")]
+            let socket6 = tokio::net::UdpSocket::bind("[::]:0").await.ok();
 
-            for &upstream in &upstreams {
-                if socket.send_to(&query_payload, upstream).await.is_ok()
+            for upstream in upstreams {
+                #[cfg(feature = "ios")]
+                let Some(socket) = (if upstream.is_ipv6() { socket6.as_ref() } else { Some(&socket) }) else {
+                    continue;
+                };
+                let sent = socket.send_to(&query_payload, upstream).await.is_ok();
+                asked |= sent;
+                if sent
                     && let Ok(Ok((n, _))) = tokio::time::timeout(
                         Duration::from_millis(600),
                         socket.recv_from(&mut resp_buf),
@@ -921,6 +1066,10 @@ impl DirectRelay {
                 }
             }
 
+            if let Ok(mut silent) = dns_silent.lock() {
+                // with no network nobody was asked
+                *silent = (asked && resp_len == 0).then(std::time::Instant::now);
+            }
             if resp_len == 0 {
                 return;
             }
@@ -1627,5 +1776,197 @@ mod tests {
 
         let loaded = direct_ips.load();
         assert!(loaded.contains(&dynamic_ip));
+    }
+
+    /// The relay with no rule on, its packets to the phone, and a SYN from the phone's `port` to `target`.
+    #[cfg(feature = "ios")]
+    struct Phone {
+        relay: DirectRelay,
+        pool: Arc<PacketPool>,
+        inbound: mpsc::Receiver<PacketBuf>,
+    }
+
+    #[cfg(feature = "ios")]
+    impl Phone {
+        fn new(rules: crate::dispatcher::DomainRoutingConfig) -> Self {
+            let pool = PacketPool::new(2048);
+            let (inbound_tx, inbound) = mpsc::channel(2048);
+            let relay = DirectRelay::new(
+                Arc::new(ArcSwap::from_pointee(rules)),
+                Arc::new(ArcSwap::from_pointee(std::collections::HashSet::new())),
+                Arc::new(crate::sni::DnsDomainMap::default()),
+                pool.clone(),
+                inbound_tx,
+            )
+            .expect("smoltcp test stack must initialize");
+            Self { relay, pool, inbound }
+        }
+
+        async fn syn(&self, port: u16, target: SocketAddr) -> bool {
+            let syn = build_tcp_packet(SocketAddr::from(([10, 66, 67, 2], port)), target, 1000, 0, 0x02, &[]).unwrap();
+            let mut packet = self.pool.try_acquire().unwrap();
+            packet.extend_tail(syn.len()).unwrap().copy_from_slice(&syn);
+            self.relay.try_handle(&packet).await
+        }
+
+        /// A SYN of a connection the rules sent here already, so `target` may be this machine.
+        fn direct_syn(&self, port: u16, target: SocketAddr) {
+            let syn = build_tcp_packet(SocketAddr::from(([10, 66, 67, 2], port)), target, 1000, 0, 0x02, &[]).unwrap();
+            self.relay.forward_direct_packet(&syn);
+        }
+
+        /// The flags of what came for each of the phone's ports, until nothing comes for `quiet`.
+        async fn answers(&mut self, quiet: Duration) -> HashMap<u16, Vec<u8>> {
+            let mut answers: HashMap<u16, Vec<u8>> = HashMap::new();
+            while let Ok(Some(packet)) = tokio::time::timeout(quiet, self.inbound.recv()).await {
+                let bytes = packet.as_slice();
+                answers.entry(u16::from_be_bytes([bytes[22], bytes[23]])).or_default().push(bytes[33]);
+            }
+            answers
+        }
+    }
+
+    #[cfg(feature = "ios")]
+    #[tokio::test]
+    async fn the_call_services_go_direct_whatever_the_rules_say() {
+        use crate::dispatcher::DomainRoutingConfig;
+        let service: SocketAddr = "192.0.2.20:443".parse().unwrap();
+        let other: SocketAddr = "192.0.2.21:443".parse().unwrap();
+        let forced = DomainRoutingConfig {
+            enabled: true,
+            forced_domains: vec!["vk.com".to_owned(), "site.example".to_owned()].into(),
+            ..DomainRoutingConfig::default()
+        };
+        let only_these = DomainRoutingConfig {
+            enabled: true,
+            is_whitelist: true,
+            direct_domains: vec!["vk.com".to_owned(), "site.example".to_owned()].into(),
+            ip_routing_enabled: true,
+            ip_is_whitelist: true,
+            ip_rules: vec![crate::sni::IpRule::Cidr("192.0.2.0".parse().unwrap(), 24)].into(),
+            ..DomainRoutingConfig::default()
+        };
+        for (name, rules) in [("none", DomainRoutingConfig::default()), ("forced", forced), ("only these", only_these)] {
+            let phone = Phone::new(rules);
+            phone.relay.dns_domain_map.insert(service.ip(), "Sun9-1.VK.com".to_owned());
+            phone.relay.dns_domain_map.insert(other.ip(), "site.example".to_owned());
+            assert!(phone.syn(40000, service).await, "{name}");
+            assert!(!phone.syn(40001, other).await, "{name}");
+            // another name on the same address does not take it
+            phone.relay.dns_domain_map.insert(service.ip(), "site.example".to_owned());
+            phone.relay.dns_domain_map.insert_multiple(&[service.ip()], "site.example");
+            assert!(phone.syn(40003, service).await, "{name}, shared address");
+            if name == "forced" {
+                // but a site the user keeps in the tunnel does; `!vk.com` does not
+                let ip = [service.ip()];
+                let rules = ["vk.com".to_owned(), "site.example".to_owned()].to_vec().into();
+                phone.relay.dns_domain_map.learn_forced("vk.com", &ip, &rules);
+                assert!(phone.syn(40004, service).await);
+                phone.relay.dns_domain_map.learn_forced("site.example", &ip, &rules);
+                assert!(!phone.syn(40005, service).await);
+            }
+            // the rules turned off forget the other names, never these, and leave open connections alone
+            phone.relay.sync_domain_routing(&DomainRoutingConfig::default());
+            assert!(phone.syn(40002, service).await, "{name}, off");
+            assert!(phone.relay.dns_domain_map.get(&other.ip()).is_none());
+            assert!(phone.relay.active_tcp.read().unwrap().contains_key(&(SocketAddr::from(([10, 66, 67, 2], 40000)), service)), "{name}");
+        }
+    }
+
+    #[cfg(feature = "ios")]
+    #[tokio::test]
+    async fn the_phones_question_for_a_call_service_stays_out_of_the_tunnel() {
+        let phone = Phone::new(Default::default());
+        let ask = async |name: &str| {
+            let mut query = vec![0, 7, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0];
+            for label in name.split('.') {
+                query.push(label.len() as u8);
+                query.extend_from_slice(label.as_bytes());
+            }
+            query.extend_from_slice(&[0, 0, 1, 0, 1]);
+            let bytes = build_udp_packet("10.66.67.2:5353".parse().unwrap(), "10.66.67.1:53".parse().unwrap(), &query).unwrap();
+            let mut packet = phone.pool.try_acquire().unwrap();
+            packet.extend_tail(bytes.len()).unwrap().copy_from_slice(&bytes);
+            phone.relay.try_handle(&packet).await
+        };
+        assert!(ask("login.vk.com").await);
+        assert!(!ask("site.example").await);
+        // nobody answers there: through the tunnel
+        *phone.relay.dns_silent.lock().unwrap() = Some(std::time::Instant::now());
+        assert!(!ask("login.vk.com").await);
+        phone.relay.ask_past_the_tunnel();
+        assert!(ask("login.vk.com").await);
+    }
+
+    #[cfg(feature = "ios")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_syn_sent_again_makes_no_second_connection() {
+        let target: SocketAddr = "192.0.2.25:443".parse().unwrap();
+        let mut phone = Phone::new(Default::default());
+        phone.relay.dns_domain_map.insert(target.ip(), "vk.com".to_owned());
+        assert!(phone.syn(44000, target).await && phone.syn(44000, target).await);
+        assert_eq!(phone.answers(Duration::from_millis(200)).await, HashMap::from([(44000, vec![0x12])]));
+    }
+
+    #[cfg(feature = "ios")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn no_connection_is_reset_because_its_socket_came_later() {
+        let site = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let target = site.local_addr().unwrap();
+        // every round's connections keep their files till the test ends
+        crate::proxy::more_files();
+        for round in 0..15 {
+            let mut phone = Phone::new(Default::default());
+            for port in 0..100 {
+                phone.direct_syn(41000 + port, target);
+            }
+            let answers = phone.answers(Duration::from_millis(100)).await;
+            let reset = answers.values().filter(|flags| flags.iter().any(|flags| flags & 0x04 != 0)).count();
+            assert_eq!((answers.len(), reset), (100, 0), "round {round}");
+        }
+    }
+
+    #[cfg(feature = "ios")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn one_connection_too_many_resets_the_one_silent_for_longest() {
+        let most = LIMITS.tcp_connections.unwrap() as u16;
+        let site = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let target = site.local_addr().unwrap();
+        let mut phone = Phone::new(Default::default());
+        phone.direct_syn(42000, target);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        for port in 1..most {
+            phone.direct_syn(42000 + port, target);
+        }
+        let reset = |answers: HashMap<u16, Vec<u8>>| -> Vec<u16> {
+            answers.into_iter().filter(|(_, flags)| flags.iter().any(|flags| flags & 0x04 != 0)).map(|(port, _)| port).collect()
+        };
+        assert_eq!(reset(phone.answers(Duration::from_millis(200)).await), Vec::<u16>::new());
+        phone.direct_syn(42000 + most, target);
+        assert_eq!(reset(phone.answers(Duration::from_millis(300)).await), [42000]);
+    }
+
+    #[cfg(feature = "ios")]
+    #[tokio::test]
+    async fn one_exchange_too_many_closes_the_one_silent_for_longest() {
+        let phone = Phone::new(Default::default());
+        // nobody listens there: the answers do not matter, the sessions do
+        let target: SocketAddr = "192.0.2.24:9".parse().unwrap();
+        let from = |port: u16| SocketAddr::from(([10, 66, 67, 2], port));
+        let send = async |port: u16| {
+            let packet = build_udp_packet(from(port), target, b"x").unwrap();
+            phone.relay.handle_direct_udp_packet(&packet, from(port), target).await;
+        };
+        send(43000).await;
+        send(43001).await;
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        send(43000).await;
+        for port in 2..=LIMITS.udp_sessions as u16 {
+            send(43000 + port).await;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let sessions = phone.relay.udp_sessions.read().unwrap();
+        assert_eq!(sessions.len(), LIMITS.udp_sessions);
+        assert!(sessions.contains_key(&from(43000)) && !sessions.contains_key(&from(43001)));
     }
 }

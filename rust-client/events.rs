@@ -25,7 +25,7 @@ pub struct Events {
 
 impl Events {
     pub fn from_env() -> Self {
-        Self::new(std::env::var("CSQTT_EVENTS").as_deref() == Ok("1"))
+        Self::new(crate::settings::var("CSQTT_EVENTS").as_deref() == Some("1"))
     }
 
     pub(crate) fn new(enabled: bool) -> Self {

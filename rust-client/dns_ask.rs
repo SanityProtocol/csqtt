@@ -33,6 +33,12 @@ pub fn set_network(list: &str) {
     let _ = NETWORK.set(resolvers(list));
 }
 
+/// For the names the core looks up itself, on iOS (dns.rs, system_lookup).
+#[cfg(feature = "ios")]
+pub fn network() -> &'static [SocketAddr] {
+    NETWORK.get().map_or(&[], Vec::as_slice)
+}
+
 fn resolvers(list: &str) -> Vec<SocketAddr> {
     let addresses = list.split(',').filter_map(|address| address.trim().parse::<IpAddr>().ok());
     addresses.filter(|address| !address.is_loopback() && !address.is_unspecified()).take(MOST_OWN).map(|address| SocketAddr::new(address, 53)).collect()

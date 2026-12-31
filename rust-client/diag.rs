@@ -142,7 +142,7 @@ pub struct Diagnostics {
 
 impl Diagnostics {
     pub fn from_env() -> Option<Arc<Self>> {
-        Self::from_value(std::env::var("CSQTT_DIAGNOSTICS").ok().as_deref())
+        Self::from_value(crate::settings::var("CSQTT_DIAGNOSTICS").as_deref())
     }
 
     fn from_value(value: Option<&str>) -> Option<Arc<Self>> {

@@ -310,7 +310,7 @@ impl Relay {
     async fn send(&mut self, wire: &[u8]) -> Result<()> {
         match &self.outbound {
             TurnOutbound::Udp(socket) => {
-                socket.send(wire).await?;
+                crate::turn::lost_if_full(socket.send(wire).await)?;
             }
             TurnOutbound::Stream(writer) => writer.write_control(wire).await?,
         }
