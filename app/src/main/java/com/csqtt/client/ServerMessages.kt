@@ -14,7 +14,8 @@ import com.csqtt.client.ui.design.Tone
 import org.json.JSONArray
 import org.json.JSONObject
 import java.text.SimpleDateFormat
-import java.util.Calendar
+import java.time.Instant
+import java.time.ZoneId
 import java.util.Date
 import java.util.Locale
 
@@ -231,10 +232,8 @@ internal object MessageTimes {
         }
     }
 
-    private fun dayNumber(ms: Long): Long {
-        val c = Calendar.getInstance().apply { timeInMillis = ms }
-        return c.get(Calendar.YEAR) * 1000L + c.get(Calendar.DAY_OF_YEAR)
-    }
+    /** The calendar's own count of days, in the phone's time zone: the day after 31 December is one more. */
+    private fun dayNumber(ms: Long): Long = Instant.ofEpochMilli(ms).atZone(ZoneId.systemDefault()).toLocalDate().toEpochDay()
 }
 
 /**
