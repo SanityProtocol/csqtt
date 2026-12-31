@@ -426,8 +426,16 @@ impl Guests {
     /// the guest joins the NEXT working link, which then carries the run; none left: no other login. A Dion room's guests
     /// land on different relays (D-M4), and a guest of one's own call makes a new call: a new guest is enough.
     ///
-    /// Not `onward`: the link that carries the run is the one the server answered through, and another guest joins it.
+    /// Not `onward` (card p3-one-group): the run works on the link that carries it, and another guest joins that one, for a whole
+    /// login where its groups had half of one each. A link dead by now is a refusal, not said to the app: it would make a new
+    /// room and start the run again.
     async fn other(&self, onward: bool) -> Result<Option<TurnCredentials>, GuestError> {
+        if !onward && let Some(links) = self.links.as_ref() {
+            let Some(index) = links.place() else {
+                return Ok(None);
+            };
+            return self.guest(Some(&links.links[index])).await.map(Some);
+        }
         let Some(links) = self.links.as_ref().filter(|_| onward && !self.dion) else {
             return self.mint().await.map(Some);
         };
@@ -2214,6 +2222,12 @@ pub(crate) mod tests {
         assert!(!one.has_others());
         assert!(one.other(true).await.unwrap().is_none());
         assert_eq!(teams.steps().len(), before, "the only link was joined again");
+        // the run works: a silent group's new guest joins the only link, and a link that died is a refusal alone
+        assert!(one.other(false).await.unwrap().is_some());
+        let said = events.captured().len();
+        teams.answer("vchat.joinConversationByLink", 200, json!({"error_code": 951, "error_msg": "Call not found"}));
+        assert!(one.other(false).await.is_err());
+        assert_eq!(events.captured().len(), said, "the app was told");
         assert!(!cancel.is_cancelled());
         assert!(errors(&events).is_empty(), "{:?}", errors(&events));
     }

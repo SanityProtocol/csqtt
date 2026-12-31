@@ -156,7 +156,9 @@ impl ServerLogins {
     pub fn replace(&self, logins: &Logins) {
         let groups = turn_logins::usable(logins, now_secs());
         let mut held = self.held.lock().unwrap_or_else(|error| error.into_inner());
-        held.taken = vec![0; groups.len()];
+        // a group's same ones again (every connect brings them): its next is still its next (card p3-one-group)
+        let taken = groups.iter().enumerate().map(|(index, group)| if held.groups.get(index) == Some(group) { held.taken[index] } else { 0 }).collect();
+        held.taken = taken;
         held.groups = groups;
         held.no_dns = logins.no_dns;
     }
@@ -465,6 +467,10 @@ mod tests {
         assert_eq!(&*two.other(1).unwrap().unwrap().username, "a2");
         assert!(two.other(2).unwrap().is_none(), "a group's one login is no other");
         assert!(two.other(3).unwrap().is_none());
+        // a connect brings the same logins, and a group more: the next is not the one the group holds
+        assert_eq!(&*two.take(0).unwrap().username, "a1");
+        two.replace(&logins(vec![vec![login("a1", far), login("a2", far)], vec![login("b2", far)], vec![login("c1", far)]]));
+        assert_eq!(&*two.other(1).unwrap().unwrap().username, "a2");
         let one = held(vec![vec![login("old", now_secs() - 1), login("a", far)]]);
         assert!(!one.has_others());
         assert!(one.other(1).unwrap().is_none());

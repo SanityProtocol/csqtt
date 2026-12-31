@@ -23,9 +23,9 @@
 //! - **Another call** (card p3-silent-start): a relay may work and still pass nothing back from the server, and every new
 //!   allocation of the run's logins may land on it again. So a START nobody answered — no stream of the run ever had a
 //!   session — takes new logins [`CHANGE_AFTER`] into the wait, then on [`change_gap`]'s growing gaps: one stream asks for
-//!   them, the others go on trying as before, and what it got is tried first, once on each of its relays. The server
-//!   answered through them: the sets that are still silent take new ones too, once ([`login_is_silent`]). A run that had a
-//!   session waits on its own logins.
+//!   them, the others go on trying as before, and what it got is tried first, once on each of its relays. A run that had a
+//!   session waits on its own logins. A group that stays silent while another has its session takes other logins on
+//!   [`group_gap`]'s gaps (card p3-one-group, `worker::GroupCredentials::replace_silent`).
 //! - **The run's word** `waiting` goes to the app in every STATS line.
 //!
 //! One core, one run: the words are the process's, as `call_traffic`'s.
@@ -72,7 +72,17 @@ const HEAD_START: Duration = Duration::from_secs(3);
 
 /// The gap after change number `made`.
 pub fn change_gap(made: u32) -> Duration {
-    CHANGE_GAPS.get(made.saturating_sub(1) as usize).copied().unwrap_or(CHANGE_GAP_LATER)
+    gap_after(made, CHANGE_GAP_LATER)
+}
+
+/// Card p3-one-group: the same for a group that stays silent while the run has its session, then once an hour: the tunnel is
+/// up, and a limit VK sets for the asking would cost the groups that work.
+pub fn group_gap(made: u32) -> Duration {
+    gap_after(made, Duration::from_secs(3_600))
+}
+
+fn gap_after(made: u32, later: Duration) -> Duration {
+    CHANGE_GAPS.get(made.saturating_sub(1) as usize).copied().unwrap_or(later)
 }
 
 /// Why the run waits.
@@ -141,11 +151,10 @@ struct Run {
     /// the run's pause, given by the watcher's start (tests have none: never paused)
     paused: OnceLock<Arc<PauseGate>>,
     /// card p3-silent-start: whether the run's calls have other logins to give (main's word), whether any stream ever had a
-    /// session, the changes of logins ordered so far, and the change whose logins the server answered through
+    /// session, and the changes of logins ordered so far
     has_others: AtomicBool,
     had_session: AtomicBool,
     changes: AtomicU32,
-    answered_change: AtomicU32,
     /// tests: the roll calls the watcher started (M1's count)
     #[cfg(test)]
     roll_calls: std::sync::atomic::AtomicU64,
@@ -162,7 +171,6 @@ impl Run {
             has_others: AtomicBool::new(false),
             had_session: AtomicBool::new(false),
             changes: AtomicU32::new(0),
-            answered_change: AtomicU32::new(NOT_CHANGED),
             #[cfg(test)]
             roll_calls: std::sync::atomic::AtomicU64::new(0),
         }
@@ -221,18 +229,6 @@ pub fn set_has_others(has: bool) {
     with_run(|run| run.has_others.store(has, Ordering::Release));
 }
 
-/// `Run::answered_change` of a run that is not answered yet, or was before any change.
-const NOT_CHANGED: u32 = u32::MAX;
-
-/// Whether logins the change `login` brought (0: none did), silent just now, are to be replaced: the server answered this
-/// start, once logins were changed, through others.
-pub fn login_is_silent(login: u32) -> bool {
-    with_run(|run| {
-        let answered = run.answered_change.load(Ordering::Acquire);
-        answered != NOT_CHANGED && answered != login
-    })
-}
-
 /// The run's server is gone (or going): every stream ends its session and waits. Said once a wait. `relay`: the relay of
 /// the stream that says so, as «Логи» names it.
 pub fn gone(cause: Cause, relay: &str) {
@@ -270,8 +266,8 @@ pub fn gone(cause: Cause, relay: &str) {
 /// handshake began before it: a stopping server's last answer to a session it was making says nothing of the server that
 /// comes back (review A's F3; that session then ends for the wait at once, its select reading the run's word). After a roll
 /// call or a silent start, a handshake answered at all is the server alive.
-/// `login`: the number of the change that brought the stream's logins (0: none did); `relay`: its relay, as «Логи» names it.
-pub fn heard(handshake_started: Instant, login: u32, relay: &str) {
+/// `relay`: the stream's relay, as «Логи» names it.
+pub fn heard(handshake_started: Instant, relay: &str) {
     let mut first = false;
     let waited = with_run(|run| {
         first = !run.had_session.swap(true, Ordering::AcqRel);
@@ -284,9 +280,6 @@ pub fn heard(handshake_started: Instant, login: u32, relay: &str) {
         }
         let began = std::mem::take(&mut *wait).began;
         drop(wait);
-        if first && run.changes.load(Ordering::Acquire) > 0 {
-            run.answered_change.store(login, Ordering::Release);
-        }
         run.waiting.send_replace(false);
         run.changed.notify_waiters();
         Some(began.map_or(Duration::ZERO, |began| crate::clock::Instant::now().saturating_duration_since(began)))
@@ -308,7 +301,6 @@ pub fn reset() {
         run.has_others.store(false, Ordering::Release);
         run.had_session.store(false, Ordering::Release);
         run.changes.store(0, Ordering::Release);
-        run.answered_change.store(NOT_CHANGED, Ordering::Release);
         run.roll_calls.store(0, Ordering::Relaxed);
     });
 }
@@ -882,7 +874,7 @@ mod tests {
     async fn a_wait_begins_once_and_ends_at_the_first_tunconf() {
         reset();
         assert!(!waiting());
-        heard(Instant::now(), 0, "");
+        heard(Instant::now(), "");
         assert!(!waiting(), "a TUNCONF of a run that does not wait changes nothing");
         let start = Instant::now();
         gone(Cause::Notice, "");
@@ -891,13 +883,13 @@ mod tests {
         tokio::time::advance(Duration::from_millis(500)).await;
         gone(Cause::Silent, "");
         assert_eq!(next_try(), Some(start + FIRST_TRY_AFTER_NOTICE), "a second word begins no second wait");
-        heard(Instant::now(), 0, "");
+        heard(Instant::now(), "");
         assert!(!waiting());
         assert_eq!(next_try(), None);
         let again = Instant::now();
         gone(Cause::StartSilent, "");
         assert_eq!(next_try(), Some(again + FIRST_TRY));
-        heard(Instant::now(), 0, "");
+        heard(Instant::now(), "");
     }
 
     /// One try at a time; a failed one sets the next 4 s on (and a little), 30 s once the wait is 2 minutes old; every
@@ -930,7 +922,7 @@ mod tests {
         assert!(matches!(claim(Instant::now(), 0), Claim::Mine(_)));
         drop(TryTicket { settled: false, more: false });
         assert!(matches!(claim(Instant::now(), 0), Claim::Mine(_)), "a dropped try frees the turn at once");
-        heard(Instant::now(), 0, "");
+        heard(Instant::now(), "");
         assert!(matches!(claim(Instant::now(), 0), Claim::Back));
     }
 
@@ -968,12 +960,12 @@ mod tests {
         }
         assert_eq!(started.elapsed(), Duration::ZERO, "at once, not at the schedule's time");
         // another stream got its TUNCONF: this one's turn is back
-        heard(Instant::now(), 0, "");
+        heard(Instant::now(), "");
         assert!(matches!(turn(&demand, &cancel, 0, 1).await, Turn::Back));
         gone(Cause::Silent, "");
         cancel.cancel();
         assert!(matches!(turn(&demand, &cancel, 0, 1).await, Turn::Stop));
-        heard(Instant::now(), 0, "");
+        heard(Instant::now(), "");
     }
 
     /// After the server's notice, an answer to a handshake begun before it (a stopping server's last) ends no wait; one begun
@@ -984,15 +976,15 @@ mod tests {
         let before = Instant::now();
         tokio::time::advance(Duration::from_millis(300)).await;
         gone(Cause::Notice, "");
-        heard(before, 0, "");
+        heard(before, "");
         assert!(waiting(), "a stopping server's answer to a session begun before its notice ended the wait");
         tokio::time::advance(FIRST_TRY_AFTER_NOTICE).await;
-        heard(Instant::now(), 0, "");
+        heard(Instant::now(), "");
         assert!(!waiting());
         let before = Instant::now();
         tokio::time::advance(Duration::from_millis(300)).await;
         gone(Cause::Silent, "");
-        heard(before, 0, "");
+        heard(before, "");
         assert!(!waiting(), "after a roll call a handshake answered at all is the server alive");
     }
 
@@ -1029,7 +1021,7 @@ mod tests {
             _ => panic!("the try at once when resumed"),
         }
         assert_eq!(started.elapsed(), Duration::ZERO, "at once, not at the schedule's time");
-        heard(Instant::now(), 0, "");
+        heard(Instant::now(), "");
     }
 
     /// The watcher's eye: a stream heard the server when its count moved or it is a session made since; one gone, or
@@ -1099,7 +1091,7 @@ mod tests {
         assert!(silent_start(hour, 1, true).await.0.is_empty(), "a run with no other calls");
         reset();
         set_has_others(true);
-        heard(Instant::now(), 0, "");
+        heard(Instant::now(), "");
         assert!(silent_start(hour, 1, true).await.0.is_empty(), "a run that had a session");
         for cause in [Cause::Silent, Cause::Notice] {
             reset();
@@ -1151,35 +1143,6 @@ mod tests {
         assert!(matches!(claim(Instant::now(), 0), Claim::Later(None)), "they wait for the next try's time");
         drop(newest);
         assert!(matches!(claim(Instant::now(), 0), Claim::Mine(false)), "a stream that is gone held the others up");
-        reset();
-    }
-
-    /// The server answered through changed logins: any others that are silent are replaced, an earlier change's too.
-    #[tokio::test(start_paused = true)]
-    async fn logins_the_server_did_not_answer_through_are_replaced() {
-        reset();
-        set_has_others(true);
-        assert!(!login_is_silent(0));
-        gone(Cause::StartSilent, "");
-        tokio::time::advance(CHANGE_AFTER).await;
-        assert!(matches!(claim(Instant::now(), 0), Claim::Change(1)));
-        assert!(!login_is_silent(0), "nobody answered yet");
-        heard(Instant::now(), 2, "");
-        assert!(login_is_silent(0) && login_is_silent(1));
-        assert!(!login_is_silent(2));
-        // answered through the start's own after a change: the change's are the ones to replace
-        reset();
-        set_has_others(true);
-        gone(Cause::StartSilent, "");
-        tokio::time::advance(CHANGE_AFTER).await;
-        assert!(matches!(claim(Instant::now(), 0), Claim::Change(1)));
-        heard(Instant::now(), 0, "");
-        assert!(login_is_silent(1) && !login_is_silent(0));
-        // answered through the start's own logins: nothing is replaced
-        reset();
-        gone(Cause::StartSilent, "");
-        heard(Instant::now(), 0, "");
-        assert!(!login_is_silent(0));
         reset();
     }
 

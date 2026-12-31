@@ -1855,7 +1855,7 @@ async fn run_allocated_session(
             }
         };
         // card p3-server-gone: the server answered — a run that waited has it back
-        crate::server_watch::heard(handshake_started, config.login, &relay);
+        crate::server_watch::heard(handshake_started, &relay);
         drop(ticket);
         if let Some(target) = &runtime.target_workers
             && config.id > target.load(Ordering::Acquire)
