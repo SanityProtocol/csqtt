@@ -557,6 +557,8 @@ internal object ShareManager {
 
     private fun granted(permission: String) = ContextCompat.checkSelfPermission(app, permission) == PackageManager.PERMISSION_GRANTED
 
+    internal fun codeByButtons() = say("buttons", "Телефон не дал ввести код текстом: в уведомлении кнопки с цифрами")
+
     private fun say(key: String, text: String, error: Boolean = false) =
         TunnelManager.updateLog("share_$key", "[РАЗДАЧА] $text", 40, error, if (error) LogLevel.ERR else LogLevel.NET)
 

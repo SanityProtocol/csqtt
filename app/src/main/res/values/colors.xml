@@ -21,4 +21,13 @@
     <color name="widget_tone_off">#7A8494</color>
     <color name="widget_tone_needs_you">#A54C06</color>
     <color name="widget_ink_needs_you">#FFFFFF</color>
+    <!-- the pairing's code by buttons, in a notification: the system's light or dark -->
+    <color name="code_card">#E7E9F6</color>
+    <color name="code_place">#E7E8EE</color>
+    <color name="code_place_line">#C6CAD6</color>
+    <color name="code_place_full">#DCE8FD</color>
+    <color name="code_digit">#0A4FB5</color>
+    <color name="code_key">#FFFFFF</color>
+    <color name="code_key_line">#D9DBE3</color>
+    <color name="code_key_press">#331A73E8</color>
 </resources>

@@ -1,0 +1,33 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- The pairing's code by buttons, where the phone's notifications take no text (card p3-code-buttons; the operator, 2026-12-31, «A»).
+     An opened notification has little height: all but the title is sized in dp, or a large font would push the last line out. -->
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:layout_width="match_parent" android:layout_height="wrap_content" android:orientation="vertical">
+    <LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content" android:minHeight="44dp"
+        android:orientation="horizontal" android:gravity="center_vertical">
+        <TextView android:id="@+id/keys_title" android:layout_width="0dp" android:layout_weight="1" android:layout_height="wrap_content"
+            android:textAppearance="@style/TextAppearance.Compat.Notification.Title"
+            android:textSize="14sp" android:textStyle="bold" android:maxLines="2" android:ellipsize="end" />
+        <ImageView android:id="@+id/key_delete" android:layout_width="48dp" android:layout_height="44dp" android:scaleType="center"
+            android:src="@drawable/ic_code_delete" android:background="@drawable/bg_code_delete" android:contentDescription="@string/share_code_delete" />
+    </LinearLayout>
+    <LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content" android:layout_marginTop="2dp"
+        android:orientation="horizontal" android:baselineAligned="false">
+        <TextView android:id="@+id/key_1" style="@style/CodeKey" android:text="1" />
+        <TextView android:id="@+id/key_2" style="@style/CodeKey" android:text="2" />
+        <TextView android:id="@+id/key_3" style="@style/CodeKey" android:text="3" />
+        <TextView android:id="@+id/key_4" style="@style/CodeKey" android:text="4" />
+        <TextView android:id="@+id/key_5" style="@style/CodeKey" android:text="5" />
+    </LinearLayout>
+    <LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content" android:layout_marginTop="6dp"
+        android:orientation="horizontal" android:baselineAligned="false">
+        <TextView android:id="@+id/key_6" style="@style/CodeKey" android:text="6" />
+        <TextView android:id="@+id/key_7" style="@style/CodeKey" android:text="7" />
+        <TextView android:id="@+id/key_8" style="@style/CodeKey" android:text="8" />
+        <TextView android:id="@+id/key_9" style="@style/CodeKey" android:text="9" />
+        <TextView android:id="@+id/key_0" style="@style/CodeKey" android:text="0" />
+    </LinearLayout>
+    <TextView android:layout_width="match_parent" android:layout_height="wrap_content" android:layout_marginTop="8dp"
+        android:textAppearance="@style/TextAppearance.Compat.Notification.Line2" android:textSize="12.5dp" android:maxLines="3" android:ellipsize="end"
+        android:text="@string/share_code_hint" />
+</LinearLayout>

@@ -455,6 +455,7 @@
     <string name="channel_background">CSQTT: фоновые операции</string>
     <string name="channel_wifi">CSQTT: новые сети Wi-Fi</string>
     <string name="channel_share">CSQTT: настройка раздачи VPN</string>
+    <string name="channel_share_code">CSQTT: цифры кода для раздачи VPN</string>
     <!-- the update dialog (P3 B6b-2, F-Update; D13, M-91) and «Проверить»'s answers in the shell's message -->
     <string name="update_title">Доступно обновление</string>
     <string name="update_text">Вышла новая версия %1$s.</string>
@@ -1799,6 +1800,8 @@
     <string name="share_step2_done">Отладка по Wi-Fi включена</string>
     <string name="share_step2_text">Откроется список настроек с этой строкой. Включите её. В окне с вопросом отметьте «Всегда разрешать отладку в этой сети».</string>
     <string name="share_step2_text_again">Откроется список настроек с этой строкой. Включите её и вернитесь: код не нужен. Если телефон спросит про сеть, отметьте «Всегда разрешать отладку в этой сети».</string>
+    <string name="share_code_delete">Стереть цифру</string>
+    <string name="share_code_hint">Кнопки не работают? Настройки → «Шторка уведомлений» → стиль «Android».</string>
     <string name="share_step2_closed">Список не открылся?</string>
     <string name="share_step2_line">Отладка по Wi-Fi</string>
     <string name="share_step2_line_sub">Режим отладки при подключении по Wi-Fi</string>

@@ -59,8 +59,9 @@ class ShareStartTest {
         ask("pair") { assertEquals(AdbAnswer.Result.Failed, ShareManager.pair(1, "000000").result) }
         ask("wakeHelper") { assertEquals(ShareEnd.NotSetUp, ShareManager.wakeHelper()) }
         ask("wakeAfterBoot") { ShareManager.wakeAfterBoot() }
-        // writes a line of «Логи» and nothing else; the log's owner needs a real Android
+        // write a line of «Логи» and nothing else; the log's owner needs a real Android
         asked["notWoken"] = ""
+        asked["codeByButtons"] = ""
         ask("helperArrived") { ShareManager.helperArrived(context, mock(IShareHelper::class.java)) }
         ask("coreStarted") { assertNull(ShareManager.coreStarted()) }
         ask("resolvers") { ShareManager.resolvers(listOf("192.0.2.1")) }
@@ -126,6 +127,43 @@ class ShareStartTest {
         override suspend fun arrived() = arrives
         override suspend fun settled() = if (survives.size > 1) survives.removeAt(0) else survives.single()
         override suspend fun pause(ms: Long) { waited += ms }
+    }
+
+    @Test
+    fun theCodeByButtons() {
+        fun CodeEntry.all(keys: String) = keys.fold(this) { entry, key -> entry.tapped(key.digitToInt()) }
+        assertEquals("the phone gave no text to type", null, CodeEntry.typed(null))
+        assertEquals("typed as before", "123456", CodeEntry.typed("123 456"))
+        assertEquals("sent with nothing typed: a wrong code, as before", "", CodeEntry.typed(""))
+        val empty = CodeEntry(buttons = true)
+        val five = empty.all("00748")
+        assertEquals("00748", five.digits)
+        assertFalse(five.full)
+        assertEquals("007489", five.tapped(9).digits)
+        assertTrue("the sixth starts the pairing", five.tapped(9).full)
+        assertEquals("no seventh", "007489", five.all("912").digits)
+        assertEquals("0074", five.tapped(CodeEntry.DELETE).digits)
+        assertEquals("nothing left to delete", empty, empty.tapped(CodeEntry.DELETE))
+        assertEquals("no such key", five, five.tapped(-1))
+        assertEquals("the sixth digit gives the code and empties the places", empty to "007489", five.tap(9, PairingState.Asking, busy = false))
+        assertEquals("a digit after a wrong code", empty.copy(digits = "1") to null, empty.tap(1, PairingState.WrongCode, busy = false))
+        assertNull("the last code is being checked", five.tap(9, PairingState.Asking, busy = true))
+        for (state in PairingState.entries - PairingState.Asking - PairingState.WrongCode) assertNull("$state", five.tap(9, state, busy = false))
+        assertEquals("the same window", five, five.at(port = 1, last = 1))
+        assertEquals("another window has other digits, and the buttons stay", empty, five.at(port = 2, last = 1))
+    }
+
+    /** Android draws these itself and takes few kinds of views from an app; another one ends the app that sent it. */
+    @Test
+    fun whatNotificationsAndTheWidgetMayHold() {
+        val app = listOf(File("app"), File(".")).first { File(it, "src/main/AndroidManifest.xml").isFile }
+        val layouts = File(app, "src/main/res/layout").listFiles { it -> it.name.startsWith("notice_") || it.name.startsWith("vpn_widget") }!!
+        assertTrue(layouts.size >= 5)
+        val may = setOf("LinearLayout", "FrameLayout", "RelativeLayout", "GridLayout", "TextView", "ImageView", "Button", "ImageButton", "ProgressBar", "Chronometer")
+        for (layout in layouts) {
+            val views = Regex("<([A-Z][A-Za-z.]*)").findAll(layout.readText()).map { it.groupValues[1] }.toSet()
+            assertEquals(layout.name, emptySet<String>(), views - may)
+        }
     }
 
     @Test

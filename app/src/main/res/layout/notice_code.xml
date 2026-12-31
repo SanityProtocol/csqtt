@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- The digits tapped in notice_keys.xml, in a notification of their own. -->
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:layout_width="match_parent" android:layout_height="wrap_content" android:orientation="horizontal">
+        <TextView android:id="@+id/place_1" style="@style/CodePlace" />
+        <TextView android:id="@+id/place_2" style="@style/CodePlace" />
+        <TextView android:id="@+id/place_3" style="@style/CodePlace" />
+        <TextView android:id="@+id/place_4" style="@style/CodePlace" />
+        <TextView android:id="@+id/place_5" style="@style/CodePlace" />
+        <TextView android:id="@+id/place_6" style="@style/CodePlace" />
+</LinearLayout>

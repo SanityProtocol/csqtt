@@ -24,6 +24,7 @@ import kotlinx.coroutines.flow.transformLatest
  */
 internal object ShareNews {
     const val CHANNEL_ID = "csqtt_share_v1"
+    private const val CODE_CHANNEL_ID = "csqtt_share_code_v1"
     private const val NOTICE_ID = 13
     private const val PAST_ID = 14
     private const val PAST_LASTS_MS = 3_000L
@@ -97,6 +98,20 @@ internal object ShareNews {
             NotificationChannel(CHANNEL_ID, context.getString(R.string.channel_share), NotificationManager.IMPORTANCE_HIGH).apply { setShowBadge(false) },
         )
         return CHANNEL_ID
+    }
+
+    /**
+     * For the digits of the pairing's code, a change with every tap. Up to the first Android 15 a notification that has changed stands above
+     * all others for 10 seconds if its channel has a sound: the digits would come above their buttons, and close them.
+     */
+    fun codeChannel(context: Context): String {
+        context.getSystemService(NotificationManager::class.java)?.createNotificationChannel(
+            NotificationChannel(CODE_CHANNEL_ID, context.getString(R.string.channel_share_code), NotificationManager.IMPORTANCE_HIGH).apply {
+                setShowBadge(false)
+                setSound(null, null)
+            },
+        )
+        return CODE_CHANNEL_ID
     }
 
     private fun post(context: Context, id: Int, title: Int, text: Int) {
