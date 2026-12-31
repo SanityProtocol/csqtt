@@ -17,6 +17,7 @@ import com.csqtt.client.SharePages
 import com.csqtt.client.ShareState
 import com.csqtt.client.ShareWord
 import com.csqtt.client.TunnelManager
+import com.csqtt.client.Told
 import com.csqtt.client.ui.components.Btn
 import com.csqtt.client.ui.components.BtnKind
 import com.csqtt.client.ui.components.DialogFrame
@@ -48,6 +49,16 @@ internal object ShareAsk {
     const val PAST = "past"
     /** The feature was switched off. */
     const val OFF = "off"
+
+    /** [OFF], where the phone does not say whether USB debugging is still on. */
+    const val OFF_UNSEEN = "off-unseen"
+
+    /** What is said of USB debugging once the sharing is off for good; null: it is off as well. */
+    fun off(usbDebugging: Told): String? = when (usbDebugging) {
+        Told.On -> OFF
+        Told.Unknown -> OFF_UNSEEN
+        Told.Off -> null
+    }
 }
 
 /** Says each change of a sharing once, while the app is in front; composed at the root, beside the shell. */
@@ -132,10 +143,10 @@ internal fun ShareAskDialog(topic: String, close: () -> Unit) {
                 ShareManager.off()
             }
             close()
-            if (topic == ShareAsk.NOT_ALLOWED && ShareManager.usbDebugging) nav.open(Routes.shareAsk(ShareAsk.OFF))
+            if (topic == ShareAsk.NOT_ALLOWED) ShareAsk.off(ShareManager.usbDebugging)?.let { nav.open(Routes.shareAsk(it)) }
         },
         setting = {
-            if (topic == ShareAsk.OFF) {
+            if (topic == ShareAsk.OFF || topic == ShareAsk.OFF_UNSEEN) {
                 close()
                 SharePages.debugging(context)
             } else SharePages.openHotspot(context)
@@ -157,6 +168,7 @@ internal fun ShareAskBody(topic: String, dismiss: () -> Unit, setting: () -> Uni
         ShareAsk.WIFI -> R.string.share_wifi_title to R.string.share_wifi_text
         ShareAsk.LEFT -> R.string.share_left_title to R.string.share_left_text
         ShareAsk.PAST -> R.string.share_past_title to R.string.share_past_text
+        ShareAsk.OFF_UNSEEN -> R.string.share_off_title to R.string.share_off_text_unseen
         else -> R.string.share_off_title to R.string.share_off_text
     }
     DialogFrame(

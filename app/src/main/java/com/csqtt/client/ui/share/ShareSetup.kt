@@ -82,6 +82,7 @@ import com.csqtt.client.ui.shell.Tab
 import com.csqtt.client.ui.tunnel.InfoTopic
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
 private const val LOOK_MS = 1_000L
@@ -98,6 +99,7 @@ internal fun ShareSetupScreen(close: () -> Unit) {
     val lifecycle = LocalLifecycleOwner.current.lifecycle
     val facts by produceState<ShareFacts?>(null, lifecycle) {
         lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
+            launch { ShareManager.watchDebugging() }
             while (true) {
                 value = withContext(Dispatchers.IO) { ShareManager.facts() }
                 delay(LOOK_MS)
@@ -105,11 +107,13 @@ internal fun ShareSetupScreen(close: () -> Unit) {
         }
     }
     val trial by ShareManager.trial.collectAsStateWithLifecycle()
-    val setup = facts?.let { shareSetup(it, trial) }
+    // the user's own word that the developer options are on, where the phone does not say
+    var passed by rememberSaveable { mutableStateOf(false) }
+    val setup = facts?.let { shareSetup(it, trial, passed) }
     LaunchedEffect(setup, trial) {
         if (setup == null) return@LaunchedEffect
         if (setup.end == SetupEnd.Checking && trial == null) ShareManager.tryPhone()
-        if (facts?.let { trialIsStale(it, trial) } == true) ShareManager.forgetTrial()
+        if (facts?.let { trialIsStale(it, trial, passed) } == true) ShareManager.forgetTrial()
     }
 
     val leave = {
@@ -121,7 +125,8 @@ internal fun ShareSetupScreen(close: () -> Unit) {
     // and the debugging of a phone that keeps its pairing is waited for, notifications or not
     val beginPairing = {
         val paired = facts?.paired == true
-        if (paired || notificationsAllowed(context)) runCatching { SharePairing.begin(context, paired) }
+        // without the permission nothing is looked for, and a service that runs already does not begin to
+        if (ShareManager.nearbyGranted(context) && (paired || notificationsAllowed(context))) runCatching { SharePairing.begin(context, paired) }
     }
     // the code is asked for as it is found to be needed: the user may have the phone's window open already
     LaunchedEffect(setup?.forgot == true && setup.needs == null) {
@@ -142,6 +147,7 @@ internal fun ShareSetupScreen(close: () -> Unit) {
             setup,
             ShareSetupActs(
                 developer = { SharePages.about(context) },
+                passed = { passed = true },
                 wireless = {
                     val ask = missingPermissions(context)
                     if (ask.isEmpty()) {
@@ -196,6 +202,8 @@ private fun openPermission(activity: Activity?, needs: CodeNeeds?) {
 
 internal class ShareSetupActs(
     val developer: () -> Unit = {},
+    /** The developer options are on, by the user's word. */
+    val passed: () -> Unit = {},
     val wireless: () -> Unit = {},
     val code: () -> Unit = {},
     val wifi: () -> Unit = {},
@@ -222,12 +230,18 @@ internal fun ShareSetupBody(setup: ShareSetup, acts: ShareSetupActs) {
             StepText(stringResource(R.string.share_step1_text))
             SystemLine(stringResource(R.string.share_step1_line), Build.DISPLAY)
             StepButton(stringResource(R.string.share_step1_open), acts.developer)
+            if (setup.unseen) Btn(stringResource(R.string.share_step1_next), acts.passed, Modifier.fillMaxWidth())
         }
         SetupStep(2, setup.wireless, stringResource(if (setup.wireless == SetupMark.Done) R.string.share_step2_done else R.string.share_step2), last = !withCode) {
-            StepText(stringResource(if (setup.again) R.string.share_step2_text_again else R.string.share_step2_text))
-            SystemLine(stringResource(R.string.share_step2_line), stringResource(R.string.share_step2_line_sub), switch = true)
-            StepButton(stringResource(R.string.share_open_setting), acts.wireless)
-            if (setup.hint) StepLink(stringResource(R.string.share_itself), acts.itself)
+            if (setup.needs == CodeNeeds.Nearby) {
+                StepText(stringResource(R.string.share_step3_nearby))
+                StepButton(stringResource(R.string.share_step3_nearby_open), acts.code)
+            } else {
+                StepText(stringResource(if (setup.again) R.string.share_step2_text_again else R.string.share_step2_text))
+                SystemLine(stringResource(R.string.share_step2_line), stringResource(R.string.share_step2_line_sub), switch = true)
+                StepButton(stringResource(R.string.share_open_setting), acts.wireless)
+                if (setup.hint) StepLink(stringResource(R.string.share_itself), acts.itself)
+            }
         }
         if (withCode) SetupStep(3, setup.code, stringResource(if (setup.code == SetupMark.Done) R.string.share_step3_done else R.string.share_step3), last = true) {
             when (setup.needs) {

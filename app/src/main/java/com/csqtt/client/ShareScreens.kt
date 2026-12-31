@@ -80,7 +80,7 @@ internal class ShareTeller {
             ShareEnd.Idle -> ShareWord.Idle
             ShareEnd.HotspotOff -> ShareWord.HotspotOff
             ShareEnd.NeedsWifi -> ShareWord.NeedsWifi
-            ShareEnd.NeedsDebugging, ShareEnd.NoPort, ShareEnd.NoAnswer, ShareEnd.NotSetUp -> ShareWord.SetUp
+            in DEBUGGING_ENDS, ShareEnd.NotSetUp -> ShareWord.SetUp
             else -> if (shared) ShareWord.Stopped else ShareWord.NotStarted
         }
     }
@@ -93,12 +93,24 @@ internal class ShareTeller {
 /** The set-up's check of the phone; [over]: ended, by [end], or null when the user broke it off. */
 internal data class ShareTrial(val over: Boolean = false, val end: ShareEnd? = null)
 
+/** What the phone tells an app of one of its debugging's switches. */
+internal enum class Told(val word: String) { On("включена"), Off("выключена"), Unknown("— не видно") }
+
+/**
+ * Android 17 answers every app «0» for the developer options and USB debugging, its second quarterly release for Wireless
+ * debugging too, whatever they are. Nor is a «1» taken there: it gets through by chance, and Wireless debugging's stands
+ * while the phone still asks the user about the network.
+ */
+internal fun told(on: Boolean, sdk: Int): Told = if (sdk >= HIDDEN_SDK) Told.Unknown else if (on) Told.On else Told.Off
+
+private const val HIDDEN_SDK = 37
+
 /** What the phone tells of the set-up. */
 internal data class ShareFacts(
-    val developer: Boolean,
+    val developer: Told,
     val wifi: Boolean,
     /** «Отладка по Wi-Fi» is on, or the helper lives and needs it no more. */
-    val wireless: Boolean,
+    val wireless: Told,
     val paired: Boolean,
     val notifications: Boolean,
     /** Android 17: the devices of the local network may be looked at. */
@@ -139,9 +151,12 @@ internal data class ShareSetup(
     val miss: CheckMiss = CheckMiss.Other,
     /** The debugging is asked for again and again on this phone, and the user can end that. */
     val hint: Boolean = false,
+    /** The phone does not say whether the first step is done: the user does. */
+    val unseen: Boolean = false,
 )
 
-internal fun shareSetup(facts: ShareFacts, trial: ShareTrial?): ShareSetup {
+/** [passed]: the user went on from the first step by their own word, where the phone does not say. */
+internal fun shareSetup(facts: ShareFacts, trial: ShareTrial?, passed: Boolean = false): ShareSetup {
     fun done(end: SetupEnd) = ShareSetup(SetupMark.Done, SetupMark.Done, SetupMark.Done, end)
     // the check's own hotspot may take the phone's Wi-Fi, and its debugging with it: what the check says goes first
     if (trial?.over == false) return done(SetupEnd.Checking)
@@ -149,9 +164,16 @@ internal fun shareSetup(facts: ShareFacts, trial: ShareTrial?): ShareSetup {
     if (trial?.end == ShareEnd.Refused) return done(SetupEnd.ReadyByHand)
     val code = if (facts.paired && facts.nearby) SetupMark.Done else SetupMark.Waiting
     // the check switches it on, and the user is asked where that came to nothing
-    val wireless = facts.wireless || facts.itself && facts.paired && facts.wifi && trial?.end !in DEBUGGING_ENDS
+    val wireless = facts.wireless == Told.On || facts.itself && facts.paired && facts.wifi && trial?.end !in DEBUGGING_ENDS
+    // a pairing, also one the phone forgot since, was made with the developer options on
+    val developer = facts.developer == Told.On ||
+        facts.developer == Told.Unknown && (facts.paired || facts.forgot || facts.wireless == Told.On || passed)
     return when {
-        !facts.developer -> ShareSetup(SetupMark.Current, SetupMark.Waiting, code, again = facts.paired)
+        !developer -> ShareSetup(SetupMark.Current, SetupMark.Waiting, code, again = facts.paired, unseen = facts.developer == Told.Unknown)
+        // its port is what tells that it is on, and is not found without the permission
+        !wireless && facts.wireless == Told.Unknown && !facts.nearby -> ShareSetup(
+            SetupMark.Done, SetupMark.Current, code, needs = CodeNeeds.Nearby, again = facts.paired,
+        )
         !wireless -> ShareSetup(
             SetupMark.Done, SetupMark.Current, code, SetupEnd.NoWifi.takeIf { !facts.wifi },
             again = facts.paired, hint = facts.paired && facts.keeps && !facts.itself,
@@ -178,20 +200,21 @@ internal fun shareSetup(facts: ShareFacts, trial: ShareTrial?): ShareSetup {
  * again: a new one is made. One that came as far as the hotspot is repeated by the user alone, as the hotspot itself can take
  * the phone's Wi-Fi and its debugging with it, and a check would follow a check for ever.
  */
-internal fun trialIsStale(facts: ShareFacts, trial: ShareTrial?): Boolean {
-    val setup = shareSetup(facts, trial)
+internal fun trialIsStale(facts: ShareFacts, trial: ShareTrial?, passed: Boolean = false): Boolean {
+    val setup = shareSetup(facts, trial, passed)
     return when {
         // the debugging came on after all: the user's «yes» was late. Dropped sooner it would be tried again and again by itself
-        facts.itself && trial?.end in DEBUGGING_ENDS -> trial?.end == ShareEnd.NeedsDebugging && facts.wireless
+        facts.itself && trial?.end in DEBUGGING_ENDS ->
+            (trial?.end == ShareEnd.NeedsDebugging || trial?.end == ShareEnd.DebuggingUnseen) && facts.wireless == Told.On
         else -> trial?.end in DEBUGGING_ENDS + ShareEnd.NeedsWifi + ShareEnd.NotSetUp &&
             SetupMark.Current in listOf(setup.developer, setup.wireless, setup.code)
     }
 }
 
 /** The phone as csqtt hears of the helper's end, at once unless Android holds csqtt still: any of these can be why. */
-internal data class HelperEnd(val cable: Boolean, val usbDebugging: Boolean, val developer: Boolean, val screen: Boolean) {
-    fun words() = "кабель ${if (cable) "подключён" else "не подключён"}, отладка по USB ${if (usbDebugging) "включена" else "выключена"}, " +
-        "режим разработчика ${if (developer) "включён" else "выключен"}, экран ${if (screen) "включён" else "выключен"}"
+internal data class HelperEnd(val cable: Boolean, val usbDebugging: Told, val developer: Told, val screen: Boolean) {
+    fun words() = "кабель ${if (cable) "подключён" else "не подключён"}, отладка по USB ${usbDebugging.word}, " +
+        "режим разработчика ${when (developer) { Told.On -> "включён"; Told.Off -> "выключен"; Told.Unknown -> developer.word }}, экран ${if (screen) "включён" else "выключен"}"
 }
 
 /** The hotspot's name and password; an open one has an empty password. */

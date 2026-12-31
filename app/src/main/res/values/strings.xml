@@ -1794,6 +1794,7 @@
     <string name="share_step1_text">Откроется экран «О телефоне». Нажмите на нём 7 раз на эту строку:</string>
     <string name="share_step1_line">Номер сборки</string>
     <string name="share_step1_open">Открыть «О телефоне»</string>
+    <string name="share_step1_next">Режим уже включён, дальше</string>
     <string name="share_step2">Включите отладку по Wi-Fi</string>
     <string name="share_step2_done">Отладка по Wi-Fi включена</string>
     <string name="share_step2_text">Откроется список настроек с этой строкой. Включите её. В окне с вопросом отметьте «Всегда разрешать отладку в этой сети».</string>
@@ -1863,6 +1864,7 @@
     <string name="share_past_text">Она раздаёт интернет без VPN: CSQTT закрылся, а точка доступа осталась включённой.</string>
     <string name="share_later">Позже</string>
     <string name="share_off_title">Раздача отключена</string>
+    <string name="share_off_text_unseen">Отладка по USB могла остаться включённой. Если она вам не нужна, выключите её в настройках телефона.</string>
     <string name="share_off_text">Отладка по USB осталась включённой. Если она вам не нужна, выключите её в настройках телефона.</string>
     <string name="share_notice_past">Выключите её в настройках телефона.</string>
     <string name="share_notice_on">раздача включена</string>

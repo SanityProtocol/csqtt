@@ -44,7 +44,11 @@ class ShareStartTest {
         ask("getOutside") { assertFalse(ShareManager.outside.first()) }
         ask("getHoldsVpn") { assertFalse(ShareManager.holdsVpn) }
         ask("getForgot") { assertFalse(ShareManager.forgot) }
-        ask("getUsbDebugging") { assertFalse(ShareManager.usbDebugging) }
+        ask("getUsbDebugging") { assertEquals(Told.Off, ShareManager.usbDebugging) }
+        ask("wireless") { assertEquals(Told.Off, ShareManager.wireless()) }
+        ask("getDebuggingPort") { assertNull(ShareManager.debuggingPort) }
+        ask("nearbyGranted") { assertTrue(ShareManager.nearbyGranted(context)) }
+        ask("watchDebugging") { ShareManager.watchDebugging() }
         ask("on") { ShareManager.on() }
         ask("off") { ShareManager.off() }
         ask("tryPhone") { ShareManager.tryPhone(); assertNull(ShareManager.trial.value) }
@@ -107,7 +111,9 @@ class ShareStartTest {
         override fun justPaired() = pairedNow
         override fun onWifi() = wifi
         var wireless = false
-        override fun debugging() = debugging
+        /** The phone does not say whether it is on. */
+        var silent = false
+        override fun debugging() = if (silent) Told.Unknown else if (debugging) Told.On else Told.Off
         override suspend fun wirelessOn() { wireless = true }
         override fun wirelessBack() { wireless = false }
         /** The debugging is on and nothing of it is found. */
@@ -174,6 +180,9 @@ class ShareStartTest {
         assertEquals(ShareEnd.NeedsWifi, startShareHelper(Phone(AdbAnswer.Result.Done).apply { wifi = false }))
         assertEquals(ShareEnd.NeedsDebugging, startShareHelper(Phone(AdbAnswer.Result.Done).apply { debugging = false }))
         assertEquals(ShareEnd.NoPort, startShareHelper(Phone(AdbAnswer.Result.Done).apply { hidden = true }))
+        // a phone that does not say: the port alone counts
+        assertEquals(ShareEnd.DebuggingUnseen, startShareHelper(Phone(AdbAnswer.Result.Done).apply { debugging = false; silent = true }))
+        assertNull(startShareHelper(Phone(AdbAnswer.Result.Done).apply { silent = true }))
         assertEquals(ShareEnd.HelperFailed, startShareHelper(Phone(AdbAnswer.Result.Done).apply { arrives = false }))
         assertEquals(ShareEnd.HelperFailed, startShareHelper(Phone(AdbAnswer.Result.Failed)))
         val refusing = Phone(AdbAnswer.Result.Refused)

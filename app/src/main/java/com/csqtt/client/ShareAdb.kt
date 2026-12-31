@@ -121,16 +121,16 @@ internal object ShareAdb {
     }
 
     /**
-     * The port this phone's debugging takes csqtt at; null: none in [PORT_MS]. It is announced once, as the debugging is
+     * The port this phone's debugging takes csqtt at; null: none in time. It is announced once, as the debugging is
      * switched on, and Android 13 drops what is announced 10 s after the last search by anyone: found no more, though it is
      * open. A debugging started over, as USB debugging's switch does on a Samsung, may not be announced anew either. So after
      * [QUIET_MS] the phone's own ports are looked at as well. Either way a port is one that answers as it does.
      */
-    suspend fun connectPort(context: Context, seen: Seen): Int? = debuggingPort(ports(context, CONNECT, seen), seen)
+    suspend fun connectPort(context: Context, seen: Seen, within: Long = PORT_MS): Int? = debuggingPort(ports(context, CONNECT, seen), seen, within = within)
 
     internal suspend fun debuggingPort(
-        announced: Flow<Int>, seen: Seen, among: IntRange = OWN_PORTS, isTaken: (Int) -> Boolean = ::taken,
-    ): Int? = withTimeoutOrNull(PORT_MS) {
+        announced: Flow<Int>, seen: Seen, among: IntRange = OWN_PORTS, within: Long = PORT_MS, isTaken: (Int) -> Boolean = ::taken,
+    ): Int? = withTimeoutOrNull(within) {
         channelFlow {
             fun ask(port: Int, announced: Boolean) = launch(Dispatchers.IO) {
                 if (!greets(port)) return@launch
@@ -183,7 +183,8 @@ internal object ShareAdb {
      * listens on (Android goes on announcing an old one for a while).
      */
     fun ports(context: Context, type: String, seen: Seen = Seen()): Flow<Int> = callbackFlow {
-        val nsd = context.getSystemService(NsdManager::class.java)
+        // without the permission Android 17 does not refuse: it comes up with a window of its own to pick a device in
+        val nsd = context.getSystemService(NsdManager::class.java)?.takeIf { ShareManager.nearbyGranted(context) }
         val found = Channel<NsdServiceInfo>(Channel.UNLIMITED)
         val listener = object : NsdManager.DiscoveryListener {
             override fun onServiceFound(info: NsdServiceInfo) { found.trySend(info) }
@@ -234,7 +235,7 @@ internal object ShareAdb {
     }.getOrDefault(false)
 
     /** A port that cannot be taken is taken: no connection is made to a pairing window, which counts them. */
-    private fun taken(port: Int): Boolean = runCatching { Socket().use { it.bind(InetSocketAddress(HERE, port)) } }.isFailure
+    internal fun taken(port: Int): Boolean = runCatching { Socket().use { it.bind(InetSocketAddress(HERE, port)) } }.isFailure
 
     private val HERE = InetAddress.getByAddress(byteArrayOf(127, 0, 0, 1))
     private const val CNXN = 0x4e584e43
@@ -262,8 +263,8 @@ internal interface ShareStartWorld {
     /** The pairing was made a moment ago: the phone may not have written it down yet. */
     fun justPaired(): Boolean
     fun onWifi(): Boolean
-    /** Wireless debugging is on, by the phone's own word. */
-    fun debugging(): Boolean
+    /** Whether Wireless debugging is on, by the phone's own word. */
+    fun debugging(): Told
     /** Switches Wireless debugging on, where csqtt was given the right to, and waits for what the user answers Android; otherwise nothing. */
     suspend fun wirelessOn()
     /** No helper came of it: off again, if [wirelessOn] switched it on. */
@@ -298,8 +299,11 @@ private suspend fun tryShareHelper(world: ShareStartWorld): ShareEnd? {
         world.wirelessOn()
         val port = world.connectPort() ?: return when {
             !world.onWifi() -> ShareEnd.NeedsWifi
-            !world.debugging() -> ShareEnd.NeedsDebugging
-            else -> ShareEnd.NoPort
+            else -> when (world.debugging()) {
+                Told.Off -> ShareEnd.NeedsDebugging
+                Told.Unknown -> ShareEnd.DebuggingUnseen
+                Told.On -> ShareEnd.NoPort
+            }
         }
         when (world.start(port, key).result) {
             AdbAnswer.Result.Done -> {

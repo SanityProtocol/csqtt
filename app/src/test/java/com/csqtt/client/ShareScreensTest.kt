@@ -12,6 +12,7 @@ import com.google.zxing.RGBLuminanceSource
 import com.google.zxing.client.result.ResultParser
 import com.google.zxing.client.result.WifiParsedResult
 import com.google.zxing.common.HybridBinarizer
+import com.csqtt.client.ui.share.ShareAsk
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -59,6 +60,7 @@ class ShareScreensTest {
             ShareEnd.HotspotOff to (ShareWord.HotspotOff to ShareWord.HotspotOff),
             ShareEnd.NeedsWifi to (ShareWord.NeedsWifi to ShareWord.NeedsWifi),
             ShareEnd.NeedsDebugging to (ShareWord.SetUp to ShareWord.SetUp),
+            ShareEnd.DebuggingUnseen to (ShareWord.SetUp to ShareWord.SetUp),
             ShareEnd.NoPort to (ShareWord.SetUp to ShareWord.SetUp),
             ShareEnd.NoAnswer to (ShareWord.SetUp to ShareWord.SetUp),
             ShareEnd.NotSetUp to (ShareWord.SetUp to ShareWord.SetUp),
@@ -121,7 +123,7 @@ class ShareScreensTest {
         assertNull("said once", checks(ShareEnd.NotOurs, ShareEnd.NotOurs, ShareEnd.NeedsWifi))
     }
 
-    private val fresh = ShareFacts(developer = false, wifi = true, wireless = false, paired = false, notifications = true, nearby = true)
+    private val fresh = ShareFacts(developer = Told.Off, wifi = true, wireless = Told.Off, paired = false, notifications = true, nearby = true)
     private fun marks(setup: ShareSetup) = listOf(setup.developer, setup.wireless, setup.code)
     private val done = SetupMark.Done
     private val current = SetupMark.Current
@@ -131,10 +133,10 @@ class ShareScreensTest {
     fun theSetUpStepByStep() {
         fun at(facts: ShareFacts, trial: ShareTrial? = null) = shareSetup(facts, trial)
         assertEquals(ShareSetup(current, waiting, waiting), at(fresh))
-        val second = fresh.copy(developer = true)
+        val second = fresh.copy(developer = Told.On)
         assertEquals(ShareSetup(done, current, waiting), at(second))
         assertEquals(SetupEnd.NoWifi, at(second.copy(wifi = false)).end)
-        val third = second.copy(wireless = true)
+        val third = second.copy(wireless = Told.On)
         assertEquals(ShareSetup(done, done, current), at(third))
         assertEquals(CodeNeeds.Notifications, at(third.copy(notifications = false, nearby = false)).needs)
         assertEquals(CodeNeeds.Nearby, at(third.copy(nearby = false)).needs)
@@ -145,9 +147,78 @@ class ShareScreensTest {
         assertEquals(SetupEnd.ReadyByHand, at(paired, ShareTrial(over = true, end = ShareEnd.Refused)).end)
     }
 
+    /** Android 17 tells an app «0» whatever the switch is, and a «1» too early; every older one tells the truth. */
+    @Test
+    fun whatThePhoneTellsOfItsSwitches() {
+        for (sdk in listOf(33, 36)) {
+            assertEquals(Told.On, told(true, sdk))
+            assertEquals(Told.Off, told(false, sdk))
+        }
+        for (sdk in listOf(37, 38)) {
+            assertEquals(Told.Unknown, told(true, sdk))
+            assertEquals(Told.Unknown, told(false, sdk))
+        }
+    }
+
+    private val hidden = fresh.copy(developer = Told.Unknown, wireless = Told.Unknown)
+
+    /** The developer options have been on for years, and the phone does not say so. */
+    @Test
+    fun theFirstStepOnAPhoneThatDoesNotSay() {
+        assertEquals(ShareSetup(current, waiting, waiting, unseen = true), shareSetup(hidden, null))
+        assertFalse("a phone that says is not asked", shareSetup(fresh, null, passed = true).unseen)
+        assertEquals("and is not passed by a word", current, shareSetup(fresh, null, passed = true).developer)
+        // on by the user's word, then the debugging's port and the code
+        assertEquals(ShareSetup(done, current, waiting), shareSetup(hidden, null, passed = true))
+        assertEquals(ShareSetup(done, done, current), shareSetup(hidden.copy(wireless = Told.On), null))
+        assertEquals(SetupEnd.Checking, shareSetup(hidden.copy(developer = Told.On, wireless = Told.On, paired = true), null).end)
+        assertEquals(SetupEnd.NoWifi, shareSetup(hidden.copy(wifi = false), null, passed = true).end)
+    }
+
+    @Test
+    fun aPhoneThatWasSetUpIsNotSentBackToTheFirstStep() {
+        val paired = hidden.copy(paired = true)
+        assertEquals(ShareSetup(done, current, done, again = true), shareSetup(paired, null))
+        assertEquals("csqtt switches it on itself", SetupEnd.Checking, shareSetup(paired.copy(itself = true), null).end)
+        for (trial in ShareEnd.entries.map { ShareTrial(over = true, end = it) }) assertEquals("$trial", done, shareSetup(paired, trial).developer)
+        // the phone forgot csqtt: the start has just found the debugging's port, and the code is what is missing
+        assertEquals(ShareSetup(done, done, current, forgot = true), shareSetup(hidden.copy(wireless = Told.On, forgot = true), null))
+        assertEquals(done, shareSetup(hidden.copy(forgot = true), null).developer)
+        assertEquals("one that says it is off is", current, shareSetup(paired.copy(developer = Told.Off), null).developer)
+    }
+
+    @Test
+    fun theDebuggingsPortIsNotFoundWithoutThePermission() {
+        val without = hidden.copy(nearby = false)
+        assertEquals(ShareSetup(done, current, waiting, needs = CodeNeeds.Nearby), shareSetup(without, null, passed = true))
+        assertEquals("first the first step", ShareSetup(current, waiting, waiting, unseen = true), shareSetup(without, null))
+        assertNull("a phone that says it is off", shareSetup(without.copy(wireless = Told.Off), null, passed = true).needs)
+    }
+
+    /** csqtt switched it on, the port did not come in time; the user's late «yes» brings it. */
+    @Test
+    fun aPortThatComesLate() {
+        val off = hidden.copy(paired = true, itself = true)
+        val trial = ShareTrial(over = true, end = ShareEnd.DebuggingUnseen)
+        assertEquals(listOf(done, current, done), marks(shareSetup(off, trial)))
+        assertFalse(trialIsStale(off, trial))
+        assertTrue(trialIsStale(off.copy(wireless = Told.On), trial))
+    }
+
+    @Test
+    fun whatIsSaidOfUsbDebuggingOnceTheSharingIsOff() {
+        assertEquals(ShareAsk.OFF, ShareAsk.off(Told.On))
+        assertEquals(ShareAsk.OFF_UNSEEN, ShareAsk.off(Told.Unknown))
+        assertNull(ShareAsk.off(Told.Off))
+        assertEquals(
+            "кабель не подключён, отладка по USB — не видно, режим разработчика — не видно, экран включён",
+            HelperEnd(cable = false, usbDebugging = Told.Unknown, developer = Told.Unknown, screen = true).words(),
+        )
+    }
+
     @Test
     fun aCheckThatFailedIsNoAnswer() {
-        val paired = ShareFacts(developer = true, wifi = true, wireless = true, paired = true, notifications = true, nearby = true)
+        val paired = ShareFacts(developer = Told.On, wifi = true, wireless = Told.On, paired = true, notifications = true, nearby = true)
         // null: the user broke it off
         for (end in ShareEnd.entries - ShareEnd.Worked - ShareEnd.Refused + null) {
             assertEquals("$end", SetupEnd.Again, shareSetup(paired, ShareTrial(over = true, end = end)).end)
@@ -157,17 +228,17 @@ class ShareScreensTest {
         assertEquals(CheckMiss.PastVpn, miss(ShareEnd.NotOurs))
         for (end in listOf(ShareEnd.NoWay, ShareEnd.HelperFailed, ShareEnd.NoNetwork)) assertEquals("$end", CheckMiss.Other, miss(end))
         // what it lacked is asked for again, where the phone says it is missing
-        assertEquals(listOf(done, current, done), marks(shareSetup(paired.copy(wireless = false), ShareTrial(over = true, end = ShareEnd.NeedsDebugging))))
+        assertEquals(listOf(done, current, done), marks(shareSetup(paired.copy(wireless = Told.Off), ShareTrial(over = true, end = ShareEnd.NeedsDebugging))))
         assertEquals(listOf(done, done, current), marks(shareSetup(paired.copy(paired = false), ShareTrial(over = true, end = ShareEnd.NotSetUp))))
     }
 
     @Test
     fun aStepDoneAgainIsCheckedAnew() {
-        val paired = ShareFacts(developer = true, wifi = true, wireless = true, paired = true, notifications = true, nearby = true)
+        val paired = ShareFacts(developer = Told.On, wifi = true, wireless = Told.On, paired = true, notifications = true, nearby = true)
         for ((end, lacking) in mapOf(
-            ShareEnd.NeedsDebugging to paired.copy(wireless = false), ShareEnd.NeedsWifi to paired.copy(wireless = false, wifi = false),
+            ShareEnd.NeedsDebugging to paired.copy(wireless = Told.Off), ShareEnd.NeedsWifi to paired.copy(wireless = Told.Off, wifi = false),
             ShareEnd.NotSetUp to paired.copy(paired = false),
-            ShareEnd.NoPort to paired.copy(wireless = false), ShareEnd.NoAnswer to paired.copy(wireless = false),
+            ShareEnd.NoPort to paired.copy(wireless = Told.Off), ShareEnd.NoAnswer to paired.copy(wireless = Told.Off),
         )) {
             val trial = ShareTrial(over = true, end = end)
             assertTrue("$end", trialIsStale(lacking, trial))
@@ -176,36 +247,36 @@ class ShareScreensTest {
         // one that had its hotspot on may have taken the Wi-Fi itself
         for (end in ShareEnd.entries - DEBUGGING_ENDS - ShareEnd.NeedsWifi - ShareEnd.NotSetUp + null) {
             val trial = ShareTrial(over = true, end = end)
-            assertFalse("$end", trialIsStale(paired.copy(wireless = false), trial))
+            assertFalse("$end", trialIsStale(paired.copy(wireless = Told.Off), trial))
         }
-        assertFalse(trialIsStale(paired.copy(wireless = false), null))
+        assertFalse(trialIsStale(paired.copy(wireless = Told.Off), null))
         assertFalse(trialIsStale(paired, ShareTrial()))
     }
 
     @Test
     fun aPhoneThatWasSetUpAndLacksThePermission() {
         // Android 17: as an update to it leaves the phone, or the user's own hand
-        val setup = shareSetup(ShareFacts(developer = true, wifi = true, wireless = true, paired = true, notifications = false, nearby = false), null)
+        val setup = shareSetup(ShareFacts(developer = Told.On, wifi = true, wireless = Told.On, paired = true, notifications = false, nearby = false), null)
         assertEquals(ShareSetup(done, done, current, needs = CodeNeeds.Nearby), setup)
     }
 
     @Test
     fun theCheckTakesTheWifiAndSaysItsOwn() {
         // a phone that cannot be in a Wi-Fi and be one: its debugging goes with the network while the hotspot is tried
-        val without = ShareFacts(developer = true, wifi = false, wireless = false, paired = true, notifications = true, nearby = true)
+        val without = ShareFacts(developer = Told.On, wifi = false, wireless = Told.Off, paired = true, notifications = true, nearby = true)
         assertEquals(SetupEnd.Checking, shareSetup(without, ShareTrial()).end)
         assertEquals(SetupEnd.Ready, shareSetup(without, ShareTrial(over = true, end = ShareEnd.Worked)).end)
     }
 
     @Test
     fun afterARestartOfThePhone() {
-        val setup = shareSetup(ShareFacts(developer = true, wifi = true, wireless = false, paired = true, notifications = true, nearby = true), null)
+        val setup = shareSetup(ShareFacts(developer = Told.On, wifi = true, wireless = Told.Off, paired = true, notifications = true, nearby = true), null)
         assertEquals(ShareSetup(done, current, done, again = true), setup)
     }
 
     @Test
     fun aPhoneThatKeepsTheRightIsToldHowToGiveIt() {
-        val off = ShareFacts(developer = true, wifi = true, wireless = false, paired = true, notifications = true, nearby = true, keeps = true)
+        val off = ShareFacts(developer = Told.On, wifi = true, wireless = Told.Off, paired = true, notifications = true, nearby = true, keeps = true)
         assertTrue(shareSetup(off, null).hint)
         // not where csqtt has the right, not in the first set-up, not on another maker's phone, and not once the debugging is on
         val on = ShareTrial(over = true, end = ShareEnd.NoAnswer)
@@ -213,7 +284,7 @@ class ShareScreensTest {
         assertEquals(current, shareSetup(off.copy(itself = true), on).wireless)
         assertFalse(shareSetup(off.copy(paired = false), null).hint)
         assertFalse(shareSetup(off.copy(keeps = false), null).hint)
-        assertFalse(shareSetup(off.copy(wireless = true), null).hint)
+        assertFalse(shareSetup(off.copy(wireless = Told.On), null).hint)
         for (maker in listOf("OnePlus", "OPPO", "realme")) assertTrue(maker, keepsRight(maker))
         for (maker in listOf("Google", "samsung", "Xiaomi", "")) assertFalse(maker, keepsRight(maker))
     }
@@ -222,33 +293,33 @@ class ShareScreensTest {
     fun theHelpersEndIsSaidWithThePhoneAsItWas() {
         assertEquals(
             "кабель подключён, отладка по USB выключена, режим разработчика включён, экран выключен",
-            HelperEnd(cable = true, usbDebugging = false, developer = true, screen = false).words(),
+            HelperEnd(cable = true, usbDebugging = Told.Off, developer = Told.On, screen = false).words(),
         )
         assertEquals(
             "кабель не подключён, отладка по USB включена, режим разработчика выключен, экран включён",
-            HelperEnd(cable = false, usbDebugging = true, developer = false, screen = true).words(),
+            HelperEnd(cable = false, usbDebugging = Told.On, developer = Told.Off, screen = true).words(),
         )
         assertEquals(
             "кабель подключён, отладка по USB включена, режим разработчика выключен, экран выключен",
-            HelperEnd(cable = true, usbDebugging = true, developer = false, screen = false).words(),
+            HelperEnd(cable = true, usbDebugging = Told.On, developer = Told.Off, screen = false).words(),
         )
     }
 
     @Test
     fun whatCsqttSwitchesOnItselfIsNotAskedFor() {
-        val off = ShareFacts(developer = true, wifi = true, wireless = false, paired = true, notifications = true, nearby = true, itself = true)
+        val off = ShareFacts(developer = Told.On, wifi = true, wireless = Told.Off, paired = true, notifications = true, nearby = true, itself = true)
         assertEquals(SetupEnd.Checking, shareSetup(off, null).end)
         // not without a network, a pairing or the developer options
         assertEquals(current, shareSetup(off.copy(wifi = false), null).wireless)
         assertEquals(current, shareSetup(off.copy(paired = false), null).wireless)
-        assertEquals(current, shareSetup(off.copy(developer = false), null).developer)
+        assertEquals(current, shareSetup(off.copy(developer = Told.Off), null).developer)
         // it did not come on: the user is asked, and csqtt does not go on trying meanwhile
         for (end in DEBUGGING_ENDS) {
             val trial = ShareTrial(over = true, end = end)
             assertEquals("$end", listOf(done, current, done), marks(shareSetup(off, trial)))
             assertFalse("$end", trialIsStale(off, trial))
             // switched on after all, by a late «yes» to the phone's question: looked at again. One that is on and silent waits for the user
-            assertEquals("$end", end == ShareEnd.NeedsDebugging, trialIsStale(off.copy(wireless = true), trial))
+            assertEquals("$end", end == ShareEnd.NeedsDebugging || end == ShareEnd.DebuggingUnseen, trialIsStale(off.copy(wireless = Told.On), trial))
         }
         // what failed was something else: the debugging is not to blame
         assertEquals(SetupEnd.Again, shareSetup(off, ShareTrial(over = true, end = ShareEnd.HelperFailed)).end)
@@ -258,7 +329,7 @@ class ShareScreensTest {
 
     @Test
     fun aPhoneThatForgotCsqtt() {
-        val facts = ShareFacts(developer = true, wifi = true, wireless = true, paired = false, notifications = true, nearby = true, forgot = true)
+        val facts = ShareFacts(developer = Told.On, wifi = true, wireless = Told.On, paired = false, notifications = true, nearby = true, forgot = true)
         val setup = shareSetup(facts, ShareTrial(over = true, end = ShareEnd.NotSetUp))
         assertEquals(ShareSetup(done, done, current, forgot = true), setup)
         assertFalse("paired again", shareSetup(facts.copy(paired = true), null).forgot)

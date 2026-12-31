@@ -66,21 +66,37 @@ class SharePairing : Service() {
 
     /** «Отладка по Wi-Fi» goes on while the phone's settings are in front: the notification says what comes next. */
     private var wireless = false
+
+    /** Where the phone does not say so itself: the port it was last seen on with. It takes another each time it comes on. */
+    private var lastPort: Int? = null
     private val switched = object : ContentObserver(Handler(Looper.getMainLooper())) {
         override fun onChange(selfChange: Boolean) {
-            val on = wirelessOn()
-            if (on == wireless) return
-            wireless = on
-            if (current.value != PairingState.Looking) return
-            if (on && paired) startHelper() else show(PairingState.Looking)
+            // where the phone does not say, its port does
+            if (ShareManager.wireless() != Told.Unknown) wirelessIs(wirelessOn())
         }
     }
 
-    private fun wirelessOn() = Settings.Global.getInt(contentResolver, ShareManager.WIRELESS, 0) == 1
+    private fun wirelessOn() = ShareManager.wireless() == Told.On
+
+    private fun announced(port: Int) {
+        if (port == lastPort) return
+        lastPort = port
+        // that it went off in between nobody said
+        wireless = false
+        wirelessIs(true)
+    }
+
+    private fun wirelessIs(on: Boolean) {
+        if (on == wireless) return
+        wireless = on
+        if (current.value != PairingState.Looking) return
+        if (on && paired) startHelper() else show(PairingState.Looking)
+    }
 
     override fun onCreate() {
         super.onCreate()
         wireless = wirelessOn()
+        lastPort = ShareManager.debuggingPort
         contentResolver.registerContentObserver(Settings.Global.getUriFor(ShareManager.WIRELESS), false, switched)
     }
 
@@ -105,6 +121,7 @@ class SharePairing : Service() {
                     delay(LASTS_MS)
                     stopSelf()
                 }
+                launch { ShareManager.watchDebugging(::announced) }
                 ShareAdb.ports(applicationContext, ShareAdb.PAIRING).collect {
                     port = it
                     if (current.value == PairingState.Looking && !paired) show(PairingState.Asking)
@@ -158,6 +175,11 @@ class SharePairing : Service() {
                 ShareEnd.NeedsDebugging -> {
                     show(PairingState.Looking)
                     if (wirelessOn()) startHelper()
+                }
+                // its port, once announced, starts it again
+                ShareEnd.DebuggingUnseen -> {
+                    wireless = false
+                    show(PairingState.Looking)
                 }
                 else -> end(PairingState.Failed)
             }

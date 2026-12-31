@@ -192,7 +192,7 @@ private fun ShareRow() {
             onChange = { asked ->
                 // on the app's scope: what it takes back from the phone is taken back whatever becomes of the screen
                 TunnelManager.scope.launch { ShareManager.enable(asked) }
-                if (!asked && setUp && ShareManager.usbDebugging) nav.open(Routes.shareAsk(ShareAsk.OFF))
+                if (!asked && setUp) ShareAsk.off(ShareManager.usbDebugging)?.let { nav.open(Routes.shareAsk(it)) }
             },
             sub = stringResource(if (proxy == true) R.string.proxy_share_off else if (on) R.string.share_row_on else R.string.share_row_off),
             enabled = proxy == false, dim = proxy == true,

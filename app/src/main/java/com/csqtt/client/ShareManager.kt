@@ -189,10 +189,10 @@ internal object ShareManager {
     fun forgetTrial() = mutableTrial.update { if (it?.over == true) null else it }
 
     /** What the set-up's screen looks at. */
-    suspend fun facts() = if (!supported) ShareFacts(developer = false, wifi = false, wireless = false, paired = false, notifications = false, nearby = false) else ShareFacts(
-        developer = global(Settings.Global.DEVELOPMENT_SETTINGS_ENABLED),
+    suspend fun facts() = if (!supported) ShareFacts(developer = Told.Off, wifi = false, wireless = Told.Off, paired = false, notifications = false, nearby = false) else ShareFacts(
+        developer = developer(),
         wifi = onWifi(),
-        wireless = global(WIRELESS) || helper.value?.alive?.value == true,
+        wireless = if (helper.value?.alive?.value == true) Told.On else wireless(),
         paired = store.shareKey() != null,
         notifications = NotificationManagerCompat.from(app).areNotificationsEnabled(),
         nearby = nearbyGranted(),
@@ -201,12 +201,36 @@ internal object ShareManager {
         keeps = keepsRight(Build.MANUFACTURER.orEmpty()),
     )
 
-    /** USB debugging was switched on for the helper and is still on. */
-    val usbDebugging: Boolean get() = supported && global(Settings.Global.ADB_ENABLED)
+    /** USB debugging was switched on for the helper: whether it is still on. */
+    val usbDebugging: Told get() = if (supported) told(Settings.Global.ADB_ENABLED) else Told.Off
 
-    private fun nearbyGranted() = Build.VERSION.SDK_INT < LOCAL_NETWORK_SDK || granted(LOCAL_NETWORK)
+    /** The helper runs by the phone's debugging, and that by the developer options. */
+    private fun developer(): Told = if (helper.value?.alive?.value == true) Told.On else told(Settings.Global.DEVELOPMENT_SETTINGS_ENABLED)
 
-    private fun global(name: String) = Settings.Global.getInt(app.contentResolver, name, 0) == 1
+    /** Wireless debugging: the port it announced ([watchDebugging]) tells what the phone does not. */
+    fun wireless(): Told = if (!supported) Told.Off else told(WIRELESS).let { if (it == Told.Unknown && debuggingPort?.let(ShareAdb::taken) == true) Told.On else it }
+
+    /** The port the phone's debugging was last found at, by [watchDebugging] or a start. */
+    @Volatile
+    var debuggingPort: Int? = null
+        private set
+
+    /** For as long as it is called, where the phone does not say whether Wireless debugging is on: [on], with each port it announces. */
+    suspend fun watchDebugging(on: (Int) -> Unit = {}) {
+        if (!supported || told(false, Build.VERSION.SDK_INT) != Told.Unknown) return
+        ShareAdb.ports(app, ShareAdb.CONNECT).collect {
+            debuggingPort = it
+            on(it)
+        }
+    }
+
+    private fun nearbyGranted() = nearbyGranted(app)
+
+    /** The devices of the local network may be looked at: from Android 17 on by the user's word. */
+    fun nearbyGranted(context: Context) = Build.VERSION.SDK_INT < LOCAL_NETWORK_SDK ||
+        ContextCompat.checkSelfPermission(context, LOCAL_NETWORK) == PackageManager.PERMISSION_GRANTED
+
+    private fun told(setting: String): Told = told(Settings.Global.getInt(app.contentResolver, setting, 0) == 1, Build.VERSION.SDK_INT)
 
     /**
      * The Wi-Fi network the phone has joined. Android 16 lists the phone's own hotspot too, as a Wi-Fi network not meant for
@@ -227,7 +251,7 @@ internal object ShareManager {
 
     /** What of the set-up is missing; null: all done, as far as the phone tells. */
     suspend fun missing(): ShareStep? = when {
-        !supported || !global(Settings.Global.DEVELOPMENT_SETTINGS_ENABLED) -> ShareStep.DeveloperOptions
+        !supported || developer() == Told.Off -> ShareStep.DeveloperOptions
         !nearbyGranted() -> ShareStep.LocalNetwork
         store.shareKey() == null -> ShareStep.Pairing
         else -> null
@@ -300,7 +324,7 @@ internal object ShareManager {
                 installed?.takeIf { it.lastUpdateTime != it.firstInstallTime }
                     ?.let { ", обновлён ${(System.currentTimeMillis() - it.lastUpdateTime) / 60_000} мин назад" }.orEmpty() +
                 ", телефон включён ${SystemClock.elapsedRealtime() / 60_000} мин, отладка по USB " +
-                if (usbDebugging) "включена" else "выключена",
+                usbDebugging.word,
         )
     }
 
@@ -348,7 +372,7 @@ internal object ShareManager {
         return HelperEnd(
             cable = (battery?.getIntExtra(BatteryManager.EXTRA_PLUGGED, 0) ?: 0) and BatteryManager.BATTERY_PLUGGED_WIRELESS.inv() != 0,
             usbDebugging = usbDebugging,
-            developer = global(Settings.Global.DEVELOPMENT_SETTINGS_ENABLED),
+            developer = told(Settings.Global.DEVELOPMENT_SETTINGS_ENABLED),
             screen = app.getSystemService(PowerManager::class.java)?.isInteractive == true,
         )
     }
@@ -359,7 +383,8 @@ internal object ShareManager {
         val again = startsAgain(
             idle = idle.first(),
             granted = granted(Manifest.permission.WRITE_SECURE_SETTINGS),
-            debugging = global(Settings.Global.DEVELOPMENT_SETTINGS_ENABLED) && global(Settings.Global.ADB_ENABLED),
+            // «not known» is no «on» (the operator, 2026-12-31): the user may have switched it off, and the helper's start would switch it on again
+            debugging = told(Settings.Global.DEVELOPMENT_SETTINGS_ENABLED) == Told.On && usbDebugging == Told.On,
             sameWifi = sameWifi,
             since = since,
         )
@@ -805,15 +830,17 @@ internal object ShareManager {
         var asked = false
             private set
 
-        override fun debugging() = global(WIRELESS)
+        override fun debugging() = told(WIRELESS)
 
         /** In a Wi-Fi network new to it the phone puts the switch back, asks the user, and switches it on at their «yes». */
         override suspend fun wirelessOn() {
-            if (!granted(Manifest.permission.WRITE_SECURE_SETTINGS) || global(WIRELESS)) return
+            if (!granted(Manifest.permission.WRITE_SECURE_SETTINGS) || debugging() == Told.On) return
             if (!attended && guests.first()) return
             if (!runCatching { Settings.Global.putInt(app.contentResolver, WIRELESS, 1) }.getOrDefault(false)) return
             switchedOn = true
             unasked = null
+            // the phone's question cannot be told from the switch there: [connectPort] waits for the port
+            if (debugging() == Told.Unknown) return
             if (!becomes(false, PUT_BACK_MS)) {
                 unasked = wifi()
                 return
@@ -825,7 +852,7 @@ internal object ShareManager {
             becomes(true, ANSWER_MS)
         }
 
-        private suspend fun becomes(on: Boolean, within: Long) = withTimeoutOrNull(within) { while (global(WIRELESS) != on) delay(LOOK_MS) } != null
+        private suspend fun becomes(on: Boolean, within: Long) = withTimeoutOrNull(within) { while ((debugging() == Told.On) != on) delay(LOOK_MS) } != null
 
         override fun wirelessBack() {
             if (switchedOn && helper.value?.alive?.value != true) runCatching { Settings.Global.putInt(app.contentResolver, WIRELESS, 0) }
@@ -834,10 +861,15 @@ internal object ShareManager {
         override suspend fun connectPort(): Int? {
             // a hotspot that came on while the phone asked its question
             if (!attended && guests.first()) return null
-            if (!becomes(true, SWITCH_MS)) return null
+            val hidden = debugging() == Told.Unknown
+            if (!hidden && !becomes(true, SWITCH_MS)) return null
             val seen = ShareAdb.Seen()
-            val port = ShareAdb.connectPort(app, seen)
-            if (port == null) say("port", "Порт отладки не найден: $seen")
+            val port = if (hidden && switchedOn) ShareAdb.connectPort(app, seen, ANSWER_MS) else ShareAdb.connectPort(app, seen)
+            // one announced that does not answer is no sign any more: the set-up would try it again and again
+            debuggingPort = port
+            // no port after csqtt's own switch: the phone may be asking about this network, and is not to ask again by itself
+            if (hidden && switchedOn && port == null && onWifi()) asked = true
+            if (port == null) say("port", "Порт отладки не найден: $seen" + if (hidden) ", включена ли отладка по Wi-Fi, не видно" else "")
             else if (seen.unannounced.get()) say("port", "Телефон не объявил порт отладки, CSQTT нашёл его сам")
             return port
         }

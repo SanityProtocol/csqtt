@@ -43,6 +43,8 @@ internal enum class ShareEnd(val log: String) {
     NotSetUp("настройка не пройдена"),
     NeedsWifi("для запуска нужна сеть Wi-Fi"),
     NeedsDebugging("отладка по Wi-Fi выключена"),
+    /** No port of it is found on a phone that does not say whether it is on ([Told.Unknown]): most likely it is off. */
+    DebuggingUnseen("не видно, включена ли отладка по Wi-Fi"),
     /** It is on, and its port is not found. */
     NoPort("порт отладки по Wi-Fi не найден"),
     NoAnswer("отладка по Wi-Fi не отвечает"),
@@ -624,7 +626,7 @@ internal class ShareEngine(private val world: ShareWorld) {
 }
 
 /** What the phone's debugging stood in the way with: the set-up says what to do. */
-internal val DEBUGGING_ENDS = setOf(ShareEnd.NeedsDebugging, ShareEnd.NoPort, ShareEnd.NoAnswer)
+internal val DEBUGGING_ENDS = setOf(ShareEnd.NeedsDebugging, ShareEnd.DebuggingUnseen, ShareEnd.NoPort, ShareEnd.NoAnswer)
 
 /**
  * Android's hotspot is told of the phone's networks one by one as it starts, takes the default one if that comes before
