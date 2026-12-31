@@ -73,7 +73,6 @@ impl TcpListenerRunner {
         sockets: HashMap<SocketHandle, SharedControl>,
         tcp_recv_buffer_size: u32,
         tcp_send_buffer_size: u32,
-        strict: bool,
     ) -> Runner {
         Runner::new(async move {
             let notify = Arc::new(Notify::new());
@@ -97,7 +96,6 @@ impl TcpListenerRunner {
                 iface_ingress_tx_avail,
                 sockets,
                 socket_rx,
-                strict,
             ));
             tokio::select! {
                 r1 = &mut h1 => {
@@ -210,15 +208,14 @@ impl TcpListenerRunner {
         iface_ingress_tx_avail: Arc<AtomicBool>,
         mut sockets: HashMap<SocketHandle, SharedControl>,
         mut socket_rx: Receiver<TcpSocketCreation>,
-        strict: bool,
     ) -> std::io::Result<()> {
         let mut socket_set = SocketSet::new(vec![]);
         let mut aborted = Vec::new();
         loop {
-            if strict {
-                // counted before the sockets are taken: every frame counted has its socket among them
-                device.admit_queued();
-            }
+            // csqtt: smoltcp takes a frame only after its socket. On a runtime of two threads or more a SYN could reach it first: the
+            // connection was reset, and its socket left for another. Counted before the sockets are taken, every frame counted has
+            // its socket among them
+            device.admit_queued();
             while let Ok(TcpSocketCreation { control, socket }) = socket_rx.try_recv() {
                 let handle = socket_set.add(socket);
                 sockets.insert(handle, control);
@@ -233,7 +230,7 @@ impl TcpListenerRunner {
                 trace!("VirtDevice::poll costed {}", Instant::now() - before_poll);
             }
 
-            // a socket forgets its peer when its reset is out; a full queue keeps both for the next poll
+            // csqtt: a stream dropped before its end resets its peer, which else waits for data that never comes. A socket forgets its peer when its reset is out; a full queue keeps both for the next poll
             aborted.retain(|&socket_handle| {
                 let waits = socket_set.get::<TcpSocket>(socket_handle).remote_endpoint().is_some();
                 if !waits {
@@ -354,7 +351,7 @@ impl TcpListenerRunner {
 
             for (socket_handle, ended) in sockets_to_remove {
                 sockets.remove(&socket_handle);
-                if strict && !ended {
+                if !ended {
                     aborted.push(socket_handle);
                 } else {
                     socket_set.remove(socket_handle);
@@ -401,7 +398,6 @@ impl TcpListener {
         tcp_recv_buffer_size: u32,
         tcp_send_buffer_size: u32,
         device_buffer_size: usize,
-        strict: bool,
     ) -> std::io::Result<(Runner, Self)> {
         let (mut device, iface_ingress_tx, iface_ingress_tx_avail) =
             VirtualDevice::new(stack_tx, mtu, device_buffer_size);
@@ -419,7 +415,6 @@ impl TcpListener {
             HashMap::new(),
             tcp_recv_buffer_size,
             tcp_send_buffer_size,
-            strict,
         );
 
         Ok((runner, Self { stream_rx }))

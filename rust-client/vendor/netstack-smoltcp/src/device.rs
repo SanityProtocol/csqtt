@@ -16,8 +16,8 @@ pub(super) struct VirtualDevice {
     in_buf: Receiver<Vec<u8>>,
     out_buf: Sender<AnyIpPktFrame>,
     mtu: usize,
-    /// The frames smoltcp may take now; None: all.
-    admitted: Option<usize>,
+    /// The frames smoltcp may take now.
+    admitted: usize,
 }
 
 impl VirtualDevice {
@@ -34,7 +34,7 @@ impl VirtualDevice {
                 in_buf: iface_ingress_rx,
                 out_buf: iface_egress_tx,
                 mtu,
-                admitted: None,
+                admitted: 0,
             },
             iface_ingress_tx,
             iface_ingress_tx_avail,
@@ -51,7 +51,7 @@ impl VirtualDevice {
 
     /// Until the next call smoltcp takes only the frames queued now.
     pub(super) fn admit_queued(&mut self) {
-        self.admitted = Some(self.in_buf.len());
+        self.admitted = self.in_buf.len();
     }
 }
 
@@ -60,18 +60,18 @@ impl Device for VirtualDevice {
     type TxToken<'a> = VirtualTxToken<'a>;
 
     fn receive(&mut self, _timestamp: Instant) -> Option<(Self::RxToken<'_>, Self::TxToken<'_>)> {
-        if self.admitted == Some(0) {
+        if self.admitted == 0 {
             return None;
         }
         let Ok(permit) = self.out_buf.try_reserve() else {
             return None;
         };
-        if let Some(admitted) = &mut self.admitted {
-            *admitted -= 1;
-        }
 
         match self.in_buf.try_recv() {
-            Ok(buffer) => Some((Self::RxToken { buffer }, Self::TxToken { permit })),
+            Ok(buffer) => {
+                self.admitted -= 1;
+                Some((Self::RxToken { buffer }, Self::TxToken { permit }))
+            }
             Err(_) => {
                 self.in_buf_avail.store(false, Ordering::Release);
                 None
@@ -139,6 +139,7 @@ mod tests {
 
         ingress_tx.try_send(b"payload".to_vec()).unwrap();
         in_buf_avail.store(true, Ordering::Release);
+        device.admit_queued();
 
         assert!(device.receive(Instant::from_millis(0)).is_none());
 
@@ -181,6 +182,7 @@ mod tests {
         assert!(!device.ingress_pending());
         out_tx.try_send(vec![0u8; 4]).unwrap();
         ingress_tx.try_send(b"payload".to_vec()).unwrap();
+        device.admit_queued();
         assert!(device.receive(Instant::from_millis(0)).is_none());
         assert!(device.ingress_pending());
         out_rx.try_recv().unwrap();

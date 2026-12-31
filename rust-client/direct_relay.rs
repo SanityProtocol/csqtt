@@ -26,8 +26,6 @@ struct Limits {
     udp_buffer: usize,
     /// Past the bound the session silent for longest is closed; else a new one goes through the tunnel.
     udp_closes_oldest: bool,
-    /// netstack-smoltcp's `strict`: no connection is reset by chance, and one given away is told so.
-    strict: bool,
 }
 
 #[cfg(not(feature = "ios"))]
@@ -40,7 +38,6 @@ const LIMITS: Limits = Limits {
     udp_sessions: 4096,
     udp_buffer: 65536,
     udp_closes_oldest: false,
-    strict: false,
 };
 
 /// iOS ends a packet tunnel past about 50 MB, all its memory counted.
@@ -55,7 +52,6 @@ const LIMITS: Limits = Limits {
     // a longer datagram fits no packet of the pool and is lost with a larger buffer too
     udp_buffer: crate::packet::PACKET_CAPACITY,
     udp_closes_oldest: true,
-    strict: true,
 };
 
 struct UdpSession {
@@ -336,8 +332,7 @@ impl DirectRelay {
             .tcp_recv_buffer_size(LIMITS.tcp_buffer)
             .tcp_send_buffer_size(LIMITS.tcp_buffer)
             .stack_buffer_size(LIMITS.stack_queue.unwrap_or(4096))
-            .tcp_buffer_size(LIMITS.stack_queue.unwrap_or(4096))
-            .strict(LIMITS.strict);
+            .tcp_buffer_size(LIMITS.stack_queue.unwrap_or(4096));
         if let Some(size) = LIMITS.stack_queue {
             stack = stack.device_buffer_size(size);
         }
@@ -828,7 +823,7 @@ impl DirectRelay {
             if let Ok(mut guard) = self.active_tcp.write() {
                 guard.insert(key, std::time::Instant::now());
             }
-            if !self.forward_direct_packet(slice) && LIMITS.strict {
+            if !self.forward_direct_packet(slice) {
                 // the queue is full: the SYN's next try starts anew
                 if let Ok(mut guard) = self.active_tcp.write() {
                     guard.remove(&key);
@@ -1779,14 +1774,12 @@ mod tests {
     }
 
     /// The relay with no rule on, its packets to the phone, and a SYN from the phone's `port` to `target`.
-    #[cfg(feature = "ios")]
     struct Phone {
         relay: DirectRelay,
         pool: Arc<PacketPool>,
         inbound: mpsc::Receiver<PacketBuf>,
     }
 
-    #[cfg(feature = "ios")]
     impl Phone {
         fn new(rules: crate::dispatcher::DomainRoutingConfig) -> Self {
             let pool = PacketPool::new(2048);
@@ -1802,6 +1795,7 @@ mod tests {
             Self { relay, pool, inbound }
         }
 
+        #[cfg(feature = "ios")]
         async fn syn(&self, port: u16, target: SocketAddr) -> bool {
             let syn = build_tcp_packet(SocketAddr::from(([10, 66, 67, 2], port)), target, 1000, 0, 0x02, &[]).unwrap();
             let mut packet = self.pool.try_acquire().unwrap();
@@ -1908,7 +1902,15 @@ mod tests {
         assert_eq!(phone.answers(Duration::from_millis(200)).await, HashMap::from([(44000, vec![0x12])]));
     }
 
-    #[cfg(feature = "ios")]
+    #[tokio::test]
+    async fn a_site_that_refuses_resets_the_app() {
+        let target = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+        let mut phone = Phone::new(Default::default());
+        phone.direct_syn(45000, target);
+        let answers = phone.answers(Duration::from_millis(200)).await;
+        assert!(answers[&45000].iter().any(|flags| flags & 0x04 != 0), "{answers:?}");
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn no_connection_is_reset_because_its_socket_came_later() {
         let site = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
