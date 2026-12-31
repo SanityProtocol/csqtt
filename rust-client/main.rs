@@ -794,6 +794,8 @@ async fn run(arguments: Arguments) -> Result<i32> {
         group_size,
         account_entry,
     });
+    // card p3-silent-start: a TURN server of the user's own choice carries every login, a new one too
+    server_watch::set_has_others(params.turn_host.is_none() && !params.turn_ip_pool.is_custom() && auth.has_others());
     print_configuration(
         &arguments,
         auth.client_ids(),

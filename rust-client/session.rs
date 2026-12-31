@@ -189,6 +189,8 @@ pub struct SessionConfig {
     pub device_id: Option<Arc<str>>,
     pub generation: u64,
     pub turn_endpoint_cursor: usize,
+    /// card p3-silent-start: the change of logins that brought this stream's (0: none did)
+    pub login: u32,
     pub salt: Arc<str>,
     pub mode: ObfsMode,
     #[allow(dead_code)]
@@ -1595,6 +1597,7 @@ async fn run_session_inner(
     }
     let turn_address = select_turn_address(&credentials.server_addresses, &config)?;
     let turn_path = turn_path_key(turn_address, &config)?;
+    let relays = relays_of(&credentials.server_addresses, &config).len() as u32;
     let target_display = match (&config.turn_host, &config.turn_port) {
         (Some(host), Some(port)) => format!("{host}:{port}"),
         (Some(host), None) => format!("{host}:19302"),
@@ -1664,6 +1667,7 @@ async fn run_session_inner(
         runtime,
         allocation.clone(),
         turn_path,
+        relays,
         attempt,
     ));
     let result = await_session_task(&cancel, session).await;
@@ -1723,7 +1727,8 @@ async fn run_allocated_session(
     mut config: SessionConfig,
     mut runtime: SessionRuntime,
     allocation: Arc<TurnAllocation>,
-    _turn_path: Arc<str>,
+    turn_path: Arc<str>,
+    relays: u32,
     mut attempt: Option<Arc<crate::diag::Attempt>>,
 ) -> Result<bool> {
     if let Some(attempt) = &attempt {
@@ -1755,17 +1760,21 @@ async fn run_allocated_session(
     // then the stream keeps its allocation, waits, and makes its next session on it. `opened`: the channel's opening
     // check is fresh (the first session, right after prepare_channel)
     let mut opened = true;
+    let relay = crate::server_watch::relay_mark(&config.password, relay_host(&turn_path));
     loop {
         let mut ticket = None;
         if crate::server_watch::waiting() {
             opened = false;
             let turn = tokio::select! {
-                turn = crate::server_watch::turn(&runtime.dispatcher.demand, &runtime.cancel) => turn,
+                turn = crate::server_watch::turn(&runtime.dispatcher.demand, &runtime.cancel, config.login, relays) => turn,
                 _ = scaled_out(&config, &runtime) => return Ok(false),
             };
             match turn {
                 crate::server_watch::Turn::Stop => return Ok(false),
                 crate::server_watch::Turn::Back => {}
+                crate::server_watch::Turn::Change(number) => {
+                    return Err(anyhow::Error::new(crate::server_watch::Renewal { logins: Some(number) }));
+                }
                 // the try asks for the configuration: the app hears the server's TUNCONF and its rule again
                 crate::server_watch::Turn::Try(held) => {
                     config.get_config = true;
@@ -1804,7 +1813,7 @@ async fn run_allocated_session(
         {
             Ok(handshake) => handshake,
             Err(error) => {
-                waits_for_server(error.context("инициализация SRTP"), ticket, &runtime.stats)?;
+                waits_for_server(error.context("инициализация SRTP"), ticket, &runtime.stats, &relay)?;
                 continue;
             }
         };
@@ -1841,12 +1850,12 @@ async fn run_allocated_session(
                 if let Some(state) = runtime.config_delivery.take() {
                     state.complete(false);
                 }
-                waits_for_server(error, ticket, &runtime.stats)?;
+                waits_for_server(error, ticket, &runtime.stats, &relay)?;
                 continue;
             }
         };
         // card p3-server-gone: the server answered — a run that waited has it back
-        crate::server_watch::heard(handshake_started);
+        crate::server_watch::heard(handshake_started, config.login, &relay);
         drop(ticket);
         if let Some(target) = &runtime.target_workers
             && config.id > target.load(Ordering::Acquire)
@@ -1936,7 +1945,7 @@ async fn run_allocated_session(
             }
             // card p3-silent-path: the stream's way is dead, a new connection passes
             _ = crate::server_watch::renewed(incarnation_id) => {
-                (Err(anyhow::Error::new(crate::server_watch::Renewal)), 0)
+                (Err(anyhow::Error::new(crate::server_watch::Renewal { logins: None })), 0)
             }
             // card p3-server-gone: the run waits for its server
             _ = crate::server_watch::gone_now() => {
@@ -1975,10 +1984,11 @@ fn waits_for_server(
     error: anyhow::Error,
     ticket: Option<crate::server_watch::TryTicket>,
     stats: &Stats,
+    relay: &str,
 ) -> Result<()> {
     if let Some(ticket) = ticket {
         if ticket.failed() {
-            return Err(anyhow::Error::new(crate::server_watch::Renewal));
+            return Err(anyhow::Error::new(crate::server_watch::Renewal { logins: None }));
         }
         return Ok(());
     }
@@ -1986,7 +1996,7 @@ fn waits_for_server(
         return Ok(());
     }
     if error.downcast_ref::<ServerSilent>().is_some() && stats.active_connections.load(Ordering::Acquire) == 0 {
-        crate::server_watch::gone(crate::server_watch::Cause::StartSilent);
+        crate::server_watch::gone(crate::server_watch::Cause::StartSilent, relay);
         return Ok(());
     }
     Err(error)
@@ -2159,7 +2169,7 @@ async fn request_configuration(
                         config.bind.answered_unbound(events, config.id);
                     }
                     if is_panel_restart_notice(packet.as_slice()) {
-                        crate::server_watch::gone(crate::server_watch::Cause::Notice);
+                        crate::server_watch::gone(crate::server_watch::Cause::Notice, "");
                         continue;
                     }
                     if ControlReassembler::is_chunked(packet.as_slice()) {
@@ -2446,7 +2456,7 @@ async fn reader_loop(
             continue;
         }
         if is_panel_restart_notice(packet.as_slice()) {
-            crate::server_watch::gone(crate::server_watch::Cause::Notice);
+            crate::server_watch::gone(crate::server_watch::Cause::Notice, "");
             continue;
         }
         if let Some(command) = parse_stream_repair(packet.as_slice()) {
@@ -2593,6 +2603,38 @@ fn select_turn_address<'a>(addresses: &'a [Arc<str>], config: &SessionConfig) ->
     bail!("Нет TURN endpoint для выбранного транспорта")
 }
 
+/// A TURN path's host, without its port.
+fn relay_host(path: &str) -> &str {
+    path.rsplit_once(':').map_or(path, |(host, _)| host)
+}
+
+/// The relays of a set of logins as «Логи» names them.
+pub(crate) fn relay_marks(addresses: &[Arc<str>], password: &str) -> String {
+    let mut marks: Vec<String> = Vec::new();
+    for address in addresses.iter() {
+        let Ok(endpoints) = resolve_turn_endpoints(address, None, None, TurnTransportMode::Udp) else { continue };
+        for endpoint in endpoints {
+            let mark = crate::server_watch::relay_mark(password, relay_host(&endpoint.socket_authority()));
+            if !marks.contains(&mark) {
+                marks.push(mark);
+            }
+        }
+    }
+    format!("{} {}", if marks.len() > 1 { "узлы" } else { "узел" }, marks.join(", "))
+}
+
+/// The relays a stream with this config may reach through these addresses, each once.
+fn relays_of(addresses: &[Arc<str>], config: &SessionConfig) -> Vec<String> {
+    let mut hosts: Vec<String> = Vec::new();
+    for path in addresses.iter().filter_map(|address| turn_path_key(address, config).ok()) {
+        let host = relay_host(&path);
+        if !hosts.iter().any(|known| known == host) {
+            hosts.push(host.to_owned());
+        }
+    }
+    hosts
+}
+
 fn turn_path_key(address: &str, config: &SessionConfig) -> Result<Arc<str>> {
     let endpoint = resolve_turn_endpoints(
         address,
@@ -2714,6 +2756,7 @@ mod tests {
             device_id: None,
             generation: 0,
             turn_endpoint_cursor: 0,
+            login: Default::default(),
             salt: Arc::from(""),
             mode: ObfsMode::Audio,
             wrap_key: [0; 32],
@@ -2745,6 +2788,7 @@ mod tests {
             device_id: None,
             generation: 7,
             turn_endpoint_cursor: 0,
+            login: Default::default(),
             salt: Arc::from("generation-id"),
             mode: ObfsMode::Audio,
             wrap_key: [0; 32],

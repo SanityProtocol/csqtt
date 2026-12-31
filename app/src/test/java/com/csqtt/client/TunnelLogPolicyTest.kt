@@ -20,13 +20,17 @@ class TunnelLogPolicyTest {
     fun theWaitForTheServerReachesTheLog() {
         val wait = "server_wait" to true
         assertEquals(wait, serverWaitRecord("[СЕРВЕР] Сервер не отвечает ни на одном потоке — ожидание сервера"))
-        assertEquals(wait, serverWaitRecord("[СЕРВЕР] Сервер не ответил на подключение — ожидание сервера"))
+        assertEquals(wait, serverWaitRecord("[СЕРВЕР] Сервер не ответил на подключение (узел K7) — ожидание сервера"))
         // a stop the server announced — the user's own «Перезапустить», an update — is no fault (review B's F3)
         assertEquals("server_wait" to false, serverWaitRecord("[СЕРВЕР] Сервер сообщил об остановке — ожидание сервера"))
-        assertEquals("server_back" to false, serverWaitRecord("[СЕРВЕР] Сервер снова отвечает (ожидание 12 с) — потоки подключаются"))
+        assertEquals("server_back" to false, serverWaitRecord("[СЕРВЕР] Сервер снова отвечает (ожидание 12 с, узел M3) — потоки подключаются"))
         assertEquals("server_no_answer" to false, serverWaitRecord("[СЕРВЕР] Не отвечают ни сервер, ни VK — проверка сети"))
         assertEquals("server_dead_way" to false, serverWaitRecord("[СЕРВЕР] Прежние подключения к VK молчат, новое проходит: потоки переподключаются"))
-        // the tries and the roll calls stay in the core's own log
+        // card p3-silent-start: another call for a start nobody answered, and the relay of one answered at once
+        assertEquals("server_other_call" to false, serverWaitRecord("[СЕРВЕР] Сервер не отвечает через этот звонок — взят другой (узлы M3, P9)"))
+        assertEquals("server_answered" to false, serverWaitRecord("[СЕРВЕР] Сервер ответил (узел M3)"))
+        // the tries, the roll calls and a call that was not got stay in the core's own log
+        assertEquals(null, serverWaitRecord("[СЕРВЕР] Другой звонок не получен, набор #1 остаётся прежним: нет ответа"))
         assertEquals(null, serverWaitRecord("[СЕРВЕР] Сервер пока не отвечает (попытка 2), следующая через 4 с"))
         assertEquals(null, serverWaitRecord("[СЕРВЕР] Ответа сервера нет 5 с — проверка потоков"))
         assertEquals(null, serverWaitRecord("[СЕРВЕР] Сервер ответил на проверку"))

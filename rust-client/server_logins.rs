@@ -232,6 +232,26 @@ impl ServerLogins {
         credentials_of(&login)
     }
 
+    /// Card p3-silent-start: whether any group holds a second login, on its own relay.
+    pub fn has_others(&self) -> bool {
+        let now = now_secs();
+        self.held.lock().unwrap_or_else(|error| error.into_inner()).groups.iter().any(|group| group.iter().filter(|login| login.until > now).count() > 1)
+    }
+
+    /// The other login group `credential_id` holds, with no question to the server: it does not answer.
+    pub fn other(&self, credential_id: usize) -> Result<Option<TurnCredentials>> {
+        let group = credential_id.saturating_sub(1);
+        let now = now_secs();
+        let several = {
+            let held = self.held.lock().unwrap_or_else(|error| error.into_inner());
+            held.groups.get(group).is_some_and(|logins| logins.iter().filter(|login| login.until > now).count() > 1)
+        };
+        if !several {
+            return Ok(None);
+        }
+        self.take(group).as_ref().map(credentials_of).transpose()
+    }
+
     fn take_peek(&self, group: usize) -> bool {
         let now = now_secs();
         let held = self.held.lock().unwrap_or_else(|error| error.into_inner());
@@ -433,6 +453,21 @@ mod tests {
         let third = held.get(1).await.unwrap();
         assert_eq!((&*first.username, &*second.username, &*third.username), ("a1", "a2", "a1"));
         assert_eq!(&*held.get(2).await.unwrap().username, "b1", "groups are apart");
+    }
+
+    /// Card p3-silent-start: a start the server does not answer takes the group's other login, and asks nobody for one.
+    #[test]
+    fn a_silent_start_takes_the_groups_other_login_when_it_holds_one() {
+        let far = now_secs() + 3600;
+        let two = held(vec![vec![login("a1", far), login("a2", far)], vec![login("b1", far)]]);
+        assert!(two.has_others());
+        assert_eq!(&*two.take(0).unwrap().username, "a1");
+        assert_eq!(&*two.other(1).unwrap().unwrap().username, "a2");
+        assert!(two.other(2).unwrap().is_none(), "a group's one login is no other");
+        assert!(two.other(3).unwrap().is_none());
+        let one = held(vec![vec![login("old", now_secs() - 1), login("a", far)]]);
+        assert!(!one.has_others());
+        assert!(one.other(1).unwrap().is_none());
     }
 
     #[tokio::test]

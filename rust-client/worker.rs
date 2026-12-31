@@ -503,6 +503,7 @@ pub async fn run_groups(context: Arc<GroupContext>) {
                 state: tokio::sync::Mutex::new(CredentialCache::new(context.params.account_entry)),
                 fetch_gate: tokio::sync::Mutex::new(()),
                 failures: AtomicUsize::new(0),
+                replacing: Default::default(),
                 availability: availability[hash_index].clone(),
             }));
             next_credential_id = next_credential_id.saturating_add(1);
@@ -689,12 +690,23 @@ pub struct GroupCredentials {
     state: tokio::sync::Mutex<CredentialCache>,
     fetch_gate: tokio::sync::Mutex<()>,
     failures: AtomicUsize,
+    replacing: std::sync::Mutex<Replacing>,
     availability: Arc<HashAvailability>,
+}
+
+/// Card p3-silent-start: a group's new logins after the server answered through another's ([`GroupCredentials::replace_silent`]).
+#[derive(Default)]
+struct Replacing {
+    done: bool,
+    asked: u32,
+    next: Option<tokio::time::Instant>,
 }
 
 struct CachedCredentials {
     value: TurnCredentials,
     generation: u64,
+    /// card p3-silent-start: the change that brought them (0: none did)
+    login: u32,
     allocation_attempts: usize,
     allocation_mismatches: usize,
 }
@@ -703,6 +715,8 @@ struct CachedCredentials {
 struct CredentialLease {
     value: TurnCredentials,
     generation: u64,
+    /// card p3-silent-start: the change that brought them (0: none did)
+    login: u32,
 }
 
 #[derive(Default)]
@@ -751,6 +765,7 @@ impl CredentialCache {
         Some(CredentialLease {
             value: cached.value.clone(),
             generation: cached.generation,
+            login: cached.login,
         })
     }
 
@@ -768,10 +783,20 @@ impl CredentialCache {
         self.current = Some(CachedCredentials {
             value: credentials,
             generation: self.next_generation,
+            login: 0,
             allocation_attempts: 0,
             allocation_mismatches: 0,
         });
         true
+    }
+
+    /// Card p3-silent-start: logins the change `login` brought.
+    fn store_changed(&mut self, credentials: TurnCredentials, login: u32) -> bool {
+        let stored = self.store(credentials);
+        if stored && let Some(cached) = self.current.as_mut() {
+            cached.login = login;
+        }
+        stored
     }
 
     fn record_allocation(&mut self, lease: &CredentialLease) {
@@ -962,6 +987,83 @@ impl GroupCredentials {
         }
     }
 
+    /// Card p3-silent-start: change `number` of the logins of a start nobody answers. It ends with the wait it is for: a server
+    /// that answers meanwhile keeps the logins it answered through.
+    async fn change(&self, number: u32) {
+        let mut waiting = crate::server_watch::subscribe();
+        let marks = tokio::select! {
+            biased;
+            _ = waiting.wait_for(|waiting| !*waiting) => return,
+            marks = self.take_other(number, true) => marks,
+        };
+        if let Some(marks) = marks {
+            crate::log_error!("[СЕРВЕР] Сервер не отвечает через этот звонок — взят другой ({marks})");
+        }
+    }
+
+    /// Card p3-silent-start: the server answered this start through another group's new logins and this group's stay silent:
+    /// new ones for it too, once. Not got: asked again on the changes' gaps, the group's streams trying on with what it has.
+    async fn replace_silent(&self, lease: &CredentialLease) {
+        // the group's newer logins — those of the change the server answered, as a rule — are this stream's next ones
+        if self.state.lock().await.current.as_ref().is_some_and(|cached| cached.generation != lease.generation) {
+            return;
+        }
+        {
+            let mut replacing = self.replacing.lock().unwrap_or_else(|error| error.into_inner());
+            let now = tokio::time::Instant::now();
+            if replacing.done || replacing.next.is_some_and(|next| now < next) {
+                return;
+            }
+            replacing.asked += 1;
+            replacing.next = Some(now + crate::server_watch::change_gap(replacing.asked));
+        }
+        if self.take_other(0, false).await.is_some() {
+            self.replacing.lock().unwrap_or_else(|error| error.into_inner()).done = true;
+        }
+    }
+
+    /// Other logins for the group, asked for once and only while the tunnel is wanted and the run not paused; the group keeps
+    /// what it has until they come, and whatever else the provider says ends, moves or stops nothing. The relays' marks when
+    /// they came. `onward`: the call that carries the run is the one to leave.
+    async fn take_other(&self, login: u32, onward: bool) -> Option<String> {
+        let fetch = async {
+            let _fetch = self.fetch_gate.lock().await;
+            let _one = self.context.credential_pacer.lock().await;
+            self.context.demand.credential_asked();
+            tokio::time::timeout(CREDENTIAL_FETCH_TIMEOUT, self.context.auth.other_credentials(self.credential_id, onward))
+                .await
+                .unwrap_or_else(|_| Err(anyhow::anyhow!("нет ответа за {CREDENTIAL_FETCH_TIMEOUT:?}")))
+        };
+        let fetched = tokio::select! {
+            biased;
+            _ = self.context.cancel.cancelled() => return None,
+            _ = self.availability.cancel.cancelled() => return None,
+            _ = self.unwanted() => return None,
+            fetched = fetch => fetched,
+        };
+        match fetched {
+            Ok(Some(credentials)) => {
+                let marks = crate::session::relay_marks(&credentials.server_addresses, &self.context.params.password);
+                self.state.lock().await.store_changed(credentials, login).then_some(marks)
+            }
+            Ok(None) => {
+                crate::log_error!("[СЕРВЕР] Другого звонка нет: набор #{} остаётся прежним", self.credential_id);
+                None
+            }
+            Err(error) => {
+                crate::log_error!("[СЕРВЕР] Другой звонок не получен, набор #{} остаётся прежним: {error:#}", self.credential_id);
+                None
+            }
+        }
+    }
+
+    /// The tunnel is not wanted, or the run is paused.
+    async fn unwanted(&self) {
+        while self.context.demand.is_wanted() && !self.context.paused.is_paused() {
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+    }
+
     async fn invalidate(&self, lease: &CredentialLease) {
         let mut state = self.state.lock().await;
         if state.invalidate(lease) {
@@ -1137,6 +1239,7 @@ async fn worker_loop(
             server_stream_repair: context.server_stream_repair.clone(),
             repair: context.repair.clone(),
             turn_endpoint_cursor,
+            login: credential_lease.login,
             configured_workers: context.params.configured_workers,
         };
         let (ready_tx, mut ready_rx) = oneshot::channel();
@@ -1236,12 +1339,27 @@ async fn worker_loop(
         // which is no failure of its own and no fault of the TURN host's
         if result.as_ref().err().is_some_and(crate::server_watch::is_renewal) {
             attempt = 0;
+            if let Some(number) = result.as_ref().err().and_then(crate::server_watch::wants_logins) {
+                tokio::select! {
+                    _ = worker_cancel.cancelled() => return,
+                    _ = group_creds.change(number) => {}
+                }
+            }
             tokio::select! {
                 _ = context.cancel.cancelled() => return,
                 _ = worker_cancel.cancelled() => return,
                 _ = tokio::time::sleep(Duration::from_millis(100 + rand::random::<u64>() % 201)) => {}
             }
             continue;
+        }
+        // card p3-silent-start: the server answered this start only through another change's logins
+        if result.as_ref().err().is_some_and(|error| error.downcast_ref::<crate::session::ServerSilent>().is_some())
+            && crate::server_watch::login_is_silent(credential_lease.login)
+        {
+            tokio::select! {
+                _ = worker_cancel.cancelled() => return,
+                _ = group_creds.replace_silent(&credential_lease) => {}
+            }
         }
         let mut delay = worker_retry_delay(attempt.max(1));
         if let Err(error) = &result {
@@ -1884,13 +2002,21 @@ mod tests {
         assert!(!waiting.await.unwrap());
     }
 
-    /// §1.9: a worker of a tunnel at rest spends nothing of VK's: it asks for no credential and makes no allocation
-    /// until the tunnel is wanted. (The credential pacer is held here, so a worker that got past the gate would wait
-    /// behind it instead of calling VK from a test.)
-    #[tokio::test]
-    async fn dormant_allocates_nothing() {
-        let cancel = CancellationToken::new();
-        let events = Events::new(false);
+    fn auth(mode: &str, own_call: Option<Arc<crate::vk_guest::OwnCall>>, events: &Events, cancel: &CancellationToken) -> VkAuth {
+        VkAuth::new(
+            mode,
+            crate::profiles::profile("firefox", ""),
+            &[],
+            crate::captcha::CaptchaSolver::new("auto", cancel.clone()),
+            own_call,
+            None,
+            None,
+            events.clone(),
+        )
+    }
+
+    /// A run's first group, its context without a tunnel.
+    fn a_group(auth: VkAuth, events: &Events, cancel: &CancellationToken) -> (Arc<GroupContext>, Arc<GroupCredentials>) {
         let pool = PacketPool::new(8);
         let dispatcher = Arc::new(Dispatcher::for_test(pool.clone(), 8));
         let (config_tx, _config_rx) = mpsc::channel(1);
@@ -1918,21 +2044,12 @@ mod tests {
                 group_size: WORKERS_PER_GROUP,
                 account_entry: false,
             }),
-            auth: Arc::new(VkAuth::new(
-                "vkcalls",
-                crate::profiles::profile("firefox", ""),
-                &[],
-                crate::captcha::CaptchaSolver::new("auto", cancel.clone()),
-                None,
-                None,
-                None,
-                events.clone(),
-            )),
+            auth: Arc::new(auth),
             demand: dispatcher.demand.clone(),
             dispatcher,
             pool,
             stats: Arc::new(Stats::default()),
-            events,
+            events: events.clone(),
             paused: Arc::new(PauseGate::new()),
             config_tx,
             start_pacer: Arc::new(WorkerStartPacer::new(WORKER_START_INTERVAL)),
@@ -1953,8 +2070,20 @@ mod tests {
             state: tokio::sync::Mutex::new(CredentialCache::default()),
             fetch_gate: tokio::sync::Mutex::new(()),
             failures: AtomicUsize::new(0),
-            availability: Arc::new(HashAvailability::new(&cancel)),
+            replacing: Default::default(),
+            availability: Arc::new(HashAvailability::new(cancel)),
         });
+        (context, credentials)
+    }
+
+    /// §1.9: a worker of a tunnel at rest spends nothing of VK's: it asks for no credential and makes no allocation
+    /// until the tunnel is wanted. (The credential pacer is held here, so a worker that got past the gate would wait
+    /// behind it instead of calling VK from a test.)
+    #[tokio::test]
+    async fn dormant_allocates_nothing() {
+        let cancel = CancellationToken::new();
+        let events = Events::new(false);
+        let (context, credentials) = a_group(auth("vkcalls", None, &events, &cancel), &events, &cancel);
         let _no_fetch = context.credential_pacer.clone().lock_owned().await;
 
         // the phone slept before the worker's turn came
@@ -2855,5 +2984,125 @@ mod tests {
         assert_eq!(credential_failure_delay(5), Duration::from_secs(20));
         assert_eq!(credential_failure_delay(6), Duration::from_secs(30));
         assert_eq!(credential_failure_delay(100), Duration::from_secs(30));
+    }
+
+    // ------------------------------------------------------------ card p3-silent-start
+
+    /// A guest's own call on the fake VK Teams: a group that holds its first login, the run waiting for a silent server.
+    async fn a_silent_group() -> (Arc<crate::vk_guest::tests::Teams>, Events, CancellationToken, Arc<GroupContext>, Arc<GroupCredentials>, CredentialLease) {
+        use crate::vk_guest::{Guests, Identity, OwnCall, tests::{Fake, Teams}};
+        crate::server_watch::reset();
+        crate::server_watch::set_has_others(true);
+        let teams = Teams::healthy();
+        let events = Events::new(true);
+        let cancel = CancellationToken::new();
+        let call = OwnCall::new(Identity::Guest, Some(Guests::new(Box::new(Fake(teams.clone())))), None, true, events.clone());
+        let (context, group) = a_group(auth("auto_js", Some(Arc::new(call)), &events, &cancel), &events, &cancel);
+        let lease = group.get().await.expect("the start's login");
+        crate::server_watch::gone(crate::server_watch::Cause::StartSilent, "");
+        (teams, events, cancel, context, group, lease)
+    }
+
+    async fn username(group: &GroupCredentials) -> Arc<str> {
+        group.state.lock().await.current.as_ref().expect("the group has logins").value.username.clone()
+    }
+
+    fn guests_of(teams: &crate::vk_guest::tests::Teams) -> usize {
+        teams.steps().iter().filter(|step| *step == "rapi/auth/guest").count()
+    }
+
+    /// Every change asks for a new guest, whatever stream makes it and however old its own logins are; one that is refused
+    /// leaves the group its logins and says nothing to the app.
+    #[tokio::test(start_paused = true)]
+    async fn every_change_asks_and_a_refused_one_leaves_the_logins() {
+        let (teams, events, cancel, _context, group, lease) = a_silent_group().await;
+        assert_eq!(lease.login, 0);
+        for number in 1..=3 {
+            let before = username(&group).await;
+            group.change(number).await;
+            assert_ne!(username(&group).await, before, "change {number} asked nobody");
+            assert_eq!(group.get().await.unwrap().login, number);
+        }
+        assert_eq!(guests_of(&teams), 4);
+        let kept = username(&group).await;
+        teams.answer("rapi/auth/guest", 200, serde_json::json!({"status": {"code": 40300, "reason": "guests are disabled"}}));
+        group.change(4).await;
+        assert_eq!(username(&group).await, kept);
+        assert!(!cancel.is_cancelled());
+        assert!(events.captured().iter().all(|(kind, _)| kind != "ERROR"), "{:?}", events.captured());
+        crate::server_watch::reset();
+    }
+
+    /// A change ends with its wait: a server that answers while the new guest is made keeps the logins it answered through.
+    /// Nobody is asked while the tunnel is not wanted or the run is paused.
+    #[tokio::test(start_paused = true)]
+    async fn a_change_the_server_or_the_phone_no_longer_needs_is_dropped() {
+        let (teams, _events, _cancel, context, group, _lease) = a_silent_group().await;
+        let kept = username(&group).await;
+        *teams.delay.lock().unwrap() = Some(Duration::from_secs(1));
+        let (_, ()) = tokio::join!(group.change(1), async {
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            crate::server_watch::heard(tokio::time::Instant::now(), 0, "");
+        });
+        assert_eq!(username(&group).await, kept, "the answered logins were replaced");
+        crate::server_watch::gone(crate::server_watch::Cause::StartSilent, "");
+        let asked = guests_of(&teams);
+        context.paused.set_paused(true);
+        group.change(2).await;
+        context.paused.set_paused(false);
+        context.demand.slept(Duration::from_secs(120));
+        group.change(3).await;
+        assert_eq!(guests_of(&teams), asked, "a guest was asked for");
+        assert_eq!(username(&group).await, kept);
+        crate::server_watch::reset();
+    }
+
+    /// After the answer a silent group takes new logins once. A refusal ends nothing, leaves it its own, and is asked again
+    /// only after the gap.
+    #[tokio::test(start_paused = true)]
+    async fn a_silent_groups_logins_are_replaced_once_and_a_refusal_ends_nothing() {
+        let (teams, events, cancel, _context, group, lease) = a_silent_group().await;
+        crate::server_watch::heard(tokio::time::Instant::now(), 1, "");
+        let kept = username(&group).await;
+        teams.answer("rapi/auth/guest", 200, serde_json::json!({"status": {"code": 40300, "reason": "guests are disabled"}}));
+        for _ in 0..5 {
+            group.replace_silent(&lease).await;
+        }
+        assert_eq!(guests_of(&teams), 2, "asked again before the gap");
+        assert_eq!(username(&group).await, kept);
+        assert!(!cancel.is_cancelled());
+        assert!(events.captured().iter().all(|(kind, _)| kind != "ERROR"), "{:?}", events.captured());
+        tokio::time::advance(crate::server_watch::change_gap(1)).await;
+        group.replace_silent(&lease).await;
+        let new = username(&group).await;
+        assert_ne!(new, kept);
+        let lease = group.get().await.unwrap();
+        for _ in 0..5 {
+            tokio::time::advance(Duration::from_secs(3_600)).await;
+            group.replace_silent(&lease).await;
+        }
+        assert_eq!(username(&group).await, new, "replaced again");
+        assert_eq!(guests_of(&teams), 3);
+        crate::server_watch::reset();
+    }
+
+    /// The group whose own change was answered keeps those logins: its streams still on the old ones take them, and nobody is
+    /// asked for more.
+    #[tokio::test(start_paused = true)]
+    async fn the_answered_logins_are_not_replaced_by_the_groups_old_streams() {
+        let (teams, _events, cancel, context, group, lease) = a_silent_group().await;
+        tokio::time::advance(crate::server_watch::CHANGE_AFTER).await;
+        let crate::server_watch::Turn::Change(number) = crate::server_watch::turn(&context.demand, &cancel, lease.login, 1).await else {
+            panic!("the start's first new logins are due");
+        };
+        group.change(number).await;
+        let answered = username(&group).await;
+        crate::server_watch::heard(tokio::time::Instant::now(), number, "");
+        assert!(crate::server_watch::login_is_silent(lease.login));
+        group.replace_silent(&lease).await;
+        assert_eq!(username(&group).await, answered);
+        assert_eq!(group.get().await.unwrap().login, number);
+        assert_eq!(guests_of(&teams), 2);
+        crate::server_watch::reset();
     }
 }

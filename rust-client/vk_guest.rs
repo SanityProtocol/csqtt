@@ -293,7 +293,8 @@ pub struct Guests {
 pub struct Links {
     links: Vec<String>,
     dead: StdMutex<Vec<bool>>,
-    turn: usize,
+    /// where the run's order starts: moved on by a start the server does not answer (card p3-silent-start)
+    turn: AtomicUsize,
     events: Events,
     label: &'static str,
 }
@@ -301,7 +302,7 @@ pub struct Links {
 impl Links {
     pub fn new(links: Vec<String>, turn: usize, events: Events) -> Self {
         let dead = StdMutex::new(vec![false; links.len()]);
-        Self { links, dead, turn, events, label: "VK TEAMS" }
+        Self { links, dead, turn: AtomicUsize::new(turn), events, label: "VK TEAMS" }
     }
 
     /// The run's Dion rooms (card p3-dion): a backup list too, turned by the device id as Teams links are.
@@ -313,7 +314,16 @@ impl Links {
     fn place(&self) -> Option<usize> {
         let dead = self.dead.lock().unwrap_or_else(|error| error.into_inner());
         let count = self.links.len();
-        (0..count).map(|step| (self.turn + step) % count).find(|index| !dead[*index])
+        let turn = self.turn.load(Ordering::Acquire);
+        (0..count).map(|step| (turn + step) % count).find(|index| !dead[*index])
+    }
+
+    /// The next working link after the one that carries the run. None: it is the only one.
+    fn after(&self) -> Option<usize> {
+        let current = self.place()?;
+        let dead = self.dead.lock().unwrap_or_else(|error| error.into_inner());
+        let count = self.links.len();
+        (1..count).map(|step| (current + step) % count).find(|index| !dead[*index])
     }
 
     /// Link `index` cannot be joined: dead for the rest of the run, said once (as a dead hash is: `CALL_UNAVAILABLE`).
@@ -410,6 +420,28 @@ impl Guests {
                 result => return result,
             }
         }
+    }
+
+    /// Card p3-silent-start: another guest's whole login. A VK Teams link gives every guest of it the same relays (M-T9), so
+    /// the guest joins the NEXT working link, which then carries the run; none left: no other login. A Dion room's guests
+    /// land on different relays (D-M4), and a guest of one's own call makes a new call: a new guest is enough.
+    ///
+    /// Not `onward`: the link that carries the run is the one the server answered through, and another guest joins it.
+    async fn other(&self, onward: bool) -> Result<Option<TurnCredentials>, GuestError> {
+        let Some(links) = self.links.as_ref().filter(|_| onward && !self.dion) else {
+            return self.mint().await.map(Some);
+        };
+        while let Some(index) = links.after() {
+            match self.guest(Some(&links.links[index])).await {
+                Err(GuestError::Refused(Refusal::DeadLink(code, message))) => links.died(index, code, &message),
+                Err(error) => return Err(error),
+                Ok(credentials) => {
+                    links.turn.store(index, Ordering::Release);
+                    return Ok(Some(credentials));
+                }
+            }
+        }
+        Ok(None)
     }
 
     /// One guest, after the gate: its whole login. No answer within 20 s is «no answer».
@@ -851,6 +883,17 @@ impl OwnCall {
         }
     }
 
+    /// Card p3-silent-start: other logins of set `credential_id` — a new guest's own call, or a fresh session of the account in
+    /// its call, on another relay (M2, M17). As the run comes in now: a refusal moves and ends nothing, and VK's captcha is
+    /// left unsolved.
+    pub async fn other(&self, credential_id: usize) -> Result<TurnCredentials> {
+        if self.identity == Identity::Account || self.switched.load(Ordering::Acquire) {
+            return crate::vk_account::without_captcha(self.account_credentials(credential_id)).await;
+        }
+        let guests = self.guests.as_ref().expect("a guest identity has guests");
+        guests.other(true).await?.context("нового гостя нет")
+    }
+
     async fn switch(&self, because: &GuestError) -> Result<()> {
         if self.switched.load(Ordering::Acquire) {
             return Ok(());
@@ -915,6 +958,17 @@ impl LinkRun {
 
     pub(crate) fn dion(&self) -> bool {
         self.guests.dion
+    }
+
+    /// Card p3-silent-start: whether a silent start has another guest to try — in a Dion room always, on VK Teams while
+    /// another link works.
+    pub fn has_others(&self) -> bool {
+        self.dion() || self.guests.links.as_ref().is_some_and(|links| links.after().is_some())
+    }
+
+    /// Another guest's login ([`Guests::other`]). A refusal ends nothing: the run waits on with the logins it has.
+    pub async fn other(&self, onward: bool) -> Result<Option<TurnCredentials>> {
+        Ok(self.guests.other(onward).await?)
     }
 
     /// The run's start: the first link's first guest, before the tunnel starts. Ok: the run is a guest's. An error that
@@ -2084,5 +2138,99 @@ pub(crate) mod tests {
         assert!(run.credentials(3).await.is_err());
         assert!(cancel.is_cancelled());
         assert!(errors(&events)[0].contains("VK закрыл вход гостям — переподключение через Dion"));
+    }
+
+    // ------------------------------------------------------------ card p3-silent-start: other logins for a silent start
+
+    /// «Свой звонок» as a guest: another guest's own call, its whole login. A refusal, a limit or no answer is an error and
+    /// nothing else: no word to the app, no move to the account.
+    #[tokio::test(start_paused = true)]
+    async fn a_silent_own_call_takes_another_guest_and_a_refusal_moves_nothing() {
+        let teams = Teams::healthy();
+        let script = Arc::new(Script::default());
+        let (account, asked) = crate::vk_account::tests::deferred_account_with(&script);
+        let events = Events::new(true);
+        let call = own_call(Identity::Auto, &teams, Some(account), &events);
+        let first = call.credentials(1).await.unwrap();
+        let other = call.other(1).await.unwrap();
+        assert_ne!(other.username, first.username);
+        assert_eq!(other.server_addresses.len(), 2, "both relays of the new login");
+        assert_eq!(teams.steps().iter().filter(|step| *step == "vchat.startConversation").count(), 2, "one more call");
+        for http in [403, 429] {
+            teams.answer("rapi/auth/guest", http, json!({"status": {"code": http * 100}}));
+            assert!(call.other(1).await.is_err());
+        }
+        for _ in 0..3 {
+            teams.fail("rapi/auth/guest");
+        }
+        assert!(call.other(1).await.is_err());
+        assert!(!call.switched.load(Ordering::SeqCst), "a silent start moved the run to the account");
+        assert_eq!(asked.load(Ordering::SeqCst), 0, "a token was asked for");
+        assert!(errors(&events).is_empty(), "{:?}", errors(&events));
+    }
+
+    /// «Свой звонок» by the account: a fresh session in the same call, no new call.
+    #[tokio::test(start_paused = true)]
+    async fn a_silent_own_call_of_the_account_takes_a_fresh_session_in_it() {
+        let teams = Teams::healthy();
+        let script = account_script();
+        for (session, user) in [("s1", "u1"), ("s2", "u2")] {
+            script.answer("messages.getCallToken", call_token_ok());
+            script.answer("auth.anonymLogin", login_ok(session));
+            script.answer("vchat.getConversationParams", crate::vk_account::tests::turn_ok(user));
+        }
+        let (account, _) = crate::vk_account::tests::account_with(&script, "d", None);
+        let call = own_call(Identity::Account, &teams, Some(account), &Events::new(true));
+        call.start().await.unwrap();
+        assert_eq!(&*call.credentials(1).await.unwrap().username, "u1");
+        assert_eq!(&*call.other(1).await.unwrap().username, "u2");
+        let calls = script.sent.lock().unwrap().iter().filter(|(method, _)| method == "vchat.startConversation").count();
+        assert_eq!(calls, 1);
+    }
+
+    /// VK Teams links: every guest of one link gets that link's relays, so a silent start goes to the next working link and
+    /// the run stays on it; a dead one on the way is skipped; the only working link is no other, and asks nobody.
+    #[tokio::test(start_paused = true)]
+    async fn a_silent_link_run_goes_to_the_next_working_link() {
+        let teams = three_links();
+        let events = Events::new(true);
+        let cancel = CancellationToken::new();
+        let run = link_run(&teams, &[CODE1, CODE2, CODE3], false, &events, &cancel);
+        run.credentials(1).await.unwrap();
+        assert!(run.has_others());
+        teams.answer("vchat.joinConversationByLink", 200, json!({"error_code": 951, "error_msg": "Call not found"}));
+        assert!(run.other(true).await.unwrap().is_some());
+        assert_eq!(joins_of(&teams), vec![CODE1, CODE2, CODE3]);
+        run.credentials(3).await.unwrap();
+        assert_eq!(joins_of(&teams).last().unwrap(), CODE3, "the run left the link the silent start took");
+        // the server answered through link 3: another group's new guest joins it too, and the run stays on it
+        assert!(run.other(false).await.unwrap().is_some());
+        assert_eq!(joins_of(&teams).last().unwrap(), CODE3);
+        // round the list, past the dead one
+        run.other(true).await.unwrap();
+        assert_eq!(joins_of(&teams).last().unwrap(), CODE1);
+        let one = link_run(&teams, &[CODE1], false, &events, &cancel);
+        let before = teams.steps().len();
+        assert!(!one.has_others());
+        assert!(one.other(true).await.unwrap().is_none());
+        assert_eq!(teams.steps().len(), before, "the only link was joined again");
+        assert!(!cancel.is_cancelled());
+        assert!(errors(&events).is_empty(), "{:?}", errors(&events));
+    }
+
+    /// A Dion room: another guest of it. Dion refusing one neither ends the run nor moves it to VK.
+    #[tokio::test(start_paused = true)]
+    async fn a_silent_dion_run_takes_another_guest_and_a_refusal_ends_nothing() {
+        let dion = Arc::new(DionFake::default());
+        let events = Events::new(true);
+        let cancel = CancellationToken::new();
+        let run = LinkRun::new(dion_guests(&dion, &[ROOM1], &events), false, events.clone(), cancel.clone()).with_reserve(true);
+        let first = run.credentials(1).await.unwrap();
+        assert!(run.has_others());
+        assert_ne!(run.other(true).await.unwrap().unwrap().username, first.username);
+        dion.answer("/platform/v1/users/register/guest", 403, Value::Null);
+        assert!(run.other(true).await.is_err());
+        assert!(!cancel.is_cancelled(), "a silent start ended the run");
+        assert!(errors(&events).is_empty(), "{:?}", errors(&events));
     }
 }

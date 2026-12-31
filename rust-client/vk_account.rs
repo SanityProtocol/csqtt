@@ -249,6 +249,15 @@ pub struct ApiSession {
     pub session_key: String,
 }
 
+tokio::task_local! {
+    static NO_CAPTCHA: ();
+}
+
+/// Card p3-silent-start: `request` with VK's captcha left unsolved — its answer is then a refusal like any other.
+pub async fn without_captcha<T>(request: impl Future<Output = T>) -> T {
+    NO_CAPTCHA.scope((), request).await
+}
+
 /// The account's token and the requests both ways make with it.
 pub struct Account {
     transport: Box<dyn Transport>,
@@ -446,7 +455,7 @@ impl Account {
                 }
                 .into());
             };
-            let Some(hook) = self.captcha.as_ref() else {
+            let Some(hook) = self.captcha.as_ref().filter(|_| NO_CAPTCHA.try_with(|_| ()).is_err()) else {
                 return Err(VkCaptchaRefused {
                     detail: "решатель капчи недоступен".to_owned(),
                 }
@@ -1154,6 +1163,29 @@ pub(crate) mod tests {
         assert_eq!(script.field(1, "success_token").as_deref(), Some("solved-token"));
         assert_eq!(script.field(1, "captcha_sid").as_deref(), Some("sid-1"));
         assert_eq!(script.field(1, "access_token").as_deref(), Some("t0"));
+    }
+
+    /// Card p3-silent-start: other logins for a start the server does not answer never put VK's captcha before the solver.
+    #[tokio::test(start_paused = true)]
+    async fn without_captcha_the_solver_is_not_asked() {
+        let script = Arc::new(Script::default());
+        script.answer(
+            "messages.getCallToken",
+            serde_json::json!({"error": {
+                "error_code": 14, "error_msg": "Captcha needed", "captcha_sid": "sid-1", "captcha_ts": "1700",
+                "redirect_uri": "https://id.vk.ru/not_robot_captcha?session_token=st-1&domain=vk.ru"
+            }}),
+        );
+        let profile = crate::profiles::profile("chrome", "");
+        let hook = CaptchaHook {
+            solver: CaptchaSolver::new("wv", tokio_util::sync::CancellationToken::new()),
+            client: crate::auth::captcha_client_for_profile(Arc::new(primp::cookie::Jar::default()), &profile).unwrap(),
+        };
+        let (account, _) = account_with(&script, "d", Some(hook));
+        let started = Instant::now();
+        let error = failed(without_captcha(account.open_session(1)).await);
+        assert!(captcha_refused_of(&error).is_some(), "{error:#}");
+        assert_eq!(started.elapsed(), Duration::ZERO, "the solver was waited for");
     }
 
     #[tokio::test(start_paused = true)]

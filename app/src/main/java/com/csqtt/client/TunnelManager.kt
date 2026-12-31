@@ -172,6 +172,9 @@ internal fun serverWaitRecord(lineTrim: String): Pair<String, Boolean>? = when {
     lineTrim.startsWith("[СЕРВЕР] Сервер снова отвечает") -> "server_back" to false
     lineTrim.startsWith("[СЕРВЕР] Не отвечают ни сервер, ни VK") -> "server_no_answer" to false
     lineTrim.startsWith("[СЕРВЕР] Прежние подключения к VK молчат") -> "server_dead_way" to false
+    // card p3-silent-start: a start nobody answered took another call, and the relay the server answered through
+    lineTrim.startsWith("[СЕРВЕР] Сервер не отвечает через этот звонок") -> "server_other_call" to false
+    lineTrim.startsWith("[СЕРВЕР] Сервер ответил (") -> "server_answered" to false
     else -> null
 }
 

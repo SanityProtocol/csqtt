@@ -213,6 +213,38 @@ impl VkAuth {
             .join(", ")
     }
 
+    /// Card p3-silent-start: whether another call, link, guest or login can be had for a start the server does not answer.
+    /// «По хешам»'s account gets one set a call (M3, M13), and VK's guests get none at all.
+    pub fn has_others(&self) -> bool {
+        match self.mode.as_ref() {
+            "auto_js" => self.auto_js.is_some(),
+            "links" => self.links.as_ref().is_some_and(|links| links.has_others()),
+            "server" => crate::server_logins::ACTIVE_LOGINS.get().is_some_and(|logins| logins.has_others()),
+            _ => false,
+        }
+    }
+
+    /// Other logins for group `credential_id`, or none to be had. An error is the caller's to say: nothing here ends the
+    /// run, moves it to the account or the reserve, or asks anybody to solve a captcha. `onward`: the link that carries the
+    /// run is the one the server does not answer through; else it is the one it did.
+    pub async fn other_credentials(&self, credential_id: usize, onward: bool) -> Result<Option<TurnCredentials>> {
+        match self.mode.as_ref() {
+            "auto_js" => match self.auto_js.as_ref() {
+                Some(own_call) => own_call.other(credential_id).await.map(Some),
+                None => Ok(None),
+            },
+            "links" => match self.links.as_ref() {
+                Some(links) => links.other(onward).await,
+                None => Ok(None),
+            },
+            "server" => match crate::server_logins::ACTIVE_LOGINS.get() {
+                Some(logins) => logins.other(credential_id),
+                None => Ok(None),
+            },
+            _ => Ok(None),
+        }
+    }
+
     /// What a stream's account failure says to the app, once per kind. A refused account is FATAL now in both ways:
     /// with guest entry closed no stream can come back without it, so the app goes on with another account or stops
     /// with the cause (RunKeeps.atExit). A captcha the solver could not take stops that stream, said in «Логи».
