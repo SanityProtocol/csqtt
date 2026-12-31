@@ -1799,6 +1799,7 @@
     <string name="share_step2_done">Отладка по Wi-Fi включена</string>
     <string name="share_step2_text">Откроется список настроек с этой строкой. Включите её. В окне с вопросом отметьте «Всегда разрешать отладку в этой сети».</string>
     <string name="share_step2_text_again">Откроется список настроек с этой строкой. Включите её и вернитесь: код не нужен. Если телефон спросит про сеть, отметьте «Всегда разрешать отладку в этой сети».</string>
+    <string name="share_step2_closed">Список не открылся?</string>
     <string name="share_step2_line">Отладка по Wi-Fi</string>
     <string name="share_step2_line_sub">Режим отладки при подключении по Wi-Fi</string>
     <string name="share_step3">Введите код</string>

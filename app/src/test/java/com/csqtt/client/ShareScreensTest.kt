@@ -169,7 +169,8 @@ class ShareScreensTest {
         assertFalse("a phone that says is not asked", shareSetup(fresh, null, passed = true).unseen)
         assertEquals("and is not passed by a word", current, shareSetup(fresh, null, passed = true).developer)
         // on by the user's word, then the debugging's port and the code
-        assertEquals(ShareSetup(done, current, waiting), shareSetup(hidden, null, passed = true))
+        assertEquals(ShareSetup(done, current, waiting, unseen = true), shareSetup(hidden, null, passed = true))
+        assertEquals("and back", ShareSetup(current, waiting, waiting, unseen = true), shareSetup(hidden, null, passed = false))
         assertEquals(ShareSetup(done, done, current), shareSetup(hidden.copy(wireless = Told.On), null))
         assertEquals(SetupEnd.Checking, shareSetup(hidden.copy(developer = Told.On, wireless = Told.On, paired = true), null).end)
         assertEquals(SetupEnd.NoWifi, shareSetup(hidden.copy(wifi = false), null, passed = true).end)
@@ -178,7 +179,9 @@ class ShareScreensTest {
     @Test
     fun aPhoneThatWasSetUpIsNotSentBackToTheFirstStep() {
         val paired = hidden.copy(paired = true)
-        assertEquals(ShareSetup(done, current, done, again = true), shareSetup(paired, null))
+        assertEquals(ShareSetup(done, current, done, again = true, unseen = true), shareSetup(paired, null))
+        assertEquals("unless the user says so", current, shareSetup(paired, null, passed = false).developer)
+        assertEquals("a port that is there knows better", done, shareSetup(paired.copy(wireless = Told.On), null, passed = false).developer)
         assertEquals("csqtt switches it on itself", SetupEnd.Checking, shareSetup(paired.copy(itself = true), null).end)
         for (trial in ShareEnd.entries.map { ShareTrial(over = true, end = it) }) assertEquals("$trial", done, shareSetup(paired, trial).developer)
         // the phone forgot csqtt: the start has just found the debugging's port, and the code is what is missing

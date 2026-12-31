@@ -107,8 +107,8 @@ internal fun ShareSetupScreen(close: () -> Unit) {
         }
     }
     val trial by ShareManager.trial.collectAsStateWithLifecycle()
-    // the user's own word that the developer options are on, where the phone does not say
-    var passed by rememberSaveable { mutableStateOf(false) }
+    // the user's own word of the developer options, where the phone does not say
+    var passed by rememberSaveable { mutableStateOf<Boolean?>(null) }
     val setup = facts?.let { shareSetup(it, trial, passed) }
     LaunchedEffect(setup, trial) {
         if (setup == null) return@LaunchedEffect
@@ -148,6 +148,7 @@ internal fun ShareSetupScreen(close: () -> Unit) {
             ShareSetupActs(
                 developer = { SharePages.about(context) },
                 passed = { passed = true },
+                back = { passed = false },
                 wireless = {
                     val ask = missingPermissions(context)
                     if (ask.isEmpty()) {
@@ -204,6 +205,8 @@ internal class ShareSetupActs(
     val developer: () -> Unit = {},
     /** The developer options are on, by the user's word. */
     val passed: () -> Unit = {},
+    /** They are off after all: the phone's list of them does not open. */
+    val back: () -> Unit = {},
     val wireless: () -> Unit = {},
     val code: () -> Unit = {},
     val wifi: () -> Unit = {},
@@ -240,6 +243,7 @@ internal fun ShareSetupBody(setup: ShareSetup, acts: ShareSetupActs) {
                 StepText(stringResource(if (setup.again) R.string.share_step2_text_again else R.string.share_step2_text))
                 SystemLine(stringResource(R.string.share_step2_line), stringResource(R.string.share_step2_line_sub), switch = true)
                 StepButton(stringResource(R.string.share_open_setting), acts.wireless)
+                if (setup.unseen) StepLink(stringResource(R.string.share_step2_closed), acts.back)
                 if (setup.hint) StepLink(stringResource(R.string.share_itself), acts.itself)
             }
         }

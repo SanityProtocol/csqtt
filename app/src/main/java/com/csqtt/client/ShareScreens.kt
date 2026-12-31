@@ -151,12 +151,12 @@ internal data class ShareSetup(
     val miss: CheckMiss = CheckMiss.Other,
     /** The debugging is asked for again and again on this phone, and the user can end that. */
     val hint: Boolean = false,
-    /** The phone does not say whether the first step is done: the user does. */
+    /** The phone does not say whether the first step is done: the user does, and can take it back from the second. */
     val unseen: Boolean = false,
 )
 
-/** [passed]: the user went on from the first step by their own word, where the phone does not say. */
-internal fun shareSetup(facts: ShareFacts, trial: ShareTrial?, passed: Boolean = false): ShareSetup {
+/** [passed]: the user's own word of the first step, where the phone does not say: done, or to be done after all. */
+internal fun shareSetup(facts: ShareFacts, trial: ShareTrial?, passed: Boolean? = null): ShareSetup {
     fun done(end: SetupEnd) = ShareSetup(SetupMark.Done, SetupMark.Done, SetupMark.Done, end)
     // the check's own hotspot may take the phone's Wi-Fi, and its debugging with it: what the check says goes first
     if (trial?.over == false) return done(SetupEnd.Checking)
@@ -167,7 +167,7 @@ internal fun shareSetup(facts: ShareFacts, trial: ShareTrial?, passed: Boolean =
     val wireless = facts.wireless == Told.On || facts.itself && facts.paired && facts.wifi && trial?.end !in DEBUGGING_ENDS
     // a pairing, also one the phone forgot since, was made with the developer options on
     val developer = facts.developer == Told.On ||
-        facts.developer == Told.Unknown && (facts.paired || facts.forgot || facts.wireless == Told.On || passed)
+        facts.developer == Told.Unknown && (facts.wireless == Told.On || passed ?: (facts.paired || facts.forgot))
     return when {
         !developer -> ShareSetup(SetupMark.Current, SetupMark.Waiting, code, again = facts.paired, unseen = facts.developer == Told.Unknown)
         // its port is what tells that it is on, and is not found without the permission
@@ -176,7 +176,7 @@ internal fun shareSetup(facts: ShareFacts, trial: ShareTrial?, passed: Boolean =
         )
         !wireless -> ShareSetup(
             SetupMark.Done, SetupMark.Current, code, SetupEnd.NoWifi.takeIf { !facts.wifi },
-            again = facts.paired, hint = facts.paired && facts.keeps && !facts.itself,
+            again = facts.paired, hint = facts.paired && facts.keeps && !facts.itself, unseen = facts.developer == Told.Unknown,
         )
         // a phone that was set up can lack the permission alone: updated to Android 17, or the user took it back
         !facts.paired || !facts.nearby -> ShareSetup(
@@ -200,7 +200,7 @@ internal fun shareSetup(facts: ShareFacts, trial: ShareTrial?, passed: Boolean =
  * again: a new one is made. One that came as far as the hotspot is repeated by the user alone, as the hotspot itself can take
  * the phone's Wi-Fi and its debugging with it, and a check would follow a check for ever.
  */
-internal fun trialIsStale(facts: ShareFacts, trial: ShareTrial?, passed: Boolean = false): Boolean {
+internal fun trialIsStale(facts: ShareFacts, trial: ShareTrial?, passed: Boolean? = null): Boolean {
     val setup = shareSetup(facts, trial, passed)
     return when {
         // the debugging came on after all: the user's «yes» was late. Dropped sooner it would be tried again and again by itself
