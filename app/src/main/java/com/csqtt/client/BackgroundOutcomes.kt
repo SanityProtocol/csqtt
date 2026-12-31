@@ -65,7 +65,7 @@ internal object BackgroundNotice {
     private const val CHANNEL_ID = CsqttConstants.Notifications.BACKGROUND_CHANNEL_ID
 
     /** [tag] tells one subscription's notice from another's under the same [id]; [header] names it on top (card p3-notices-look). */
-    fun post(context: Context, id: Int, title: String, text: String, tag: String? = null, header: String? = null) {
+    fun post(context: Context, id: Int, title: String, text: String, tag: String? = null, header: String? = null, tone: Tone = Tone.Failed) {
         if (MainActivity.isForeground) return
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
             ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
@@ -75,7 +75,7 @@ internal object BackgroundNotice {
         val manager = context.getSystemService(NotificationManager::class.java) ?: return
         manager.createNotificationChannel(
             NotificationChannel(CHANNEL_ID, context.getString(R.string.channel_background), NotificationManager.IMPORTANCE_LOW).apply {
-                description = "Подписка не обновилась, ссылки на звонки не переданы серверу"
+                description = "Подписка не обновилась, ссылки на звонки не переданы серверу, CSQTT обновлён"
             },
         )
         val open = PendingIntent.getActivity(
@@ -87,7 +87,7 @@ internal object BackgroundNotice {
         val notification = NotificationCompat.Builder(context, CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_stat_c)
             // what did not work: red (P3 B6b-3)
-            .setColor(toneColor(context, Tone.Failed))
+            .setColor(toneColor(context, tone))
             .noticeShape(context, title, text, header)
             .setContentIntent(open)
             .setAutoCancel(true)

@@ -60,7 +60,8 @@ internal object AppUpdates {
         if (latest == null || !isNewerVersion(localVersion, latest.versionTag)) return
         val postponed = isPostponed(latest.versionTag, store.updatePostponeVersion.first(), store.updatePostponeUntil.first(), checkedAt)
         Log.i("CSQTT", "Update check: local=$localVersion remote=${latest.versionTag} postponed=$postponed reason=$reason")
-        if (!postponed) offer(store, latest)
+        // a download that runs is for the release it was asked for
+        if (!postponed && !UpdateRun.busy) offer(store, latest)
     }
 
     /**
@@ -81,7 +82,7 @@ internal object AppUpdates {
                 val message = when {
                     result.isFailure -> failureMessage(app, known)
                     latest == null -> app.getString(R.string.update_none_published)
-                    isNewerVersion(localVersion, latest.versionTag) -> null.also { offer(store, latest) }
+                    isNewerVersion(localVersion, latest.versionTag) -> null.also { if (UpdateRun.busy) UpdateRun.show() else offer(store, latest) }
                     else -> app.getString(R.string.update_is_latest, latest.versionTag.removePrefix("v"))
                 }
                 if (message != null) withContext(Dispatchers.Main) { answer(message) }
@@ -106,19 +107,30 @@ internal object AppUpdates {
 
     private suspend fun offer(store: SettingsStore, release: AppReleaseInfo) {
         store.saveUpdateOffer(release.toJson())
+        if (offerState.value?.versionTag != release.versionTag) UpdateRun.leave()
         offerState.value = release
+    }
+
+    /** The file of an offer kept with none (an earlier version's), asked for once more; null: there is none, or no answer. */
+    suspend fun asked(store: SettingsStore): UpdateFile? {
+        val latest = fetchLatestRelease("v${BuildConfig.VERSION_NAME}").getOrNull()?.takeIf { it.file != null } ?: return null
+        store.saveUpdateOffer(latest.toJson())
+        offerState.value = latest
+        return latest.file
     }
 
     /** «Позже» (and Back, and a tap beside the dialog): it closes now; this version waits a day; the kept offer goes with it. */
     fun postpone(store: SettingsStore, release: AppReleaseInfo) {
+        UpdateRun.leave()
         offerState.value = null
         TunnelManager.scope.launch {
             store.saveUpdatePostponeDroppingOffer(version = release.versionTag, until = System.currentTimeMillis() + POSTPONE_MS)
         }
     }
 
-    /** «Обновить»: the dialog closes now; the caller opens the release page. The next hourly check offers it again until installed. */
-    fun accept(store: SettingsStore, release: AppReleaseInfo) {
+    /** The release's page is opened instead: the dialog closes now. The next hourly check offers it again until installed. */
+    fun toPage(store: SettingsStore) {
+        UpdateRun.leave()
         offerState.value = null
         TunnelManager.scope.launch { store.dropUpdateOffer() }
     }
@@ -132,6 +144,7 @@ internal object AppUpdates {
     /** What a new process starts with: no offer in memory. For the test of the offer outliving its process. */
     @androidx.annotation.VisibleForTesting
     fun forget() {
+        UpdateRun.showForTest(null)
         offerState.value = null
         restored.set(false)
     }

@@ -171,8 +171,12 @@ The other app protects the phone: while it is off, apps go online without a VPN.
 
 ## Updates
 
-The app checks for a new version by itself and offers its release page («Настройки» → «Обновления», Settings →
-Updates). The server is updated from the app: «Обновить» (Update) on its card in the «Сервер» tab installs the version
+The app checks for a new version by itself («Настройки» → «Обновления», Settings → Updates) and offers it. «Обновить»
+(Update) downloads and installs it; nothing is downloaded without that tap. On Android 8–11 one more window of Android's
+confirms the installation. CSQTT closes for a few seconds, and the VPN, if it was on, comes back by itself. «Раздать VPN»
+(Share VPN) has to be switched on again after an update.
+
+The server is updated from the app: «Обновить» (Update) on its card in the «Сервер» tab installs the version
 that came with the app. Without a phone, use [the command on the server](#without-a-phone). A server on swgPanel is updated by swgPanel.
 
 ## Building from source

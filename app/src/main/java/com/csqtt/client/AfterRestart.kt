@@ -63,26 +63,46 @@ class AfterRestart : BroadcastReceiver() {
                 runOn = TunnelManager.running.value || TunnelManager.starting.value || TunnelManager.stopping.value ||
                     TunnelManager.autoPausedForWifi.value,
                 failure = failure,
+                stopIsSure = Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE,
             )
         }
 
-        /** The run a restart of the phone ended, begun again if the switch is on. False: it is not, or Android refused. */
-        internal suspend fun connect(app: Context, store: SettingsStore): Boolean {
-            if (!store.connectAfterRestart.first()) return false
+        /** What ended the run, said in «Логи»: the phone's restart, and the two of the app's update, whose run comes back whatever the switch says. */
+        internal const val PHONE = "Телефон перезагрузился"
+        internal const val UPDATE = "CSQTT обновился"
+        internal const val PERMISSION = "Android закрыл CSQTT из-за разрешения на установку"
+
+        /**
+         * The run [after] ended, begun again; after a restart of the phone only if the switch is on. False: it is off, or Android
+         * refused.
+         */
+        internal suspend fun connect(app: Context, store: SettingsStore, after: String = PHONE): Boolean {
+            if (after == PHONE && !store.connectAfterRestart.first()) return false
             if (!asked.compareAndSet(false, true)) return true
             return runCatching {
-                app.startForegroundService(Intent(app, TunnelService::class.java).setAction(TunnelService.ACTION_AFTER_RESTART))
+                app.startForegroundService(Intent(app, TunnelService::class.java).setAction(TunnelService.ACTION_AFTER_RESTART)
+                    .putExtra(TunnelService.EXTRA_AFTER, after))
             }.onFailure {
                 asked.set(false)
-                notStarted(it)
+                notStarted(it, after)
             }.isSuccess
         }
 
         /** Written down at once: Android ends a process that has nothing else to do. */
-        private fun notStarted(why: Throwable) {
-            TunnelManager.updateLog("after_restart", "Не удалось подключиться после перезагрузки телефона: ${why.message ?: why.javaClass.simpleName}", 99, true)
+        private fun notStarted(why: Throwable, after: String = PHONE) {
+            TunnelManager.updateLog("after_restart", "$after, а подключиться снова не удалось: ${why.message ?: why.javaClass.simpleName}", 99, true)
             LogTail.requestSave()
         }
+
+        /**
+         * Android 11 alone ends the app whose «allow from this source» is turned, and then keeps the run's service from coming back
+         * while the app is behind the settings ([UpdateRun] sends the user there).
+         */
+        internal fun endedByInstallPermission(context: Context): Boolean = Build.VERSION.SDK_INT == Build.VERSION_CODES.R &&
+            runCatching {
+                context.getSystemService(android.app.ActivityManager::class.java)
+                    .getHistoricalProcessExitReasons(context.packageName, 0, 1).firstOrNull()?.description.orEmpty().contains("REQUEST_INSTALL_PACKAGES")
+            }.getOrDefault(false)
 
         /** Android's own «Остановить» (API 30+ records why the last process ended; review F2), of the run begun at [since] and not of one before. */
         private fun lastExitWasTheUsers(context: Context, since: Long?): Boolean {

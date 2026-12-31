@@ -387,13 +387,13 @@ class TunnelService : Service() {
             "STOP", "DISCONNECT" -> {
                 stopTunnel(finishVkCalls = true)
             }
-            // «Подключаться после перезагрузки»: the run the phone's restart ended, as the system's own restart brings one back
+            // «Подключаться после перезагрузки», and every update of the app: the run it ended, as the system's own restart brings one back
             ACTION_AFTER_RESTART -> {
                 // the user's own tap came first
                 if (foregroundStarted) return START_STICKY
                 TunnelManager.workPause.value = null
                 val restored = restoreTunnel()
-                if (restored) TunnelManager.updateLog("after_restart", "[NET] Телефон перезагрузился · подключаемся снова", 2, false, LogLevel.NET)
+                if (restored) TunnelManager.updateLog("after_restart", "[NET] ${intent.getStringExtra(EXTRA_AFTER) ?: AfterRestart.PHONE} · подключаемся снова", 2, false, LogLevel.NET)
                 return if (restored) START_STICKY else START_NOT_STICKY
             }
             CsqttConstants.General.ACTION_RESTART_WHEN_VK_REACHABLE -> verifyVkAndRestart()
@@ -1904,6 +1904,8 @@ class TunnelService : Service() {
 
         /** The phone restarted with the tunnel on ([AfterRestart]). */
         internal const val ACTION_AFTER_RESTART = "com.csqtt.client.AFTER_RESTART"
+        /** What ended the run ([AfterRestart.connect]). */
+        internal const val EXTRA_AFTER = "after"
 
         /** «Остановить раздачу» of the notification (card p3-share-screens). */
         internal const val ACTION_SHARE_OFF = "com.csqtt.client.SHARE_OFF"

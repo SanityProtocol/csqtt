@@ -1,5 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- Only the cache's shared/ directory is reachable through the FileProvider (the log and the developer report shared as files, M-173). -->
+<!-- Of the cache only shared/ (the log and the developer report shared as files, M-173) and update/ (the new version for the phone's
+     own installer) are reachable through the FileProvider. -->
 <paths>
     <cache-path name="shared" path="shared/" />
+    <cache-path name="update" path="update/" />
 </paths>

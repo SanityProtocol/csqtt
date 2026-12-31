@@ -290,6 +290,29 @@ class TunnelDialTest {
     }
 
     @Test
+    fun `GitHub's too many requests to the VPN's address sends the update's question directly, once`() {
+        for (refusal in listOf(403, 429)) {
+            val (limited, first) = https { refusal to "" }
+            val (free, second) = https { 200 to "[]" }
+            answers { _, _ -> pipe(limited) }
+            fun ask() = askGitHubApi { setup ->
+                TunnelDial.connect(java.net.URL("https://127.0.0.1:$free/releases"), TunnelDial.UPDATE) {
+                    setup()
+                    (this as javax.net.ssl.HttpsURLConnection).sslSocketFactory = SubscriptionTestServers.trusting
+                }
+            }
+            val before = javax.net.ssl.HttpsURLConnection.getDefaultSSLSocketFactory()
+            javax.net.ssl.HttpsURLConnection.setDefaultSSLSocketFactory(SubscriptionTestServers.trusting)
+            try {
+                assertEquals("$refusal", "[]", ask())
+            } finally {
+                javax.net.ssl.HttpsURLConnection.setDefaultSSLSocketFactory(before)
+            }
+            assertEquals("$refusal: once through the VPN, once directly", 1 to 1, first.size to second.size)
+        }
+    }
+
+    @Test
     fun `a port that closes leaves the direct way`() {
         val door = ServerSocket(0, 1, InetAddress.getByName("127.0.0.1"))
         door.close()

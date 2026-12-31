@@ -186,7 +186,8 @@ internal object StopCause {
      * for a sticky restart Android has pending to show as a start. [wasRunning]: the run's own flag (set at its start,
      * cleared by every stop); [savedBoot] and [bootNow]: the phone's boot count then and now; [savedUpdate] and
      * [updateNow]: the app's install time then and now (none saved: an earlier build set the flag, so an update came);
-     * [userStopped]: Android says the user stopped the app, after that run began. Null when there is nothing to say: no run was cut, a run or a
+     * [userStopped]: Android says the user stopped the app, after that run began; [stopIsSure]: and it does not say so of an update
+     * too (it does before Android 14). Null when there is nothing to say: no run was cut, a run or a
      * start is on, or a cause is already shown.
      */
     fun systemStop(
@@ -198,13 +199,18 @@ internal object StopCause {
         userStopped: Boolean,
         runOn: Boolean,
         failure: String?,
-    ): String? = when {
-        !wasRunning || runOn || failure != null -> null
-        savedUpdate == null || (updateNow != null && savedUpdate != updateNow) -> UPDATED
-        // before the restart: a run the user had ended in Android's own list does not come back with it (item 48's review)
-        userStopped -> STOPPED_OUTSIDE
-        savedBoot != null && bootNow != null && savedBoot != bootNow -> REBOOTED
-        else -> SYSTEM_KILLED
+        stopIsSure: Boolean = false,
+    ): String? {
+        val updated = savedUpdate == null || (updateNow != null && savedUpdate != updateNow)
+        return when {
+            !wasRunning || runOn || failure != null -> null
+            // before the restart: a run the user had ended in Android's own list does not come back with it (item 48's review)
+            userStopped && (stopIsSure || !updated) -> STOPPED_OUTSIDE
+            // before the update: a run the restart had ended comes back by its switch alone, whatever was installed since
+            savedBoot != null && bootNow != null && savedBoot != bootNow -> REBOOTED
+            updated -> UPDATED
+            else -> SYSTEM_KILLED
+        }
     }
 
     /** B5e4: VK refused new calls for a reason other than the token, through every retry of the backoff. */

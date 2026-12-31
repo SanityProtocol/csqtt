@@ -11,7 +11,7 @@ class UpdateFeedFilterTest {
     private val app = "net.sanityprotocol.csqtt"
 
     private fun release(tag: String, prerelease: Boolean = false, draft: Boolean = false, vararg assets: String) =
-        FeedRelease(tag, "https://github.com/SanityProtocol/csqtt/releases/tag/$tag", prerelease, draft, assets.toList())
+        FeedRelease(tag, "https://github.com/SanityProtocol/csqtt/releases/tag/$tag", prerelease, draft, assets.map { FeedAsset(it) })
 
     private fun apk(version: String, id: String = app) = "$id-$version-arm64-v8a.apk"
 
@@ -83,7 +83,7 @@ class UpdateFeedFilterTest {
         ]"""
         val feed = parseReleaseFeed(json)!!
         assertEquals(listOf("v2.6.1", "v2.7.0-beta1"), feed.map { it.tag })
-        assertEquals(listOf("net.sanityprotocol.csqtt-2.6.1-arm64-v8a.apk", "csqtt-linux-x86_64"), feed[0].assets)
+        assertEquals(listOf("net.sanityprotocol.csqtt-2.6.1-arm64-v8a.apk", "csqtt-linux-x86_64"), feed[0].assets.map { it.name })
         assertTrue(feed[1].prerelease)
         assertTrue(feed[1].assets.isEmpty())
         assertNull(parseReleaseFeed("""{"message": "API rate limit exceeded"}"""))

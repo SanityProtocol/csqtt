@@ -19,7 +19,8 @@ class SystemStopCauseTest {
         userStopped: Boolean = false,
         runOn: Boolean = false,
         failure: String? = null,
-    ) = StopCause.systemStop(wasRunning, savedBoot, bootNow, savedUpdate, updateNow, userStopped, runOn, failure)
+        stopIsSure: Boolean = false,
+    ) = StopCause.systemStop(wasRunning, savedBoot, bootNow, savedUpdate, updateNow, userStopped, runOn, failure, stopIsSure)
 
     @Test
     fun aKillTheSystemNeverRestartedIsNamed() {
@@ -38,13 +39,15 @@ class SystemStopCauseTest {
         assertEquals(StopCause.STOPPED_OUTSIDE, cause(userStopped = true))
         // before Android 14 an update's kill is recorded as «user requested» too: the update is read first (verify)
         assertEquals(StopCause.UPDATED, cause(updateNow = 2_000L, userStopped = true))
+        // from Android 14 on an update's kill has a reason of its own: the user stopped it, and an APK installed later does not begin it
+        assertEquals(StopCause.STOPPED_OUTSIDE, cause(updateNow = 2_000L, userStopped = true, stopIsSure = true))
     }
 
     /** «Подключаться после перезагрузки» begins the run again on [StopCause.REBOOTED] alone: the tunnel was on as the phone went down. */
     @Test
     fun aRunThatWasOffBeforeTheRestartIsNoRestartsWork() {
-        // ended by an update and not begun since, then the restart
-        assertEquals(StopCause.UPDATED, cause(bootNow = 8, updateNow = 2_000L))
+        // ended by the restart, then an APK installed by hand: the switch decides, as after the restart alone
+        assertEquals(StopCause.REBOOTED, cause(bootNow = 8, updateNow = 2_000L))
         // stopped by the user in Android's own list, then the restart
         assertEquals(StopCause.STOPPED_OUTSIDE, cause(bootNow = 8, userStopped = true))
         // ended with a cause, or an earlier restart told already

@@ -1,19 +1,22 @@
 package com.csqtt.client
 
+import android.os.Build
 import android.util.Log
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
 import java.net.HttpURLConnection
+import java.net.Proxy
 import java.net.URL
 
 const val UPDATE_CHECK_NEVER = CsqttConstants.Update.CHECK_NEVER
 const val DEFAULT_UPDATE_CHECK_INTERVAL_HOURS = CsqttConstants.Update.DEFAULT_CHECK_INTERVAL_HOURS
 
 private const val UPDATE_LOG_TAG = CsqttConstants.General.APP_NAME
-private const val GITHUB_RELEASES_URL = CsqttConstants.Update.GITHUB_RELEASES_URL
 private const val GITHUB_API_RATE_LIMIT_FALLBACK_MS = CsqttConstants.Timeouts.UPDATE_RATE_LIMIT_COOLDOWN_MS
+
+internal val UPDATE_AGENT = "CSQTTAndroid/${BuildConfig.VERSION_NAME}"
 
 @Volatile
 private var githubApiCooldownUntilMs = 0L
@@ -39,8 +42,9 @@ fun updateCheckDelayMs(nowMs: Long, lastCheckMs: Long, intervalMs: Long): Long =
 
 /**
  * A release offered to the user (F-Update): its tag and page, the day it was published (GitHub's `published_at`, as
- * given), whether it is a prerelease, and its notes' first line (P3 B6b-2). Kept in the store while it waits for an
- * answer ([toJson] / [fromJson]), so a process death does not lose the question.
+ * given), whether it is a prerelease, its notes' first line (P3 B6b-2), and the APK of it for this phone, null when the
+ * feed names none that can be checked. Kept in the store while it waits for an answer ([toJson] / [fromJson]), so a process
+ * death does not lose the question, and GitHub's hourly limit does not stop a download once it was offered.
  */
 data class AppReleaseInfo(
     val versionTag: String,
@@ -48,9 +52,13 @@ data class AppReleaseInfo(
     val publishedAt: String = "",
     val prerelease: Boolean = false,
     val notes: String = "",
+    val file: UpdateFile? = null,
 ) {
+    val version: String get() = versionTag.removePrefix("v")
+
     fun toJson(): String = JSONObject()
         .put("tag", versionTag).put("url", releaseUrl).put("published", publishedAt).put("prerelease", prerelease).put("notes", notes)
+        .apply { file?.let { put("file", JSONObject().put("name", it.name).put("url", it.url).put("size", it.size).put("sha256", it.sha256)) } }
         .toString()
 
     companion object {
@@ -64,6 +72,9 @@ data class AppReleaseInfo(
                 publishedAt = json.optString("published"),
                 prerelease = json.optBoolean("prerelease"),
                 notes = json.optString("notes"),
+                file = json.optJSONObject("file")?.let {
+                    updateFile(it.optString("name"), it.optString("url"), it.optLong("size"), it.optString("sha256"))
+                },
             )
         }.getOrNull()
     }
@@ -85,13 +96,16 @@ internal fun releaseNotesLine(body: String): String = body.lineSequence()
     .firstOrNull { it.isNotEmpty() }
     .orEmpty()
 
+/** A file of a release: its size and its `digest` («sha256:…») are GitHub's own, none in a release of before 2025. */
+internal data class FeedAsset(val name: String, val url: String = "", val size: Long = 0, val digest: String = "")
+
 /** One release of our feed, as GitHub's releases list gives it (M-91). */
 internal data class FeedRelease(
     val tag: String,
     val url: String,
     val prerelease: Boolean,
     val draft: Boolean,
-    val assets: List<String>,
+    val assets: List<FeedAsset>,
     val publishedAt: String = "",
     val body: String = "",
 )
@@ -132,8 +146,9 @@ fun isNewerVersion(local: String, remote: String): Boolean {
     return remoteVersion > localVersion
 }
 
-/** What the dialog offers of a release of the feed. */
-internal fun FeedRelease.offered(): AppReleaseInfo = AppReleaseInfo(tag, url, publishedAt, prerelease, releaseNotesLine(body))
+/** What the dialog offers of a release of the feed, with the APK for a phone of these [abis]. */
+internal fun FeedRelease.offered(applicationId: String = "", abis: List<String> = emptyList()): AppReleaseInfo =
+    AppReleaseInfo(tag, url, publishedAt, prerelease, releaseNotesLine(body), updateFileFor(assets, applicationId, abis))
 
 /** GitHub's releases list, newest first, or null when it could not be read. */
 internal fun parseReleaseFeed(json: String): List<FeedRelease>? {
@@ -149,7 +164,12 @@ internal fun parseReleaseFeed(json: String): List<FeedRelease>? {
             url = url,
             prerelease = release.optBoolean("prerelease"),
             draft = release.optBoolean("draft"),
-            assets = (0 until (assets?.length() ?: 0)).mapNotNull { assets?.optJSONObject(it)?.optString("name") },
+            assets = (0 until (assets?.length() ?: 0)).mapNotNull { at ->
+                assets?.optJSONObject(at)?.let {
+                    FeedAsset(it.optString("name"), it.optString("browser_download_url"), it.optLong("size"),
+                        it.optString("digest").takeUnless { _ -> it.isNull("digest") }.orEmpty())
+                }
+            },
             publishedAt = release.optString("published_at").takeUnless { release.isNull("published_at") }.orEmpty(),
             body = release.optString("body").takeUnless { release.isNull("body") }.orEmpty(),
         )
@@ -166,7 +186,7 @@ internal fun pickLatest(feed: List<FeedRelease>, localVersion: String, applicati
     val local = AppVersion.parse(localVersion)
     return feed
         .filter { !it.draft && (!it.prerelease || local?.isPrerelease == true) }
-        .filter { release -> release.assets.any { it.startsWith("$applicationId-") && it.endsWith(".apk") } }
+        .filter { release -> release.assets.any { it.name.startsWith("$applicationId-") && it.name.endsWith(".apk") } }
         .mapNotNull { release -> AppVersion.parse(release.tag)?.let { release to it } }
         .maxByOrNull { (_, version) -> version }
         ?.first
@@ -177,33 +197,47 @@ internal fun pickLatest(feed: List<FeedRelease>, localVersion: String, applicati
  * null when there is none, a failure when the list could not be read.
  */
 suspend fun fetchLatestRelease(localVersion: String): Result<AppReleaseInfo?> = withContext(Dispatchers.IO) {
-    val feed = fetchGitHubApi(GITHUB_RELEASES_URL)?.let(::parseReleaseFeed)
+    val feed = fetchGitHubApi(CsqttConstants.Update.GITHUB_RELEASES_URL)?.let(::parseReleaseFeed)
         ?: return@withContext Result.failure(IllegalStateException("the releases list could not be read"))
-    Result.success(pickLatest(feed, localVersion, BuildConfig.APPLICATION_ID)?.let(FeedRelease::offered))
+    Result.success(pickLatest(feed, localVersion, BuildConfig.APPLICATION_ID)?.offered(BuildConfig.APPLICATION_ID, Build.SUPPORTED_ABIS.toList()))
 }
 
 private fun fetchGitHubApi(url: String): String? {
-    val now = System.currentTimeMillis()
-    if (now < githubApiCooldownUntilMs) return null
+    if (System.currentTimeMillis() < githubApiCooldownUntilMs) return null
+    // through the VPN while it is connected: where GitHub does not open without one, no update would ever be offered
+    return askGitHubApi { setup -> TunnelDial.connect(URL(url), TunnelDial.UPDATE, setup = setup) }
+}
+
+/**
+ * GitHub counts the requests of an address, and the VPN's is everybody's who uses it: its «too many» sends the question the direct
+ * way, once. [connect] is asked for a connection the way it chooses.
+ */
+internal fun askGitHubApi(connect: (HttpURLConnection.() -> Unit) -> HttpURLConnection): String? {
     var conn: HttpURLConnection? = null
     return try {
-        conn = URL(url).openConnection() as HttpURLConnection
-        conn.useCaches = false
-        conn.setRequestProperty("Cache-Control", "no-cache, no-store, max-age=0")
-        conn.setRequestProperty("Pragma", "no-cache")
-        conn.requestMethod = "GET"
-        conn.setRequestProperty("Accept", "application/vnd.github+json")
-        conn.setRequestProperty("X-GitHub-Api-Version", "2022-11-28")
-        conn.setRequestProperty("User-Agent", "CSQTTAndroid/${BuildConfig.VERSION_NAME}")
-        conn.connectTimeout = 8_000
-        conn.readTimeout = 8_000
+        conn = connect {
+            useCaches = false
+            setRequestProperty("Cache-Control", "no-cache, no-store, max-age=0")
+            setRequestProperty("Pragma", "no-cache")
+            requestMethod = "GET"
+            setRequestProperty("Accept", "application/vnd.github+json")
+            setRequestProperty("X-GitHub-Api-Version", "2022-11-28")
+            setRequestProperty("User-Agent", UPDATE_AGENT)
+            connectTimeout = 8_000
+            readTimeout = 8_000
+        }
 
+        val through = conn.usingProxy()
         val responseCode = conn.responseCode
         val stream = if (responseCode in 200..299) conn.inputStream else conn.errorStream
         val response = stream?.bufferedReader()?.use { it.readText() }.orEmpty()
         if (responseCode in 200..299) {
             githubApiCooldownUntilMs = 0L
             response
+        } else if ((responseCode == HttpURLConnection.HTTP_FORBIDDEN || responseCode == 429) && through) {
+            TunnelDial.core?.say("dial_update_limit", "[СЕТЬ] ${TunnelDial.UPDATE}: напрямую (GitHub не принимает больше запросов с адреса сервера)", noVpn = false)
+            val url = conn.url
+            askGitHubApi { setup -> (url.openConnection(Proxy.NO_PROXY) as HttpURLConnection).apply(setup) }
         } else {
             noteGitHubApiCooldown(conn, responseCode, response)
             Log.w(UPDATE_LOG_TAG, "[WARN] Update check: GitHub API returned $responseCode ${response.take(300)}")

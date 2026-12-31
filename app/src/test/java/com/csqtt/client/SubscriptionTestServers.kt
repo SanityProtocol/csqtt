@@ -7,6 +7,8 @@ import java.security.KeyStore
 import java.security.MessageDigest
 import javax.net.ssl.KeyManagerFactory
 import javax.net.ssl.SSLContext
+import javax.net.ssl.SSLSocketFactory
+import javax.net.ssl.TrustManagerFactory
 
 /**
  * HTTPS test servers for subscriptions (M-171): a subscription is only ever fetched over HTTPS, so the importer's tests run
@@ -43,6 +45,13 @@ internal object SubscriptionTestServers {
         val kmf = KeyManagerFactory.getInstance(KeyManagerFactory.getDefaultAlgorithm())
         kmf.init(keyStore, "fixture".toCharArray())
         SSLContext.getInstance("TLS").apply { init(kmf.keyManagers, null, null) }
+    }
+
+    /** A client's side that takes the fixture's certificate and no other. */
+    val trusting: SSLSocketFactory by lazy {
+        val trust = KeyStore.getInstance("PKCS12").apply { load(null, null); setCertificateEntry("fixture", keyStore.getCertificate("fixture")) }
+        val tmf = TrustManagerFactory.getInstance(TrustManagerFactory.getDefaultAlgorithm()).apply { init(trust) }
+        SSLContext.getInstance("TLS").apply { init(null, tmf.trustManagers, null) }.socketFactory
     }
 
     fun https(): HttpsServer = HttpsServer.create(InetSocketAddress("127.0.0.1", 0), 0).apply {

@@ -81,6 +81,7 @@ class MainActivity : ComponentActivity() {
         activeActivities++
         // what a run that ended well said while the app was in the background is no news once it is in front (§0 item 26)
         ServerNews.clear(this)
+        BackgroundNotice.cancel(this, CsqttConstants.Notifications.UPDATED_NOTIFICATION_ID)
         SharePairing.seen(this)
         ManlCaptchaWebViewManager.checkAndShowPendingCaptcha(this)
         checkSystemStop()
@@ -102,6 +103,10 @@ class MainActivity : ComponentActivity() {
             val cause = runCatching { AfterRestart.cause(app, store, TunnelManager.failure.value) }.getOrNull() ?: return@launch
             // «Подключаться после перезагрузки»: the app opened before Android said «booted», or where a phone maker keeps it from the app
             if (cause == StopCause.REBOOTED && AfterRestart.connect(app, store)) return@launch
+            if (cause == StopCause.UPDATED && AfterRestart.connect(app, store, AfterRestart.UPDATE)) return@launch
+            if (cause == StopCause.SYSTEM_KILLED && AfterRestart.endedByInstallPermission(app) &&
+                AfterRestart.connect(app, store, AfterRestart.PERMISSION)
+            ) return@launch
             TunnelManager.recordRunFailure(cause, app)
         }
     }

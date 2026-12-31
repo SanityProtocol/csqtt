@@ -123,8 +123,9 @@ class UpdateDialogSurvivesTest {
     }
 
     /**
-     * «Обновить» answers the offer — the dialog goes, the kept offer with it — and a page no app on the phone opens is said
-     * in the shell's message (the review's F5c and F2, the verify's V2): the tap itself, a page of a scheme nothing opens.
+     * «Обновить» of a release with no file for this phone opens its page — the dialog goes, the kept offer with it — and a page no
+     * app on the phone opens is said in the shell's message (the review's F5c and F2, the verify's V2). (The feed is asked once
+     * more for the file first: it has none for a test build.)
      */
     @Test
     fun updateAnswersTheOfferAndSaysAPageNothingOpens() {
@@ -133,8 +134,38 @@ class UpdateDialogSurvivesTest {
         ActivityScenario.launch(MainActivity::class.java).use {
             compose.waitUntil(10_000) { shown(TITLE) }
             compose.onNode(hasText("Обновить")).performClick()
-            compose.waitUntil(5_000) { !shown(TITLE) && shown("Не удалось открыть ссылку") }
+            compose.waitUntil(30_000) { !shown(TITLE) && shown("Не удалось открыть ссылку") }
             compose.waitUntil(5_000) { runBlocking { store.updateOffer.first() } == "" }
+        }
+    }
+
+    /** The update's own steps, each with its words and its ways out; the offer stays kept through all of them. */
+    @Test
+    fun theUpdatesStepsAreDrawnAndTheOfferStays() {
+        val file = UpdateFile("a.apk", "https://127.0.0.1:1/a.apk", 36_251_288, "ab".repeat(32))
+        runBlocking { store.saveUpdateOffer(offered.copy(file = file).toJson()) }
+        AppUpdates.forget()
+        ActivityScenario.launch(MainActivity::class.java).use {
+            compose.waitUntil(10_000) { shown(TITLE) && shown("Скачаем 36 МБ. CSQTT закроется на несколько секунд.") }
+            fun step(step: UpdateStep, vararg texts: String) {
+                UpdateRun.showForTest(step)
+                compose.waitUntil(5_000) { texts.all(::shown) }
+            }
+            step(UpdateStep.Allow, "Разрешите установку", "Открыть настройки", "Страница выпуска")
+            step(UpdateStep.Downloading(14_000_000, file.size, true), "Скачиваем 9.9.9", "14 из 36 МБ", "через VPN")
+            step(UpdateStep.Ready(), "Готово к установке", "Установить")
+            // the work it waits for is seen under it, and nothing is put off
+            step(UpdateStep.Ready(waits = true), "Установим, когда закончится работа на сервере.")
+            compose.onNode(hasText("Скрыть")).performClick()
+            compose.waitUntil(5_000) { !shown("Готово к установке") && shown("Главная") }
+            assertEquals(UpdateStep.Ready(waits = true), UpdateRun.step.value)
+            assertEquals("", runBlocking { store.updatePostponeVersion.first() })
+            step(UpdateStep.Failed(UpdateFail.Network, kept = true), "Не удалось обновить", "Скачанное сохранено", "Страница выпуска", "Повторить")
+            // «Отменить» goes back to the offer
+            step(UpdateStep.Downloading(14_000_000, file.size, false), "Отменить")
+            compose.onNode(hasText("Отменить")).performClick()
+            compose.waitUntil(5_000) { shown(TITLE) }
+            assertTrue(runBlocking { store.updateOffer.first() }.contains(file.sha256))
         }
     }
 

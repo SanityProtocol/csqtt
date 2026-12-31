@@ -28,8 +28,8 @@ sealed interface Dialled {
 }
 
 /**
- * Card p3-ssh-via-vpn: the app's own connections to the user's servers — SSH, csqttPanel, swgPanel, subscriptions — through
- * the VPN. The app is excluded from its own VPN (its tunnel would run through itself), and Android lets no such app bind a
+ * Card p3-ssh-via-vpn: the app's own connections to the user's servers — SSH, csqttPanel, swgPanel, subscriptions — and to
+ * its own updates through the VPN. The app is excluded from its own VPN (its tunnel would run through itself), and Android lets no such app bind a
  * socket to it, so the core dials (rust-client/dial.rs). One rule for each connection: the VPN is connected → through it;
  * no VPN, no answer through it, or an address of a local network → directly, as before. A way through it that took the
  * connection and brought no word of the server (item 45) counts as no answer. The way is chosen before a byte of the request is
@@ -47,6 +47,7 @@ internal object TunnelDial {
     const val SSH = "SSH"
     const val PANEL = "Панель"
     const val SUBSCRIPTION = "Подписка"
+    const val UPDATE = "Обновление"
 
     private val ids = AtomicLong(System.currentTimeMillis())
     private val waiting = ConcurrentHashMap<Long, CompletableFuture<Dialled>>()

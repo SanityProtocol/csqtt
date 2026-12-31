@@ -14,6 +14,8 @@ class UpdateOfferTest {
         val release = AppReleaseInfo("v2.6.1-beta1", "https://github.com/SanityProtocol/csqtt/releases/tag/v2.6.1-beta1",
             "2026-11-28T10:00:00Z", prerelease = true, notes = "исправления подключения через TCP")
         assertEquals(release, AppReleaseInfo.fromJson(release.toJson()))
+        val withFile = release.copy(file = UpdateFile("a.apk", "https://github.com/a.apk", 36_251_288, "ab".repeat(32)))
+        assertEquals(withFile, AppReleaseInfo.fromJson(withFile.toJson()))
         assertNull(AppReleaseInfo.fromJson(""))
         assertNull(AppReleaseInfo.fromJson("not json"))
         assertNull("no tag, no offer", AppReleaseInfo.fromJson("""{"url": "https://github.com/x"}"""))
