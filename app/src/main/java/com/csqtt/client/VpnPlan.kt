@@ -240,6 +240,18 @@ internal data class VpnPlan(
         private fun keptWhite(settings: VpnSettings): List<Ipv4Prefix> =
             if (settings.lanBypass) lanParts(localWhiteIps(settings)) else emptyList()
 
+        private fun serverResolvers(serverDns: String): List<String> = serverDns.split(",").map(String::trim)
+            // IPv4 only (M-66); Android refuses a loopback or any-address resolver, so those fall back too (review F1)
+            .filter { it.isNotEmpty() && !it.contains(":") && RoutingEntries.isValidIpv4(it) }
+            .filter { it.substringBefore('.').toInt() !in setOf(0, 127) }
+            .ifEmpty { listOf(FALLBACK_DNS) }
+
+        /**
+         * The resolvers of «Раздать VPN»'s guests: those [plan] reaches through the tunnel, the one way a guest has. A
+         * resolver of the phone's own local network is none of them: the server's then.
+         */
+        fun guestResolvers(plan: VpnPlan, serverDns: String): List<String> = plan.tunnelledDns.ifEmpty { serverResolvers(serverDns) }
+
         fun of(
             sdk: Int,
             ownPackage: String,
@@ -251,11 +263,7 @@ internal data class VpnPlan(
         ): VpnPlan {
             val transport = (listOf(ownPackage) + DIRECT_PACKAGES).toSet()
             val override = settings.dnsOverride.takeIf { it.isNotBlank() }?.let { dnsOverride(it, settings.lanBypass) }
-            val serverDnsList = serverDns.split(",").map(String::trim)
-                // IPv4 only (M-66); Android refuses a loopback or any-address resolver, so those fall back too (review F1)
-                .filter { it.isNotEmpty() && !it.contains(":") && RoutingEntries.isValidIpv4(it) }
-                .filter { it.substringBefore('.').toInt() !in setOf(0, 127) }
-                .ifEmpty { listOf(FALLBACK_DNS) }
+            val serverDnsList = serverResolvers(serverDns)
             val dns = override ?: serverDnsList
             // a private override (only allowed with LAN bypass) is reached directly; every other resolver — the server's
             // too, even a private one on the server's side — through the tunnel, by its own /32 route

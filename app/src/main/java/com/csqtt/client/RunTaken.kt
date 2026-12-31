@@ -50,6 +50,8 @@ internal data class RunRead(
     /** The TURN subnet picked and how many of its addresses, for the row that says them; [settings] holds the addresses. */
     val turnSubnet: String = "",
     val turnLimit: String = "",
+    /** «Только прокси», the phone's own (card p3-proxy-run); null: the VPN mode. */
+    val proxy: ProxyAccess? = null,
 ) {
     /** «Звонки» as stored: the way the two mode keys are. */
     val access: VkAccess get() = VkAccess.of(hashMode, settings.vkAuthMode)
@@ -85,6 +87,8 @@ internal data class RunRead(
             settings = settings.copy(
                 workersPerHash = moved(settings.workersPerHash, before.settings.workersPerHash, now.settings.workersPerHash),
                 vkAuthMode = moved(settings.vkAuthMode, before.settings.vkAuthMode, now.settings.vkAuthMode),
+                // card p3-controls-app: the server's provider, by a push or a subscription's refresh, and the owner's fixing of it
+                provider = moved(settings.provider, before.settings.provider, now.settings.provider),
             ),
             hashMode = moved(hashMode, before.hashMode, now.hashMode),
         )
@@ -98,6 +102,8 @@ internal data class RunTaken(
     val access: VkAccess,
     /** The key of the VK account the run is on NOW, "" for none: RunKeeps moves it when VK refuses one. */
     val account: String,
+    /** The owner's «Потоки» as this run's control counts them — on a link or in all ([OwnerStreams]); null — the user's. */
+    val ownerStreams: Int? = null,
 ) {
     companion object {
         fun of(read: RunRead, params: TunnelParams): RunTaken = RunTaken(
@@ -106,6 +112,13 @@ internal data class RunTaken(
             // the account only while the run enters as it: a guest run of «Авто» holds the selected key for its reserve,
             // and names it once the core says it moved (VK_IDENTITY, card p3-teams-guests)
             account = params.vkAccount.takeIf { VkIdentity.of(params.vkIdentity) == VkIdentity.Account }.orEmpty(),
+            ownerStreams = params.ownerStreams?.let { total ->
+                when {
+                    coreByLinks(params) -> corePerLink(params)
+                    WorkerCountPolicy.dynamic(total) -> total
+                    else -> coreStreams(params)
+                }
+            },
         )
     }
 }
@@ -116,6 +129,8 @@ internal enum class RunKey {
     /** «Провайдер» of «По ссылкам» (card p3-dion): the core takes it at its start. */
     PROVIDER,
     CAPTCHA_MODE, CAPTCHA_SOLVE, SRTP, TRANSPORT, DPI, STREAMS, FINGERPRINT, TURN,
+    /** «Только прокси» turned, or its port or password another. */
+    PROXY,
     /** A value the core takes that no control sets (a config import can): the bar alone. */
     OTHER,
 }
@@ -186,6 +201,8 @@ internal object RunPending {
         differs(RunKey.FINGERPRINT, s.fingerprint != t.fingerprint)
         differs(RunKey.TURN, s.customTurnIps != t.customTurnIps)
         differs(RunKey.OTHER, s.obfsMode != t.obfsMode || s.clientIds != t.clientIds)
+
+        differs(RunKey.PROXY, was.proxy != now.proxy)
 
         // the phone's account waits only when the run entered as it (its record names it — RunTaken.of, VK_IDENTITY): a
         // run of «С сервера», a guest's and «Авто»'s before it moved never take the selected account, so no selection is a
@@ -308,6 +325,8 @@ private const val EXTRA_DION_HELD = "run_dion_held"
 private const val EXTRA_DION_FIRST = "run_dion_first"
 private const val EXTRA_TURN_SUBNET = "run_turn_subnet"
 private const val EXTRA_TURN_LIMIT = "run_turn_limit"
+private const val EXTRA_PROXY_PORT = "run_proxy_port"
+private const val EXTRA_PROXY_PASSWORD = "run_proxy_password"
 
 /** A START carries what it read: the service starts with these values and keeps them as the run's record. */
 internal fun Intent.putRunRead(read: RunRead): Intent = apply {
@@ -328,6 +347,10 @@ internal fun Intent.putRunRead(read: RunRead): Intent = apply {
     putExtra(EXTRA_DION_FIRST, read.source.held.dionFirst)
     putExtra(EXTRA_TURN_SUBNET, read.turnSubnet)
     putExtra(EXTRA_TURN_LIMIT, read.turnLimit)
+    read.proxy?.let {
+        putExtra(EXTRA_PROXY_PORT, it.port)
+        putExtra(EXTRA_PROXY_PASSWORD, it.password)
+    }
 }
 
 /** The record a START carries; null for a START that carries none (one built by another build of the app). */
@@ -354,5 +377,6 @@ internal fun Intent.runRead(): RunRead? {
         hashMode = getStringExtra(EXTRA_HASH_MODE) ?: CsqttConstants.VkAutoHash.MODE_MANUAL,
         turnSubnet = getStringExtra(EXTRA_TURN_SUBNET).orEmpty(),
         turnLimit = getStringExtra(EXTRA_TURN_LIMIT).orEmpty(),
+        proxy = getStringExtra(EXTRA_PROXY_PASSWORD)?.let { ProxyAccess(getIntExtra(EXTRA_PROXY_PORT, ProxyMode.PORT), it) },
     )
 }

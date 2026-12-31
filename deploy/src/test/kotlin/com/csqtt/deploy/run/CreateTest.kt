@@ -7,9 +7,11 @@ import org.bouncycastle.asn1.x500.X500Name
 import org.bouncycastle.cert.jcajce.JcaX509CertificateConverter
 import org.bouncycastle.cert.jcajce.JcaX509v3CertificateBuilder
 import org.bouncycastle.operator.jcajce.JcaContentSignerBuilder
+import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Assert.fail
 import org.junit.Test
@@ -84,10 +86,74 @@ class CreateTest {
         val create = script.substringAfter("action_create() {").substringBefore("\n}\n")
         val used = Regex("\\$\\(plan ([a-z_]+)\\)").findAll(create).map { it.groupValues[1] }.toSet()
         // (resume only on a continuation: «Продолжить», B8 review F1; the move's keys only on a move, B12, its stock container's
-        // B13b; Docker's only in its mode, B13a: DockerTest)
+        // B13b; Docker's only in its mode, B13a: DockerTest; title only where the owner gave one: ServerTitleTest;
+        // cert_from and cert_key only with the owner's own certificate: OwnCertTest)
         for (key in used - setOf("resume", "resume_of", "move_role", "move_unit", "move_store", "move_container", "mode", "rootfs_sha256",
-            "rootfs_url")) {
+            "rootfs_url", "backup", "own_ip", "title", "cert_from", "cert_key")) {
             assertTrue("create reads $key", "\n$key=" in "\n$plan")
+        }
+    }
+
+    @Test
+    fun aCopyGoesSealedAndItsKeyApart() {
+        val content = """{"made_at":1766000000,"store":{"main_password":"everybody-is-in-here"}}""".toByteArray()
+        val sealed = BackupSeal.forTheWay(content)
+        val core = Core(ByteArray(1), "2.6.1")
+        val plan = CreateRun.plan(proposal, "203.0.113.7", core, Credentials.generate(), backup = sealed)
+        assertTrue("\nbackup=1\nown_ip=203.0.113.7\n" in "\n${plan.planText()}")
+        assertEquals(sealed.key, plan.secrets["backup_key"])
+        // neither the plan, which the box keeps, nor the file says what is in it, or the key
+        val file = plan.backup!!.toString(Charsets.UTF_8)
+        for (text in listOf(plan.planText(), file)) for (secret in listOf("everybody-is-in-here", sealed.key)) assertFalse(secret in text)
+        // the file opens with the key, by the format's own derivation, and with no other
+        val field = { name: String -> Regex("\"$name\":\"([^\"]+)\"").find(file)!!.groupValues[1] }
+        val decode = java.util.Base64.getDecoder()
+        fun open(password: String) = BackupSeal.open(decode.decode(field("data")), BackupSeal.key(password, decode.decode(field("salt")), 1), decode.decode(field("nonce")))
+        assertArrayEquals(content, open(sealed.key))
+        assertThrows(javax.crypto.AEADBadTagException::class.java) { open(sealed.key + "0") }
+        // «Продолжить»: the box holds the file, and the run asks for it still
+        val again = CreateRun.plan(proposal, "203.0.113.7", core, Credentials.generate(), resumeOf = "20261224-1", fromBackup = CreateRun.fromBackup(plan.planText()))
+        assertTrue("\nbackup=1\n" in "\n${again.planText()}")
+        assertNull(again.backup)
+        assertNull(again.secrets["backup_key"])
+        assertFalse(CreateRun.fromBackup(CreateRun.plan(proposal, "203.0.113.7", core, Credentials.generate()).planText()))
+    }
+
+    @Test
+    fun theRunReChecksTheSubnetByThePlannersRule() {
+        // 2.6.1 item 11: run_recheck's own lines on the image's sh and awk, over the box's addresses and routes as `ip` prints them
+        val script = com.csqtt.deploy.bundle.Bundle.bytes("run.sh").toString(Charsets.UTF_8)
+        val lines = "\trr_net=\$(plan subnet)\n" + script.substringAfter("\trr_net=\$(plan subnet)\n").substringBefore("\n\tif [ -n \"\$rr_own\" ]") + "\n"
+        val dir = kotlin.io.path.createTempDirectory("recheck").toFile()
+        fun recheck(routes: String, addrs: String = "2: eth0    inet 203.0.113.7/24 scope global eth0", subnet: String = "10.77.0.0/24"): String {
+            java.io.File(dir, "routes").writeText(routes + "\n")
+            java.io.File(dir, "addrs").writeText(addrs + "\n")
+            val sh = java.io.File(dir, "recheck.sh")
+            sh.writeText("plan() { case \$1 in subnet) echo $subnet ;; esac; }\nrun_result() { echo \"\$2\"; }\n" +
+                "ip() { case \"\$*\" in *addr*) cat ${dir.path}/addrs ;; *) cat ${dir.path}/routes ;; esac; }\n" + lines)
+            val proc = ProcessBuilder("sh", sh.path).redirectErrorStream(true).start()
+            val said = proc.inputStream.bufferedReader().readText().trim()
+            assertTrue(proc.waitFor(30, java.util.concurrent.TimeUnit.SECONDS))
+            return said
+        }
+        try {
+            val default = "default via 203.0.113.1 dev eth0"
+            assertEquals("", recheck(default))
+            // a main-table route over a whole private range is no conflict, as Proposer has it
+            for (wide in listOf("10.0.0.0/8 via 203.0.113.1 dev eth1", "0.0.0.0/1 via 10.8.0.1 dev tun0", "8.0.0.0/5 dev wg0 scope link")) {
+                assertEquals(wide, "", recheck("$default\n$wide"))
+            }
+            assertEquals("", recheck("172.16.0.0/12 dev eth1", subnet = "172.16.0.0/24"))
+            assertEquals("", recheck("192.168.0.0/16 dev eth1", subnet = "192.168.77.0/24"))
+            // a narrower one, another table's and the box's own address are
+            assertEquals("10.77.0.0/24 now overlaps 10.77.0.0/16", recheck("$default\n10.77.0.0/16 dev wg0 scope link"))
+            assertEquals("10.77.0.0/24 now overlaps 10.77.0.9", recheck("10.77.0.9 dev wg0 scope link"))
+            assertEquals("10.77.0.0/24 now overlaps 10.0.0.0/9", recheck("10.0.0.0/9 dev wg0 scope link"))
+            assertEquals("10.77.0.0/24 now overlaps 10.0.0.0/8", recheck("10.0.0.0/8 via 203.0.113.1 dev eth1 table 100"))
+            assertEquals("10.77.0.0/24 now overlaps 10.5.0.2/8", recheck("10.0.0.0/8 dev eth1 proto kernel scope link src 10.5.0.2",
+                "3: eth1    inet 10.5.0.2/8 scope global eth1"))
+        } finally {
+            dir.deleteRecursively()
         }
     }
 
@@ -174,7 +240,7 @@ class CreateTest {
         val script = com.csqtt.deploy.bundle.Bundle.bytes("run.sh").toString(Charsets.UTF_8)
         val reads = listOf("action_create", "mv_finish", "mv_settle").flatMap { f ->
             Regex("\\$\\(plan ([a-z_]+)\\)").findAll(script.substringAfter("$f() {").substringBefore("\n}\n")).map { it.groupValues[1] }.toList()
-        }.toSet() - setOf("resume", "resume_of", "mode", "rootfs_sha256", "rootfs_url")
+        }.toSet() - setOf("resume", "resume_of", "mode", "rootfs_sha256", "rootfs_url", "backup", "own_ip", "title", "cert_from", "cert_key")
         for (key in reads) assertTrue("the move reads $key", key in v)
         // a non-stock installation has no move
         val ours = fixture("handmade-systemd-noble")

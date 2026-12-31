@@ -193,7 +193,8 @@ internal object DionApi {
  * tokens are encrypted on their own; `x` is the JWT's own `exp`, kept beside it so a screen can say a lapsed sign-in with
  * no key-store read; the room's slug is not secret to the phone (masked in every log line). Dion refusing the session
  * strikes the tokens and keeps the room — a room with no session IS «вход закончился»; the room still serves guests until
- * it dies. Never in a backup, never in the settings file, never sent to a server.
+ * it dies. Never in a backup, never in the settings file; sent to a server by «Перенести» alone, which takes it from the
+ * phone ([DionSession.move]).
  */
 internal object DionAccounts {
     /** An account of the list, as a screen and a start read it — no secret. */
@@ -315,6 +316,7 @@ internal interface DionKeep {
     suspend fun dionStrike(key: String, sealedRefresh: String)
     suspend fun dionRoomMade(key: String, slug: String)
     suspend fun dionRoomGone(slug: String): String?
+    suspend fun removeDionAccount(key: String)
 }
 
 /** The phone's store as [DionSession] keeps its accounts in it. */
@@ -331,13 +333,15 @@ internal fun SettingsStore.dionKeep(): DionKeep {
         override suspend fun dionStrike(key: String, sealedRefresh: String) = store.dionStrike(key, sealedRefresh)
         override suspend fun dionRoomMade(key: String, slug: String) = store.dionRoomMade(key, slug)
         override suspend fun dionRoomGone(slug: String) = store.dionRoomGone(slug)
+        override suspend fun removeDionAccount(key: String) = store.removeDionAccount(key)
     }
 }
 
 /**
  * The phone's Dion session at work (card p3-dion-account, plan CALL-PROVIDERS §20.3 A4, §20.4): one request at a time for
- * every account (a keep-alive and a remake never overlap), a refresh only when a room must be made with an access token
- * that has under an hour left, or — the keep-alive — when the refresh token has under 7 days left; its rotated pair is
+ * every account (a keep-alive, a remake and a move to a server never overlap), a refresh only when a room must be made with
+ * an access token that has under an hour left, before a move with under two ([move]), or — the keep-alive — when the
+ * refresh token has under 7 days left; its rotated pair is
  * written in one store edit before the new access token is used, and only while the stored refresh token is the one
  * sent; the old one is never sent again. 401/403 strikes the tokens, keeps the room; no answer changes nothing.
  * Stated limits: an app killed between Dion's answer and the write strands the session (sign in again); a phone that
@@ -374,6 +378,13 @@ internal object DionSession {
 
     private const val REFRESH_UNDER_S = 3_600L
     private const val KEEP_ALIVE_UNDER_S = 7 * 24 * 3_600L
+
+    /**
+     * A moved session's access token has at least this left when it is sent: a server refreshes one with under an hour (dion_server.rs
+     * `give`), and with no answer the phone could not know whether its refresh token was spent. An hour more is for the
+     * two clocks and for a swgPanel's relay.
+     */
+    private const val MOVE_UNDER_S = 2 * 3_600L
 
     private fun nowS(): Long = now()
 
@@ -438,25 +449,88 @@ internal object DionSession {
         }
     }
 
-    /** A room for [key]: its access token (refreshed first when it has under an hour), a slug, the room. The slug, or "". */
+    /** What «Перенести» became. */
+    enum class Moved {
+        /** The server took it; the account left the phone. */
+        Done,
+
+        /** The server did not take it, or did not say: the account stays. */
+        Kept,
+
+        /** Dion did not answer the refresh before the move: nothing was sent, the account stays. */
+        NoAnswer,
+
+        /** The sign-in has ended: there is no session to move. */
+        Ended,
+    }
+
+    /**
+     * «Перенести» (csqtt 2.6.1 item 4): the session of [key] is handed to [give] (its two cookies; true: the server took
+     * it) and leaves the phone after that yes only. Whole under the one lock: the refresh token is spent once, so no
+     * keep-alive and no room being made may send it while it is on its way.
+     */
+    suspend fun move(store: DionKeep, key: String, give: suspend (String) -> Boolean): Moved = detached move@{
+        val held = store.dionTokens(key) ?: return@move Moved.Ended
+        if ((DionApi.expiry(held.access) ?: 0L) - nowS() < MOVE_UNDER_S && refreshLocked(store, key) == null) {
+            return@move if (store.dionTokens(key) == null) Moved.Ended else Moved.NoAnswer
+        }
+        val tokens = store.dionTokens(key) ?: return@move Moved.Ended
+        val cookies = ServerDionAccount.cookiesOf(tokens.access, tokens.refresh) ?: return@move Moved.Ended
+        if (!give(cookies)) return@move Moved.Kept
+        store.removeDionAccount(key)
+        Moved.Done
+    }
+
+    /** What asking Dion for a room became. */
+    sealed class Room {
+        data class Made(val slug: String) : Room() {
+            override fun toString(): String = "Made"
+        }
+
+        /** No answer: a room asked for may be there, and is not asked for again. */
+        data object NoAnswer : Room()
+
+        /** Dion answered with no room. */
+        data object Refused : Room()
+
+        /** No session to ask with: none held, or Dion refused it. */
+        data object Lost : Room()
+    }
+
+    /**
+     * «Создать ссылку» on the Dion tab (card p3-create-links): one more room in the selected account, for the link the user
+     * keeps. The account's own room («Свой звонок») stays what it is, and is never this one.
+     */
+    suspend fun extraRoom(store: DionKeep): Room = detached { store.dionSelectedAccount()?.let { newRoomLocked(store, it) } ?: Room.Lost }
+
+    /** [key]'s own room («Свой звонок»), made and kept as its room. The slug, or "". */
     private suspend fun makeRoomLocked(store: DionKeep, key: String): String {
-        val tokens = store.dionTokens(key) ?: return ""
-        val access = if ((DionApi.expiry(tokens.access) ?: 0L) - nowS() < REFRESH_UNDER_S) refreshLocked(store, key) ?: return "" else tokens.access
-        val slugAnswer = runCatching { transport.send(DionApi.slugGenerate(access)) }.getOrNull() ?: return ""
-        if (DionApi.lost(slugAnswer)) {
-            strike(store, key, tokens.sealedRefresh)
-            return ""
-        }
-        val slug = DionApi.slugOf(slugAnswer) ?: return ""
-        val made = runCatching { transport.send(DionApi.roomCreate(slug, access)) }.getOrNull() ?: return ""
-        if (DionApi.lost(made)) {
-            strike(store, key, tokens.sealedRefresh)
-            return ""
-        }
-        if (!DionApi.created(made, slug)) return ""
+        val slug = (newRoomLocked(store, key) as? Room.Made)?.slug ?: return ""
         store.dionRoomMade(key, slug)
         log("dion_room_made", "[DION] Комната Dion создана", false)
         return slug
+    }
+
+    /** A new room with [key]'s access token (refreshed first when it has under an hour): a slug, then the room, each asked for once. */
+    private suspend fun newRoomLocked(store: DionKeep, key: String): Room {
+        val tokens = store.dionTokens(key) ?: return Room.Lost
+        val access = if ((DionApi.expiry(tokens.access) ?: 0L) - nowS() < REFRESH_UNDER_S) {
+            refreshLocked(store, key) ?: return if (store.dionTokens(key) == null) Room.Lost else Room.NoAnswer
+        } else {
+            tokens.access
+        }
+        val slugAnswer = runCatching { transport.send(DionApi.slugGenerate(access)) }.getOrNull() ?: return Room.NoAnswer
+        if (DionApi.lost(slugAnswer)) {
+            strike(store, key, tokens.sealedRefresh)
+            return Room.Lost
+        }
+        val slug = DionApi.slugOf(slugAnswer) ?: return Room.Refused
+        val made = runCatching { transport.send(DionApi.roomCreate(slug, access)) }.getOrNull() ?: return Room.NoAnswer
+        if (DionApi.lost(made)) {
+            strike(store, key, tokens.sealedRefresh)
+            return Room.Lost
+        }
+        return if (DionApi.created(made, slug)) Room.Made(slug) else Room.Refused
     }
 
     /** One refresh of [key]: the new access token once the rotated pair is written; null otherwise. */

@@ -2,9 +2,13 @@ package com.csqtt.client
 
 import androidx.datastore.preferences.core.mutablePreferencesOf
 import androidx.datastore.preferences.core.stringPreferencesKey
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.test.currentTime
+import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.io.IOException
 
 /**
  * Card p3-vk-account-entry (plan VK-ACCOUNT-ENTRY §2.1, §3.2; measured M4): an account a sign-in made holds its
@@ -35,6 +39,25 @@ class VkWebTokenTest {
         assertTrue("vk1.a.web" !in minted.toString())
     }
 
+    /** Card p3-vk-link-retry: the token of a «+», on a network that cuts connections for some seconds. */
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test
+    fun `a connection is tried again for ten seconds, and nothing else is`() = runTest {
+        suspend fun tries(cut: Int, error: Exception = IOException("Connection reset")): Triple<Result<Int>, Int, Long> {
+            var asked = 0
+            val began = currentTime
+            val (said, tries) = VkWebToken.untilConnected({ currentTime }) { if (++asked <= cut) throw error else asked }
+            return Triple(said, tries, currentTime - began)
+        }
+        assertEquals(Triple(Result.success(1), 1, 0L), tries(0))
+        assertEquals(Triple(Result.success(3), 3, 1_500L), tries(2))
+        assertEquals(Triple(Result.success(5), 5, 7_500L), tries(4))
+        val (said, tries, took) = tries(100)
+        assertEquals("Connection reset", said.exceptionOrNull()?.message)
+        assertEquals(5 to 7_500L, tries to took)
+        assertTrue(runCatching { tries(1, IllegalStateException()) }.exceptionOrNull() is IllegalStateException)
+    }
+
     @Test
     fun `a mint's cookies are merged into the account's, the others kept`() {
         val stored = "p=1; sui=2; httoken=old; remixir=old; remixsid=s"
@@ -57,6 +80,10 @@ class VkWebTokenTest {
         assertEquals("t2", VkAccounts.token(list, "777", ::dec))
         assertEquals("p=2", VkAccounts.cookies(list, "777", ::dec))
         assertEquals("a mint changes nothing else of the entry", 9L, VkAccounts.entries(list).single().refusedAt)
+        // the Calls site's mint rotates the cookies alone: the token it gave is not the account's (card p3-vk-link)
+        val rotated = VkAccounts.rotated(list, "777", enc("p=3"))
+        assertEquals("p=3" to "t2", VkAccounts.cookies(rotated, "777", ::dec) to VkAccounts.token(rotated, "777", ::dec))
+        assertEquals(list, VkAccounts.rotated(list, "999", enc("p=4")))
         // a pasted token holds no cookies; an account gone meanwhile is not brought back by a mint
         val pasted = VkAccounts.put("", "888", enc("t"), 0L)
         assertEquals("", VkAccounts.cookies(pasted, "888", ::dec))

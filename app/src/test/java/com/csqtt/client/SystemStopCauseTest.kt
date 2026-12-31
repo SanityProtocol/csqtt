@@ -40,6 +40,26 @@ class SystemStopCauseTest {
         assertEquals(StopCause.UPDATED, cause(updateNow = 2_000L, userStopped = true))
     }
 
+    /** «Подключаться после перезагрузки» begins the run again on [StopCause.REBOOTED] alone: the tunnel was on as the phone went down. */
+    @Test
+    fun aRunThatWasOffBeforeTheRestartIsNoRestartsWork() {
+        // ended by an update and not begun since, then the restart
+        assertEquals(StopCause.UPDATED, cause(bootNow = 8, updateNow = 2_000L))
+        // stopped by the user in Android's own list, then the restart
+        assertEquals(StopCause.STOPPED_OUTSIDE, cause(bootNow = 8, userStopped = true))
+        // ended with a cause, or an earlier restart told already
+        assertNull(cause(bootNow = 8, failure = StopCause.SYSTEM_KILLED))
+        assertNull(cause(bootNow = 9, failure = StopCause.REBOOTED))
+    }
+
+    @Test
+    fun aRestartIsAnsweredOnceHoweverManyThereWere() {
+        // the user's tap came before Android said «booted»
+        assertNull(cause(bootNow = 8, runOn = true))
+        // the phone restarted twice before it was unlocked
+        assertEquals(StopCause.REBOOTED, cause(bootNow = 9))
+    }
+
     @Test
     fun nothingToSayOtherwise() {
         // the user's stop in the app cleared the flag

@@ -1,5 +1,8 @@
 #![allow(linker_messages)]
 
+mod adb;
+#[cfg(test)]
+mod adb_tests;
 mod auth;
 #[path = "../shared/call_shape.rs"]
 mod call_shape;
@@ -11,10 +14,12 @@ mod captcha_slider;
 mod clock;
 mod cpu_task;
 pub mod direct_relay;
+mod dial;
 mod diag;
 mod dispatcher;
 mod dpi_split;
 mod dns;
+mod dns_ask;
 #[path = "../shared/dion.rs"]
 mod dion;
 #[path = "../shared/dtls.rs"]
@@ -33,15 +38,18 @@ mod ping;
 mod probe;
 mod profiles;
 mod protocol;
+mod proxy;
 mod repair;
 #[path = "../shared/rtp_shape.rs"]
 mod rtp_shape;
 mod server_watch;
 mod session;
+mod share;
 mod sni;
 #[path = "../shared/spsc_ring.rs"]
 mod spsc_ring;
 mod srtp_mode;
+mod stack;
 mod stats;
 mod stream_demand;
 mod stun_codec;
@@ -50,6 +58,8 @@ mod turn;
 mod turn_core;
 mod turn_endpoint;
 mod turn_ip_pool;
+#[path = "../shared/dns_question.rs"]
+mod dns_question;
 #[path = "../shared/turn_logins.rs"]
 mod turn_logins;
 mod server_logins;
@@ -59,6 +69,7 @@ mod vk_account;
 mod vk_calls;
 mod vk_guest;
 mod vk_js_calls;
+mod vk_link;
 #[path = "../shared/vk_teams.rs"]
 mod vk_teams;
 #[path = "../shared/vk_web.rs"]
@@ -112,7 +123,8 @@ const MAX_VK_HASHES: usize = 6;
 pub const MAX_WORKERS: usize = 100;
 const STREAMS_PER_RUNTIME_WORKER: usize = 8;
 const STDIN_QUEUE_CAPACITY: usize = 64;
-const MAX_STDIN_LINE_BYTES: usize = 64 * 1024;
+/// An `UPDATE_DOMAINS` carries the largest rule a server sends (card p3-core-words): a line past this ends the run.
+const MAX_STDIN_LINE_BYTES: usize = 4 * 1024 * 1024;
 type StdinLine = std::io::Result<String>;
 
 #[derive(Parser)]
@@ -170,17 +182,41 @@ struct Arguments {
     /// the run sends its GETCONF under a handshake's own keys
     #[arg(long, default_value_t = false)]
     require_bind: bool,
+    /// Card p3-from-server-start: this run began as «С сервера» and goes on as «Свой звонок»; the server's logins are taken
+    /// for the app to keep, so the next start is «С сервера» again
+    #[arg(long, default_value_t = false)]
+    keep_server_logins: bool,
+    /// Card p3-dns-question: the resolvers of the network under the VPN, addresses with commas between. «С сервера» asks
+    /// them when the server itself does not answer; without them it asks public ones.
+    #[arg(long, default_value = "")]
+    network_dns: String,
     #[arg(long = "gen", default_value_t = 0)]
     generation: u64,
     #[arg(long, default_value = "")]
     salt: String,
     #[arg(long, default_value = "")]
     tun_uds: String,
+    /// Card p3-share-path («Раздать VPN»): the socket the app hands the share tun over, beside the VPN's (share.rs)
+    #[arg(long, default_value = "")]
+    share_uds: String,
+    /// Card p3-proxy-core («Только прокси»): a SOCKS5 port in the TUN's place (proxy.rs)
+    #[arg(long, default_value_t = false)]
+    proxy: bool,
     #[arg(long, default_value_t = false)]
     validate_vk_hashes: bool,
     /// Card p3-ping-light: one press of «Пинг» (ping.rs) — the rows on stdin, a `PING` event each, no session
     #[arg(long, default_value_t = false)]
     ping: bool,
+    /// Card p3-share-pairing: one job with the phone's own Wireless debugging (adb.rs) — on stdin, an `ADB` event back
+    #[arg(long, default_value_t = false)]
+    adb: bool,
+    /// Card p3-create-links: «Создать ссылку» on the VK Teams tab — a guest makes one call with a join link and hangs up; a
+    /// `TEAMS_LINK` event, no session
+    #[arg(long = "make-teams-link", default_value_t = false)]
+    make_teams_link: bool,
+    /// Card p3-vk-link: «Создать ссылку» on the VK tab — the account on stdin plans one call; a `VK_LINK` event, no session
+    #[arg(long = "make-vk-link", default_value_t = false)]
+    make_vk_link: bool,
     #[arg(long = "domain-routing", default_value_t = false)]
     domain_routing: bool,
     #[arg(long = "template-domains", default_value_t = false)]
@@ -302,6 +338,19 @@ async fn run(arguments: Arguments) -> Result<i32> {
         parent.abort();
         return ended;
     }
+    if arguments.make_teams_link {
+        return run_make_teams_link(&arguments).await;
+    }
+    if arguments.make_vk_link {
+        return run_make_vk_link(&arguments).await;
+    }
+    if arguments.adb {
+        let cancel = CancellationToken::new();
+        let parent = start_parent_monitor(cancel.clone());
+        let ended = adb::run(Events::from_env(), cancel).await;
+        parent.abort();
+        return ended;
+    }
     let js_hash_mode = arguments.vk_hash_mode == "auto_js";
     // «С сервера» (card p3-vk-server-calls): the server's logins, no VK account and no VK request of the core's own
     let server_mode = arguments.vk_hash_mode == "server";
@@ -346,6 +395,11 @@ async fn run(arguments: Arguments) -> Result<i32> {
             "[КЛИЕНТ] Ключ устройства не разобран (нужны 32 шестнадцатеричных знака): подключаемся без id устройства"
         );
     }
+    let proxy_password = std::env::var(proxy::PASSWORD_ENV).unwrap_or_default();
+    if arguments.proxy && proxy_password.is_empty() {
+        // without one any app of the phone could use the tunnel
+        bail!("[КЛИЕНТ] Нужен пароль прокси в переменной {}", proxy::PASSWORD_ENV);
+    }
     let mut stdin = spawn_stdin_reader();
     let cancel = CancellationToken::new();
     let captcha = CaptchaSolver::new(&arguments.captcha_mode, cancel.clone());
@@ -353,6 +407,16 @@ async fn run(arguments: Arguments) -> Result<i32> {
     let events = Events::from_env();
     // S9: a run the app reads says `n1` — it gets the server's messages, which the app stores and shows
     crate::protocol::READS_NOTICES.store(events.enabled(), std::sync::atomic::Ordering::Relaxed);
+    dns_ask::set_network(&arguments.network_dns);
+    server_logins::KEEPS_FOR_NEXT.store(arguments.keep_server_logins, std::sync::atomic::Ordering::Relaxed);
+    crate::protocol::OWNER_CONTROLS.store(
+        std::env::var(crate::protocol::OWNER_CONTROLS_ENV).is_ok_and(|value| value == "1"),
+        std::sync::atomic::Ordering::Relaxed,
+    );
+    crate::protocol::CARRIES_NETWORKS.store(
+        std::env::var(crate::protocol::CARRIES_NETWORKS_ENV).is_ok_and(|value| value == "1"),
+        std::sync::atomic::Ordering::Relaxed,
+    );
     // both ways run on the phone's VK account (plan VK-ACCOUNT-ENTRY §2): its token and the install's device id come
     // first on stdin, and the app's fresh tokens later (`VK_TOKEN:`, taken off the control lines). «Свой звонок» under
     // «Авто» starts with no token — its first is asked when the run moves to the account — and «Без входа» uses none
@@ -605,33 +669,38 @@ async fn run(arguments: Arguments) -> Result<i32> {
     events.process(std::process::id());
     let pool = PacketPool::new(packet_pool_size(MAX_WORKERS));
     let tun_uds = (!arguments.tun_uds.is_empty()).then_some(arguments.tun_uds.clone());
+    let share_uds = (!arguments.share_uds.is_empty()).then_some(arguments.share_uds.clone());
     let mut direct_domains = crate::sni::parse_direct_domains(&arguments.direct_domains);
+    let mut seen: std::collections::HashSet<String> = direct_domains.iter().cloned().collect();
     for file_path in &arguments.domains_file {
         if let Ok(content) = std::fs::read_to_string(file_path) {
             let file_domains = crate::sni::parse_direct_domains(&content);
             for domain in file_domains {
-                if !direct_domains.contains(&domain) {
+                if seen.insert(domain.clone()) {
                     direct_domains.push(domain);
                 }
             }
         }
     }
-    direct_domains.truncate(1024);
+    direct_domains.truncate(crate::sni::DOMAINS_MAX);
     let (direct_domains, forced_domains) = crate::sni::split_forced_domains(direct_domains);
     let ip_rules = crate::sni::parse_ip_rules(&arguments.direct_ips);
     let domain_routing = dispatcher::DomainRoutingConfig {
         enabled: arguments.domain_routing,
         template_domains: arguments.template_domains,
-        direct_domains: Arc::new(direct_domains),
-        forced_domains: Arc::new(forced_domains),
+        direct_domains: direct_domains.into(),
+        forced_domains: forced_domains.into(),
         is_whitelist: arguments.domain_whitelist,
         ip_routing_enabled: arguments.ip_routing,
         ip_is_whitelist: arguments.ip_whitelist,
         ip_rules: Arc::new(ip_rules),
     };
+    let proxy = arguments.proxy.then(|| proxy::Proxy::new(proxy_password, events.clone()));
     let dispatcher_result = Dispatcher::start_with_domain_routing(
         &arguments.listen,
         tun_uds,
+        share_uds,
+        proxy.clone(),
         pool.clone(),
         stats.clone(),
         cancel.clone(),
@@ -663,6 +732,7 @@ async fn run(arguments: Arguments) -> Result<i32> {
         events.clone(),
         finish_js_calls.clone(),
         dispatcher.clone(),
+        proxy,
         stdin,
     );
     let local_port: Arc<str> = Arc::from(local_port);
@@ -739,6 +809,7 @@ async fn run(arguments: Arguments) -> Result<i32> {
     let watch_task = tokio::spawn(server_watch::watch(dispatcher.clone(), stats.clone(), paused.clone(), cancel.clone()));
     let (config_tx, mut config_rx) = tokio::sync::mpsc::channel::<String>(32);
     let config_events = events.clone();
+    let config_dispatcher = dispatcher.clone();
     let config_task = tokio::spawn(async move {
         let mut last_config = None;
         while let Some(config) = config_rx.recv().await {
@@ -750,6 +821,7 @@ async fn run(arguments: Arguments) -> Result<i32> {
                 let mut fields = value.splitn(3, ':');
                 let ip = fields.next().unwrap_or_default();
                 let dns = fields.next().unwrap_or_default();
+                config_dispatcher.share.set_tunnel(ip);
                 crate::log_error!("[КЛИЕНТ] Tunnel IP: {ip}/32 | DNS: {dns}");
             }
             config_events.config(&config);
@@ -1183,8 +1255,13 @@ fn normalize_cli_argument(argument: String) -> String {
         "gen",
         "salt",
         "tun-uds",
+        "share-uds",
+        "proxy",
         "validate-vk-hashes",
         "ping",
+        "adb",
+        "make-teams-link",
+        "make-vk-link",
         "domain-routing",
         "template-domains",
         "domain-whitelist",
@@ -1197,6 +1274,8 @@ fn normalize_cli_argument(argument: String) -> String {
         "workers",
         "exact-workers",
         "dynamic-workers",
+        "keep-server-logins",
+        "network-dns",
         "streams-per-hash",
     ];
     let Some(rest) = argument.strip_prefix('-') else {
@@ -1342,6 +1421,41 @@ fn route_token_answers(
     receiver
 }
 
+/// «Создать ссылку» on the VK Teams tab (card p3-create-links): one guest's call with a join link, hung up at once.
+async fn run_make_teams_link(arguments: &Arguments) -> Result<i32> {
+    // the install's browser version, as on its runs
+    let device_key = std::env::var(crate::protocol::DEVICE_KEY_ENV).unwrap_or_default();
+    let transport = vk_account::HttpTransport::new(&profiles::profile(&arguments.fingerprint, &device_key))?;
+    let cancel = CancellationToken::new();
+    let parent = start_parent_monitor(cancel.clone());
+    let guests = vk_guest::Guests::new(Box::new(transport));
+    let made = tokio::select! {
+        _ = cancel.cancelled() => return Ok(EXIT_NORMAL),
+        made = guests.make_link() => made,
+    };
+    parent.abort();
+    Events::from_env().teams_link(match made {
+        Ok(link) => serde_json::json!({"link": link}),
+        Err(error) => serde_json::json!({"why": error.link_reason(), "detail": error.to_string()}),
+    });
+    Ok(EXIT_NORMAL)
+}
+
+/// «Создать ссылку» on the VK tab (card p3-vk-link): the account's token comes on stdin, as the links' check's does.
+async fn run_make_vk_link(arguments: &Arguments) -> Result<i32> {
+    let mut stdin = spawn_stdin_reader();
+    let bootstrap = read_vk_js_bootstrap(&mut stdin).await?;
+    let device_key = std::env::var(crate::protocol::DEVICE_KEY_ENV).unwrap_or_default();
+    let transport = vk_account::HttpTransport::new(&profiles::profile(&arguments.fingerprint, &device_key))?;
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |since| since.as_secs());
+    let (made, tries) = vk_link::make(transport.web(), &bootstrap.token, now).await;
+    Events::from_env().vk_link(match made {
+        Ok(hash) => serde_json::json!({"link": hash, "tries": tries}),
+        Err(none) => serde_json::json!({"why": none.why, "detail": none.detail, "tries": tries}),
+    });
+    Ok(EXIT_NORMAL)
+}
+
 /// The «Хеши» sheet's «Проверить» (§3.8): each hash's call asked with the account's token (`getCallPreview`, which
 /// joins nothing); the token comes on stdin as at a start.
 async fn run_vk_hash_validation(arguments: &Arguments) -> Result<()> {
@@ -1405,6 +1519,7 @@ fn start_control_input(
     events: Events,
     finish_js_calls: Arc<AtomicBool>,
     dispatcher: Arc<Dispatcher>,
+    proxy: Option<Arc<proxy::Proxy>>,
     mut stdin: tokio::sync::mpsc::Receiver<StdinLine>,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
@@ -1468,6 +1583,10 @@ fn start_control_input(
                         dispatcher.update_domain_routing(payload);
                     } else if let Some(args) = line.strip_prefix("PROBE|") {
                         crate::probe::start(dispatcher.clone(), args, events.clone());
+                    } else if let Some(args) = line.strip_prefix("DIAL|") {
+                        crate::dial::start(dispatcher.clone(), args, events.clone());
+                    } else if let (Some(proxy), Some(args)) = (&proxy, line.strip_prefix("PROXY|")) {
+                        proxy.command(args, dispatcher.share.tunnel(), &cancel);
                     }
                 }
             }
@@ -1752,6 +1871,18 @@ mod worker_count_tests {
     }
 
     #[test]
+    fn an_exact_total_off_the_tens_starts_every_one_of_its_streams_and_no_more() {
+        // card p3-controls-app: a server's owner sets «Потоки» as a total of 3–100, and the app starts the core with it
+        for total in [3, 25, 47, 99] {
+            let (workers, group_size) = run_streams(false, 3, 1, true, total);
+            assert_eq!((workers, group_size), (total, WORKERS_PER_GROUP));
+            let started: Vec<usize> =
+                (1..=workers.div_ceil(group_size)).flat_map(|group| worker::group_worker_ids(group, workers, group_size)).collect();
+            assert_eq!(started, (1..=total).collect::<Vec<_>>(), "{total}");
+        }
+    }
+
+    #[test]
     fn the_streams_per_hash_flag_parses_with_one_dash() {
         let arguments = Arguments::parse_from(
             ["client", "-vk-auth-mode", "account", "-streams-per-hash", "7"]
@@ -1773,7 +1904,14 @@ mod worker_count_tests {
                 .map(|argument| normalize_cli_argument(argument.to_owned())),
         );
         assert!(arguments.require_bind);
+        assert!(!arguments.keep_server_logins);
         assert_eq!(SrtpMode::parse(&arguments.srtp_mode).unwrap(), SrtpMode::Dtls);
+        // card p3-from-server-start: the app gives it to a «С сервера» run that goes on as «Свой звонок»
+        let keeps = Arguments::parse_from(["client", "-keep-server-logins"].into_iter().map(|argument| normalize_cli_argument(argument.to_owned())));
+        assert!(keeps.keep_server_logins);
+        let named = Arguments::parse_from(["client", "-network-dns", "10.0.0.1,10.0.0.2"].into_iter().map(|argument| normalize_cli_argument(argument.to_owned())));
+        assert_eq!(named.network_dns, "10.0.0.1,10.0.0.2");
+        assert_eq!(keeps.network_dns, "");
         let default = Arguments::parse_from(["client"]);
         assert!(!default.require_bind);
         assert_eq!(SrtpMode::parse(&default.srtp_mode).unwrap(), SrtpMode::Dtls);
@@ -2096,6 +2234,7 @@ mod worker_count_tests {
             Events::new(false),
             Arc::new(AtomicBool::new(false)),
             dispatcher,
+            None,
             receiver,
         );
         for command in ["RESUME", "WAKE"] {
@@ -2130,6 +2269,7 @@ mod worker_count_tests {
             Events::new(false),
             Arc::new(AtomicBool::new(false)),
             dispatcher,
+            None,
             receiver,
         );
         let mut rest = crate::call_traffic::words().rest;

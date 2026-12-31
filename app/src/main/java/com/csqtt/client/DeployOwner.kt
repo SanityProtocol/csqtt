@@ -1,12 +1,16 @@
 package com.csqtt.client
 
 import com.csqtt.deploy.run.SwgBox
+import com.csqtt.deploy.inspect.ServerTitle
 import com.csqtt.deploy.inspect.SwgHost
 import com.csqtt.deploy.run.SwgRelayed
 import android.content.Context
 import com.csqtt.deploy.bundle.Bundle
 import com.csqtt.deploy.plan.Version
 import com.csqtt.deploy.run.Attached
+import com.csqtt.deploy.run.CertAnswer
+import com.csqtt.deploy.run.CertCheckFailed
+import com.csqtt.deploy.run.CertFiles
 import com.csqtt.deploy.run.CancelOutcome
 import com.csqtt.deploy.run.Connection
 import com.csqtt.deploy.run.Addresses
@@ -18,16 +22,20 @@ import com.csqtt.deploy.run.FileStateStore
 import com.csqtt.deploy.run.LeRun
 import com.csqtt.deploy.run.Maintenance
 import com.csqtt.deploy.run.NameFacts
+import com.csqtt.deploy.run.OwnCert
 import com.csqtt.deploy.run.Outside
 import com.csqtt.deploy.run.OutsideCheck
 import com.csqtt.deploy.run.ReadBack
 import com.csqtt.deploy.run.ReadBackFailed
+import com.csqtt.deploy.run.RenameRefused
 import com.csqtt.deploy.run.RunEvent
 import com.csqtt.deploy.run.RunInfo
 import com.csqtt.deploy.run.RunPlan
 import com.csqtt.deploy.run.RunResult
 import com.csqtt.deploy.run.Runner
 import com.csqtt.deploy.run.StartOutcome
+import com.csqtt.deploy.run.StartWatch
+import com.csqtt.deploy.run.CoreWay
 import com.csqtt.deploy.ssh.HostKeyChanged
 import com.csqtt.deploy.ssh.HostKeyPins
 import com.csqtt.deploy.ssh.LoginKey
@@ -39,13 +47,16 @@ import com.csqtt.deploy.ssh.RootRunner
 import com.csqtt.deploy.ssh.SshAuth
 import com.csqtt.deploy.ssh.SshError
 import com.csqtt.deploy.ssh.SshFailure
+import com.csqtt.deploy.ssh.SshFailures
 import com.csqtt.deploy.ssh.SshSession
 import com.csqtt.deploy.ssh.SshTarget
 import com.csqtt.deploy.ssh.asRemote
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -100,7 +111,7 @@ internal object EngineChecker : Checker {
     override fun check(access: VpsAccess, pins: HostKeyPins, stage: (CheckStage, RootWay?) -> Unit, opened: (Closeable?) -> Unit): String {
         fullBouncyCastle()
         stage(CheckStage.Connecting, null)
-        val session = SshSession.open(target(access), pins)
+        val session = SshSession.open(target(access), pins, through = TunnelDial::socket)
         opened(session)
         try {
             val box = EngineOpener.rooted(session, access, stage)
@@ -122,6 +133,12 @@ internal interface Box : Closeable {
 
     fun start(runId: String, plan: RunPlan): StartOutcome
 
+    /** [start] with what one try leaves to the next and how the core goes (2.6.1 item 13); a test's box answers as its plain start. */
+    fun start(runId: String, plan: RunPlan, watch: StartWatch): StartOutcome = start(runId, plan)
+
+    /** The upload directories [watch]'s tries left, removed (Runner.clean): when no try follows them. */
+    fun clean(watch: StartWatch) {}
+
     /** Follows run [runId] from its first line to its end: every event to [onEvent]. */
     fun attach(runId: String, onEvent: (RunEvent) -> Unit): Attached
 
@@ -136,6 +153,12 @@ internal interface Box : Closeable {
     fun readBack(id: String, fallbackHost: String): Connection
 
     fun journal(id: String): List<String>
+
+    /** Instance `sqc-<id>` called [title] ("" for none), nothing restarted; throws RenameRefused. */
+    fun rename(id: String, title: String): Unit = throw UnsupportedOperationException("no rename here")
+
+    /** Whether the panel of instance `sqc-<id>` could use [files] at [panelHost] (2.6.1 item 39); throws CertCheckFailed. */
+    fun checkCert(id: String, files: CertFiles, panelHost: String): CertAnswer = throw UnsupportedOperationException("no certificate check here")
 
     /** What the box says of [names] (Addresses.lookup, as the login user; nothing changes there): «Создать новый»'s typed names. */
     fun names(names: List<String>): NameFacts = NameFacts(false, emptySet(), emptyMap())
@@ -175,7 +198,7 @@ internal object EngineOpener : Opener {
     override fun open(access: VpsAccess, pins: HostKeyPins, stage: (CheckStage, RootWay?) -> Unit): Box {
         EngineChecker.fullBouncyCastle()
         stage(CheckStage.Connecting, null)
-        val session = SshSession.open(EngineChecker.target(access), pins)
+        val session = SshSession.open(EngineChecker.target(access), pins, through = TunnelDial::socket)
         try {
             return rooted(session, access, stage)
         } catch (error: Throwable) {
@@ -199,12 +222,16 @@ internal object EngineOpener : Opener {
                     .stdoutText.lines().filter { it.startsWith("CSQTT_") }.joinToString("\n", postfix = "\n")
 
             override fun start(runId: String, plan: RunPlan): StartOutcome = runner.start(runId, plan)
+            override fun start(runId: String, plan: RunPlan, watch: StartWatch): StartOutcome = runner.start(runId, plan, watch)
+            override fun clean(watch: StartWatch) = runner.clean(watch)
             override fun attach(runId: String, onEvent: (RunEvent) -> Unit): Attached = runner.attach(runId) { event, _ -> onEvent(event) }
             override fun cancel(runId: String): CancelOutcome = runner.cancel(runId)
             override fun runs(): List<RunInfo> = runner.status()
             override fun keptPlan(runId: String): String? = runner.keptPlan(runId)
             override fun readBack(id: String, fallbackHost: String): Connection = ReadBack.read(root, id, fallbackHost)
             override fun journal(id: String): List<String> = Maintenance.journal(root, id)
+            override fun rename(id: String, title: String) = Maintenance.rename(root, id, title)
+            override fun checkCert(id: String, files: CertFiles, panelHost: String): CertAnswer = OwnCert.check(root, id, files, panelHost)
             override fun names(names: List<String>): NameFacts = Addresses.lookup(remote, names)
             override val reachedAt: String? get() = session.reachedAt
             override val root: Boolean get() = privilege is Privilege.Root
@@ -228,6 +255,12 @@ internal interface RunWrites {
 
     /** «Удалить и профили»: the names of those that went (one a tunnel runs on stays). */
     suspend fun dropProfiles(profiles: List<Int>): List<String>
+
+    /** A server of VPS [vps] renamed from [was] to [title]: those of its [profiles] the app named itself are renamed with it. */
+    suspend fun followTitle(vps: Int, profiles: List<Int>, was: String, title: String) {}
+
+    /** Which profiles' panels listen on their server's 127.0.0.1 alone, by profile, as a check found them (item 43). */
+    suspend fun panelsLocal(found: Map<Int, Boolean>) {}
 
     /** «Вход без пароля» (P3 B4b-2): the key made for VPS [vps], kept BEFORE it is installed (P2 B2). False: not kept. */
     suspend fun pendingKey(vps: Int, key: LoginKey): Boolean = true
@@ -287,6 +320,31 @@ internal data class JournalView(val vps: Int, val name: String, val lines: List<
  */
 internal data class KeyWork(val vps: Int, val on: Boolean, val busy: Boolean = true, val done: String? = null, val failure: String? = null)
 
+/**
+ * How a server's panel is opened, for «Подробнее» (item 21 of 2.6.1): being read over SSH, read, or why it could not be.
+ * [Read.local]: it listens on the server alone. Its sheet holds it, and nothing else does.
+ */
+internal sealed interface PanelRead {
+    data object Reading : PanelRead
+
+    data class Read(val access: PanelAccess, val local: Boolean) : PanelRead
+
+    data class Failed(val reason: String) : PanelRead
+}
+
+/** «Сертификат панели»'s sheet (2.6.1 item 39): the server read when it opens. */
+internal sealed interface CertRead {
+    data object Reading : CertRead
+
+    /**
+     * [panel]: the address the panel opens at. [files]: the owner's files it takes its certificate from, null for none; with them the
+     * [names] of the one in place, its last day [until] or, once past, [over], and [why] the newest pair was not taken ("": it was).
+     */
+    data class Read(val panel: String, val files: CertFiles?, val names: String, val until: String, val over: String, val why: String) : CertRead
+
+    data class Failed(val reason: String) : CertRead
+}
+
 /** «На swgPanel»'s read for the sheet (card p3-create-swg): reading; the node and its proposal; a code wanted; why not. */
 internal sealed interface SwgRead {
     data object Reading : SwgRead
@@ -319,11 +377,12 @@ internal object SwgWords {
         "server_full" -> "На сервере не осталось адресов для нового устройства"
         "exists" -> "Сервер с этим именем уже есть в панели, с другими настройками"
         "node_synced" -> "Эта нода уже работала с панелью. Восстановите её из панели"
-        "failover_read_only" -> "Резервная нода: серверы на ней создаёт панель"
+        "failover_read_only" -> "Резервная нода: её серверами управляет панель"
+        "stopped" -> "Сервер остановлен: запустите его в панели"
         "needs_26" -> "Серверу нужна сборка CSQTT 2.6 или новее"
         "invalid" -> "Панель не приняла ${field(r.field)}: ${r.error}"
         // a call a panel before 1.8.13 does not have (the server's account: swg card 2), and card 2's own (the review's U11)
-        "not_found" -> if (r.error == "no such route") "Нужна swgPanel 1.8.13 или новее: обновите панель" else "В панели этого больше нет"
+        "not_found" -> if (r.error == DeployOwner.SWG_NO_ROUTE) "Нужна swgPanel 1.8.13 или новее: обновите панель" else "В панели этого больше нет"
         "not_reported" -> "Нода ещё не сообщила о сервере: повторите, когда она выйдет на связь"
         "node_update" -> "Обновите ноду в панели: её сборка этого не умеет"
         else -> r.error.ifEmpty { "Панель ответила кодом ${r.status}" }
@@ -565,9 +624,14 @@ internal class DeployOwner(
         val list: ServerBox? = null, val connects: Boolean = false,
         /** A master's install (card p3-create-swg): its panel's password, in memory until the VPS record keeps it. */
         val swgPassword: String? = null,
+        /** The copy a new server starts from (card p3-backup), in memory alone. */
+        val copy: ByteArray? = null,
     ) {
         @Volatile var box: Box? = null
         @Volatile var at: TunnelAt? = null
+
+        /** This run read the node from its panel itself: what the rows go by after it ([swgNodes]). */
+        @Volatile var looked = false
 
         /** A note was added that the user must read: the end stands as its card (§0 item 26, change 2). */
         @Volatile var heed = false
@@ -593,6 +657,16 @@ internal class DeployOwner(
 
         /** Puts back what was kept for the VPS before this run's id was: for a run that turns out never to have begun. */
         @Volatile var back: (() -> Unit)? = null
+
+        /**
+         * The start of this process's run (2.6.1 item 13): its companion across tries; the error its last try threw (null:
+         * it answered), with the plan to send again and how many times it was; [started]: the box answered «started».
+         */
+        @Volatile var watch: StartWatch? = null
+        @Volatile var startError: SshError? = null
+        @Volatile var resend: RunPlan? = null
+        @Volatile var resends = 0
+        @Volatile var started = false
 
         /** The run whose lines the card shows, and the card as it stood before that run's first line. */
         var followed: String? = null
@@ -656,7 +730,7 @@ internal class DeployOwner(
             // followed at a time; another is shown as lost, with «Подключиться снова» (the review's F4)
             // a server made through a panel runs nothing on the box: it goes on only by «Подключиться снова», never unasked at
             // the next start, where it would make again a server deleted in the panel meanwhile (the verify of O1)
-            val (asked, onBox) = attach.partition { it.second.request.work == Work.SwgCreate || it.second.request.work == Work.SwgConnect }
+            val (asked, onBox) = attach.partition { it.second.request.work.viaPanel }
             (asked + onBox.drop(1)).forEach { (index, record) ->
                 if (record.seen) seen += index
                 set(index, VpsState.Ended(lostEnd(record), null, now() / 1000))
@@ -711,7 +785,9 @@ internal class DeployOwner(
         }
         return when (val state = coordinator(index).state) {
             is DeployState.HostKeyChanged -> VpsState.KeyChanged(entry.host, entry.sshPort, state.pinned, state.presented).also { if (state.seen) seen += index }
-            is DeployState.Choosing -> ServerBox.from(state.report, carried(), state.checkedAt, state.draft)
+            // (a list kept with no proposal is asked for one again: an app updated since may make it — 2.6.1 item 11)
+            is DeployState.Choosing -> (if (state.draft != null) ServerBox.from(state.report, carried(), state.checkedAt, state.draft)
+                else ServerBox.checked(state.report, carried(), state.checkedAt))
                 ?.takeIf { it.opensList }?.let { if (state.seen) seen += index; VpsState.Checked(it, state.checkedAt) } ?: nothing()
             is DeployState.Running -> kept(index)?.takeIf { it.runId == state.runId }?.let { record ->
                 val end = record.end
@@ -802,7 +878,7 @@ internal class DeployOwner(
             when (state) {
                 is VpsState.Checked -> if (!state.asked) questions.settle(questionId(index)) else questions.ask(
                     Question(
-                        questionId(index), QuestionPlace.Server, serverQuestionTitle(entry.name, entry.host), serverQuestionText(state.box), "Выбрать",
+                        questionId(index), QuestionPlace.Server, serverQuestionTitle(entry.name, entry.host), serverQuestionText(state.box), "Перейти",
                         notice = SERVER_CHECK_READY to serverQuestionText(state.box),
                     ),
                 )
@@ -845,6 +921,19 @@ internal class DeployOwner(
             keep(index, null)
             scope.launch { runCheck(index, run) }
         }
+    }
+
+    /**
+     * What a check says of the panels this phone's profiles hold, for the profile that signs in to each (panelHolder): one
+     * written before the app kept it (item 43), or a server made anew elsewhere, is right again with no «Подключиться».
+     */
+    private suspend fun panelsAfterCheck(index: Int, host: String, box: ServerBox) {
+        runCatching {
+            val found = InstanceViews.of(box, index, host, profiles()).mapNotNull { view ->
+                view.panelHolder?.let { it.index to view.entry.installation.claims.panelLocal }
+            }.toMap()
+            if (found.isNotEmpty()) writes.panelsLocal(found)
+        }.onFailure { if (it is kotlinx.coroutines.CancellationException) throw it }
     }
 
     private suspend fun runCheck(index: Int, run: Any) {
@@ -919,6 +1008,8 @@ internal class DeployOwner(
                         (runs[index] === run).also { mine ->
                             if (mine) {
                                 coordinator(index).move(DeployState.Choosing(report, box.draft, at))
+                                // the panel's own word on the list before is not this one's: the card reads it anew
+                                swgNodes.update { it - index }
                                 log.ok("Найдено серверов CSQTT: ${box.servers} · проблем сервера: ${box.issues.size}")
                                 log.info("Ждём ваш выбор на вкладке «Сервер»")
                                 end(index, run, VpsState.Checked(box, at))
@@ -928,6 +1019,7 @@ internal class DeployOwner(
                     // a new list: «На swgPanel»'s read of the box before it is read again (the review's O6)
                     if (mine) swgReads.update { it - index }
                     if (mine) box.swg?.let { host -> scope.launch { swgAfterCheck(index, host) } }
+                    if (mine) scope.launch { panelsAfterCheck(index, access.host.trim(), box) }
                 }
             }
         } catch (change: HostKeyChanged) {
@@ -1013,8 +1105,8 @@ internal class DeployOwner(
     }
 
     private fun begin(index: Int, view: RunProgress, before: VpsState?, credentials: Credentials? = null, connects: Boolean = false,
-        swgPassword: String? = null): Live {
-        val run = Live(index, view.copy(connects = connects), before, credentials, boxOf(before), connects, swgPassword)
+        swgPassword: String? = null, copy: ByteArray? = null): Live {
+        val run = Live(index, view.copy(connects = connects), before, credentials, boxOf(before), connects, swgPassword, copy)
         live = run
         running.value = index
         working.value = true
@@ -1067,25 +1159,26 @@ internal class DeployOwner(
      * where: one at a time, D32) or a check of this VPS does. [credentials]: «Создать новый»'s passwords as the form
      * holds them, kept in memory for the run's start alone (null: the engine draws them). [connects]: a read-back whose end,
      * with the app in front and the tunnel as the user left it, picks the profile it wrote and starts the VPN ([connects]
-     * the flow; §0 item 26, change 1 and Q6).
+     * the flow; §0 item 26, change 1 and Q6). [copy]: what the form's copy holds, for a create that starts from it.
      */
     fun run(index: Int, request: RunRequest, credentials: Credentials? = null, connects: Boolean = false,
-        swgPassword: String? = null): Boolean {
+        swgPassword: String? = null, copy: ByteArray? = null): Boolean {
         val run = synchronized(lock) {
             if (live != null || index in runs || index !in records || keyBusy(index)) return false
             // a new run on the VPS: a lost install's note is the record's, which this run replaces
             swgUnsettled -= index
             val before = shown.value[index]
             val name = when (request.work) {
-                Work.Create -> boxOf(before)?.draft?.instance.orEmpty()
+                Work.Create -> shownName(request.create?.title.orEmpty(), boxOf(before)?.draft?.instance.orEmpty())
                 Work.FixBox, Work.Resume -> ""
                 Work.SwgInstall, Work.SwgUninstall -> "swgPanel"
-                Work.SwgCreate -> request.swg?.server?.iface.orEmpty()
-                else -> request.target
+                Work.SwgCreate -> request.swg?.server?.let { shownName(it.title, it.iface) }.orEmpty()
+                Work.SwgConnect, Work.SwgRestart, Work.SwgRemove -> shownName(SwgRows.title(swgNodes.value[index], request.target), request.target)
+                else -> boxOf(before)?.entries?.firstOrNull { it.installation.name == request.target }?.installation?.label ?: request.target
             }
             begin(index, RunProgress(request, name, now()).step(RunTexts.SIGN_IN), before, credentials,
                 connects = connects && (request.work == Work.Connect || request.work == Work.SwgConnect),
-                swgPassword = swgPassword)
+                swgPassword = swgPassword, copy = copy)
         }
         keepAlive()
         // the confirmation's «Приостановить туннель» (variant C): the run's card shows the same switch from here
@@ -1114,9 +1207,10 @@ internal class DeployOwner(
             update(run) { it.step(RunTexts.INSPECT) }
             // the box as it is now, never as the list showed it: the plan is made from this, and the run re-checks it
             // a Docker run's image is asked for by its file, of the box's architecture as the check found it (card p3-alone-stays)
-            val report = box.inspect(DeployPlans.reach(request) {
-                DeployPlans.image(boxOf(run.before)?.preflight?.facts("arch")?.get("machine").orEmpty()) { arch -> core(arch)?.version }
-            })
+            val machine = boxOf(run.before)?.preflight?.facts("arch")?.get("machine").orEmpty()
+            // and the core's own file on its release, which the box fetches first where it reaches it (2.6.1 item 13)
+            val report = box.inspect(DeployPlans.reach(request) { DeployPlans.image(machine) { arch -> core(arch)?.version } } +
+                DeployPlans.coreReach(request.work) { DeployPlans.coreFile(machine, carried().toString()) })
             val at = now() / 1000
             val fresh = ServerBox.from(report, carried(), at, boxOf(run.before)?.draft?.takeIf { request.work == Work.Create })
             if (fresh == null) {
@@ -1181,6 +1275,7 @@ internal class DeployOwner(
                     request, fresh, host, core, cut, credentials = { run.credentials ?: Credentials.generate() },
                     names = box::names, reachedAt = box.reachedAt, swgPassword = { swgPassword },
                     swgNode = swgNode ?: { _ -> throw PlanRefused(SWG_NO_ACCESS) },
+                    copy = { run.copy },
                 )
             } catch (refused: PlanRefused) {
                 // a form that waits keeps the proposal it shows: the list under it is the one the user opened it from
@@ -1197,19 +1292,24 @@ internal class DeployOwner(
                 notStarted(run, refused.reason, now, at, fields = (refused as? FieldsRefused)?.fields.orEmpty())
                 return
             }
-            update(run) { it.copy(name = planned.name) }
+            // (a panel's server is called as the panel calls it, which its plan does not know: the name stays as it began)
+            val name = if (request.work.viaPanel) run.view.name.ifEmpty { planned.name } else planned.name
+            update(run) { it.copy(name = name) }
             synchronized(lock) { planned.notes.forEach { run.note(it) } }
             val record = RunRecord(
-                request, planned.name, run.view.startedAtMs, readBack = planned.readBack.orEmpty(), certificate = planned.certificate,
+                request, name, run.view.startedAtMs, readBack = planned.readBack.orEmpty(), certificate = planned.certificate,
                 fresh = planned.fresh, version = planned.version, action = planned.plan?.action.orEmpty(),
             )
-            val plan = planned.plan
-            if (request.work == Work.SwgCreate || request.work == Work.SwgConnect) {
+            // a core the box reached on its release is fetched there first (2.6.1 item 13)
+            val plan = planned.plan?.let { DeployPlans.fetching(it, fresh) }
+            if (request.work == Work.SwgRestart || request.work == Work.SwgRemove) {
+                swgAct(run, box, access, record, fresh.swg)
+            } else if (request.work == Work.SwgCreate || request.work == Work.SwgConnect) {
                 // the panel makes it, or gives this phone its device on it: its calls, here (cards p3-create-swg, p3-swg-connect)
                 swgCreate(run, box, access, record, fresh.swg)
             } else if (plan == null) {
                 // nothing runs on the server: its connection is read, no more
-                finish(run, box, access, record, RunEnd(request, planned.name, "ok"))
+                finish(run, box, access, record, RunEnd(request, name, "ok"))
             } else {
                 chain(run, access, start(run, box, record, plan) ?: return)
             }
@@ -1276,7 +1376,17 @@ internal class DeployOwner(
 
     private fun open(run: Live, access: VpsAccess): Box? {
         val box = opener.open(access, pins) { _, _ -> }
-        val mine = synchronized(lock) { (live === run).also { if (it) run.box = box } }
+        val mine = synchronized(lock) {
+            (live === run).also {
+                if (!it) return@also
+                run.box = box
+                // the server answers again: there is nothing to stop waiting for (2.6.1 item 31, the review's R2)
+                if (run.view.lost) {
+                    run.view = run.view.copy(lost = false, joining = true)
+                    set(run.index, run.state)
+                }
+            }
+        }
         // a run left while its session was being opened: closed the moment it opens, and nothing is started over it
         if (!mine) {
             runCatching { box.close() }
@@ -1288,6 +1398,8 @@ internal class DeployOwner(
     /** Nothing was started (or nothing of it is on the server): said as that, over [box] — the list as it stands. */
     private fun notStarted(run: Live, reason: String, box: ServerBox? = boxOf(run.before), at: Long = now() / 1000, detail: String = "",
         fields: Map<String, String> = emptyMap()) {
+        // a list newer than the one the panel's word was read for: the card asks again (card p3-swg-actions, the review's F3)
+        if (box !== boxOf(run.before)) swgNodes.update { it - run.index }
         val view = run.view.end(RowState.Failed)
         val end = RunEnd(
             run.view.request, view.name, RunEnd.NOT_STARTED, cause = reason, tookMs = now() - view.startedAtMs, steps = view.steps, log = view.log,
@@ -1326,9 +1438,27 @@ internal class DeployOwner(
         }
         run.back = back
         update(run) { it.step(RunTexts.START) }
+        val bytes = plan.core?.size ?: 0
+        run.watch = StartWatch { way -> coreWent(run, way, bytes) }
+        return send(run, box, record, plan)
+    }
+
+    /**
+     * Sends [plan] as run [record]'s start over [box]; null when the box refused it or another work holds it, said so. A
+     * start that threw keeps its error and its plan (2.6.1 item 13): [chain] asks for the run by its id over a new session,
+     * and where the box has none sends it again (a link's kind) or says why it did not begin.
+     */
+    private fun send(run: Live, box: Box, record: RunRecord, plan: RunPlan): RunRecord? {
+        synchronized(lock) {
+            if (live !== run) return null
+            run.starting = true
+        }
         val outcome = try {
-            box.start(record.runId, plan)
-        } catch (_: SshError) {
+            box.start(record.runId, plan, run.watch ?: StartWatch()).also { run.startError = null }
+        } catch (error: SshError) {
+            run.startError = error
+            run.resend = plan
+            log.error("Запуск на сервере не прошёл: ${error.message}")
             runCatching { box.close() }
             run.box = null
             null
@@ -1336,20 +1466,33 @@ internal class DeployOwner(
             run.starting = false
         }
         when (outcome) {
-            null, is StartOutcome.Started -> {}
-            is StartOutcome.Busy -> {
-                back()
+            null -> {}
+            is StartOutcome.Started -> run.started = true
+            // (a try sent again meets the run an earlier try did start after all: its own)
+            is StartOutcome.Busy -> if (outcome.activeRunId == record.runId) run.started = true else {
+                run.back?.invoke()
                 notStarted(run, "На сервере уже идёт другая работа" + (outcome.activeRunId.takeIf { it.isNotEmpty() }?.let { " ($it)" } ?: "") + ". Дождитесь её конца и проверьте сервер снова")
                 return null
             }
             is StartOutcome.Refused -> {
-                back()
+                run.back?.invoke()
                 notStarted(run, RunCauses.startRefused(outcome.reason), detail = outcome.reason)
                 return null
             }
         }
         // («Отменить» asked while the plan was on its way: [chain] tells the run first thing, by the id it has now)
         return record
+    }
+
+    /** How the run's core goes to the box (2.6.1 item 13), in its card's log and «Логи»: the report then says it too. */
+    private fun coreWent(run: Live, way: CoreWay, bytes: Int) {
+        val line = when (way) {
+            is CoreWay.Fetched -> "Ядро CSQTT сервер скачал сам: ${way.url}"
+            is CoreWay.Uploaded -> "Ядро CSQTT уходит на сервер отсюда (${RunTexts.megabytes(bytes.toLong())})" +
+                (way.why?.let { "; сервер сам его не скачал: $it" } ?: "")
+        }
+        log.info(line)
+        update(run) { it.line(line) }
     }
 
     /**
@@ -1388,18 +1531,36 @@ internal class DeployOwner(
                         }
                         return finish(run, box, access, record, RunEnd(request, record.name, "ok", tookMs = took))
                     }
-                    // the certificate's run is one of its own, after a verified instance: cut off, it undoes nothing
+                    // the certificate's run is one of its own, after a verified instance: cut off, it undoes nothing; one whose
+                    // start threw keeps the reason for the report (2.6.1 item 13)
                     certificate -> {
-                        run.note("Получение сертификата Let's Encrypt прервалось: панель осталась на своём")
+                        val why = run.startError?.takeIf { attached == Attached.NotFound }?.message.orEmpty()
+                        run.note("Получение сертификата Let's Encrypt прервалось: панель осталась на своём", detail = why)
                         return finish(run, box, access, record, RunEnd(request, record.name, "ok", tookMs = took))
                     }
                     attached is Attached.Done -> {
                         val end = RunEnd.of(request, record.name, attached.result, took)
+                        // (taken, with a word its owner should read: a chain without its middle, phones that do not know who issued it)
+                        if (end.ok && end.cause.startsWith(OwnCert.NOTE)) run.note(end.cause.removePrefix(OwnCert.NOTE))
                         record = (if (end.ok && record.certificate) certificate(run, box, access, record) else null)
                             ?: return finish(run, box, access, record, end)
                     }
                     attached == Attached.Interrupted -> return interrupted(run, record)
-                    else -> return gone(run)
+                    // its start threw and the box has no such run: run.sh never reached its log, so nothing began there and it
+                    // is sent again over this new session — for a lost link, a few times, never after «Отменить»; a box's
+                    // own error (no room in /tmp) or a deadline (a link too slow for the core) would only meet itself
+                    // again (2.6.1 item 13)
+                    resendable(run) -> {
+                        val tries = "${run.resends + 2} из ${retryPausesMs.size + 1}"
+                        delay(retryPausesMs[run.resends++])
+                        if (run.cancelAsked || synchronized(lock) { live !== run }) return gone(run, record, box)
+                        "Работа не дошла до сервера: отправляю ещё раз ($tries)".let { line ->
+                            log.info(line)
+                            update(run) { it.line(line) }
+                        }
+                        record = send(run, box, record, run.resend ?: return gone(run, record, box)) ?: return
+                    }
+                    else -> return gone(run, record, box)
                 }
             } catch (error: Exception) {
                 run.box?.let { runCatching { it.close() } }
@@ -1409,8 +1570,9 @@ internal class DeployOwner(
                 val pauses = if (record.request.work == Work.SwgInstall || record.request.work == Work.SwgUninstall) swgRetryPausesMs else retryPausesMs
                 val again = error is SshError && error.kind.retryable && failures < pauses.size
                 if (!again) return lost(run, record, words(error, access, RunCauses.IN_LOGS))
-                update(run) { it.copy(lost = true) }
+                update(run) { it.dropped() }
                 delay(pauses[failures++])
+                if (synchronized(lock) { live !== run }) return
             }
         }
     }
@@ -1428,6 +1590,8 @@ internal class DeployOwner(
             return null
         }
         if (back.panelLocalOnly) return null
+        // (a server put back with its owner's own certificate files: theirs is the choice)
+        if (back.certFiles != null) return null
         val panelHost = back.panelHost
         val next = record.copy(runId = Runner.newRunId(), stage = RunRecord.CERTIFICATE)
         synchronized(lock) {
@@ -1439,9 +1603,11 @@ internal class DeployOwner(
         }
         val outcome = try {
             box.start(next.runId, LeRun.plan(record.readBack, panelHost))
-        } catch (_: SshError) {
+        } catch (error: SshError) {
             // the link dropped while the plan was sent: whether the run began is asked by its id over a new session —
-            // never a second certificate run beside one that may go on (the review's F2)
+            // never a second certificate run beside one that may go on (the review's F2); its reason kept (2.6.1 item 13)
+            run.startError = error
+            log.error("Запуск получения сертификата не прошёл: ${error.message}")
             null
         } finally {
             run.starting = false
@@ -1485,11 +1651,12 @@ internal class DeployOwner(
                 val view = run.view
                 run.view = when (event) {
                     // (a run followed again is followed from its first line: its first phase says it is followed — the review's F6)
-                    is RunEvent.Phase -> (RunTexts.phase(event.name, certificate)?.let { view.step(it) } ?: view).copy(phase = event.name, waitingFor = null, lost = false)
+                    is RunEvent.Phase -> (RunTexts.phase(event.name, certificate)?.let { view.step(it) } ?: view).copy(phase = event.name, waitingFor = null, quiet = null, lost = false, joining = false)
                     is RunEvent.Percent -> if (certificate) view else view.copy(percent = event.value)
-                    is RunEvent.Beat -> view.copy(waitingFor = RunTexts.waiting(event.waitingFor))
+                    is RunEvent.Beat -> view.beat(event.waitingFor)
                     is RunEvent.Step -> view.line("${event.name}: ${event.command}")
                     is RunEvent.Output -> view.line(event.line)
+                    is RunEvent.Note -> view.also { run.note("${event.title}. ${event.text}") }
                     is RunEvent.Result -> view
                 }
                 set(run.index, run.state)
@@ -1512,6 +1679,9 @@ internal class DeployOwner(
         // the server's work is over: what is left is the app's own, and there is nothing to stop (the review's F10)
         update(run) { it.copy(over = true) }
         if (!end.ok) update(run) { it.end(RowState.Failed) }
+        // the box's list is read anew below: a panel's word from before the run is not held against it (a server made since
+        // would read as one being removed); the card asks again
+        if (!run.looked) swgNodes.update { it - index }
         if (end.ok && record.readBack.isNotEmpty()) {
             update(run) { it.step(RunTexts.READ_BACK).copy(phase = "", waitingFor = null) }
             val connection = try {
@@ -1538,6 +1708,8 @@ internal class DeployOwner(
                         vkCalls = connection.vkCalls,
                         prov = connection.prov,
                         takesWay = request.work == Work.Create || request.work == Work.Resume || request.work == Work.Restore,
+                        title = connection.title,
+                        panelLocal = connection.panelLocalOnly,
                     ),
                     record.fresh,
                 )
@@ -1558,7 +1730,7 @@ internal class DeployOwner(
             gone.forEach { run.note("Профиль «$it» удалён из приложения", heed = false) }
             if (gone.size < request.dropProfiles.size) run.note("Профиль, на котором сейчас работает туннель, оставлен")
         }
-        if (request.work == Work.SwgInstall || request.work == Work.SwgUninstall || request.work == Work.SwgCreate || request.work == Work.SwgConnect) {
+        if (request.work == Work.SwgInstall || request.work == Work.SwgUninstall || request.work.viaPanel) {
             swgReads.update { it - index }
         }
         if (request.work == Work.SwgInstall || request.work == Work.SwgUninstall) {
@@ -1612,9 +1784,16 @@ internal class DeployOwner(
 
     /**
      * The box has no such run: its start never reached it. What was kept before it is kept again — the list and its
-     * question, in the process that asked; a later process has only the run's id, and keeps nothing — and it is said.
+     * question, in the process that asked; a later process has only the run's id, and keeps nothing — and it is said, with
+     * why where this process knows it: the error its start threw (2.6.1 item 13), never a cause guessed. A start the box
+     * answered «started» whose log cannot be read here goes on there: it is left as lost, never «nothing changed». What the
+     * start's tries left in the box's /tmp goes over [box], the session that found no run.
      */
-    private fun gone(run: Live) {
+    private fun gone(run: Live, record: RunRecord, box: Box) {
+        run.watch?.let { watch -> runCatching { box.clean(watch) } }
+        if (run.started && run.startError == null) {
+            return lost(run, record, Words("Работа на сервере запущена, но её ход отсюда не читается", "the start answered started; its tail gave no CSQTT_TAIL header"))
+        }
         val back = run.back
         synchronized(lock) {
             if (live !== run) return
@@ -1624,8 +1803,19 @@ internal class DeployOwner(
             }
         }
         back?.invoke()
-        notStarted(run, "Работа на сервере не началась: связь оборвалась раньше. На сервере ничего не изменено")
+        val error = run.startError ?: return notStarted(run, "Работа на сервере не началась. На сервере ничего не изменено")
+        val why = RunCauses.startFailed(error.kind, error.detail)
+        val tries = if (run.resends > 0) " — попыток: ${run.resends + 1}" else ""
+        notStarted(run, "Работа на сервере не началась: ${why.fact}$tries. На сервере ничего не изменено" +
+            (if (why.advice.isEmpty()) "" else ". ${why.advice}"), detail = error.message.orEmpty())
     }
+
+    /**
+     * A start whose link was lost (CLOSED), of a run the box does not have, with tries left (2.6.1 item 13). Not a TIMEOUT:
+     * an upload past its deadline on a link that slow would run out the same way at every try (the review's F1).
+     */
+    private fun resendable(run: Live): Boolean =
+        run.resend != null && run.startError?.kind == SshFailure.CLOSED && !run.cancelAsked && run.resends < retryPausesMs.size
 
     /**
      * The link is lost and could not be made again. The run goes on at the server; what was kept of it stays, so it is
@@ -1662,15 +1852,16 @@ internal class DeployOwner(
             }
             log.begin("${RunTexts.named(record.request.work, record.name)} · ${access.host.trim()}: продолжаем следить")
             try {
-                // the panel's server has no run on the box: its calls are asked again from the first, each answers the same twice
-                if (record.request.work == Work.SwgCreate || record.request.work == Work.SwgConnect) {
+                // the panel's server has no run on the box: its calls are asked again from the first — each answers the same twice, but a restart, which is done again
+                if (record.request.work.viaPanel) {
                     val box = try {
                         open(run, access)
                     } catch (error: Exception) {
                         lost(run, record, words(error, access, RunCauses.IN_LOGS))
                         null
                     } ?: return@launch
-                    swgCreate(run, box, access, record)
+                    if (record.request.work == Work.SwgRestart || record.request.work == Work.SwgRemove) swgAct(run, box, access, record)
+                    else swgCreate(run, box, access, record)
                     return@launch
                 }
                 chain(run, access, record)
@@ -1678,6 +1869,17 @@ internal class DeployOwner(
                 run.box?.let { runCatching { it.close() } }
             }
         }
+    }
+
+    /**
+     * «Не ждать»: the link is being made again and the user will not wait for it (2.6.1 item 31: a server that does not come
+     * back). The run is left as lost at once, as when the tries run out; at the server nothing is touched. Only while there is
+     * no session ([open] ends the loss): over one, the run would be followed on beside the card that says it is not.
+     */
+    fun stopWaiting(index: Int) = synchronized(lock) {
+        val run = live?.takeIf { it.index == index && it.view.lost } ?: return@synchronized
+        val record = kept(index)?.takeIf { it.runId == run.runId } ?: return@synchronized
+        lost(run, record, Words("Вы решили не ждать"))
     }
 
     /** «Подключиться снова» of a run the link to which was lost. */
@@ -1721,13 +1923,14 @@ internal class DeployOwner(
         when (runCatching { box.cancel(runId) }.getOrNull()) {
             CancelOutcome.Requested -> {
                 run.cancelTold = runId
-                log.info("Отмена: работа остановится на ближайшем безопасном шаге и уберёт за собой")
+                log.info(if (run.view.installing) "Остановка: установщик swgPanel будет остановлен, начатое останется на сервере" else "Отмена: работа остановится на ближайшем безопасном шаге и уберёт за собой")
             }
             is CancelOutcome.Refused -> {
                 // inside its switch a run is not stopped: it finishes, or undoes itself
                 run.cancelAsked = false
                 update(run) { it.copy(cancelling = false) }
-                log.info("Отменить уже нельзя: идёт переключение, работа закончится сама или откатится")
+                log.info(if (run.view.installing) "Остановить уже нельзя: установщик swgPanel снова работает"
+                    else "Отменить уже нельзя: идёт переключение, работа закончится сама или откатится")
             }
             else -> {}
         }
@@ -1801,14 +2004,17 @@ internal class DeployOwner(
     // ── «Вход без пароля» (P3 B4b-2; APP-PLAN §6.3, P2 B2; the operator, 2026-12-03) ─────────────────────────────────
 
     /** «Вход без пароля» or its undoing goes on for VPS [index]: no check or run starts beside it. */
-    private fun keyBusy(index: Int): Boolean = keyWork.value.let { it != null && it.busy && it.vps == index }
+    private fun keyBusy(index: Int): Boolean = index in renaming || keyWork.value.let { it != null && it.busy && it.vps == index }
+
+    /** VPSes a server of which is being renamed ([rename]), under [lock]: no check, run or key's work meanwhile. */
+    private val renaming = HashSet<Int>()
 
     /**
      * One sign-in at a time on a VPS: not beside its check, its run, or another key's work. When free, [work] is marked
      * as going on, under the same lock, so no check or run starts in between.
      */
     private fun keyStarts(work: KeyWork): Boolean = synchronized(lock) {
-        val free = work.vps !in runs && live?.index != work.vps && keyWork.value?.busy != true
+        val free = work.vps !in runs && live?.index != work.vps && work.vps !in renaming && keyWork.value?.busy != true
         if (free) keyWork.value = work
         free
     }
@@ -1969,6 +2175,155 @@ internal class DeployOwner(
         read.value = null
     }
 
+    /**
+     * How the panel of server [id] on VPS [index] is opened, read back over SSH as «Подключиться» reads it, with no profile
+     * made (item 21 of 2.6.1). It goes to the caller alone: nothing of it is kept here or said in «Логи». A read whose sheet
+     * was closed meanwhile says nothing either, whatever it ends in.
+     */
+    suspend fun readPanel(index: Int, name: String, id: String): PanelRead = kotlinx.coroutines.withContext(Dispatchers.IO) {
+        var access: VpsAccess? = null
+        val what = "Доступ к панели $name"
+        try {
+            val with = access(index) ?: error("доступ к этому VPS не найден")
+            access = with
+            val connection = opener.open(with, pins) { _, _ -> }.use { it.readBack(id, with.host.trim()) }
+            PanelRead.Read(PanelAccess(connection.panelUrl, connection.webUser, connection.webPass), connection.panelLocalOnly)
+        } catch (closed: kotlinx.coroutines.CancellationException) {
+            throw closed
+        } catch (failed: ReadBackFailed) {
+            ensureActive()
+            PanelRead.Failed(logged(Words(RunCauses.readBack(failed.reason, id).text, failed.reason), what))
+        } catch (error: Exception) {
+            ensureActive()
+            PanelRead.Failed(logged(words(error, access, RunCauses.IN_LOGS), what))
+        }
+    }
+
+    /** «Сертификат панели» of server [id] on VPS [index] (2.6.1 item 39), read as [readPanel] reads. The files' paths go to the sheet alone. */
+    suspend fun readCert(index: Int, name: String, id: String): CertRead = certWork(index, "Сертификат панели $name", {
+        val c = it.readBack(id, "")
+        CertRead.Read(c.panelHost, c.certFiles, c.certNames, c.certUntil, RunCauses.low(c.certOver.removePrefix("Сертификат ")), c.certWhy)
+    }, CertRead::Failed)
+
+    /**
+     * What the server says of [files] for its panel at [panel], by the sheet's field ([CreateTexts.CHAIN], …; "" for a check that did not
+     * happen); empty: it can use them. An address that is [changed] is asked about as «Создать новый» asks: does it lead to this server.
+     */
+    suspend fun checkCert(index: Int, name: String, id: String, files: CertFiles, panel: String, changed: Boolean): Map<String, String> =
+        certWork(index, "Проверка сертификата $name", { box ->
+            val own = boxOf(shown.value[index])?.preflight
+            val host = access(index)?.host?.trim().orEmpty()
+            val leads = if (!changed || own == null) null else {
+                val facts = box.names(listOf(panel))
+                Addresses.panelProblem(panel, facts, Addresses.leadsHere(com.csqtt.deploy.run.CreateRun.publicAddress(own, host), host, box.reachedAt))
+            }
+            CreateTexts.refusedFiles(box.checkCert(id, files, panel)).ifEmpty { if (leads == null) emptyMap() else mapOf("panel" to leads) }
+        }, { mapOf("" to it) })
+
+    /** One look at the box for the certificate's sheet: [work]'s answer, or [failed] with why there is none. */
+    private suspend fun <T> certWork(index: Int, what: String, work: suspend (Box) -> T, failed: (String) -> T): T =
+        kotlinx.coroutines.withContext(Dispatchers.IO) {
+            var access: VpsAccess? = null
+            try {
+                val with = access(index) ?: error("доступ к этому VPS не найден")
+                access = with
+                opener.open(with, pins) { _, _ -> }.use { work(it) }
+            } catch (closed: kotlinx.coroutines.CancellationException) {
+                throw closed
+            } catch (refused: ReadBackFailed) {
+                ensureActive()
+                failed(logged(Words(RunCauses.CERT_UNREAD, refused.reason), what))
+            } catch (refused: CertCheckFailed) {
+                ensureActive()
+                failed(logged(Words(RunCauses.CERT_UNREAD, refused.reason), what))
+            } catch (error: Exception) {
+                ensureActive()
+                failed(logged(words(error, access, RunCauses.IN_LOGS), what))
+            }
+        }
+
+    /**
+     * «Переименовать» of a server (card p3-server-title): [target] of VPS [index] is called [title] from now on, "" for none —
+     * one of ours by a file beside its store, one of its swgPanel node ([onPanel]) by the panel. Nothing is restarted. Those
+     * of its [profiles] the app named itself follow, and the list shows it with no new check. Null: done; else why not, in the
+     * screen's words. On the owner's scope: a dialog closed meanwhile stops nothing halfway.
+     */
+    suspend fun rename(index: Int, target: String, onPanel: Boolean, title: String, profiles: List<Int>): String? {
+        val free = synchronized(lock) { (index !in runs && live?.index != index && !keyBusy(index)).also { if (it) renaming += index } }
+        if (!free) return RENAME_BUSY
+        return scope.async {
+            try {
+                val (was, refused) = if (onPanel) renameOnPanel(index, target, title) else renameOurs(index, target, title)
+                if (refused == null) {
+                    writes.followTitle(index, profiles, was, title)
+                    log.ok("Сервер ${shownName(was, target)} теперь называется ${shownName(title, target)}")
+                }
+                refused
+            } finally {
+                synchronized(lock) { renaming -= index }
+            }
+        }.await()
+    }
+
+    /** What it was called, and why it was not renamed (null: it was). */
+    private suspend fun renameOurs(index: Int, target: String, title: String): Pair<String, String?> {
+        val list = boxOf(shown.value[index]) ?: return "" to SWG_CHECK_AGAIN
+        val install = list.entries.firstOrNull { it.installation.name == target }?.installation ?: return "" to SWG_CHECK_AGAIN
+        val id = runCatching { Maintenance.idOf(install) }.getOrNull() ?: return "" to SWG_CHECK_AGAIN
+        var access: VpsAccess? = null
+        try {
+            val with = access(index) ?: return "" to "Доступ к этому VPS не найден"
+            access = with
+            opener.open(with, pins) { _, _ -> }.use { it.rename(id, title) }
+        } catch (refused: RenameRefused) {
+            val gone = refused.reason.endsWith("is not installed")
+            val said = if (gone) "Этого сервера на VPS больше нет. $SWG_CHECK_AGAIN" else "Имя не записалось на сервер — подробности ${RunCauses.IN_LOGS}"
+            return "" to logged(Words(said, refused.reason), "Переименовать ${install.label}")
+        } catch (error: Exception) {
+            if (error is kotlinx.coroutines.CancellationException) throw error
+            return "" to logged(words(error, access, RunCauses.IN_LOGS), "Переименовать ${install.label}")
+        }
+        // the list as a check would read it now, on the screen and as it is kept for the next process
+        synchronized(lock) {
+            val state = shown.value[index]
+            if (boxOf(state) !== list) return@synchronized
+            val report = ServerTitle.inReport(list.report, id, title)
+            val now = (if (list.draft != null) ServerBox.from(report, carried(), list.checkedAt, list.draft) else ServerBox.checked(report, carried(), list.checkedAt))
+                ?: return@synchronized
+            when (val at = coordinator(index).state) {
+                is DeployState.Choosing -> coordinator(index).move(at.copy(report = report))
+                is DeployState.Finished -> kept(index)?.let { keep(index, it.copy(report = report)) }
+                else -> {}
+            }
+            when (state) {
+                is VpsState.Checked -> set(index, state.copy(box = now))
+                is VpsState.Ended -> set(index, state.copy(box = now))
+                else -> {}
+            }
+        }
+        return install.title to null
+    }
+
+    /** [renameOurs], of a server the node's panel keeps. */
+    private suspend fun renameOnPanel(index: Int, iface: String, title: String): Pair<String, String?> {
+        val host = boxOf(shown.value[index])?.swg ?: return "" to SWG_CHECK_AGAIN
+        val node = swgNodes.value[index] ?: return "" to SWG_CHECK_AGAIN
+        val panel = swgPanelOf(index, host) ?: return "" to SWG_NEED_CODE
+        val answer = try {
+            swgReach(panel) { way -> SwgApi.renameServer(way, panel.token, node.id, iface, title) } ?: return "" to SWG_NO_SSH
+        } catch (error: Exception) {
+            if (error is kotlinx.coroutines.CancellationException) throw error
+            return "" to logged(words(error, null, RunCauses.IN_LOGS), "Переименовать $iface")
+        }
+        if (answer !is SwgAnswer.Ok) return "" to if (answer is SwgAnswer.Refused) SwgWords.refusal(answer) else SwgWords.answer(answer, panel.url)
+        val was = SwgRows.title(node, iface)
+        swgNodes.update { all ->
+            val now = all[index] ?: return@update all
+            all + (index to now.copy(servers = now.servers.map { if (it.iface == iface) it.copy(title = title) else it }))
+        }
+        return was to null
+    }
+
     // ================================================================================================================
     // «На swgPanel» (card p3-create-swg; CREATE-NEW-PLAN §1.4–§1.7, §2; plan docs/CSQTT-CREATE-SWG-PLAN.md §3.2)
     // ================================================================================================================
@@ -2022,6 +2377,166 @@ internal class DeployOwner(
     fun swgConnect(index: Int, iface: String, connects: Boolean): Boolean =
         run(index, RunRequest(Work.SwgConnect, iface), connects = connects)
 
+    /**
+     * The node of each VPS as its panel lists it (card p3-swg-actions): which servers a row can restart or delete. Memory
+     * alone, and of the list on the screen: a new check drops it, and the card asks for it again ([swgLook]).
+     */
+    val swgNodes = MutableStateFlow<Map<Int, SwgNodeView>>(emptyMap())
+
+    /** The list each VPS's node is being read for; and the one whose look was refused at the SSH sign-in: not tried again for it. */
+    private val swgLooking = HashMap<Int, ServerBox>()
+    private val swgRefused = HashMap<Int, ServerBox>()
+
+    /**
+     * Reads VPS [index]'s node from its panel for the rows, once for a list; nothing without an access the app already holds. A
+     * look nobody tapped never repeats a refused sign-in: a server that counts them would shut the phone out (the review's F4).
+     */
+    fun swgLook(index: Int) {
+        synchronized(lock) {
+            if (index in swgNodes.value || live?.index == index || index in runs) return
+        }
+        val list = boxOf(shown.value[index]) ?: return
+        synchronized(lock) {
+            // (a look for the list before this one may still be out: what it brings is not kept)
+            if (swgLooking[index] === list || swgRefused[index] === list) return
+            swgLooking[index] = list
+        }
+        scope.launch {
+            try {
+                swgNode(index)
+            } finally {
+                synchronized(lock) { if (swgLooking[index] === list) swgLooking -= index }
+            }
+        }
+    }
+
+    /** The panel of VPS [index]'s node, of those the app has access to. */
+    private suspend fun swgPanelOf(index: Int, host: SwgHost): SwgPanel? = writes.swgPanels().firstOrNull {
+        if (host.role == SwgHost.Role.MASTER) it.vps == index else sameUrl(it.url, host.nodePanelUrl)
+    }
+
+    /** One call of [panel]: from the phone, or through its VPS, opened for it; null where that one's access is gone. */
+    private suspend fun swgReach(panel: SwgPanel, call: suspend (SwgWay) -> SwgAnswer): SwgAnswer? {
+        val vps = panel.vps ?: return call(SwgWay.Https(panel.url, panel.pin))
+        val box = opener.open(access(vps) ?: return null, pins) { _, _ -> }
+        try {
+            return call(SwgWay.OnBox(vps, box::swgApi))
+        } finally {
+            runCatching { box.close() }
+        }
+    }
+
+    /**
+     * VPS [index]'s node as its panel lists it now, or null and why not. Through a panel the app has access to already: a
+     * look never pairs. What it read is kept for the rows while the list it was read for stands.
+     */
+    suspend fun swgNode(index: Int): Pair<SwgNodeView?, String> = kotlinx.coroutines.withContext(Dispatchers.IO) {
+        val list = boxOf(shown.value[index])
+        val host = list?.swg?.takeIf { it.node != null && it.nodeKey.isNotEmpty() } ?: return@withContext null to SWG_CHECK_AGAIN
+        val panel = swgPanelOf(index, host) ?: return@withContext null to SWG_NEED_CODE
+        val answer = try {
+            swgReach(panel) { way -> SwgApi.nodeByKey(way, panel.token, host.nodeKey) } ?: return@withContext null to SWG_NO_SSH
+        } catch (error: Exception) {
+            if (error is kotlinx.coroutines.CancellationException) throw error
+            if (SshFailures.classify(error) == SshFailure.AUTH) synchronized(lock) { swgRefused[index] = list }
+            return@withContext null to words(error, null, RunCauses.IN_LOGS).text
+        }
+        if (answer !is SwgAnswer.Ok) return@withContext null to SwgWords.answer(answer, panel.url)
+        val node = SwgNodeView.of(answer.data)
+        synchronized(lock) { if (boxOf(shown.value[index]) === list) swgNodes.update { it + (index to node) } }
+        node to ""
+    }
+
+    /** What [run] read of its node just now, for the rows; null: no answer, so nothing is held for them. */
+    private fun looked(run: Live, node: SwgNodeView?) {
+        run.looked = node != null
+        swgNodes.update { if (node == null) it - run.index else it + (run.index to node) }
+    }
+
+    /** How often, and how many times, the box is looked at for a restart or a delete the panel took: a node syncs every 5 s. */
+    internal var swgActLooks = 20
+    internal var swgActLookMs = 3_000L
+
+    /**
+     * «Перезапустить» and «Удалить» of a server of this box's node (card p3-swg-actions): asked of the panel, then seen on the
+     * box — another process of the server, or the server gone. The record is kept from just before the call: a return after
+     * the process died shows it as lost, and never asks it again by itself.
+     */
+    private suspend fun swgAct(run: Live, box: Box, access: VpsAccess, started: RunRecord, host: SwgHost? = null) {
+        val index = run.index
+        val request = started.request
+        val iface = request.target
+        val removes = request.work == Work.SwgRemove
+        var record = started
+        update(run) { it.copy(lost = false) }
+        val opened = mutableListOf<Box>()
+        fun look(): SwgHost? = ServerBox.from(box.inspect(emptyList()), carried(), now() / 1000, null)?.swg
+        // the call may have reached the panel: asked before this one (a run followed again), or sent and not answered. From then
+        // on only the panel's yes, or the server gone, is an end; anything else leaves it unknown (the review's F1)
+        var sent = started.runId.isNotEmpty()
+        suspend fun refused(why: String) =
+            if (sent) lost(run, record, Words(why)) else finish(run, box, access, record, RunEnd(request, record.name, RunEnd.NOT_STARTED, cause = why))
+        try {
+            val before = host ?: look() ?: return refused(SWG_CHECK_AGAIN)
+            val pid = before.servers.firstOrNull { it.iface == iface }?.pid
+            val found = swgDeviceAsk(index, box, iface, before, opened)
+            val panel = found.panel ?: return refused(found.why)
+            val node = found.ask!!.node
+            val way = found.way!!
+            update(run) { it.step(RunTexts.phase(RunTexts.SWG_ACT)!!) }
+            if (record.runId.isEmpty()) {
+                record = record.copy(runId = Runner.newRunId(), action = SWG_ACT_ACTION)
+                synchronized(lock) {
+                    if (live !== run) return
+                    run.runId = record.runId
+                    keep(index, record)
+                    coordinator(index).move(DeployState.Running(record.runId))
+                }
+            }
+            fun ask() = if (removes) SwgApi.deleteServer(way, panel.token, node, iface) else SwgApi.restartServer(way, panel.token, node, iface)
+            // no answer to a call that was sent: the panel may have done it
+            fun unsure(a: SwgAnswer) = a is SwgAnswer.Unreachable && !a.unsent || a is SwgAnswer.Refused && a.status >= 500
+            var answer = ask()
+            if (unsure(answer)) sent = true
+            // a delete is asked again: done already, it answers that there is no such server
+            if (removes && unsure(answer)) answer = ask()
+            val refusal = answer as? SwgAnswer.Refused
+            val gone = removes && refusal?.code == "not_found" && refusal.error != SWG_NO_ROUTE
+            val sure = !unsure(answer)
+            if (!sure && removes) return lost(run, record, Words(SwgWords.answer(answer, panel.url)))
+            if (sure && !gone && answer !is SwgAnswer.Ok) {
+                return refused(if (refusal?.error == SWG_NO_ROUTE) "Нужна swgPanel 1.8.14 или новее: обновите панель" else SwgWords.answer(answer, panel.url))
+            }
+            val online = (answer as? SwgAnswer.Ok)?.data?.optBoolean("online", true) ?: true
+            update(run) { it.step(RunTexts.phase(RunTexts.SWG_APPLY)!!) }
+            var done = false
+            for (at in 1..(if (online) swgActLooks else 1)) {
+                val now = look()
+                val server = now?.servers?.firstOrNull { it.iface == iface }
+                done = now != null && if (removes) server == null else server?.running == true && server.pid != null && server.pid != pid
+                if (done || !online) break
+                delay(swgActLookMs)
+            }
+            if (!done && !sure) return lost(run, record, Words(SwgWords.answer(answer, panel.url)))
+            // the port the app opened for it (a server still there keeps it: the check that finds it gone closes it)
+            if (removes && done && before.openedPorts.any { it.iface == iface }) box.fwClose(listOf(iface))
+            if (!done) run.note(
+                if (online) "Проверьте сервер через минуту: список покажет, " + if (removes) "убран ли он" else "работает ли он"
+                else "Нода сейчас не на связи с панелью: " + (if (removes) "уберёт сервер" else "перезапустит сервер") + ", когда вернётся",
+            )
+            val listed = (SwgApi.node(way, panel.token, node) as? SwgAnswer.Ok)?.let { SwgNodeView.of(it.data) }
+            looked(run, listed)
+            finish(run, box, access, record, RunEnd(request, record.name, if (done) "ok" else RunEnd.WAITS))
+        } catch (error: Exception) {
+            if (error is kotlinx.coroutines.CancellationException) throw error
+            // nothing was asked of the panel yet: the caller says «Не начато»
+            if (record.runId.isEmpty()) throw error
+            lost(run, record, words(error, access, RunCauses.IN_LOGS))
+        } finally {
+            opened.forEach { runCatching { it.close() } }
+        }
+    }
+
     /** The panel, the node and the way to it, for a server of this box's node; or why not ([why]) with [panel] null. */
     private class SwgFound(val panel: SwgPanel?, val ask: SwgServerAsk?, val way: SwgWay?, val why: String = "")
 
@@ -2038,7 +2553,7 @@ internal class DeployOwner(
         else writes.swgPanels().firstOrNull { sameUrl(it.url, h.nodePanelUrl) } ?: return SwgFound(null, null, null, SWG_NEED_CODE)
         val way = swgWayFor(panel, index, box, opened)
         val node = when (val found = SwgApi.nodeByKey(way, panel.token, h.nodeKey)) {
-            is SwgAnswer.Ok -> found.data.optString("id").ifEmpty { return SwgFound(null, null, null, SWG_NODE_UNKNOWN) }
+            is SwgAnswer.Ok -> SwgNodeView.of(found.data).also { if (it.id.isEmpty()) return SwgFound(null, null, null, SWG_NODE_UNKNOWN) }
             is SwgAnswer.Refused -> return SwgFound(null, null, null, when {
                 found.status == 401 -> SWG_REVOKED
                 found.code == "not_found" -> SWG_NODE_UNKNOWN
@@ -2046,7 +2561,7 @@ internal class DeployOwner(
             })
             else -> return SwgFound(null, null, null, SwgWords.answer(found, panel.url))
         }
-        return SwgFound(panel, SwgServerAsk(panel.id, node, iface, "", 0, ""), way)
+        return SwgFound(panel, SwgServerAsk(panel.id, node.id, iface, "", 0, "", SwgRows.title(node, iface)), way)
     }
 
     /**
@@ -2056,18 +2571,20 @@ internal class DeployOwner(
      */
     suspend fun swgAccount(profile: Int, kind: String, cookies: String, token: String, remove: Boolean): SwgAnswer =
         kotlinx.coroutines.withContext(Dispatchers.IO) {
-            val ref = writes.swgRefs()[profile] ?: return@withContext SwgAnswer.Unreachable("no swgPanel server")
+            val ref = writes.swgRefs()[profile] ?: return@withContext SwgAnswer.Unreachable("no swgPanel server", unsent = true)
             val panel = writes.swgPanels().firstOrNull { it.id == ref.panel } ?: return@withContext SwgAnswer.Refused(401, "unauthorized", "")
             val vps = panel.vps ?: return@withContext SwgApi.account(SwgWay.Https(panel.url, panel.pin), panel.token, ref.node, ref.iface, kind, cookies, token, remove)
             // the panel's VPS not answering SSH is no answer, never a crash of the caller's scope (the review's O2)
+            var opened = false
             runCatching {
-                val box = opener.open(access(vps) ?: return@withContext SwgAnswer.Unreachable("no SSH access"), pins) { _, _ -> }
+                val box = opener.open(access(vps) ?: return@withContext SwgAnswer.Unreachable("no SSH access", unsent = true), pins) { _, _ -> }
+                opened = true
                 try {
                     SwgApi.account(SwgWay.OnBox(vps, box::swgApi), panel.token, ref.node, ref.iface, kind, cookies, token, remove)
                 } finally {
                     runCatching { box.close() }
                 }
-            }.getOrElse { if (it is kotlinx.coroutines.CancellationException) throw it else SwgAnswer.Unreachable(words(it, null).text) }
+            }.getOrElse { if (it is kotlinx.coroutines.CancellationException) throw it else SwgAnswer.Unreachable(words(it, null).text, unsent = !opened) }
         }
 
     private suspend fun readSwg(index: Int, code: String?): SwgRead {
@@ -2227,7 +2744,7 @@ internal class DeployOwner(
             val ask = found.ask!!
             val way = found.way!!
             if (!deviceOnly) update(run) { it.step(RunTexts.phase(RunTexts.SWG_SERVER)!!) }
-            if (!deviceOnly) when (val made = SwgApi.createServer(way, panel.token, ask.node, ask.iface, ask.host, ask.port, ask.subnet)) {
+            if (!deviceOnly) when (val made = SwgApi.createServer(way, panel.token, ask.node, ask.iface, ask.host, ask.port, ask.subnet, ask.title)) {
                 is SwgAnswer.Ok -> {}
                 // made before this one (a return after a death, or the same server asked twice): the device is asked as it stands
                 is SwgAnswer.Refused -> if (made.code != "exists") {
@@ -2250,7 +2767,10 @@ internal class DeployOwner(
             // (a device-only run rewrites the profile the row shows — this VPS's for this server — also after the node was enrolled
             // again under a new id: the review's F4)
             val into = writes.swgRefs().entries.firstOrNull { it.value == ref }?.key ?: if (deviceOnly) writes.swgProfileFor(index, ask.iface) else null
-            val name = records[index]?.title?.ifEmpty { null } ?: access.host.trim()
+            // a profile made now is called by the server, else by the VPS; one that is there follows a server made now, unless the
+            // user named it, and «Подключиться» leaves its name alone (card p3-server-title)
+            val name = if (into != null) ask.title.takeUnless { deviceOnly }.orEmpty()
+                else ask.title.ifEmpty { records[index]?.title?.ifEmpty { null } ?: access.host.trim() }
             val written = writes.swgProfile(index, into, device.link(name), name, ref)
             if (written == null) {
                 // «Подключиться» makes nothing but the profile: none written is nothing done (as Work.Connect; the review's O18)
@@ -2265,8 +2785,9 @@ internal class DeployOwner(
             val until = now() + SWG_WAIT_MS
             var build = ""
             do {
-                val seen = SwgApi.node(way, panel.token, ask.node)
-                val server = (seen as? SwgAnswer.Ok)?.let { SwgNodeView.of(it.data) }?.servers?.firstOrNull { it.iface == ask.iface }
+                val seen = (SwgApi.node(way, panel.token, ask.node) as? SwgAnswer.Ok)?.let { SwgNodeView.of(it.data) }
+                looked(run, seen)
+                val server = seen?.servers?.firstOrNull { it.iface == ask.iface }
                 state = server?.state.orEmpty()
                 reason = server?.reason.orEmpty()
                 build = server?.build.orEmpty()
@@ -2407,10 +2928,16 @@ internal class DeployOwner(
         // card p3-create-swg
         const val SWG_LINE = "2.5"
         const val SWG_CREATE_ACTION = "swg-create"
+        const val SWG_ACT_ACTION = "swg-act"
+
+        /** The panel's sentence for a call it does not have, under the same `not_found` as a server it does not have. */
+        const val SWG_NO_ROUTE = "no such route"
         const val SWG_NOT_WORKING = "installed-not-working"
         const val SWG_WAIT_MS = 180_000L
         const val SWG_LOOK_MS = 10_000L
         const val SWG_CHECK_AGAIN = "Проверьте сервер снова"
+        const val SWG_NO_SSH = "Доступ к VPS панели по SSH не найден"
+        const val RENAME_BUSY = "С этим VPS сейчас идёт другая работа: повторите, когда она закончится"
         const val SWG_HOST_ONLY = "На этом сервере панель swgPanel без ноды: добавьте ноду в самой панели"
         const val SWG_NO_CODE = "Приложение не подключилось к панели на этом сервере: она ни разу не запускалась или не отвечает"
         const val SWG_NOT_A_CODE = "Это не код из панели"
@@ -2441,6 +2968,10 @@ internal class DeployOwner(
                 // a profile under a running tunnel is never deleted from under its run
                 override suspend fun dropProfiles(profiles: List<Int>): List<String> =
                     store.deleteProfilesOfServer(profiles, TunnelManager.runTargetProfile().takeIf { TunnelManager.connectionState.value.powerIsOn })
+
+                override suspend fun followTitle(vps: Int, profiles: List<Int>, was: String, title: String) = store.followTitle(vps, profiles, was, title)
+
+                override suspend fun panelsLocal(found: Map<Int, Boolean>) = store.savePanelsLocal(found)
 
                 override suspend fun pendingKey(vps: Int, key: LoginKey): Boolean = store.saveLoginKeyPending(vps, key.privateKey, key.publicBlob)
                 override suspend fun useKey(vps: Int, key: LoginKey, dropPassword: Boolean) = store.useLoginKey(vps, key.privateKey, key.publicBlob, dropPassword)

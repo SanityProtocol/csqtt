@@ -32,6 +32,9 @@ pub struct ClientGroup {
     pub sub_uuid: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workers: Option<u32>,
+    /// Card p3-limits-server: «Подключений одновременно» of the group's keys that set none of their own; none: the server's
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device_limit: Option<u32>,
     /// Read from older stores and exports only, and dropped at load (M-169); never written out again.
     #[serde(default, skip_serializing)]
     pub vk_token: Option<String>,
@@ -51,6 +54,10 @@ pub struct RoutingRule {
     pub domains_is_whitelist: bool,
     pub ip_is_whitelist: bool,
     pub ips: Vec<String>,
+    /// Card p3-controls-server: in force whatever the user chose (an app that said `o1` holds to it). Out of the JSON while false,
+    /// so an existing rule keeps its `swgpanel_rule_id` and its line in an export
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub forced: bool,
 }
 
 /// The most entries one list of a rule may carry: the client refuses a longer one, and with it the whole rule
@@ -112,6 +119,10 @@ impl RoutingRule {
             if list.len() > ROUTING_LIST_MAX {
                 return Err(format!("В списке {what} {} записей; не больше {ROUTING_LIST_MAX}", list.len()));
             }
+        }
+        // card p3-controls-server: «everything through the VPN, no exceptions» is not offered as a forced rule
+        if self.forced && self.entries() == 0 && !self.template_domains {
+            return Err("Обязательное правило пустое: добавьте приложения, домены или адреса".to_owned());
         }
         Ok(())
     }
@@ -179,10 +190,15 @@ pub struct PasswordEntry {
     pub sub_uuid: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workers: Option<u32>,
-    /// B6b: how many of the password's devices may be connected at once (1–100); none stored = DEFAULT_DEVICE_LIMIT, so
-    /// every password a server had before B6 gets 3. A server run by swg-panel (`--desired`) counts no devices (P4).
+    /// B6b: how many of the password's devices may be connected at once (1–100), its own number; none: its group's, else the
+    /// server's (`Database::device_limit_of`). Under `--desired` always written, 1 where desired.json names none
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub device_limit: Option<u32>,
+    /// Card p3-limits-server: the key's further tunnel addresses, beside `ip` — one more the first time two of its devices are
+    /// on at once, kept across restarts (`settle_extra_ips` and `give_back_idle_extra_ips` give them back). The column is
+    /// comma-separated; swg-noded reads it beside `ip`
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub extra_ips: Vec<String>,
     /// Card p3-ice-in-channel (plan §3b.2): the last time (Unix s) a DTLS session of the key was made by a client that
     /// sends no ICE checks (no `i1` in its GETCONF) — a key the lock would cut; written at most once an hour
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -195,19 +211,57 @@ pub struct PasswordEntry {
     /// by «Только DTLS» — the key that switch cuts; written at most once an hour
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wrap_at: Option<i64>,
+    /// Card p3-controls-server: the last time (Unix s) a client of the key came without the word `o1`, and without a device id —
+    /// the keys «only apps that follow the restrictions» and «bind to device» would cut; each written at most once an hour
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub no_word_at: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub no_id_at: Option<i64>,
+    /// Card p3-controls-server: the devices that hold the key's places while «bind to device» is on (table `bound_devices`)
+    #[serde(default, skip_serializing_if = "Vec::is_empty", with = "crate::owner_controls::bound_json")]
+    pub bound: Vec<crate::owner_controls::BoundDevice>,
 }
 
-/// B6b: a password's device limit when none is stored (the operator, 2026-11-23: a new peer starts at 3).
+/// B6b: the server's connections number until its owner sets one (the operator, 2026-11-23: a new peer starts at 3).
 pub const DEFAULT_DEVICE_LIMIT: u32 = 3;
 /// B6b: the range an owner may set.
 pub const DEVICE_LIMIT_RANGE: std::ops::RangeInclusive<u32> = 1..=100;
 
+/// The limit under `--desired` where desired.json names none: only an older panel or node leaves it out, and today's one
+/// device per password is what it expects.
+pub const DESIRED_DEVICE_LIMIT: u32 = 1;
+
+/// Card p3-limits-server: the pool addresses kept free ahead of need, so that a phone does not meet a pool that idle further
+/// addresses fill: its app stops on NOCONF.
+pub const FREE_ADDRESSES_KEPT: usize = 8;
+/// How long no device has used a further address before it may go back to the pool.
+pub const EXTRA_ADDRESS_IDLE_SECS: i64 = 3_600;
+/// The same for one not used since the server's start: a phone that was on has connected again by then.
+pub const EXTRA_ADDRESS_IDLE_AFTER_START_SECS: i64 = 600;
+/// How long a further address given back is nobody's: the swg panel routes by address and hears of a change at the node's next
+/// sync or two, and until then a new holder would get the first one's networks and route. A node that says when it read this
+/// store for its rules (`Database::rules_at`) ends the rest itself (`still_rests`).
+pub const EXTRA_ADDRESS_REST_SECS: i64 = 120;
+
+/// Card p3-address-rest: whether an address given back at `given_back` is still nobody's. Where the node says from which reading
+/// of the store its rules are, that reading must be 2 minutes younger: the store is written a moment after the address went
+/// back. With the panel away the number stands still, and in a full pool a further phone waits for an address until it is back.
+fn still_rests(given_back: i64, now: i64, rules_at: Option<i64>) -> bool {
+    match rules_at {
+        Some(read) => read > now || read - given_back < EXTRA_ADDRESS_REST_SECS,
+        None => (0..EXTRA_ADDRESS_REST_SECS).contains(&(now - given_back)),
+    }
+}
+
+/// A stored or received connections number, none when out of range.
+pub fn device_limit_in_range(limit: Option<u32>) -> Option<u32> {
+    limit.filter(|limit| DEVICE_LIMIT_RANGE.contains(limit))
+}
+
 impl PasswordEntry {
-    /// B6b: the password's device limit, the default when none (or none in range) is stored.
-    pub fn device_limit(&self) -> u32 {
-        self.device_limit
-            .filter(|limit| DEVICE_LIMIT_RANGE.contains(limit))
-            .unwrap_or(DEFAULT_DEVICE_LIMIT)
+    /// The key's own address and its further ones.
+    pub fn addresses(&self) -> impl Iterator<Item = [u8; 4]> + '_ {
+        std::iter::once(&self.ip).chain(&self.extra_ips).filter_map(|ip| crate::tun_device::parse_ipv4(ip))
     }
 }
 
@@ -403,6 +457,41 @@ pub struct Database {
     pub main_routing_rule_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub main_workers: Option<u32>,
+    /// Card p3-limits-server: «Подключений одновременно» of the keys that set none of their own and whose group sets none.
+    /// Always written (meta row `device_limit`, the default too): a store without the row is one no 2.6.1 has started on
+    /// (`read_stored_default_limits_once`)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device_limit: Option<u32>,
+    /// Card p3-limits-server, in memory only: when (Unix s) a device last used each address, stamped when it gets it and by the
+    /// traffic flush; none: not since the server's start
+    #[serde(skip)]
+    pub address_used: std::collections::HashMap<[u8; 4], i64>,
+    /// Card p3-limits-server: when a key's further address was given back (`still_rests`), and whose it was: that key may have it
+    /// again at once (`take_back_resting`). Meta row `given_back`, only while `rules_at` says something: a restart must not free
+    /// an address the node's rules still name
+    #[serde(skip)]
+    pub address_given_back: std::collections::HashMap<[u8; 4], (i64, String)>,
+    /// Card p3-address-rest, under `--desired` only: when (Unix s) the node read this store for the rules now in force there
+    /// (`swgpanel_desired::rules_at`); 0 where its file cannot be read, none without one
+    #[serde(skip)]
+    pub rules_at: Option<i64>,
+    /// Card p3-controls-server: «only apps that follow the restrictions»; off by default. Meta row `strict_apps` ("1", only while
+    /// on), under `--desired` desired.json's `strict_apps`
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub strict_apps: bool,
+    /// Card p3-controls-server: «bind to device»; off by default. Meta row `bind_devices`, desired.json's `bind_devices`
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub bind_devices: bool,
+    /// Card p3-controls-server: the client settings the owner fixed. Meta row `client_set` (JSON), desired.json's `client_set`
+    #[serde(default)]
+    pub client_set: crate::owner_controls::ClientSet,
+    /// Card p3-controls-server: when (Unix s) this server started noting `no_word_at` / `no_id_at`, at the first start of a build
+    /// that does: the panel says so while that is under 7 days old
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub words_since: i64,
+    /// Card p3-controls-server, in memory only: when a (key, device) was unbound (`UNBOUND_REST_SECS`)
+    #[serde(skip)]
+    pub unbound_at: std::collections::HashMap<(String, u128), i64>,
     /// «Звонки VK» of the server (plan VK-ACCOUNT-ENTRY §4a, §4c): "hashes" = «По хешам», "server" = «С сервера», anything
     /// else (empty) = «Свой звонок», the default; written into its links only when it is not the default (`calls=…`)
     #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -433,6 +522,10 @@ pub struct Database {
     /// Card p3-swg-server: the same for the Dion account — meta row `dion_account`
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub swg_dion_account: String,
+    /// Card p3-links-server: the last link the swg panel asked this server for — meta row `made_link`, a JSON object
+    /// (swgpanel_desired.rs `Asked`); written only under `--desired`
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub swg_made_link: String,
     /// Card p3-ice-in-channel (plan §3b): «Проверка по DTLS» of «Защита от сканеров» — a DTLS hello is answered only from
     /// an address a fresh ICE check opened. Card p3-server-panel-fixes: ON unless switched off (the operator, 2026-12-13:
     /// «Everywhere, swg too») — so the field says «off», and a store, a legacy JSON or a `Database::default()` with nothing
@@ -444,6 +537,14 @@ pub struct Database {
     /// no answer. ON unless switched off, as `ice_lock_off`: meta row `dtls_only`, desired.json's `dtls_only`
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub dtls_only_off: bool,
+    /// Card p3-dns-question: «С сервера» through the network's DNS. ON unless switched off, as `ice_lock_off`: meta row
+    /// `net_dns`. Off, port 53 is let go and the clients are told with their logins to ask no name of this server
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub net_dns_off: bool,
+    /// Card p3-dns-swg: the same way under swg-panel, desired.json's `net_dns`. In memory alone, as the file is read at each
+    /// start; `net_dns_off` has no say there
+    #[serde(skip)]
+    pub swg_net_dns: Option<crate::dns_listener::Given>,
     /// Card p3-ice-in-channel: when (Unix s) this server started counting the keys the lock would cut — at the first
     /// start of a build with the card, and again at a start after no such build ran for over a day (`ice_count_seen`, the
     /// review's F2: an older build counts nothing); the panel says counting started then while it is under 7 days old
@@ -479,6 +580,18 @@ pub struct Database {
     /// `--desired`, swg-panel's (desired.json `notices`); tables `notices` and `notice_acks`
     #[serde(default)]
     pub notices: BTreeMap<String, Notice>,
+    /// Card p3-backup: the last restore from a copy (meta row `restored`), written with the state it brought; never in a copy
+    #[serde(skip)]
+    pub restored: Option<Restored>,
+}
+
+/// Card p3-backup: a restore that reached the store. `id` names the files staged beside it (backup.rs, `finish_restore`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Restored {
+    pub id: String,
+    pub at: i64,
+    /// when the copy was made
+    pub from: i64,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -661,7 +774,151 @@ impl Database {
             }
             self.passwords.insert(new_key, entry);
         }
+        for tag in self.drop_bad_extra_ips() {
+            repairs.push(format!("password tag={tag} further address dropped"));
+        }
         repairs
+    }
+
+    /// Card p3-limits-server: at load, a further address stays only while it is this server's and nobody else's. A row's own
+    /// address wins over another's further one: 2.6.0, run on the store in between, knows no further addresses and may have
+    /// given one to a new key. Returns the tags of the keys that lost one.
+    fn drop_bad_extra_ips(&mut self) -> Vec<String> {
+        let mut taken: std::collections::HashSet<String> = self.passwords.values().map(|entry| entry.ip.clone()).collect();
+        let mut dropped = Vec::new();
+        for (password, entry) in &mut self.passwords {
+            let before = entry.extra_ips.len();
+            entry.extra_ips.retain(|ip| ip_in_pool(ip) && taken.insert(ip.clone()));
+            if entry.extra_ips.len() != before {
+                dropped.push(secret_tag(password));
+            }
+        }
+        dropped
+    }
+
+    /// Card p3-limits-server: the connections number in force for a key — its own, else its group's, else the server's.
+    /// `desired`: under swg-panel only what desired.json wrote on the key counts, and nothing written is 1, never the 3 an
+    /// empty value means standalone.
+    pub fn device_limit_of(&self, entry: &PasswordEntry, desired: bool) -> u32 {
+        let own = device_limit_in_range(entry.device_limit);
+        if desired {
+            return own.unwrap_or(DESIRED_DEVICE_LIMIT);
+        }
+        own.or_else(|| self.groups.get(&entry.group_id).and_then(|group| device_limit_in_range(group.device_limit)))
+            .unwrap_or_else(|| self.server_device_limit())
+    }
+
+    /// The server's own connections number.
+    pub fn server_device_limit(&self) -> u32 {
+        device_limit_in_range(self.device_limit).unwrap_or(DEFAULT_DEVICE_LIMIT)
+    }
+
+    /// Card p3-limits-server: once, at the first start of a build that has the server's number. 2.6.0's dialogs wrote 3 into
+    /// every key on create and on edit, so the server's number would reach almost nobody: a stored 3 is read as «no own
+    /// number», the same limit until the owner changes a default. The row the save then writes keeps it from running again.
+    pub fn read_stored_default_limits_once(&mut self) {
+        if self.device_limit.is_some() {
+            return;
+        }
+        for entry in self.passwords.values_mut() {
+            if entry.device_limit == Some(DEFAULT_DEVICE_LIMIT) {
+                entry.device_limit = None;
+            }
+        }
+        self.device_limit = Some(DEFAULT_DEVICE_LIMIT);
+    }
+
+    /// Card p3-limits-server: whether an address was given back too short a time ago to be given again.
+    fn address_rests(&self, address: &[u8; 4], now: i64) -> bool {
+        self.address_given_back.get(address).is_some_and(|(at, _)| still_rests(*at, now, self.rules_at))
+    }
+
+    /// Card p3-controls-server: a further address `password` gave back a moment ago, which rests for every other key, is its own
+    /// again: with every other address recorded its phone would get none, and stop. Never one a row records: 2.6.0, run on the
+    /// store in between, knows no rest. The caller records it.
+    pub fn take_back_resting(&mut self, password: &str, held: &std::collections::HashSet<[u8; 4]>, now: i64) -> Option<[u8; 4]> {
+        let address = pool_addresses().find(|address| {
+            !held.contains(address)
+                && self.address_rests(address, now)
+                && self.address_given_back.get(address).is_some_and(|(_, whose)| whose == password)
+                && !self.passwords.values().any(|entry| entry.addresses().any(|taken| taken == *address))
+        })?;
+        self.address_given_back.remove(&address);
+        Some(address)
+    }
+
+    /// Card p3-limits-server: with fewer than [FREE_ADDRESSES_KEPT] pool addresses free (a resting one counts: it is on its
+    /// way), as many further addresses as are missing go back, the longest unused first, each unused for
+    /// [EXTRA_ADDRESS_IDLE_SECS], also while another device of its key is on. `held` may hold one of them: a device silent for
+    /// that long, whose sessions the caller ends. Returns the keys and their addresses.
+    pub fn give_back_idle_extra_ips(
+        &mut self,
+        held: &std::collections::HashSet<[u8; 4]>,
+        started: i64,
+        now: i64,
+    ) -> Vec<(String, [u8; 4])> {
+        let rules_at = self.rules_at;
+        self.address_given_back.retain(|_, (at, _)| still_rests(*at, now, rules_at));
+        let recorded: std::collections::HashSet<[u8; 4]> = self.passwords.values().flat_map(PasswordEntry::addresses).collect();
+        let free = pool_addresses().filter(|address| !held.contains(address) && !recorded.contains(address)).count();
+        let mut idle: Vec<(Option<i64>, [u8; 4], String)> = self
+            .passwords
+            .iter()
+            .flat_map(|(password, entry)| entry.extra_ips.iter().map(move |ip| (password, ip)))
+            .filter_map(|(password, ip)| Some((password, crate::tun_device::parse_ipv4(ip)?)))
+            .map(|(password, address)| (self.address_used.get(&address).copied(), address, password.clone()))
+            .filter(|(used, ..)| match used {
+                Some(used) => now - used >= EXTRA_ADDRESS_IDLE_SECS,
+                None => now - started >= EXTRA_ADDRESS_IDLE_AFTER_START_SECS,
+            })
+            .collect();
+        idle.sort();
+        idle.truncate(FREE_ADDRESSES_KEPT.saturating_sub(free));
+        for (_, address, password) in &idle {
+            if let Some(entry) = self.passwords.get_mut(password) {
+                entry.extra_ips.retain(|ip| crate::tun_device::parse_ipv4(ip) != Some(*address));
+            }
+            self.address_given_back.insert(*address, (now, password.clone()));
+        }
+        idle.into_iter().map(|(_, address, password)| (password, address)).collect()
+    }
+
+    /// Card p3-limits-server: the further addresses beyond each key's limit go back to the pool, but for those a session
+    /// holds (`held`): such a one stays the key's until it is free. `desired` at limit 1 keeps none, the newest device replaces
+    /// the other there; from 2 up (and standalone) a limit of n is n devices and the one connection of apps without an id.
+    /// Returns whether any went.
+    pub fn settle_extra_ips(&mut self, held: &std::collections::HashSet<[u8; 4]>, desired: bool) -> bool {
+        let over: Vec<(String, usize)> = self
+            .passwords
+            .iter()
+            .filter(|(_, entry)| !entry.extra_ips.is_empty())
+            .filter_map(|(password, entry)| {
+                let limit = self.device_limit_of(entry, desired) as usize;
+                let keep = if desired && limit == 1 { 0 } else { limit };
+                (entry.extra_ips.len() > keep).then(|| (password.clone(), entry.extra_ips.len() - keep))
+            })
+            .collect();
+        let mut changed = false;
+        for (password, mut excess) in over {
+            let Some(entry) = self.passwords.get_mut(&password) else {
+                continue;
+            };
+            // the last given go first
+            for index in (0..entry.extra_ips.len()).rev() {
+                if excess == 0 {
+                    break;
+                }
+                let address = crate::tun_device::parse_ipv4(&entry.extra_ips[index]);
+                if address.is_some_and(|ip| held.contains(&ip)) {
+                    continue;
+                }
+                entry.extra_ips.remove(index);
+                self.address_given_back.extend(address.map(|address| (address, (now(), password.clone()))));
+                excess -= 1;
+                changed = true;
+            }
+        }
+        changed
     }
 
     pub fn resolve_routing_rule<'a>(&'a self, password: &str) -> Option<&'a RoutingRule> {
@@ -1107,6 +1364,12 @@ pub fn is_expired(entry: &PasswordEntry) -> bool {
     entry.expires_at != 0 && now() > entry.expires_at
 }
 
+/// Whether the server removes a client: its term is over. One a restore brought back with its term already over stays a day, so that
+/// the owner can prolong it (card p3-backup); it cannot connect meanwhile.
+pub fn is_overdue(entry: &PasswordEntry, restored: Option<&Restored>) -> bool {
+    is_expired(entry) && !restored.is_some_and(|restored| entry.expires_at <= restored.at && now() < restored.at.saturating_add(86_400))
+}
+
 /// S9 (card p3-b8-notices): a message's text, at most this many characters (code points)
 pub const NOTICE_TEXT_MAX: usize = 1000;
 /// S9: at most this many live messages a server; a password gets at most these
@@ -1287,36 +1550,32 @@ pub fn ip_in_pool(ip: &str) -> bool {
 // The address an IMPORTED client gets: its own only when it is in this server's pool and no client already has it —
 // an export merged into a server with clients (or two clients of one export on one address) gave two clients one
 // tunnel address, and each broke the other's traffic. Clients are inserted one by one, so earlier ones in the same
-// import count as taken. `held`: the addresses live sessions hold (B6: a password's other devices hold pool addresses no
+// import count as taken. `held`: the addresses live sessions hold (B6: the owner's further devices hold pool addresses no
 // row records).
 pub fn import_ip(db: &Database, ip: &str, held: &std::collections::HashSet<[u8; 4]>) -> String {
     if ip_in_pool(ip)
-        && !db.passwords.values().any(|entry| entry.ip == ip)
-        && crate::tun_device::parse_ipv4(ip).is_none_or(|addr| !held.contains(&addr))
+        && crate::tun_device::parse_ipv4(ip)
+            .is_some_and(|addr| !held.contains(&addr) && !db.address_rests(&addr, now()) && !db.passwords.values().any(|entry| entry.addresses().any(|taken| taken == addr)))
     {
         return ip.to_owned();
     }
     get_next_ip(db, held).unwrap_or_default()
 }
 
-/// The lowest pool address no row has and none of `held` (the live sessions' addresses, B6).
+/// The addresses keys get: .3–.250 of this server's /24 (swg-panel: the instance's --tun-addr; stock: 10.66.67).
+fn pool_addresses() -> impl Iterator<Item = [u8; 4]> {
+    let p = crate::swgpanel::subnet_prefix();
+    (3..=250u8).map(move |last| [p[0], p[1], p[2], last])
+}
+
+/// The lowest pool address no row has, neither as its own nor as a further one (card p3-limits-server), none of `held`
+/// (the live sessions' addresses, B6) and none given back a moment ago.
 pub fn get_next_ip(db: &Database, held: &std::collections::HashSet<[u8; 4]>) -> Option<String> {
-    let mut buf = String::with_capacity(16);
-    for i in 3..=250u8 {
-        buf.clear();
-        use std::fmt::Write;
-        // swg-panel: pool base follows the instance's --tun-addr /24 (stock: 10.66.67).
-        let p = crate::swgpanel::subnet_prefix();
-        if held.contains(&[p[0], p[1], p[2], i]) {
-            continue;
-        }
-        let _ = write!(buf, "{}.{}.{}.{i}", p[0], p[1], p[2]);
-        let is_used = db.passwords.values().any(|d| d.ip == buf);
-        if !is_used {
-            return Some(buf);
-        }
-    }
-    None
+    let now = now();
+    let recorded: std::collections::HashSet<[u8; 4]> = db.passwords.values().flat_map(PasswordEntry::addresses).collect();
+    pool_addresses()
+        .find(|address| !held.contains(address) && !recorded.contains(address) && !db.address_rests(address, now))
+        .map(|address| std::net::Ipv4Addr::from(address).to_string())
 }
 
 pub fn resolve_session_ip(db: &Database, session_password: &str) -> Option<String> {
@@ -1371,9 +1630,19 @@ CREATE TABLE IF NOT EXISTS passwords (
     sub_uuid       TEXT    NOT NULL DEFAULT '',
     workers        INTEGER,
     device_limit   INTEGER,
+    extra_ips      TEXT    NOT NULL DEFAULT '',
     old_app_at     INTEGER,
     clock_off_at   INTEGER,
-    wrap_at        INTEGER
+    wrap_at        INTEGER,
+    no_word_at     INTEGER,
+    no_id_at       INTEGER
+);
+CREATE TABLE IF NOT EXISTS bound_devices (
+    password TEXT    NOT NULL,
+    device   TEXT    NOT NULL,
+    bound_at INTEGER NOT NULL,
+    last_at  INTEGER NOT NULL,
+    PRIMARY KEY (password, device)
 );
 CREATE TABLE IF NOT EXISTS local_proxy_profiles (
     id         TEXT PRIMARY KEY,
@@ -1396,6 +1665,7 @@ CREATE TABLE IF NOT EXISTS client_groups (
     admin_uuid      TEXT NOT NULL DEFAULT '',
     sub_uuid        TEXT NOT NULL DEFAULT '',
     workers         INTEGER,
+    device_limit    INTEGER,
     vk_token        TEXT,
     vk_hashes       TEXT
 );
@@ -1408,7 +1678,8 @@ CREATE TABLE IF NOT EXISTS routing_rules (
     direct_domains       TEXT NOT NULL DEFAULT '[]',
     domains_is_whitelist INTEGER NOT NULL DEFAULT 0,
     ip_is_whitelist      INTEGER NOT NULL DEFAULT 0,
-    ips_json             TEXT NOT NULL DEFAULT '[]'
+    ips_json             TEXT NOT NULL DEFAULT '[]',
+    forced               INTEGER NOT NULL DEFAULT 0
 );
 CREATE TABLE IF NOT EXISTS notices (
     id         TEXT PRIMARY KEY,
@@ -1500,6 +1771,12 @@ fn ensure_client_group_columns(connection: &Connection) -> Result<()> {
             .execute("ALTER TABLE client_groups ADD COLUMN workers INTEGER", [])
             .context("add workers column")?;
     }
+    // card p3-limits-server: NULL = the server's number
+    if !columns.iter().any(|column| column == "device_limit") {
+        connection
+            .execute("ALTER TABLE client_groups ADD COLUMN device_limit INTEGER", [])
+            .context("add group device_limit column")?;
+    }
     if !columns.iter().any(|column| column == "vk_token") {
         connection
             .execute("ALTER TABLE client_groups ADD COLUMN vk_token TEXT", [])
@@ -1548,6 +1825,11 @@ fn ensure_routing_rule_columns(connection: &Connection) -> Result<()> {
                 [],
             )
             .context("add ips_json column")?;
+    }
+    if !columns.iter().any(|column| column == "forced") {
+        connection
+            .execute("ALTER TABLE routing_rules ADD COLUMN forced INTEGER NOT NULL DEFAULT 0", [])
+            .context("add forced column")?;
     }
     Ok(())
 }
@@ -1642,9 +1924,15 @@ fn ensure_password_columns(connection: &Connection) -> Result<()> {
             .execute("ALTER TABLE passwords ADD COLUMN device_limit INTEGER", [])
             .context("add device_limit column")?;
     }
+    // card p3-limits-server: with a default, so that 2.6.0, which writes named columns, still adds rows to this store
+    if !columns.iter().any(|column| column == "extra_ips") {
+        connection
+            .execute("ALTER TABLE passwords ADD COLUMN extra_ips TEXT NOT NULL DEFAULT ''", [])
+            .context("add extra_ips column")?;
+    }
     // card p3-ice-in-channel (and p3-server-panel-fixes' wrap_at): NULL = never seen; swg-noded reads the store by named
     // columns, so new ones are invisible to it
-    for column in ["old_app_at", "clock_off_at", "wrap_at"] {
+    for column in ["old_app_at", "clock_off_at", "wrap_at", "no_word_at", "no_id_at"] {
         if !columns.iter().any(|existing| existing == column) {
             connection
                 .execute(&format!("ALTER TABLE passwords ADD COLUMN {column} INTEGER"), [])
@@ -1744,17 +2032,32 @@ fn write_database_snapshot(connection: &mut Connection, db: &Database) -> Result
     for (key, value) in [
         ("ice_lock", switch(db.ice_lock_off)),
         ("dtls_only", switch(db.dtls_only_off)),
+        ("net_dns", switch(db.net_dns_off)),
         ("ice_count_since", (db.ice_count_since != 0).then(|| db.ice_count_since.to_string())),
         ("ice_count_seen", (db.ice_count_seen != 0).then(|| db.ice_count_seen.to_string())),
         ("ice_unknown", (!db.ice_unknown.is_empty()).then(|| db.ice_unknown.clone())),
         ("main_old_app_at", optional_time(db.main_old_app_at)),
         ("main_clock_off_at", optional_time(db.main_clock_off_at)),
         ("main_wrap_at", optional_time(db.main_wrap_at)),
+        ("device_limit", db.device_limit.map(|limit| limit.to_string())),
+        // card p3-controls-server: a row only while something is on or set (none: off, as in a store from before)
+        ("strict_apps", db.strict_apps.then(|| "1".to_owned())),
+        ("bind_devices", db.bind_devices.then(|| "1".to_owned())),
+        ("client_set", db.client_set.stored()),
+        ("words_since", (db.words_since != 0).then(|| db.words_since.to_string())),
+        // card p3-address-rest: only where the node says from when its rules are; else the rest is 2 minutes, in memory
+        (
+            "given_back",
+            (db.rules_at.is_some() && !db.address_given_back.is_empty())
+                .then(|| serde_json::to_string(&db.address_given_back.iter().collect::<Vec<_>>()).unwrap_or_default()),
+        ),
         // card p3-link-titles: only while not the default; an empty template is a row of its own (no titles)
         ("link_title", db.link_title.clone()),
         // card p3-swg-server: the accounts' state for the swg panel, only under --desired (empty otherwise: no row)
         ("vk_account", (!db.swg_vk_account.is_empty()).then(|| db.swg_vk_account.clone())),
         ("dion_account", (!db.swg_dion_account.is_empty()).then(|| db.swg_dion_account.clone())),
+        ("made_link", (!db.swg_made_link.is_empty()).then(|| db.swg_made_link.clone())),
+        ("restored", db.restored.as_ref().and_then(|restored| serde_json::to_string(restored).ok())),
     ] {
         match value {
             Some(value) => transaction
@@ -1801,8 +2104,8 @@ fn write_database_snapshot(connection: &mut Connection, db: &Database) -> Result
     {
         let mut insert = transaction
             .prepare(
-                "INSERT INTO client_groups (id, name, routing_rule_id, admin_uuid, sub_uuid, workers, vk_token, vk_hashes)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+                "INSERT INTO client_groups (id, name, routing_rule_id, admin_uuid, sub_uuid, workers, vk_token, vk_hashes, device_limit)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
                  ON CONFLICT(id) DO UPDATE SET
                     name = excluded.name,
                     routing_rule_id = excluded.routing_rule_id,
@@ -1810,7 +2113,8 @@ fn write_database_snapshot(connection: &mut Connection, db: &Database) -> Result
                     sub_uuid = excluded.sub_uuid,
                     workers = excluded.workers,
                     vk_token = excluded.vk_token,
-                    vk_hashes = excluded.vk_hashes",
+                    vk_hashes = excluded.vk_hashes,
+                    device_limit = excluded.device_limit",
             )
             .context("prepare client_groups insert")?;
         for group in db.groups.values() {
@@ -1824,6 +2128,7 @@ fn write_database_snapshot(connection: &mut Connection, db: &Database) -> Result
                     group.workers.map(|w| w as i64),
                     group.vk_token.as_deref(),
                     group.vk_hashes.as_deref(),
+                    group.device_limit.map(i64::from),
                 ])
                 .with_context(|| format!("write group {}", group.id))?;
         }
@@ -1891,8 +2196,8 @@ fn write_database_snapshot(connection: &mut Connection, db: &Database) -> Result
             .prepare(
                 "INSERT INTO routing_rules (
                     id, name, is_whitelist, packages_json, template_domains, direct_domains,
-                    domains_is_whitelist, ip_is_whitelist, ips_json
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+                    domains_is_whitelist, ip_is_whitelist, ips_json, forced
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
                  ON CONFLICT(id) DO UPDATE SET
                     name = excluded.name,
                     is_whitelist = excluded.is_whitelist,
@@ -1901,7 +2206,8 @@ fn write_database_snapshot(connection: &mut Connection, db: &Database) -> Result
                     direct_domains = excluded.direct_domains,
                     domains_is_whitelist = excluded.domains_is_whitelist,
                     ip_is_whitelist = excluded.ip_is_whitelist,
-                    ips_json = excluded.ips_json",
+                    ips_json = excluded.ips_json,
+                    forced = excluded.forced",
             )
             .context("prepare routing_rules insert")?;
         for rule in db.routing_rules.values() {
@@ -1920,6 +2226,7 @@ fn write_database_snapshot(connection: &mut Connection, db: &Database) -> Result
                     i64::from(rule.domains_is_whitelist),
                     i64::from(rule.ip_is_whitelist),
                     ips,
+                    i64::from(rule.forced),
                 ])
                 .with_context(|| format!("write routing rule {}", rule.id))?;
         }
@@ -1931,8 +2238,8 @@ fn write_database_snapshot(connection: &mut Connection, db: &Database) -> Result
                     password, ip, expires_at, down_bytes, up_bytes,
                     vk_hash, ports, is_deactivated, name, vk_hashes, vk_token_enabled,
                     dtls_port, wg_port, local_port, group_id, routing_rule_id, sub_uuid, workers, device_limit,
-                    old_app_at, clock_off_at, wrap_at
-                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22)
+                    old_app_at, clock_off_at, wrap_at, extra_ips, no_word_at, no_id_at
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25)
                 ON CONFLICT(password) DO UPDATE SET
                     ip = excluded.ip,
                     expires_at = excluded.expires_at,
@@ -1954,7 +2261,10 @@ fn write_database_snapshot(connection: &mut Connection, db: &Database) -> Result
                     device_limit = excluded.device_limit,
                     old_app_at = excluded.old_app_at,
                     clock_off_at = excluded.clock_off_at,
-                    wrap_at = excluded.wrap_at",
+                    wrap_at = excluded.wrap_at,
+                    extra_ips = excluded.extra_ips,
+                    no_word_at = excluded.no_word_at,
+                    no_id_at = excluded.no_id_at",
             )
             .context("prepare passwords insert")?;
         for (password, entry) in &db.passwords {
@@ -1982,8 +2292,25 @@ fn write_database_snapshot(connection: &mut Connection, db: &Database) -> Result
                     entry.old_app_at,
                     entry.clock_off_at,
                     entry.wrap_at,
+                    entry.extra_ips.join(","),
+                    entry.no_word_at,
+                    entry.no_id_at,
                 ])
                 .with_context(|| format!("write password {}", secret_tag(password)))?;
+        }
+    }
+    // card p3-controls-server: the bindings are few and only while the switch is on: written anew, in the same transaction
+    transaction.execute("DELETE FROM bound_devices", []).context("clear bound devices")?;
+    {
+        let mut insert = transaction
+            .prepare("INSERT INTO bound_devices (password, device, bound_at, last_at) VALUES (?1, ?2, ?3, ?4)")
+            .context("prepare bound_devices insert")?;
+        for (password, entry) in &db.passwords {
+            for bound in &entry.bound {
+                insert
+                    .execute(rusqlite::params![password, crate::owner_controls::device_hex(bound.device), bound.bound_at, bound.last_at])
+                    .with_context(|| format!("write a bound device of {}", secret_tag(password)))?;
+            }
         }
     }
     for profile_id in existing_row_keys(&transaction, "SELECT id FROM local_proxy_profiles")? {
@@ -2078,6 +2405,7 @@ fn read_database_snapshot(config_dir: &Path) -> Result<Database> {
                 "dion_room" => db.dion_room = value,
                 "vk_account" => db.swg_vk_account = value,
                 "dion_account" => db.swg_dion_account = value,
+                "made_link" => db.swg_made_link = value,
                 "main_workers" => {
                     db.main_workers = value
                         .parse::<u32>()
@@ -2087,13 +2415,25 @@ fn read_database_snapshot(config_dir: &Path) -> Result<Database> {
                 "logging_active" => db.logging_active = Some(value == "1"),
                 "ice_lock" => db.ice_lock_off = value == "0",
                 "dtls_only" => db.dtls_only_off = value == "0",
+                "net_dns" => db.net_dns_off = value == "0",
                 "ice_count_since" => db.ice_count_since = value.parse().unwrap_or_default(),
                 "ice_count_seen" => db.ice_count_seen = value.parse().unwrap_or_default(),
                 "ice_unknown" => db.ice_unknown = value,
                 "main_old_app_at" => db.main_old_app_at = value.parse().ok(),
                 "main_clock_off_at" => db.main_clock_off_at = value.parse().ok(),
                 "main_wrap_at" => db.main_wrap_at = value.parse().ok(),
+                // a row that is no number is still a row: the one-time reading has been done
+                "device_limit" => db.device_limit = Some(value.parse().unwrap_or(DEFAULT_DEVICE_LIMIT)),
+                "strict_apps" => db.strict_apps = value == "1",
+                "bind_devices" => db.bind_devices = value == "1",
+                "client_set" => db.client_set = crate::owner_controls::ClientSet::from_stored(&value),
+                "words_since" => db.words_since = value.parse().unwrap_or(0),
+                "given_back" => {
+                    let rows: Vec<([u8; 4], (i64, String))> = serde_json::from_str(&value).unwrap_or_default();
+                    db.address_given_back = rows.into_iter().collect();
+                }
                 "link_title" => db.set_link_title(value),
+                "restored" => db.restored = serde_json::from_str(&value).ok(),
                 _ => {}
             }
         }
@@ -2112,7 +2452,7 @@ fn read_database_snapshot(config_dir: &Path) -> Result<Database> {
                 "SELECT password, ip, expires_at, down_bytes, up_bytes,
                         vk_hash, ports, is_deactivated, name, vk_hashes, vk_token_enabled,
                         dtls_port, wg_port, local_port, group_id, routing_rule_id, sub_uuid, workers, device_limit,
-                        old_app_at, clock_off_at, wrap_at
+                        old_app_at, clock_off_at, wrap_at, extra_ips, no_word_at, no_id_at
                  FROM passwords",
             )
             .context("prepare passwords select")?;
@@ -2160,8 +2500,35 @@ fn read_database_snapshot(config_dir: &Path) -> Result<Database> {
                 old_app_at: row.get::<_, Option<i64>>(19).ok().flatten(),
                 clock_off_at: row.get::<_, Option<i64>>(20).ok().flatten(),
                 wrap_at: row.get::<_, Option<i64>>(21).ok().flatten(),
+                extra_ips: row
+                    .get::<_, String>(22)
+                    .unwrap_or_default()
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|ip| !ip.is_empty())
+                    .map(str::to_owned)
+                    .collect(),
+                no_word_at: row.get::<_, Option<i64>>(23).ok().flatten(),
+                no_id_at: row.get::<_, Option<i64>>(24).ok().flatten(),
+                bound: Vec::new(),
             };
             db.passwords.insert(password, entry);
+        }
+        // card p3-controls-server: a row whose key is gone (2.6.0, run on the store in between, deletes keys only) is dropped
+        let mut select = connection
+            .prepare("SELECT password, device, bound_at, last_at FROM bound_devices ORDER BY bound_at, device")
+            .context("prepare bound_devices select")?;
+        let mut rows = select.query([]).context("read bound_devices")?;
+        while let Some(row) = rows.next()? {
+            let password: String = row.get(0).context("read bound password")?;
+            let device: String = row.get(1).context("read bound device")?;
+            if let (Some(entry), Some(device)) = (db.passwords.get_mut(&password), crate::owner_controls::device_from_hex(&device)) {
+                entry.bound.push(crate::owner_controls::BoundDevice {
+                    device,
+                    bound_at: row.get(2).context("read bound_at")?,
+                    last_at: row.get(3).context("read bound last_at")?,
+                });
+            }
         }
         let mut names_by_group: std::collections::HashMap<
             String,
@@ -2189,7 +2556,7 @@ fn read_database_snapshot(config_dir: &Path) -> Result<Database> {
     }
     {
         let mut select = connection
-            .prepare("SELECT id, name, routing_rule_id, admin_uuid, sub_uuid, workers, vk_token, vk_hashes FROM client_groups")
+            .prepare("SELECT id, name, routing_rule_id, admin_uuid, sub_uuid, workers, vk_token, vk_hashes, device_limit FROM client_groups")
             .context("prepare client_groups select")?;
         let mut rows = select.query([]).context("read client_groups")?;
         while let Some(row) = rows.next()? {
@@ -2208,6 +2575,7 @@ fn read_database_snapshot(config_dir: &Path) -> Result<Database> {
                 .and_then(|w| (3..=100).contains(&w).then_some(w as u32));
             let vk_token: Option<String> = row.get(6).ok().flatten();
             let vk_hashes: Option<String> = row.get(7).ok().flatten();
+            let device_limit = row.get::<_, Option<i64>>(8).ok().flatten().and_then(|limit| u32::try_from(limit).ok());
             db.groups.insert(
                 id.clone(),
                 ClientGroup {
@@ -2217,6 +2585,7 @@ fn read_database_snapshot(config_dir: &Path) -> Result<Database> {
                     admin_uuid,
                     sub_uuid,
                     workers,
+                    device_limit: device_limit_in_range(device_limit),
                     vk_token,
                     vk_hashes,
                 },
@@ -2227,7 +2596,7 @@ fn read_database_snapshot(config_dir: &Path) -> Result<Database> {
         let mut select = connection
             .prepare(
                 "SELECT id, name, is_whitelist, packages_json, template_domains, direct_domains,
-                        domains_is_whitelist, ip_is_whitelist, ips_json
+                        domains_is_whitelist, ip_is_whitelist, ips_json, forced
                  FROM routing_rules",
             )
             .context("prepare routing_rules select")?;
@@ -2258,6 +2627,7 @@ fn read_database_snapshot(config_dir: &Path) -> Result<Database> {
                     domains_is_whitelist,
                     ip_is_whitelist,
                     ips,
+                    forced: row.get::<_, i64>(9).unwrap_or(0) != 0,
                 },
             );
         }
@@ -2333,6 +2703,9 @@ fn read_database_snapshot(config_dir: &Path) -> Result<Database> {
     db.local_proxy.normalize();
     db.bot_token.clear();
     db.admin_id.clear();
+    if crate::swgpanel::run_by_swg() {
+        db.rules_at = crate::swgpanel_desired::rules_at(config_dir);
+    }
     Ok(db)
 }
 
@@ -2939,7 +3312,7 @@ mod tests {
         let rows = |directory: &std::path::Path| -> Vec<(String, String)> {
             rusqlite::Connection::open(directory.join(super::DATABASE_FILE))
                 .unwrap()
-                .prepare("SELECT key, value FROM meta WHERE key IN ('vk_account', 'dion_account') ORDER BY key")
+                .prepare("SELECT key, value FROM meta WHERE key IN ('vk_account', 'dion_account', 'made_link') ORDER BY key")
                 .unwrap()
                 .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
                 .unwrap()
@@ -2951,13 +3324,15 @@ mod tests {
         assert!(rows(&directory).is_empty(), "a stand-alone store gains no row");
         database.swg_vk_account = r#"{"guests":"ok","state":"none"}"#.to_owned();
         database.swg_dion_account = r#"{"given":"a1","guests":"ok","state":"ok"}"#.to_owned();
+        database.swg_made_link = r#"{"id":"m1"}"#.to_owned();
         save_database(&directory, &database).expect("save database");
         let loaded = load_database(&directory).expect("load database");
         assert_eq!((loaded.swg_vk_account.as_str(), loaded.swg_dion_account.as_str()), (database.swg_vk_account.as_str(), database.swg_dion_account.as_str()));
-        assert_eq!(rows(&directory).iter().map(|(key, _)| key.as_str()).collect::<Vec<_>>(), ["dion_account", "vk_account"]);
+        assert_eq!(loaded.swg_made_link, database.swg_made_link);
+        assert_eq!(rows(&directory).iter().map(|(key, _)| key.as_str()).collect::<Vec<_>>(), ["dion_account", "made_link", "vk_account"]);
         database.swg_vk_account.clear();
         save_database(&directory, &database).expect("save database");
-        assert_eq!(rows(&directory).len(), 1, "an emptied row goes");
+        assert_eq!(rows(&directory).len(), 2, "an emptied row goes");
         let _ = std::fs::remove_dir_all(&directory);
     }
 
@@ -3660,15 +4035,103 @@ mod tests {
         persistence.wait(revision).await.unwrap();
         let restored = load_database(&directory).unwrap();
         assert_eq!(restored.passwords["limited"].device_limit, Some(7));
-        assert_eq!(restored.passwords["limited"].device_limit(), 7);
         // none stored — every password a server had before B6 — is the default 3
         assert_eq!(restored.passwords["default"].device_limit, None);
-        assert_eq!(restored.passwords["default"].device_limit(), super::DEFAULT_DEVICE_LIMIT);
+        let of = |entry: &PasswordEntry| restored.device_limit_of(entry, false);
+        assert_eq!(of(&restored.passwords["limited"]), 7);
+        assert_eq!(of(&restored.passwords["default"]), super::DEFAULT_DEVICE_LIMIT);
         // a value out of range never limits a password to 0 or 1000
-        assert_eq!(with(Some(0)).device_limit(), 3);
-        assert_eq!(with(Some(101)).device_limit(), 3);
-        assert_eq!(with(Some(100)).device_limit(), 100);
+        assert_eq!(of(&with(Some(0))), 3);
+        assert_eq!(of(&with(Some(101))), 3);
+        assert_eq!(of(&with(Some(100))), 100);
         let _ = std::fs::remove_dir_all(directory);
+    }
+
+    fn limits_dir(name: &str) -> std::path::PathBuf {
+        let unique = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos();
+        std::env::temp_dir().join(format!("csqtt-limits-{name}-{unique}"))
+    }
+
+    /// Card p3-limits-server: 2.6.0's dialogs wrote a 3 into every key; it is read once as «no own number», at the first start.
+    #[test]
+    fn a_stored_three_is_read_as_no_own_number_once() {
+        let directory = limits_dir("once");
+        let mut db = Database::default();
+        for (password, limit) in [("three", Some(3)), ("five", Some(5)), ("none", None)] {
+            db.passwords.insert(password.into(), PasswordEntry { device_limit: limit, ..Default::default() });
+        }
+        save_database(&directory, &db).unwrap(); // a store with no server's number, as 2.6.0 leaves one
+        let mut first = load_database(&directory).unwrap();
+        assert_eq!(first.device_limit, None);
+        first.read_stored_default_limits_once();
+        let own = |db: &Database| ["three", "five", "none"].map(|password| db.passwords[password].device_limit);
+        assert_eq!((own(&first), first.device_limit), ([None, Some(5), None], Some(3)));
+        assert_eq!(first.device_limit_of(&first.passwords["three"], false), 3, "the same limit until the owner changes a default");
+        // the owner then sets a 3 of a key's own, and the server's 8: the next start changes nothing
+        first.passwords.get_mut("none").unwrap().device_limit = Some(3);
+        first.device_limit = Some(8);
+        save_database(&directory, &first).unwrap();
+        let mut second = load_database(&directory).unwrap();
+        second.read_stored_default_limits_once();
+        assert_eq!((own(&second), second.device_limit), ([None, Some(5), Some(3)], Some(8)));
+        let _ = std::fs::remove_dir_all(directory);
+    }
+
+    /// Card p3-limits-server: 2.6.0 runs on the store in between. It writes the columns it names (its statement, below), so
+    /// the further addresses stay — and it may give one to a new key, whose own it is then.
+    #[test]
+    fn a_store_that_went_back_to_2_6_0_gives_no_address_twice() {
+        let directory = limits_dir("back");
+        let mut db = Database { device_limit: Some(4), ..Default::default() };
+        let entry = PasswordEntry {
+            ip: "10.66.67.3".into(),
+            extra_ips: vec!["10.66.67.4".into(), "10.66.67.5".into()],
+            device_limit: Some(3),
+            ..Default::default()
+        };
+        db.passwords.insert("alice".into(), entry);
+        save_database(&directory, &db).unwrap();
+        assert_eq!(load_database(&directory).unwrap().passwords["alice"].extra_ips, ["10.66.67.4", "10.66.67.5"]);
+        let connection = rusqlite::Connection::open(directory.join("csqtt.db")).unwrap();
+        for (password, ip) in [("alice", "10.66.67.3"), ("bob", "10.66.67.4")] {
+            connection
+                .execute(
+                    "INSERT INTO passwords (
+                        password, ip, expires_at, down_bytes, up_bytes,
+                        vk_hash, ports, is_deactivated, name, vk_hashes, vk_token_enabled,
+                        dtls_port, wg_port, local_port, group_id, routing_rule_id, sub_uuid, workers, device_limit,
+                        old_app_at, clock_off_at, wrap_at
+                    ) VALUES (?1, ?2, 0, 7, 7, '', '', 0, '', '', 0, 0, 0, 0, '', '', '', NULL, 3, NULL, NULL, NULL)
+                    ON CONFLICT(password) DO UPDATE SET ip = excluded.ip, down_bytes = excluded.down_bytes,
+                        up_bytes = excluded.up_bytes, device_limit = excluded.device_limit",
+                    (password, ip),
+                )
+                .unwrap();
+        }
+        drop(connection);
+        let back = load_database(&directory).unwrap();
+        assert_eq!(back.passwords["bob"].ip, "10.66.67.4");
+        assert_eq!(back.passwords["alice"].extra_ips, ["10.66.67.5"]);
+        assert_eq!(back.device_limit, Some(4), "the server's number is a row 2.6.0 leaves alone");
+        assert_eq!(super::get_next_ip(&back, &Default::default()).as_deref(), Some("10.66.67.6"));
+        let _ = std::fs::remove_dir_all(directory);
+    }
+
+    #[test]
+    fn the_connections_number_is_the_keys_else_its_groups_else_the_servers() {
+        let mut db = Database::default();
+        db.groups.insert("g".into(), super::ClientGroup { id: "g".into(), device_limit: Some(5), ..Default::default() });
+        let key = |group: &str, device_limit| PasswordEntry { group_id: group.into(), device_limit, ..Default::default() };
+        assert_eq!(db.device_limit_of(&key("", None), false), 3);
+        db.device_limit = Some(8);
+        assert_eq!(db.device_limit_of(&key("", None), false), 8);
+        assert_eq!(db.device_limit_of(&key("g", None), false), 5);
+        assert_eq!(db.device_limit_of(&key("g", Some(2)), false), 2);
+        db.groups.get_mut("g").unwrap().device_limit = None;
+        assert_eq!(db.device_limit_of(&key("g", None), false), 8);
+        // under swg-panel only the key's own, and an empty value is 1
+        assert_eq!(db.device_limit_of(&key("g", None), true), 1);
+        assert_eq!(db.device_limit_of(&key("g", Some(6)), true), 6);
     }
 
     #[tokio::test]
@@ -3689,6 +4152,7 @@ mod tests {
                 admin_uuid: "admin-uuid-456".to_string(),
                 sub_uuid: "sub-uuid-789".to_string(),
                 workers: Some(99),
+                device_limit: Some(6),
                 vk_token: Some("vk1.a.group_custom_token".to_string()),
                 vk_hashes: Some("group_hash_1,group_hash_2".to_string()),
                 routing_rule_id: String::new(),
@@ -3702,6 +4166,7 @@ mod tests {
         assert_eq!(restored_group.name, "Test Group");
         assert_eq!(restored_group.admin_uuid, "admin-uuid-456");
         assert_eq!(restored_group.workers, Some(99));
+        assert_eq!(restored_group.device_limit, Some(6));
         // M-169: a group's stored token is dropped at load; its hashes stay
         assert_eq!(restored_group.vk_token, None);
         assert_eq!(

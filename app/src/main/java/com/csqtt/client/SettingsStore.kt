@@ -10,7 +10,9 @@ import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.intPreferencesKey
 import androidx.datastore.preferences.core.longPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
+import androidx.datastore.preferences.core.stringSetPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
+import androidx.datastore.preferences.preferencesDataStoreFile
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -74,6 +76,8 @@ internal data class ServerPanel(
     val webPort: Int,
     val secretPath: String,
     val webPassword: String,
+    /** It listens on its server's 127.0.0.1 alone, by the last read-back or check (item 43): only the owner's own proxy leads to it. */
+    val localOnly: Boolean = false,
 ) {
     /** The panel's own page, as a browser opens it. */
     val url: String
@@ -156,6 +160,10 @@ internal class ServerRecord(
     val prov: String? = null,
     /** The run writes the server's way into a profile it did not make («Создать новый», «Восстановить»). */
     val takesWay: Boolean = false,
+    /** The name its owner gave the server; "" for none: a profile made for it is called by the VPS then. */
+    val title: String = "",
+    /** The panel listens on 127.0.0.1 alone ([ServerPanel.localOnly]). */
+    val panelLocal: Boolean = false,
 ) {
     override fun toString(): String = "ServerRecord($host, UDP $udpPort, panel $webPort)"
 }
@@ -391,7 +399,10 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
 
         private val Context.dataStore by preferencesDataStore(
             "settings",
-            produceMigrations = { context -> listOf(StoreMigrations(RuDomains.of(context).toSet())) },
+            produceMigrations = { context ->
+                finishInterruptedSave(context.preferencesDataStoreFile("settings"))   // before the store's first read
+                listOf(StoreMigrations(RuDomains.of(context).toSet()))
+            },
         )
         private val ACTIVE_PROFILE = intPreferencesKey("active_profile")
         // The connection (card p3-list-notes): the profile a start connects and «Главная» shows as chosen. Written by a
@@ -557,6 +568,7 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
         // and two servers on one VPS would have shared one panel sign-in. A VPS record is how the phone signs in to
         // a box by SSH, and the form's drafts
         private val SERVER_PANEL_HOST = profileString("server_panel_host")
+        private val SERVER_PANEL_LOCAL = profileBoolean("server_panel_local")
         private val SERVER_MAIN_PASSWORD = profileString("server_main_password")
         private val SERVER_MAIN_PASSWORD_ENCRYPTED = profileString("server_main_password_encrypted")
         private val SERVER_WEB_LOGIN = profileString("server_web_login")
@@ -596,6 +608,22 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
         private val SPLIT_TUNNEL_WHITELIST_MIGRATED = booleanPreferencesKey("split_tunnel_whitelist_migrated")
         private val AUTO_JS_RISK_ACKNOWLEDGED = booleanPreferencesKey("auto_js_risk_acknowledged")
         private val AUTO_PAUSE_ON_WIFI = booleanPreferencesKey("auto_pause_on_wifi")
+        /** «Подключаться после перезагрузки» (item 48). */
+        private val CONNECT_AFTER_RESTART = booleanPreferencesKey("connect_after_restart")
+        // card p3-proxy-run, «Только прокси»: the phone's mode, its port and its password (encrypted, never exported)
+        private val PROXY_MODE = booleanPreferencesKey("proxy_mode")
+        private val PROXY_PORT = intPreferencesKey("proxy_port")
+        private val PROXY_PASSWORD = stringPreferencesKey("proxy_password")
+        // card p3-share-helper, «Раздать VPN»: whether it is offered, whether it ends with nobody connected (both on until
+        // the user says otherwise), and the key this phone's Wireless debugging knows csqtt by — encrypted, never exported
+        private val SHARE_ENABLED = booleanPreferencesKey("share_enabled")
+        private val SHARE_STOP_WHEN_IDLE = booleanPreferencesKey("share_stop_when_idle")
+        private val SHARE_KEY = stringPreferencesKey("share_key")
+        /** The hotspot's name and password as the user typed them, on a phone that does not give them. */
+        private val SHARE_NET = stringPreferencesKey("share_net")
+        private val SHARE_WIFIS = stringSetPreferencesKey("share_wifis")
+        // the phone's boot count while a hotspot csqtt started may be on; absent: none is
+        private val SHARE_HOTSPOT_BOOT = intPreferencesKey("share_hotspot_boot")
         // P3 B6a-2 (§1.7): where the auto-pause acts — two lists and what any other network gets
         private val WIFI_PAUSE = stringPreferencesKey("wifi_pause_ssids")
         private val WIFI_NO_PAUSE = stringPreferencesKey("wifi_no_pause_ssids")
@@ -630,6 +658,14 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
         private val SERVER_ROUTING_RULE = profileString("server_routing_rule")
         private val ROUTING_OWN = profileBoolean("routing_own")
 
+        // card p3-controls-app: the settings the server's owner fixed, as the server last sent them (ClientSet), the ones a
+        // pick of the failure screen stands over, and what the user added to a forced rule (ForcedAdditions)
+        private val CLIENT_SET = profileString("client_set")
+        private val CLIENT_SET_LEFT = profileString("client_set_left")
+        private const val FIXED_CALLS = "calls"
+        private const val FIXED_PROV = "prov"
+        private val FORCED_ADDITIONS = profileString("forced_additions")
+
         private val THEME_MODE = stringPreferencesKey("theme_mode")
         private val IS_DYNAMIC_COLOR = booleanPreferencesKey("is_dynamic_color")
         private val THEME_PALETTE = stringPreferencesKey("theme_palette")
@@ -656,8 +692,12 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
         // told from a kill
         private val TUNNEL_WAS_RUNNING_BOOT = intPreferencesKey("tunnel_was_running_boot")
         private val TUNNEL_WAS_RUNNING_UPDATE = longPreferencesKey("tunnel_was_running_update")
+        /** The clock as the flag was set: Android's record of a stop is this run's only if it is later (item 48). */
+        private val TUNNEL_WAS_RUNNING_AT = longPreferencesKey("tunnel_was_running_at")
         // B5h1: the cause of the last stop the user did not ask for, until the next start (this device's state)
         private val LAST_STOP_CAUSE = stringPreferencesKey("last_stop_cause")
+        // the profile that stop was of, for the row it opens there alone (card p3-controls-app)
+        private val LAST_STOP_PROFILE = intPreferencesKey("last_stop_profile")
         // the profile the tunnel runs on, from its start (or the switch onto it) to its stop (this device's state)
         private val RUN_PROFILE = intPreferencesKey("run_profile")
         // B6: this install's key, from which the core derives its device id for each password (made once, kept for the
@@ -1004,6 +1044,7 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
         internal fun putPanelHost(prefs: MutablePreferences, profile: Int, host: String) {
             val key = getProfileKey(SERVER_PANEL_HOST, profile)
             if (host.isBlank()) prefs.remove(key) else prefs[key] = host.trim()
+            prefs.remove(getProfileKey(SERVER_PANEL_LOCAL, profile))
         }
 
         /** A profile's own VK token as the store kept it until step 13: encrypted, from before encryption, and the id it named. */
@@ -1208,7 +1249,7 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
                 ACTIVE_PROFILE to StoredKind.INT, CONNECTION_PROFILE to StoredKind.INT, SHOW_SYSTEM_APPS to StoredKind.BOOLEAN,
                 SUBSCRIPTION_META to StoredKind.STRING, AUTO_JS_RISK_ACKNOWLEDGED to StoredKind.BOOLEAN,
                 VK_DEVICE_ID to StoredKind.STRING,
-                AUTO_PAUSE_ON_WIFI to StoredKind.BOOLEAN,
+                AUTO_PAUSE_ON_WIFI to StoredKind.BOOLEAN, CONNECT_AFTER_RESTART to StoredKind.BOOLEAN, SHARE_STOP_WHEN_IDLE to StoredKind.BOOLEAN,
                 THEME_MODE to StoredKind.STRING, IS_DYNAMIC_COLOR to StoredKind.BOOLEAN, THEME_PALETTE to StoredKind.STRING,
                 UPDATE_CHECK_INTERVAL_HOURS to StoredKind.INT,
                 HOME_LAYOUT to StoredKind.STRING, PROFILE_SORT to StoredKind.STRING, PROFILE_ORDER to StoredKind.STRING,
@@ -1222,13 +1263,34 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
                 UPDATE_LAST_CHECK_AT, UPDATE_LATEST_VERSION, UPDATE_LAST_ERROR,
                 UPDATE_POSTPONE_UNTIL, UPDATE_POSTPONE_VERSION, UPDATE_OFFER,
                 CLIENT_ID_CHECK_RESULTS, CONNECTION_GENERATION, TUNNEL_LAST_DIAGNOSTIC, TUNNEL_LAST_DIAGNOSTIC_AT,
-                TUNNEL_WAS_RUNNING, TUNNEL_WAS_RUNNING_BOOT, TUNNEL_WAS_RUNNING_UPDATE, PROFILE_EPOCH, VK_ACCOUNTS,
+                TUNNEL_WAS_RUNNING, TUNNEL_WAS_RUNNING_BOOT, TUNNEL_WAS_RUNNING_UPDATE, TUNNEL_WAS_RUNNING_AT, PROFILE_EPOCH, VK_ACCOUNTS,
                 VK_ACCOUNT_SELECTED, VK_ACCOUNT_REFUSED, DION_ACCOUNTS, DION_ACCOUNT_SELECTED, SERVER_LOGINS, SERVER_VK_IDS, BOUND_SERVERS,
-                UI_OWNER_MODE, LAST_STOP_CAUSE, RUN_PROFILE, DEVICE_KEY, SWG_PANELS,
+                UI_OWNER_MODE, LAST_STOP_CAUSE, LAST_STOP_PROFILE, RUN_PROFILE, DEVICE_KEY, SWG_PANELS,
                 // B5f2 (F7): the networks' names and what any other network gets stay on this phone; card B6a-3's file
                 // carries them only when asked
                 WIFI_PAUSE, WIFI_NO_PAUSE, WIFI_UNKNOWN,
+                // this phone's: whether it can share, its own debugging's key, and a hotspot that may be on
+                SHARE_ENABLED, SHARE_KEY, SHARE_NET, SHARE_WIFIS, SHARE_HOTSPOT_BOOT,
+                // this phone's too: another app on it was set up with them
+                PROXY_MODE, PROXY_PORT, PROXY_PASSWORD,
             ).mapTo(HashSet()) { it.name }
+        }
+
+        /** «Только прокси» as stored, null when it is off. A password this phone cannot read is empty: such a run does not start. */
+        internal fun readProxy(prefs: Preferences, decrypt: (String?) -> String?): ProxyAccess? =
+            if (prefs[PROXY_MODE] != true) null else ProxyAccess(
+                port = prefs[PROXY_PORT]?.takeIf { it in ProxyMode.PORTS } ?: ProxyMode.PORT,
+                password = decrypt(prefs[PROXY_PASSWORD]).orEmpty(),
+            )
+
+        /** The switch. On makes the password where there is none to read, and keeps the one the other app was given. */
+        internal fun writeProxyMode(prefs: MutablePreferences, on: Boolean, encrypt: (String) -> String, decrypt: (String?) -> String?) {
+            prefs[PROXY_MODE] = on
+            if (on && decrypt(prefs[PROXY_PASSWORD]).isNullOrEmpty()) renewProxyPassword(prefs, encrypt)
+        }
+
+        internal fun renewProxyPassword(prefs: MutablePreferences, encrypt: (String) -> String) {
+            prefs[PROXY_PASSWORD] = encrypt(ProxyMode.newPassword())
         }
 
         /** The Wi-Fi rules as stored (P3 B6a-2). */
@@ -1402,17 +1464,12 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
             prefs[getProfileKey(VPS_REF, profile)]?.takeIf { it in profileIndices }
 
         /**
-         * K4 (D20): the user has a server of their own, whichever profile is open: a VPS record with an address, or a
-         * profile that dials an address of its own — not a link's, and not a subscription's node (a 2.5.3 subscription
-         * slot keeps its owner mode and address until its next refresh makes it a link). «Сервер» is in the tab bar for
-         * them; a participant has four tabs (D28).
+         * K4 (D20): the user has added a server: a VPS record with an address, what «Сервер» lists ([vpsEntries]). The
+         * tab is in the bar for them; anyone else has four tabs (D28). A profile whose server's address was typed by hand
+         * is no VPS record (csqtt 2.6.1 item 6; the operator, 2026-12-22): it put the tab in the bar over «Серверов пока нет».
          */
-        internal fun userHasServer(prefs: Preferences): Boolean = profileIndices.any { index ->
-            !prefs[getProfileKey(DEPLOY_IP, index)].isNullOrBlank() ||
-                (prefs[getProfileKey(CSQTT_LINK_MODE, index)] != true &&
-                    !prefs[getProfileKey(PEER, index)].isNullOrBlank() &&
-                    prefs[getProfileKey(SUBSCRIPTION_URL, index)].isNullOrBlank())
-        }
+        internal fun userHasServer(prefs: Preferences): Boolean =
+            profileIndices.any { index -> !prefs[getProfileKey(DEPLOY_IP, index)].isNullOrBlank() }
 
         /**
          * The VPS record a settings file's server goes to for [profile]: its own, or a free one (the profile's own
@@ -1453,6 +1510,32 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
 
         internal fun epochOf(prefs: Preferences): Int = prefs[PROFILE_EPOCH] ?: 0
 
+        private fun callLinks(prefs: Preferences, profile: Int): List<String> =
+            prefs[getProfileKey(VK_HASHES, profile)].orEmpty().split(Regex("[,\\s]+")).filter(String::isNotEmpty)
+
+        /**
+         * A link made for [profile] under [epoch], after its own ones; false, and nothing written, when a profile was deleted
+         * or added since: the slot may hold another connection by now, or none — and a write into an emptied one would refuse
+         * its «Вернуть» (restoreRemovedKeys).
+         */
+        internal fun addCallLinkKeys(prefs: MutablePreferences, profile: Int, link: String, epoch: Int): Boolean {
+            if (epochOf(prefs) != epoch) return false
+            val held = callLinks(prefs, profile)
+            if (link !in held) prefs[getProfileKey(VK_HASHES, profile)] = (held + link).joinToString(",")
+            return true
+        }
+
+        /**
+         * The sheet's [links] stored for [profile] — and, after them, a link stored since that the sheet never showed ([seen]:
+         * those it did): one made while the sheet was not looking is not lost to a save of older fields. The same links of each
+         * kind in the same order are left as they are stored ([LinkTabs.sameByKind]).
+         */
+        internal fun saveCallLinksKeys(prefs: MutablePreferences, profile: Int, links: List<String>, seen: Set<String>) {
+            val held = callLinks(prefs, profile)
+            val next = links + held.filter { it !in seen && it !in links }
+            if (!LinkTabs.sameByKind(held, next)) prefs[getProfileKey(VK_HASHES, profile)] = next.joinToString(",")
+        }
+
         /**
          * Deletes [profile]: every connection key, its VPS link with them; the VPS record stays (M-41). When it was the
          * connection, the row that stood before it on the main screen takes its place (connectionAfter; [gone] are the
@@ -1484,6 +1567,7 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
             bumpProfileEpoch(prefs)
             // a run whose profile is deleted (allowed while paused on Wi-Fi) follows the connection from now on
             if (prefs[RUN_PROFILE] == profile) prefs.remove(RUN_PROFILE)
+            if (prefs[LAST_STOP_PROFILE] == profile) prefs.remove(LAST_STOP_PROFILE)
             // the user's own order forgets the slot: the next profile to take it is a new one, after those it names
             prefs[PROFILE_ORDER]?.let { stored ->
                 val order = ProfileOrder.decode(stored)
@@ -1869,12 +1953,14 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
 
         /** Card p3-dion: the provider [profile]'s server names ([Provider.of]: none is VK). */
         internal fun writeServerProv(prefs: MutablePreferences, profile: Int, prov: String?) {
-            prefs[getProfileKey(PROV_SERVER, profile)] = Provider.of(prov)
+            val key = getProfileKey(PROV_SERVER, profile)
+            prefs[key] = Provider.of(prov)
         }
 
         /** Card p3-dion: the provider a run of [profile] takes — the user's pick, else the server's, else VK. */
         internal fun providerOf(prefs: Preferences, profile: Int): String =
-            Provider.of(prefs[getProfileKey(PROV_USER, profile)] ?: prefs[getProfileKey(PROV_SERVER, profile)])
+            clientSetOf(prefs, profile).prov?.takeIf { FIXED_PROV !in leftOf(prefs, profile) }
+                ?: Provider.of(prefs[getProfileKey(PROV_USER, profile)] ?: prefs[getProfileKey(PROV_SERVER, profile)])
 
         /** Card p3-dion: the server's provider of [profile] and whether the user picked one (the list's «Как на сервере»). */
         internal fun serverProvOf(prefs: Preferences, profile: Int): Pair<String, Boolean> =
@@ -1884,6 +1970,70 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
         internal fun pickWayKeys(prefs: MutablePreferences, profile: Int, access: VkAccess) {
             writeWayKeys(prefs, profile, access)
             prefs[getProfileKey(VK_CALLS_PICKED, profile)] = true
+            // a way the owner fixed is picked over by the failure screen, or where no run can start on it (wayCannotStart): the pick holds
+            if (clientSetOf(prefs, profile).calls != null) leaveFixed(prefs, profile, FIXED_CALLS, left = true)
+        }
+
+        /** The client settings [profile]'s server's owner fixed (card p3-controls-app). */
+        internal fun clientSetOf(prefs: Preferences, profile: Int): ClientSet = ClientSet.stored(prefs[getProfileKey(CLIENT_SET, profile)])
+
+        /** The settings of [clientSetOf] the user left from the failure screen, whose buttons work under a lock too. */
+        private fun leftOf(prefs: Preferences, profile: Int): Set<String> =
+            prefs[getProfileKey(CLIENT_SET_LEFT, profile)].orEmpty().split(',').filter(String::isNotEmpty).toSet()
+
+        private fun leaveFixed(prefs: MutablePreferences, profile: Int, name: String, left: Boolean) {
+            val key = getProfileKey(CLIENT_SET_LEFT, profile)
+            val now = leftOf(prefs, profile)
+            val then = if (left) now + name else now - name
+            if (then == now) return
+            if (then.isEmpty()) prefs.remove(key) else prefs[key] = then.sorted().joinToString(",")
+        }
+
+        /** «Звонки» run the way the owner fixed whatever the user picked; the profile's own pair is not written by it. */
+        private fun callsFixed(prefs: Preferences, profile: Int): Boolean =
+            clientSetOf(prefs, profile).calls != null && FIXED_CALLS !in leftOf(prefs, profile)
+
+        /** The way a run of [profile] takes: the server's where the owner fixed it, else the profile's own pair. */
+        internal fun wayOf(prefs: Preferences, profile: Int): VkAccess =
+            if (callsFixed(prefs, profile)) {
+                VkAccess.ofCalls(clientSetOf(prefs, profile).calls)
+            } else {
+                VkAccess.of(prefs[getProfileKey(VK_HASH_MODE, profile)], prefs[getProfileKey(VK_AUTH_MODE, profile)])
+            }
+
+        /** What the screens lock of [profile], and which of it a pick of the failure screen stands over. */
+        internal fun fixedOf(prefs: Preferences, profile: Int): FixedSettings {
+            val left = leftOf(prefs, profile)
+            return FixedSettings(
+                set = clientSetOf(prefs, profile),
+                callsLeft = FIXED_CALLS in left,
+                provLeft = FIXED_PROV in left,
+                stopped = prefs[LAST_STOP_CAUSE].takeIf { prefs[LAST_STOP_PROFILE] == profile },
+            )
+        }
+
+        /** The last stop the user did not ask for, and whose it was; null [cause]: none any more. */
+        internal fun noteStopKeys(prefs: MutablePreferences, cause: String?, profile: Int) {
+            if (cause == null) prefs.remove(LAST_STOP_CAUSE) else prefs[LAST_STOP_CAUSE] = cause
+            if (cause == null || profile < 0) prefs.remove(LAST_STOP_PROFILE) else prefs[LAST_STOP_PROFILE] = profile
+        }
+
+        /**
+         * The set [profile]'s server sent now, null when it sends none (an older server): stored as it is, the user's own
+         * values untouched. Another set than the one held ends the picks made over it.
+         */
+        internal fun noteClientSetKeys(prefs: MutablePreferences, profile: Int, set: ClientSet?) {
+            if ((set ?: ClientSet.NONE) == clientSetOf(prefs, profile)) return
+            prefs.remove(getProfileKey(CLIENT_SET_LEFT, profile))
+            val key = getProfileKey(CLIENT_SET, profile)
+            if (set == null || set.isEmpty) prefs.remove(key) else prefs[key] = set.toJson()
+        }
+
+        /** [profile] is another server's, or another key's, from here: what the first one's owner fixed and forced goes. */
+        private fun dropOwnersKeys(prefs: MutablePreferences, profile: Int) {
+            noteClientSetKeys(prefs, profile, null)
+            val rule = getProfileKey(SERVER_ROUTING_RULE, profile)
+            if (prefs[rule]?.let(::parseServerRoutingRule)?.forced == true) prefs.remove(rule)
         }
 
         /** D10, D18: «Как на сервере» — the pick goes, the profile runs the server's way («Свой звонок» if it named none). */
@@ -1992,7 +2142,11 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
             // S9: the messages are the server's and the password's: another server or key drops them (the new one's come
             // with its first connection); a link rewritten for its title, its calls or its provider keeps them, read marks
             // and all (B8's review, F5: a subscription refresh after such a change brought every read message back as new)
-            if (old != null && linkServer(old) != linkServer(link)) prefs.remove(getProfileKey(SERVER_NOTICES, profile))
+            if (old != null && linkServer(old) != linkServer(link)) {
+                prefs.remove(getProfileKey(SERVER_NOTICES, profile))
+                // card p3-controls-app: what another server's owner fixed is not this one's
+                dropOwnersKeys(prefs, profile)
+            }
             prefs[getProfileKey(CSQTT_LINK, profile)] = link
         }
 
@@ -2012,7 +2166,7 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
             if (host.isEmpty() || path.isEmpty()) return null
             val password = webPassword(profile).takeIf { it.isNotEmpty() } ?: return null
             val port = prefs[getProfileKey(SERVER_WEB_PORT, profile)] ?: CsqttConstants.Network.DEFAULT_SERVER_WEB_PORT
-            return ServerPanel(profile, host, port, path, password)
+            return ServerPanel(profile, host, port, path, password, prefs[getProfileKey(SERVER_PANEL_LOCAL, profile)] == true)
         }
 
         internal fun decodeServerVkIds(raw: String?): Map<Int, String> = runCatching {
@@ -2229,6 +2383,33 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
         private fun holdsNothing(prefs: Preferences, profile: Int): Boolean = linkedVps(prefs, profile) == null &&
             listOf(PEER, CSQTT_LINK, SUBSCRIPTION_URL).all { prefs[getProfileKey(it, profile)].isNullOrBlank() }
 
+        /** VPS [vps]'s own name, else its address. */
+        private fun vpsNameOf(prefs: Preferences, vps: Int): String =
+            prefs[getProfileKey(DEPLOY_SERVER_NAME, vps)]?.trim().orEmpty().ifEmpty { prefs[getProfileKey(DEPLOY_IP, vps)].orEmpty().trim() }
+
+        /**
+         * Which of a server's [profiles] go by a name the app gave them — the server's until now ([was]), VPS [vps]'s, its address,
+         * each with a number or without, or «Профиль N» — and so follow its «Переименовать» (the operator, 2026-12-25: «unless you
+         * named it»). Never one renamed in the app, a subscription's node, nor a participant's link, which has its own title.
+         */
+        internal fun titleFollowers(prefs: Preferences, vps: Int, profiles: List<Int>, was: String): List<Int> {
+            val given = listOf(was, vpsNameOf(prefs, vps), prefs[getProfileKey(DEPLOY_IP, vps)].orEmpty().trim()).filter { it.isNotEmpty() }
+            return profiles.filter { p ->
+                val link = prefs[getProfileKey(CSQTT_LINK_MODE, p)] == true && !prefs[getProfileKey(CSQTT_LINK, p)].isNullOrBlank()
+                val shown = storedProfileName(prefs, p)
+                p in profileIndices && profileInUse(prefs, p) && prefs[getProfileKey(PROFILE_NAME_OVERRIDE, p)].isNullOrBlank() &&
+                    prefs[getProfileKey(SUBSCRIPTION_URL, p)].isNullOrBlank() && (!link || prefs[getProfileKey(SWG_REF, p)] != null) &&
+                    (shown == defaultProfileName(p) || given.any { shown == it || shown.startsWith("$it ") && (shown.drop(it.length + 1).toIntOrNull() ?: 0) > 1 })
+            }
+        }
+
+        /** The profiles that follow ([titleFollowers]) called [title], or by the VPS where the server has no name any more. */
+        internal fun followTitleKeys(prefs: MutablePreferences, vps: Int, profiles: List<Int>, was: String, title: String) {
+            for (profile in titleFollowers(prefs, vps, profiles, was)) {
+                prefs[getProfileKey(PROFILE_NAME, profile)] = freeProfileName(prefs, title.ifEmpty { vpsNameOf(prefs, vps) }, profile)
+            }
+        }
+
         /** [wanted], else «[wanted] 2», «[wanted] 3»…: the first no profile but [but] is shown by. */
         private fun freeProfileName(prefs: Preferences, wanted: String, but: Int): String {
             val taken = profileIndices.filter { it != but && profileInUse(prefs, it) }.mapTo(HashSet()) { profileDisplayName(prefs, it) }
@@ -2240,7 +2421,7 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
          * connection password, its panel's address, port, sign-in and path, the leaf its panel shows as the box itself
          * holds it — and its address, for a profile that dials none yet (one that dials an address keeps it, as it
          * did through every deploy of 2.5.3: the user may dial the box by a name of their own). [into] is the profile that is for that server (the one the list showed on it),
-         * taken while it is still a profile of the user's own server; else a new profile is added, named by the VPS —
+         * taken while it is still a profile of the user's own server; else a new profile is added, named by the server's own name or the VPS —
          * «Хельсинки», then «Хельсинки 2» — and never shown or connected by itself (I15), but for a connection that
          * holds nothing: a new install's first server is what «Главная» connects. The profile links record [vps].
          * [fresh]: the server was installed again, so what the profile recorded of its pool's hand-over starts over.
@@ -2277,11 +2458,12 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
                 stampAdded(prefs, profile, now)
                 prefs[getProfileKey(PROFILE_ADDED, profile)] = true
                 if (prefs[getProfileKey(PROFILE_NAME, profile)].isNullOrBlank() && prefs[getProfileKey(PROFILE_NAME_OVERRIDE, profile)].isNullOrBlank()) {
-                    val vpsName = prefs[getProfileKey(DEPLOY_SERVER_NAME, vps)]?.trim().orEmpty().ifEmpty { prefs[getProfileKey(DEPLOY_IP, vps)].orEmpty().trim() }
-                    prefs[getProfileKey(PROFILE_NAME, profile)] = freeProfileName(prefs, vpsName, profile)
+                    prefs[getProfileKey(PROFILE_NAME, profile)] = freeProfileName(prefs, record.title.ifEmpty { vpsNameOf(prefs, vps) }, profile)
                 }
             }
             prefs[getProfileKey(VPS_REF, profile)] = vps
+            // a server made now was given a name: the profile there was for it follows, unless the user named it
+            if (kept != null && record.takesWay && record.title.isNotEmpty()) followTitleKeys(prefs, vps, listOf(profile), "", record.title)
             // «Звонки» of the server (plan VK-ACCOUNT-ENTRY §4a.5, D10): a profile made for it takes the server's way, and a
             // read-back that says it is followed unless the user picked; one older than the setting says none, «Свой звонок»
             if (kept == null || record.takesWay) {
@@ -2299,6 +2481,7 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
                 prefs.putSecretValue(getProfileKey(encrypted, profile), getProfileKey(legacy, profile), value, encrypt, decrypt)
             secret(SERVER_MAIN_PASSWORD_ENCRYPTED, SERVER_MAIN_PASSWORD, record.mainPassword)
             putPanelHost(prefs, profile, record.panelHost)
+            if (record.panelLocal) prefs[getProfileKey(SERVER_PANEL_LOCAL, profile)] = true
             prefs[getProfileKey(SERVER_WEB_LOGIN, profile)] = record.webLogin
             secret(SERVER_WEB_PASSWORD_ENCRYPTED, SERVER_WEB_PASSWORD, record.webPassword)
             val path = record.secretPath.trim().trim('/')
@@ -2442,12 +2625,26 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
                 whiteApps = apps(WHITELIST_APPS),
                 allApps = prefs[getProfileKey(APP_ROUTING_ALL, profile)] ?: false,
                 routing = routingSnapshotOf(prefs, profile),
-                lanBypass = prefs[getProfileKey(LAN_BYPASS, profile)] ?: true,
-                dnsOverride = prefs[getProfileKey(DNS_OVERRIDE, profile)].orEmpty(),
+                lanBypass = lanBypassOf(prefs, profile),
+                dnsOverride = dnsOverrideOf(prefs, profile),
                 serverRule = storedServerRule(prefs, profile),
                 own = prefs[getProfileKey(ROUTING_OWN, profile)] == true,
+                added = forcedAdditionsOf(prefs, profile),
+                fixed = clientSetOf(prefs, profile),
             )
         }
+
+        /** «Локальная сеть напрямую» (M-64): ON when absent; the owner's where they fixed it. */
+        internal fun lanBypassOf(prefs: Preferences, profile: Int): Boolean =
+            clientSetOf(prefs, profile).lan ?: prefs[getProfileKey(LAN_BYPASS, profile)] ?: true
+
+        /** «DNS»'s override (M-67 / D26); none where the owner fixed the server's DNS. */
+        internal fun dnsOverrideOf(prefs: Preferences, profile: Int): String =
+            if (clientSetOf(prefs, profile).dns) "" else prefs[getProfileKey(DNS_OVERRIDE, profile)].orEmpty()
+
+        /** What the user added to the owner's forced rule on [profile]. */
+        internal fun forcedAdditionsOf(prefs: Preferences, profile: Int): ForcedAdditions =
+            ForcedAdditions.stored(prefs[getProfileKey(FORCED_ADDITIONS, profile)])
 
         /** B5b: the rule [profile]'s server last sent, as the parser reads it; none when absent or no longer read. */
         internal fun storedServerRule(prefs: Preferences, profile: Int): ServerRoutingRule? =
@@ -2491,7 +2688,14 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
         /** B5b: [json] — what the server sent — stored on [profile] when it differs; null removes it. */
         internal fun noteServerRuleKey(prefs: MutablePreferences, profile: Int, json: String?) {
             val key = getProfileKey(SERVER_ROUTING_RULE, profile)
+            val forcedBefore = prefs[key]?.let(::parseServerRoutingRule)?.forced == true
             if (json == null) prefs.remove(key) else if (prefs[key] != json) prefs[key] = json
+            // the first forced rule over «Свои правила»: the user's own list goes on beside the owner's (once, then it is theirs to edit)
+            val added = getProfileKey(FORCED_ADDITIONS, profile)
+            // under a rule forced already, own rules came by an import or a copy, which says that they wait
+            if (json == null || forcedBefore || prefs[added] != null || prefs[getProfileKey(ROUTING_OWN, profile)] != true) return
+            val rule = parseServerRoutingRule(json)?.takeIf { it.forced } ?: return
+            prefs[added] = ForcedAdditions.startingFrom(routesViewOf(prefs, profile), rule).toJson()
         }
 
         /**
@@ -2620,7 +2824,8 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
                     subscriptionUrl = subscription,
                     originalName = profileOriginalName(prefs, profile),
                     port = prefs[getProfileKey(SERVER_PEER_PORT, profile)] ?: CsqttConstants.Network.DEFAULT_SERVER_PEER_PORT,
-                    workers = WorkerCountPolicy.normalize(prefs[getProfileKey(WORKERS_PER_HASH, profile)] ?: CsqttConstants.Tunnel.DEFAULT_WORKERS),
+                    workers = clientSetOf(prefs, profile).streams
+                        ?: WorkerCountPolicy.normalize(prefs[getProfileKey(WORKERS_PER_HASH, profile)] ?: CsqttConstants.Tunnel.DEFAULT_WORKERS),
                     pinned = prefs[getProfileKey(PROFILE_PINNED, profile)] == true,
                     hidden = prefs[getProfileKey(PROFILE_HIDDEN, profile)] == true,
                     lastConnectedAt = prefs[getProfileKey(PROFILE_LAST_CONNECTED, profile)] ?: 0L,
@@ -2721,7 +2926,10 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
      */
     private fun workersMaximum(prefs: Preferences): Int {
         val profile = selectedProfile(prefs)
-        val maximum = WorkerCountPolicy.maximum(prefs[getProfileKey(VK_AUTH_MODE, profile)] == CsqttConstants.VkAuth.MODE_AUTO_JS)
+        val maximum = WorkerCountPolicy.maximum(
+            if (callsFixed(prefs, profile)) wayOf(prefs, profile) == VkAccess.Around
+            else prefs[getProfileKey(VK_AUTH_MODE, profile)] == CsqttConstants.VkAuth.MODE_AUTO_JS,
+        )
         return prefs[getProfileKey(SUBSCRIPTION_POWER, profile)]
             ?.takeIf { it in 10..100 }
             ?.coerceAtMost(maximum)
@@ -2792,7 +3000,7 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
     /** The creds mode of the selected profile's way ([VkAccess.of]): `auto_js` for «Свой звонок», `account` for «По хешам». */
     val vkAuthMode: Flow<String> = dataStore.data.map { prefs ->
         val profile = selectedProfile(prefs)
-        VkAccess.of(prefs[getProfileKey(VK_HASH_MODE, profile)], prefs[getProfileKey(VK_AUTH_MODE, profile)]).authMode
+        wayOf(prefs, profile).authMode
     }
     val obfsMode: Flow<String> = dataStore.data.map { prefs ->
         val profile = selectedProfile(prefs)
@@ -2872,7 +3080,7 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
 
     val vkHashMode: Flow<String> = dataStore.data.map { prefs ->
         val profile = selectedProfile(prefs)
-        val mode = prefs[getProfileKey(VK_HASH_MODE, profile)]
+        val mode = if (callsFixed(prefs, profile)) wayOf(prefs, profile).hashMode else prefs[getProfileKey(VK_HASH_MODE, profile)]
         when (mode) {
             CsqttConstants.VkAutoHash.MODE_AUTO_JS ->
                 CsqttConstants.VkAutoHash.MODE_AUTO_JS
@@ -2883,8 +3091,43 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
     /** «Звонки»: the way the selected profile's two keys are ([VkAccess.of]). */
     internal val vkAccess: Flow<VkAccess> = dataStore.data.map { prefs ->
         val profile = selectedProfile(prefs)
-        VkAccess.of(prefs[getProfileKey(VK_HASH_MODE, profile)], prefs[getProfileKey(VK_AUTH_MODE, profile)])
+        wayOf(prefs, profile)
     }.distinctUntilChanged()
+
+    /** The owner's «Потоки» for a run of the selected profile: a total within its subscription's power, 0 — «Динамически»; null — the user's. */
+    internal val ownerStreams: Flow<Int?> = dataStore.data.map { prefs ->
+        val profile = selectedProfile(prefs)
+        clientSetOf(prefs, profile).streams?.let { total ->
+            OwnerStreams.capped(total, prefs[getProfileKey(SUBSCRIPTION_POWER, profile)]?.takeIf { it in 10..100 } ?: CsqttConstants.Tunnel.MAX_WORKERS)
+        }
+    }.distinctUntilChanged()
+
+    /** What of the selected profile's settings the owner fixed, for the screens ([fixedOf]). */
+    internal val fixedSettings: Flow<FixedSettings> = dataStore.data.map { prefs -> fixedOf(prefs, selectedProfile(prefs)) }.distinctUntilChanged()
+
+    /** The user's additions to the owner's forced rule of the selected profile. */
+    internal val forcedAdditions: Flow<ForcedAdditions> = dataStore.data.map { prefs -> forcedAdditionsOf(prefs, selectedProfile(prefs)) }.distinctUntilChanged()
+
+    internal suspend fun saveForcedAdditions(change: (ForcedAdditions) -> ForcedAdditions) {
+        dataStore.edit { prefs ->
+            val profile = selectedProfile(prefs)
+            prefs[getProfileKey(FORCED_ADDITIONS, profile)] = change(forcedAdditionsOf(prefs, profile)).toJson()
+        }
+    }
+
+    /**
+     * [noteClientSetKeys] of a run's server on the selected profile, while the profile is still of that server: the run
+     * started from [sourceLink], null — from an own server's fields.
+     */
+    internal suspend fun saveClientSet(set: ClientSet?, sourceLink: String?) {
+        dataStore.edit { prefs ->
+            val profile = selectedProfile(prefs)
+            val link = prefs[getProfileKey(CSQTT_LINK, profile)].orEmpty().takeIf { prefs[getProfileKey(CSQTT_LINK_MODE, profile)] == true }
+            if ((link == null) != (sourceLink == null)) return@edit
+            if (link != null && sourceLink != null && linkServer(link) != linkServer(sourceLink)) return@edit
+            noteClientSetKeys(prefs, profile, set)
+        }
+    }
 
     /** «Авторизация» of the selected profile; «Авто» when none is stored. */
     internal val vkIdentity: Flow<VkIdentity> = dataStore.data.map { prefs ->
@@ -2992,8 +3235,8 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
             whitelistApps = apps(WHITELIST_APPS),
             excludedApps = apps(EXCLUDED_APPS),
             allApps = prefs[getProfileKey(APP_ROUTING_ALL, profile)] ?: false,
-            lanBypass = prefs[getProfileKey(LAN_BYPASS, profile)] ?: true,
-            dnsOverride = prefs[getProfileKey(DNS_OVERRIDE, profile)].orEmpty(),
+            lanBypass = lanBypassOf(prefs, profile),
+            dnsOverride = dnsOverrideOf(prefs, profile),
             ipsWhitelist = ipsWhite,
             ips = prefs[getProfileKey(if (ipsWhite) DIRECT_IPS_WHITE else DIRECT_IPS_BLACK, profile)].orEmpty(),
             mtu = VpnMtu.effective(prefs[getProfileKey(VPN_MTU, profile)]),
@@ -3001,10 +3244,10 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
     }.distinctUntilChanged()
 
     /** «Локальная сеть напрямую» (M-64): ON when absent. */
-    val lanBypass: Flow<Boolean> = dataStore.data.map { prefs -> prefs[getProfileKey(LAN_BYPASS, selectedProfile(prefs))] ?: true }
+    val lanBypass: Flow<Boolean> = dataStore.data.map { prefs -> lanBypassOf(prefs, selectedProfile(prefs)) }
 
     /** «DNS» (M-67 / D26): 1–2 IPv4 addresses in place of the server's; empty = «С сервера». */
-    val dnsOverride: Flow<String> = dataStore.data.map { prefs -> prefs[getProfileKey(DNS_OVERRIDE, selectedProfile(prefs))].orEmpty() }
+    val dnsOverride: Flow<String> = dataStore.data.map { prefs -> dnsOverrideOf(prefs, selectedProfile(prefs)) }
 
     val appRoutingAll: Flow<Boolean> = dataStore.data.map { prefs ->
         prefs[getProfileKey(APP_ROUTING_ALL, selectedProfile(prefs))] ?: false
@@ -3315,6 +3558,12 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
         )
     }
 
+    /** The sign-in to the VPS [profile]'s server is on (item 45); null: no record of it, or one that lacks what it signs in with. */
+    internal suspend fun panelVpsAccess(profile: Int): VpsAccess? {
+        val vps = linkedVps(dataStore.data.first(), profile) ?: return null
+        return vpsAccess(vps)?.takeIf { it.host.isNotBlank() && it.login.isNotBlank() && (if (it.byKey) it.privateKey else it.password).isNotEmpty() }
+    }
+
     /**
      * «Проверить сервер» stores the form whole, in one write (never a field at a time): into record [index], or with
      * null into a new record (freeVpsIndex). Returns the record's index; null when a new one found no free slot.
@@ -3439,15 +3688,18 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
 
     /**
      * A profile from a device a swgPanel gave this phone ([link], built from the panel's answer), into [target] (the profile
-     * already made from that server, or a new one), tied to VPS [vps] and to [ref]. Its name: [name]. Null with no room.
+     * already made from that server, or a new one), tied to VPS [vps] and to [ref]. A new one is called [name]; [target] keeps
+     * its own where the user gave it or [name] is empty. Null with no room.
      */
     internal suspend fun saveSwgProfile(link: String, target: Int?, name: String, vps: Int, ref: SwgRef): Pair<Int, String>? {
         var written: Pair<Int, String>? = null
         dataStore.edit { prefs ->
             // a new profile's name made free among the profiles, as a read-back's is: a second server of one VPS (the review's O19)
-            val profile = importLinkKeys(prefs, link, target, if (target == null) freeProfileName(prefs, name, -1) else name) ?: return@edit
+            val profile = importLinkKeys(prefs, link, target, if (target == null) freeProfileName(prefs, name, -1) else "") ?: return@edit
             prefs[getProfileKey(SWG_REF, profile)] = ref.encode()
             prefs[getProfileKey(VPS_REF, profile)] = vps
+            // (by [name] too: the link it was just written from has it as its title, not yet made free among the profiles)
+            if (target != null && name.isNotEmpty()) followTitleKeys(prefs, vps, listOf(profile), name, name)
             written = profile to profileDisplayName(prefs, profile)
         }
         return written
@@ -3526,13 +3778,23 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
     }
 
     /**
-     * The name a new profile for a server of VPS [vps] is given ([recordFromReadBack]: the VPS's own name, else its address,
+     * The name a new profile for a server of VPS [vps] is given ([recordFromReadBack]: the server's [title], else the VPS's own name, else its address,
      * made free among the profiles — «Хельсинки», «Хельсинки 2»): what «Создать новый»'s «Будет» names.
      */
-    internal suspend fun newServerProfileName(vps: Int): String = withContext(Dispatchers.IO) {
+    internal suspend fun newServerProfileName(vps: Int, title: String = ""): String = withContext(Dispatchers.IO) {
         val prefs = dataStore.data.first()
-        val vpsName = prefs[getProfileKey(DEPLOY_SERVER_NAME, vps)]?.trim().orEmpty().ifEmpty { prefs[getProfileKey(DEPLOY_IP, vps)].orEmpty().trim() }
-        if (vpsName.isEmpty()) "" else freeProfileName(prefs, vpsName, -1)
+        val name = title.ifEmpty { vpsNameOf(prefs, vps) }
+        if (name.isEmpty()) "" else freeProfileName(prefs, name, -1)
+    }
+
+    /** What the profiles that will follow a server's «Переименовать» are called now ([titleFollowers]). */
+    internal suspend fun titleFollowerNames(vps: Int, profiles: List<Int>, was: String): List<String> = withContext(Dispatchers.IO) {
+        val prefs = dataStore.data.first()
+        titleFollowers(prefs, vps, profiles, was).map { profileDisplayName(prefs, it) }
+    }
+
+    internal suspend fun followTitle(vps: Int, profiles: List<Int>, was: String, title: String) {
+        dataStore.edit { prefs -> followTitleKeys(prefs, vps, profiles, was, title) }
     }
 
     /** A server's connection read back from VPS [vps] into a profile ([recordFromReadBack]). */
@@ -3905,17 +4167,22 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
 
     /** The form's address — and its port, when the two were typed as one («203.0.113.5:46000»). */
     suspend fun saveFormAddress(peer: String, port: Int?, epoch: Int) = editForm(linkForm = false, epoch) { profile ->
+        if (this[getProfileKey(PEER, profile)] != peer || (port != null && port != (this[getProfileKey(SERVER_PEER_PORT, profile)] ?: CsqttConstants.Network.DEFAULT_SERVER_PEER_PORT))) dropOwnersKeys(this, profile)
         this[getProfileKey(PEER, profile)] = peer
         if (port != null && port in 1..65535) this[getProfileKey(SERVER_PEER_PORT, profile)] = port
     }
 
     suspend fun saveFormPort(port: Int, epoch: Int) = editForm(linkForm = false, epoch) { profile ->
-        if (port in 1..65535) this[getProfileKey(SERVER_PEER_PORT, profile)] = port
+        if (port !in 1..65535) return@editForm
+        if (port != (this[getProfileKey(SERVER_PEER_PORT, profile)] ?: CsqttConstants.Network.DEFAULT_SERVER_PEER_PORT)) dropOwnersKeys(this, profile)
+        this[getProfileKey(SERVER_PEER_PORT, profile)] = port
     }
 
     /** The form's password: one the server can take, or nothing is written (M-99); a field never erases a stored one. */
     suspend fun saveFormPassword(password: String, epoch: Int) = editForm(linkForm = false, epoch) { profile ->
-        if (isValidTunnelPassword(password)) putConnectionPassword(this, profile, password)
+        if (!isValidTunnelPassword(password)) return@editForm
+        if (this[getProfileKey(CONNECTION_PASSWORD_LOCAL, profile)] != password) dropOwnersKeys(this, profile)
+        putConnectionPassword(this, profile, password)
     }
 
     /**
@@ -3992,6 +4259,88 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
     val autoPauseOnWifi: Flow<Boolean> = dataStore.data.map { prefs ->
         prefs[AUTO_PAUSE_ON_WIFI] ?: false
     }
+    /** «Подключаться после перезагрузки» (item 48): off until the user turns it on. */
+    val connectAfterRestart: Flow<Boolean> = dataStore.data.map { it[CONNECT_AFTER_RESTART] ?: false }.distinctUntilChanged()
+
+    suspend fun saveConnectAfterRestart(on: Boolean) {
+        dataStore.edit { it[CONNECT_AFTER_RESTART] = on }
+    }
+
+    /** «Только прокси» (card p3-proxy-run): off until the user turns it on. */
+    val proxyMode: Flow<Boolean> = dataStore.data.map { it[PROXY_MODE] ?: false }.distinctUntilChanged()
+
+    internal suspend fun proxyAccess(): ProxyAccess? = readProxy(dataStore.data.first(), secureStore::decrypt)
+
+    /** [proxyAccess] as it changes, for «Настройки»; read again only when one of its three keys did. */
+    internal val proxyNow: Flow<ProxyAccess?> = dataStore.data.distinctUntilChanged { was, now ->
+        was[PROXY_MODE] == now[PROXY_MODE] && was[PROXY_PORT] == now[PROXY_PORT] && was[PROXY_PASSWORD] == now[PROXY_PASSWORD]
+    }.map { readProxy(it, secureStore::decrypt) }
+
+    internal suspend fun saveNewProxyPassword() {
+        dataStore.edit { renewProxyPassword(it, secureStore::encrypt) }
+    }
+
+    internal suspend fun saveProxyMode(on: Boolean) {
+        dataStore.edit { writeProxyMode(it, on, secureStore::encrypt, secureStore::decrypt) }
+    }
+
+    internal suspend fun saveProxyPort(port: Int) {
+        dataStore.edit { it[PROXY_PORT] = port }
+    }
+
+    /** «Раздать VPN» (card p3-share-helper): offered, and ended after 5 minutes with nobody connected. */
+    val shareEnabled: Flow<Boolean> = dataStore.data.map { it[SHARE_ENABLED] ?: true }.distinctUntilChanged()
+    val shareStopWhenIdle: Flow<Boolean> = dataStore.data.map { it[SHARE_STOP_WHEN_IDLE] ?: true }.distinctUntilChanged()
+    internal val shareKeyKept: Flow<Boolean> = dataStore.data.map { it[SHARE_KEY] != null }.distinctUntilChanged()
+
+    suspend fun saveShareEnabled(enabled: Boolean) {
+        dataStore.edit { it[SHARE_ENABLED] = enabled }
+    }
+
+    suspend fun saveShareStopWhenIdle(stops: Boolean) {
+        dataStore.edit { it[SHARE_STOP_WHEN_IDLE] = stops }
+    }
+
+    /** The pairing's key, or null: never paired, forgotten by the phone, or not readable any more. */
+    internal suspend fun shareKey(): String? = secureStore.decrypt(dataStore.data.first()[SHARE_KEY])
+
+    internal suspend fun saveShareKey(key: String?) {
+        dataStore.edit { prefs ->
+            if (key != null) prefs[SHARE_KEY] = secureStore.encrypt(key) else {
+                prefs.remove(SHARE_KEY)
+                prefs.remove(SHARE_WIFIS)
+            }
+        }
+    }
+
+    /** The Wi-Fi networks where the helper has been started ([wifiMark]). */
+    internal suspend fun isShareWifi(mark: String): Boolean = mark in dataStore.data.first()[SHARE_WIFIS].orEmpty()
+
+    internal suspend fun keepShareWifi(mark: String) {
+        if (!isShareWifi(mark)) dataStore.edit { it[SHARE_WIFIS] = it[SHARE_WIFIS].orEmpty() + mark }
+    }
+
+    internal suspend fun forgetShareWifi(mark: String) {
+        if (isShareWifi(mark)) dataStore.edit { it[SHARE_WIFIS] = it[SHARE_WIFIS].orEmpty() - mark }
+    }
+
+    /** Typed once for the QR code; encrypted, and in no copy of the settings. */
+    internal val shareNet: Flow<TypedNet> = dataStore.data.map { it[SHARE_NET] }.distinctUntilChanged().map { kept ->
+        TypedNet(secureStore.decrypt(kept)?.split('\n', limit = 2)?.takeIf { it.size == 2 }?.let { ShareNet(it[0], it[1]) })
+    }
+
+    internal suspend fun saveShareNet(net: ShareNet?) {
+        dataStore.edit { prefs -> if (net == null) prefs.remove(SHARE_NET) else prefs[SHARE_NET] = secureStore.encrypt(net.name + "\n" + net.password) }
+    }
+
+    /** A hotspot csqtt started may be on; nothing after a restart of the phone, which ends every hotspot. */
+    internal suspend fun shareHotspotOn(): Boolean = dataStore.data.first()[SHARE_HOTSPOT_BOOT]?.let { it == bootCount() } == true
+
+    internal suspend fun saveShareHotspotOn(on: Boolean) {
+        val boot = if (on) bootCount() else null
+        dataStore.edit { prefs -> if (boot == null) prefs.remove(SHARE_HOTSPOT_BOOT) else prefs[SHARE_HOTSPOT_BOOT] = boot }
+    }
+
     /** The switch, the two lists and what any other network gets (P3 B6a-2). */
     internal val wifiRules: Flow<WifiRules> = dataStore.data.map { readWifiRules(it) }.distinctUntilChanged()
 
@@ -4079,14 +4428,15 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
             prefs[TUNNEL_WAS_RUNNING] = running
             if (boot != null) prefs[TUNNEL_WAS_RUNNING_BOOT] = boot else prefs.remove(TUNNEL_WAS_RUNNING_BOOT)
             if (update != null) prefs[TUNNEL_WAS_RUNNING_UPDATE] = update else prefs.remove(TUNNEL_WAS_RUNNING_UPDATE)
+            if (running) prefs[TUNNEL_WAS_RUNNING_AT] = System.currentTimeMillis() else prefs.remove(TUNNEL_WAS_RUNNING_AT)
         }
     }
 
-    /** B5f: the run's flag, and the boot count and install time it was set with (null: none recorded). */
-    internal data class WasRunning(val running: Boolean, val boot: Int?, val update: Long?)
+    /** B5f: the run's flag, and the boot count, install time and clock it was set with (null: none recorded). */
+    internal data class WasRunning(val running: Boolean, val boot: Int?, val update: Long?, val at: Long?)
 
     internal suspend fun tunnelWasRunningState(): WasRunning = dataStore.data.first().let {
-        WasRunning(it[TUNNEL_WAS_RUNNING] ?: false, it[TUNNEL_WAS_RUNNING_BOOT], it[TUNNEL_WAS_RUNNING_UPDATE])
+        WasRunning(it[TUNNEL_WAS_RUNNING] ?: false, it[TUNNEL_WAS_RUNNING_BOOT], it[TUNNEL_WAS_RUNNING_UPDATE], it[TUNNEL_WAS_RUNNING_AT])
     }
 
     /** The app's install time (it changes with every update), or null. */
@@ -4217,12 +4567,12 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
     }
 
     /** B5h1: [cause] stays until the next start, so «Подключение» shows it after process death too. */
-    suspend fun saveLastStopCause(cause: String) {
-        dataStore.edit { it[LAST_STOP_CAUSE] = cause }
+    suspend fun saveLastStopCause(cause: String, profile: Int) {
+        dataStore.edit { noteStopKeys(it, cause, profile) }
     }
 
     suspend fun clearLastStopCause() {
-        dataStore.edit { it.remove(LAST_STOP_CAUSE) }
+        dataStore.edit { noteStopKeys(it, null, -1) }
     }
 
     /** The run is on [profile] from now: a start, the switch onto it, a pick while paused on Wi-Fi. */
@@ -4337,6 +4687,18 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
         }
     }
 
+    /** Card p3-create-links: a link «Создать ссылку» made, into the connection it was asked for ([addCallLinkKeys]). */
+    internal suspend fun addCallLink(link: String, epoch: Int): Boolean {
+        var kept = false
+        dataStore.edit { prefs -> kept = addCallLinkKeys(prefs, selectedProfile(prefs), link, epoch) }
+        return kept
+    }
+
+    /** «Ссылки на звонки» saved: [saveCallLinksKeys]. */
+    internal suspend fun saveCallLinks(links: List<String>, seen: Set<String>) {
+        dataStore.edit { prefs -> saveCallLinksKeys(prefs, selectedProfile(prefs), links, seen) }
+    }
+
     suspend fun saveExcludedApps(packages: String) {
         dataStore.edit { prefs ->
             val profile = selectedProfile(prefs)
@@ -4420,7 +4782,12 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
 
     /** «Провайдер» (card p3-dion): the user picked [provider] for the selected profile — it holds until «Как на сервере». */
     internal suspend fun saveProvider(provider: String) {
-        dataStore.edit { prefs -> prefs[getProfileKey(PROV_USER, selectedProfile(prefs))] = Provider.of(provider) }
+        dataStore.edit { prefs ->
+            val profile = selectedProfile(prefs)
+            prefs[getProfileKey(PROV_USER, profile)] = Provider.of(provider)
+            // under the owner's lock only the failure screen picks: it holds until the owner sends another (card p3-controls-app)
+            if (clientSetOf(prefs, profile).prov != null) leaveFixed(prefs, profile, FIXED_PROV, left = true)
+        }
     }
 
     /** «Как на сервере» of «Провайдер» (card p3-dion): the pick goes, the profile follows its server's provider again. */
@@ -4650,12 +5017,45 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
         }
     }
 
+    /**
+     * A token the account [key] plans a call with (card p3-vk-link): the Calls site's, minted from its cookies, whose rotated
+     * ones are kept as [freshVkToken] keeps them; a pasted token is used as it is. The Calls site saying «not signed in» does
+     * not mark the account: the ordinary mint is asked, and its answer decides. Null: the account is signed in, and the Calls
+     * site gives it no token.
+     */
+    internal suspend fun callsVkToken(key: String): FreshToken? = withContext(Dispatchers.IO) {
+        val cookies = VkAccounts.cookies(dataStore.data.first()[VK_ACCOUNTS].orEmpty(), key, secureStore::decrypt)
+        if (cookies.isEmpty()) return@withContext freshVkToken(key)
+        when (val mint = VkWebToken.mint(cookies, VkWebToken.App.Calls)) {
+            is VkWebToken.Mint.Minted -> {
+                dataStore.edit { prefs ->
+                    val now = prefs[VK_ACCOUNTS].orEmpty()
+                    val stored = VkAccounts.cookies(now, key, secureStore::decrypt).ifEmpty { return@edit }
+                    prefs[VK_ACCOUNTS] = VkAccounts.rotated(now, key, secureStore.encrypt(VkWebToken.merge(stored, mint.setCookies)))
+                }
+                FreshToken.Minted(mint.token)
+            }
+            is VkWebToken.Mint.Refused -> freshVkToken(key).takeIf { it !is FreshToken.Minted }
+            is VkWebToken.Mint.Failed -> FreshToken.Unavailable(mint.reason)
+        }
+    }
+
     /** «Аккаунт VK сервера»: [profile]'s panel and the certificate it is trusted with; null for a profile that holds none. */
     internal suspend fun serverPanelWithCert(profile: Int): Pair<ServerPanel, SubscriptionCertRecord?>? = withContext(Dispatchers.IO) {
         val prefs = dataStore.data.first()
         val panel = serverPanelOf(prefs, profile) { holder -> readSecret(prefs, SERVER_WEB_PASSWORD_ENCRYPTED, SERVER_WEB_PASSWORD, holder) }
             ?: return@withContext null
         panel to decodePanelCert(prefs[getProfileKey(SERVER_PANEL_CERT, profile)])
+    }
+
+    /** Whether each of these profiles' panels listens on its server's 127.0.0.1 alone, as a check of the server found it. */
+    internal suspend fun savePanelsLocal(found: Map<Int, Boolean>) {
+        dataStore.edit { prefs ->
+            for ((profile, local) in found) {
+                val key = getProfileKey(SERVER_PANEL_LOCAL, profile)
+                if (local) prefs[key] = true else prefs.remove(key)
+            }
+        }
     }
 
     /** A leaf the panel of [profile] was first trusted with on use (B5c1): kept, unless one is recorded already. */
@@ -4698,6 +5098,15 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
             prefs[SERVER_LOGINS] = ServerLoginsCache.write(
                 prefs[SERVER_LOGINS], peer, password, json, secureStore::encrypt, System.currentTimeMillis() / 1000,
             )
+        }
+    }
+
+    /** Card p3-dns-word: what [peer]'s server said to a run of [password] of the way through DNS, kept for the next «С сервера». */
+    internal suspend fun saveServerDnsWord(peer: String, password: String, closed: Boolean) {
+        dataStore.edit { prefs ->
+            ServerLoginsCache.told(
+                prefs[SERVER_LOGINS], peer, password, closed, secureStore::encrypt, secureStore::decrypt, System.currentTimeMillis() / 1000,
+            )?.let { prefs[SERVER_LOGINS] = it }
         }
     }
 

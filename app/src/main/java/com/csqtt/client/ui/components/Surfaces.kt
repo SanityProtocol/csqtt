@@ -13,6 +13,7 @@ import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.selection.selectable
@@ -36,6 +37,7 @@ import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import com.csqtt.client.R
 import com.csqtt.client.ui.design.Csq
@@ -43,6 +45,7 @@ import com.csqtt.client.ui.design.Icons
 import com.csqtt.client.ui.design.Ink
 import com.csqtt.client.ui.design.Shape
 import com.csqtt.client.ui.design.Type
+import kotlin.math.roundToInt
 
 /** A card: the surface for one subject. [flush] holds a list of cells edge to edge. */
 @Composable
@@ -135,6 +138,22 @@ internal fun Chip(text: String, modifier: Modifier = Modifier, kind: ChipKind = 
     ) {
         if (dot) Box(Modifier.size(8.dp).background(ink, CircleShape))
         Text(text, style = if (small) Type.chipSmall else Type.chip, color = ink, maxLines = 1, overflow = TextOverflow.Ellipsis)
+    }
+}
+
+/**
+ * A number or a mark in a pill, at least [least] high and wide, in its middle. The least size is the Box's: a Text given one
+ * keeps its line at the top of it. [raise] lifts a mark that is drawn low in its line, in parts of the text's size.
+ */
+@Composable
+internal fun CountPill(text: String, ink: Color, ground: Color, least: Dp, modifier: Modifier = Modifier, edge: Color? = null, raise: Float = 0f) {
+    Box(
+        modifier.defaultMinSize(minWidth = least, minHeight = least).background(ground, Shape.pill)
+            .then(if (edge != null) Modifier.border(1.5.dp, edge, Shape.pill) else Modifier)
+            .padding(horizontal = 5.dp, vertical = if (edge != null) 1.dp else 0.dp),
+        contentAlignment = Alignment.Center,
+    ) {
+        Text(text, Modifier.offset { IntOffset(0, -(Type.badge.fontSize.toPx() * raise).roundToInt()) }, style = Type.badge, color = ink)
     }
 }
 

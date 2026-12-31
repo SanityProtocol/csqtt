@@ -30,6 +30,11 @@ impl Instant {
     pub(crate) fn saturating_duration_since(self, earlier: Self) -> Duration {
         self.0.saturating_sub(earlier.0)
     }
+
+    /// The clock in whole seconds, for a table that keeps its times in 32 bits.
+    pub(crate) fn secs(self) -> u32 {
+        self.0.as_secs() as u32
+    }
 }
 
 impl Add<Duration> for Instant {

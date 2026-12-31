@@ -21,9 +21,9 @@ address nothing listens on. Nothing else changes.
 | `--iface` / `--tun-addr` (iface, gw, /24 in dataplane, shard index, route index, address pool) | same consts, plus NEW users: tproxy/proxy-route iptables rules, KernelNetworking firewall rules, MSS purge, `OWNER_TUNNEL_IP` (.2), get_next_ip (.3–.250) | all follow swgpanel |
 | `--no-web` (headless) | same shape | same |
 | `--no-nat` (inert since 2.1.5) | **2.5 changes the HOST at start**: ip_forward, v6 forwarding, rp_filter all/default=2, default_qdisc=fq, tcp_congestion_control=bbr + 6 tcp sysctls, `modprobe tcp_bbr`, iptables FORWARD ACCEPT in/out, nat MASQUERADE `-s subnet ! -o iface`, ip6tables FORWARD, and deletes mangle TCPMSS rules on the subnet (2.6.0 lowers the MSS in its own code instead, with or without `--no-nat`: «TCP MSS clamp» below) | **meaningful again**: under `--no-nat` none of that runs — the node owns forwarding/NAT/firewall (as for 2.1). Only the per-iface `rp_filter=2` of its own TUN stays (scoped to the interface it creates). |
-| `--desired` reconcile loop | — | ported to the device-less entry; a removal/deactivation cuts live sessions as the stock web panel's delete/toggle do (`derived_keys.remove` + `drop_password_sessions`), then `refresh_credentials` |
+| `--desired` reconcile loop | — | ported to the device-less entry; `workers` and `device_limit` of a password are read too (absent: no stream limit, one device), a key's further addresses are in the store's `extra_ips`; a removal/deactivation cuts live sessions as the stock web panel's delete/toggle do (`derived_keys.remove` + `drop_password_sessions`), then `refresh_credentials` |
 | `--max-passwords` | 2.5 has NO password cap (the pool .3–.250 is the bound) | accepted, inert (every unit passes it) |
-| uplink source check (2.1.9-2) | **native**: `uplink_source_matches` on both write_ingress paths, with a drop counter | IPv4 as stock. Non-IPv4 uplink passes stock's check; under `--desired` it is dropped (parity with 2.1.9-2; our nodes carry no csqtt v6, the TUN has no v6 address). Pre-tunnel `InjectTun` path: stock has no check → ported. |
+| uplink source check (2.1.9-2) | **native**: `uplink_source_matches` on both write_ingress paths, with a drop counter | IPv4 as stock. Non-IPv4 uplink passes stock's check; under `--desired` it is dropped (parity with 2.1.9-2; our nodes carry no csqtt v6, the TUN has no v6 address). Pre-tunnel `InjectTun` path (the datagram that asked for the tunnel): stock has no check; ours goes through `write_ingress_packet` like every later datagram, so packet by packet and with its check. Do not bring stock's arm back. |
 | password-bound address / device borrow (2.1.9-2) | **native**: no devices at all; the address lives on the password (`passwords.ip`), access is by password alone | dropped |
 | Rebind, one config on several devices (2.1.9-3) | **native**: no device lock exists | dropped |
 | move-back hold, main password's first bind (2.1.9-4) | nothing moves, no device to bind | dropped |
@@ -52,6 +52,21 @@ address nothing listens on. Nothing else changes.
   keep it).
 - **Routing rules (M-16, M-56):** a rule the client would refuse (a bad package name, a list over 4096) is refused at
   save with the entry named; one stored before is sent without those entries, with one warning per rule.
+
+## 2.6.1: home networks behind a router (card p3-networks)
+- **`desired.json`, `nets` beside a password:** `["192.168.1.0/24"]`, the IPv4 networks behind that password's router; the first 8 entries are read. A value that is no
+  network, overlaps the server's own /24 or an earlier network is left out; the rest of the file applies. Without `--desired` there are none.
+- **Who carries:** a device whose program says `w1` in its `GETCONF` caps and has a device id (the core says it with `CSQTT_NETWORKS=1`; the app never
+  does). Of two such devices of a password the first keeps them while it is on; silent for 30 s, it gives way to one that is on.
+- **Dataplane:** a source other than the client's own address passes only from the device that carries that network and only towards the server's own /24;
+  a packet to a network goes to that device. A packet of the client's own address, or to the /24, is not looked up. The node routes the networks to the
+  TUN and puts its own tunnel address on what comes from its other interfaces.
+- **`<config dir>/networks.json`** (0600), for the node: `{"<password>": {"held": ["192.168.1.0/24"], "by": "10.66.67.5"}}`, `by` is empty while nobody carries, and while the
+  device that carries is silent for 30 s, though the networks still go to it.
+  Removed at the start before the TUN is there, written at once (`{}` without networks), when it changes and when it is gone.
+  That it is there says the server can: whoever puts an older program in its place removes it, after this server has stopped (a running one puts it back).
+- **`NETWORKS:{"version":1,"to":["192.168.1.0/24"],"from":"10.66.67.0/24"}`**, one line, tells the router its networks, the same again every minute; `to` is empty when
+  it carries nothing. The core passes it on as the event `NETWORKS`.
 
 ## Node (swg-noded) consequences
 - `_csqtt_read_store` selects `device_id` FROM passwords + reads `devices`: a 2.5 store has neither → the query fails

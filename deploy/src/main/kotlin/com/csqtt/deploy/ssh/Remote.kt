@@ -135,8 +135,10 @@ object Uploads {
     private val PATH = Regex("/(tmp|var/tmp)/tmp\\.[A-Za-z0-9]+")
 
     /**
-     * A fresh private directory, in /tmp unless /tmp lacks room for [needBytes] twice over (plus 1 MiB): a full tmpfs
-     * /tmp (Debian 13's, Fedora's and Arch's default) still lets mktemp make a directory, and only the write would fail.
+     * A fresh private directory, in /tmp unless /tmp lacks room for [needBytes] twice over (plus 1 MiB) and /var/tmp has more:
+     * a full tmpfs /tmp (Debian 13's, Fedora's and Arch's default) still lets mktemp make a directory, and only the write
+     * would fail. Where df tells both and neither has room for the bytes even once, that is said now, before any byte goes
+     * (2.6.1 item 13): a 17 MB core would otherwise cross the link to fail at its end.
      */
     fun privateDir(remote: Remote, needBytes: Long = 0): String {
         for (parent in parentsByRoom(remote, needBytes)) {
@@ -152,9 +154,50 @@ object Uploads {
         val df = runCatching { remote.exec(RemoteCommand.of("env", "LC_ALL=C", "df", "-Pk", "/tmp", "/var/tmp"), null, DEADLINE) }.getOrNull()
         // df prints its rows in the order asked, after its header (and after anything an rc file printed)
         val rows = df?.stdoutText?.lines()?.dropWhile { !it.startsWith("Filesystem") }?.drop(1)?.filter { it.isNotBlank() }.orEmpty()
-        val tmpFreeKb = rows.firstOrNull()?.trim()?.split(Regex("\\s+"))?.getOrNull(3)?.toLongOrNull()
+        val (tmpFreeKb, varFreeKb) = List(2) { rows.getOrNull(it)?.trim()?.split(Regex("\\s+"))?.getOrNull(3)?.toLongOrNull() }
+        if (tmpFreeKb != null && varFreeKb != null && maxOf(tmpFreeKb, varFreeKb) < (needBytes + 1023) / 1024) {
+            throw SshError(SshFailure.OTHER, "no room for the upload: /tmp has ${tmpFreeKb / 1024} MB free, /var/tmp ${varFreeKb / 1024} MB, " +
+                "${(needBytes + 1048575) / 1048576} MB needed")
+        }
         val needKb = needBytes / 1024 * 2 + 1024
-        return if (tmpFreeKb != null && tmpFreeKb < needKb) listOf("/var/tmp", "/tmp") else listOf("/tmp", "/var/tmp")
+        return if (tmpFreeKb != null && tmpFreeKb < needKb && (varFreeKb == null || varFreeKb > tmpFreeKb)) listOf("/var/tmp", "/tmp")
+        else listOf("/tmp", "/var/tmp")
+    }
+
+    /** The box's own fetch: curl where there is one, else wget (BusyBox's on Alpine), each bounded; the sha checked there. */
+    private val FETCH = """
+        PATH=/usr/sbin:/usr/bin:/sbin:/bin:${'$'}PATH
+        f=${'$'}2.part
+        if command -v curl >/dev/null 2>&1; then
+        	curl -fsSL --connect-timeout 15 --max-time 180 --speed-limit 102400 --speed-time 20 --retry 2 --retry-max-time 60 -o "${'$'}f" "${'$'}1" || exit ${'$'}?
+        elif command -v wget >/dev/null 2>&1; then
+        	wget -q -t 2 -T 20 -O "${'$'}f" "${'$'}1" || exit ${'$'}?
+        else
+        	echo "neither curl nor wget is on the box" >&2
+        	exit 127
+        fi
+        s=${'$'}(sha256sum "${'$'}f" | cut -d' ' -f1)
+        [ "${'$'}s" = "${'$'}3" ] || { echo "the file fetched has sha256 ${'$'}s, not ${'$'}3" >&2; exit 1; }
+        mv -f "${'$'}f" "${'$'}2"
+    """.trimIndent() + "\n"
+
+    /**
+     * The box fetches [url] into [path] (inside a privateDir) itself, as the login user, and checks its sha256 there against
+     * [sha256] (2.6.1 item 13). Null when the file is there whole; else why not, in the fetch's own words — the caller uploads
+     * it then. A fetch past its bound (BusyBox wget has no total time) is such a failure; the link's own errors are thrown as
+     * SshError, as any exec's: the upload would meet them too.
+     */
+    fun fetchFile(remote: Remote, path: String, url: String, sha256: String, deadlineMs: Long = 240_000): String? {
+        val got = try {
+            remote.exec(RemoteCommand.of("/bin/sh", "-s", url, path, sha256), FETCH.toByteArray(), deadlineMs)
+        } catch (error: SshError) {
+            // (a stray wget writes on into its .part, never into [path], and goes with the directory)
+            if (error.kind == SshFailure.TIMEOUT) return error.detail
+            throw error
+        }
+        if (got.exitStatus == 0) return null
+        val said = got.stderr.lines().map { it.trim() }.lastOrNull { it.isNotEmpty() }
+        return (said ?: "the fetch ended with exit ${got.exitStatus}").take(300)
     }
 
     /** Writes [bytes] to [path] (inside a privateDir) and checks its sha256 there. A large file: ~10 MB at the link's speed. */
@@ -174,8 +217,8 @@ object Uploads {
         }
     }
 
-    fun removeDir(remote: Remote, dir: String) {
-        if (PATH.matches(dir)) runCatching { remote.exec(RemoteCommand.of("rm", "-rf", dir), null, DEADLINE) }
-    }
+    /** False when it could not be asked or failed (a link gone): the directory may still be there. */
+    fun removeDir(remote: Remote, dir: String): Boolean =
+        PATH.matches(dir) && runCatching { remote.exec(RemoteCommand.of("rm", "-rf", dir), null, DEADLINE).exitStatus == 0 }.getOrDefault(false)
 }
 

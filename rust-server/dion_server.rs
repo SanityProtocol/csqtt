@@ -25,8 +25,8 @@ use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use std::sync::{Arc, Mutex as StdMutex};
 
-const SEALED_FILE: &str = "dion-account.sealed";
-const AAD: &[u8] = b"csqtt dion account";
+pub(crate) const SEALED_FILE: &str = "dion-account.sealed";
+pub(crate) const AAD: &[u8] = b"csqtt dion account";
 /// A login is handed out until Dion's own end less this (VK's margin).
 const END_MARGIN_SECS: u64 = 30 * 60;
 /// A login whose username names no end lives this long (D-M2: 12.00 h).
@@ -68,13 +68,27 @@ pub struct Status {
 pub enum Fail {
     Refused(Refusal),
     NoAnswer(String),
+    /// No answer to a room's creation, which is sent once: the room may exist (card p3-keeper-again)
+    Lost(String),
 }
 
 impl std::fmt::Display for Fail {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Refused(refusal) => write!(formatter, "{refusal}"),
-            Self::NoAnswer(detail) => write!(formatter, "Dion не отвечает ({detail})"),
+            Self::NoAnswer(detail) | Self::Lost(detail) => write!(formatter, "Dion не отвечает ({detail})"),
+        }
+    }
+}
+
+impl Fail {
+    /// The reason as one word, for whoever words it himself (the swg panel's `made_link`, csqttPanel's button).
+    pub fn why(&self) -> &'static str {
+        match self {
+            Self::NoAnswer(_) | Self::Lost(_) => "no_answer",
+            Self::Refused(Refusal::Limited(_)) => "wait",
+            Self::Refused(Refusal::SessionLost(_)) => "sign_in",
+            Self::Refused(_) => "refused",
         }
     }
 }
@@ -91,6 +105,8 @@ pub struct Dion {
     account: StdMutex<Option<Account>>,
     /// One refresh at a time (the refresh token rotates)
     refreshing: tokio::sync::Mutex<()>,
+    /// One hand at a time on the server's room (the store's `dion_room`): the keeper's look, the owner's «Новая комната Dion»
+    pub(crate) rooms: tokio::sync::Mutex<()>,
     unwritten: StdMutex<bool>,
     gate: Gate,
     /// When Dion last refused one of the server's guests (None: guests work, or none was tried)
@@ -117,6 +133,7 @@ impl Dion {
             http,
             account: StdMutex::new(account),
             refreshing: tokio::sync::Mutex::new(()),
+            rooms: tokio::sync::Mutex::new(()),
             unwritten: StdMutex::new(false),
             gate: Gate::default(),
             guests_closed: StdMutex::new(None),
@@ -269,14 +286,17 @@ impl Dion {
         }
     }
 
-    /// A new regular room (the keeper's: one writer of the room): a generated slug, then the room on it. The creation is
+    /// A new regular room (whoever keeps it as the server's holds [Self::rooms]): a generated slug, then the room on it. The creation is
     /// sent once, with no retry inside it (VBridge's rule too); a lost answer leaves that room unknown, and the next pass
     /// makes another — one more empty room in the account's list (the review's F12, rare: the request reached Dion).
     pub async fn room_made(&self) -> Result<String, Fail> {
         let access = self.access().await?;
         let reply = self.call(&dion::slug_generate(&access)).await?;
         let slug = dion::slug_of(&reply.body, reply.status)?;
-        let reply = self.call_once(&dion::room_create(&slug, &access)).await?;
+        let reply = self.call_once(&dion::room_create(&slug, &access)).await.map_err(|fail| match fail {
+            Fail::NoAnswer(detail) => Fail::Lost(detail),
+            fail => fail,
+        })?;
         dion::created(&reply.body, reply.status, &slug)?;
         eprintln!("[DION SERVER] Комната Dion сервера создана");
         Ok(slug)
@@ -308,7 +328,7 @@ impl Dion {
                 }
             }
             Err(Fail::NoAnswer(_)) => *crate::lock_unpoison(&self.unanswered_until) = now_secs() + REST_AFTER_NO_ANSWER_SECS,
-            Err(Fail::Refused(_)) => {}
+            Err(Fail::Refused(_) | Fail::Lost(_)) => {}
         }
         result
     }
@@ -528,7 +548,7 @@ pub(crate) mod tests {
         *crate::lock_unpoison(&dion.account) = Some(Account { access, refresh, refused: String::new() });
         assert_eq!(dion.room_made().await.unwrap(), "made-slug1");
         script.dion_answer("/conference/v1/events", None);
-        assert!(matches!(dion.room_made().await, Err(Fail::NoAnswer(_))));
+        assert!(matches!(dion.room_made().await, Err(Fail::Lost(_))));
         assert_eq!(script.dion_steps("/conference/v1/events"), 2, "the lost creation is not repeated");
     }
 }

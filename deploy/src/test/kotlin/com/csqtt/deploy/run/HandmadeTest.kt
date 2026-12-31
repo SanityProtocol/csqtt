@@ -605,15 +605,16 @@ class HandmadeTest {
         // an older build than the app's cannot read its store (--read-store came with 2.6.0): its own tidy, restart and start keep
         // the line, so only the runs that read with the app's own core say it (the card's review F1)
         val carriedCore = setOf(Action.UPDATE, Action.REPAIR, Action.RESTORE)
-        for ((inv, said) in listOf(inventory(unit("vkcard"), withKey, exe("vkcard", sha)) to starts,
+        // the app's own build may be a later one than the server's
+        for (carried in listOf(Version(2, 6, 0), Version(2, 6, 1))) for ((inv, said) in listOf(inventory(unit("vkcard"), withKey, exe("vkcard", sha)) to starts,
             inventory(unit("vkcard"), store("vkcard", "csqtt.db,env,manifest.json"), exe("vkcard", sha)) to emptySet(),
             inventory(unit("vkcard"), withKey, exe("vkcard", sha, label = "v2.5.3", startup = "2.5.3")) to carriedCore)) {
             val c = Classifier.classify(inv)
-            val entry = Manager.entries(c, Version(2, 6, 0), inv).single()
+            val entry = Manager.entries(c, carried, inv).single()
             assertEquals(inv.toString(), if (said == carriedCore) "2.5.3" else "2.6.0", entry.installation.build?.version)
             for (action in Action.entries) {
-                val will = Proposer.offerPlan(entry, com.csqtt.deploy.plan.Offer(action), c, inv, Version(2, 6, 0)).will
-                assertEquals("$action ${said.size}", action in said, Proposer.ENV_PASSWORD in will)
+                val will = Proposer.offerPlan(entry, com.csqtt.deploy.plan.Offer(action), c, inv, carried).will
+                assertEquals("$carried $action ${said.size}", action in said, Proposer.ENV_PASSWORD in will)
                 if (action in said) assertEquals(action.name, Proposer.ENV_PASSWORD, will.last())
             }
         }

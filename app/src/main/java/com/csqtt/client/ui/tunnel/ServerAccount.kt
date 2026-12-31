@@ -56,7 +56,7 @@ import kotlinx.coroutines.withContext
 /** What «Аккаунт VK сервера» shows of [profile]'s server: its account as last read, and a line of the last act. */
 internal data class ServerAccountUi(
     val status: ServerVkAccount.Status? = null,
-    /** The panel did not answer the last reading. */
+    /** The panel did not answer the last reading, and nothing is known from before: [line] says so. */
     val unreachable: Boolean = false,
     /** A refusal or a failure of the last act, said under the buttons (red). */
     val line: String? = null,
@@ -75,6 +75,7 @@ internal data class ServerAccountUi(
  */
 internal object ServerAccounts {
     val states = mutableStateMapOf<Int, ServerAccountUi>()
+    val readings = PanelReadings()
 
     private fun failure(context: Context, outcome: ServerVkAccount.Outcome): String = when (outcome) {
         is ServerVkAccount.Outcome.Refused -> context.getString(
@@ -82,7 +83,7 @@ internal object ServerAccounts {
         )
         ServerVkAccount.Outcome.CertificateChanged -> context.getString(R.string.server_account_cert)
         ServerVkAccount.Outcome.PasswordNotAscii -> context.getString(R.string.server_account_password)
-        is ServerVkAccount.Outcome.Failed -> context.getString(R.string.server_account_unreachable)
+        is ServerVkAccount.Outcome.Failed -> context.getString(if (outcome.local) R.string.server_panel_local else R.string.server_account_unreachable)
         is ServerVkAccount.Outcome.Ok -> ""
     }
 
@@ -128,38 +129,45 @@ internal object ServerAccounts {
         return false
     }
 
-    suspend fun refresh(store: SettingsStore, profile: Int, context: Context) {
+    /** [asked]: somebody opened the list. «Туннель» reads on its own too, and then signs in to nothing (item 45). */
+    suspend fun refresh(store: SettingsStore, profile: Int, context: Context, asked: Boolean = true) {
         if (swgServer(store, profile)) {
+            readings.another(profile, store.swgRefs()[profile] ?: return)
             // nothing to read: the id the phone gave it, as it recorded it
             states[profile] = ServerAccountUi(swg = true, swgGiven = store.serverVkIds()[profile]?.takeIf { it.isNotEmpty() })
             return
         }
         val (panel, cert) = store.serverPanelWithCert(profile) ?: return
-        val result = withContext(Dispatchers.IO) { ServerVkAccount.status(panel, cert) }
-        val status = take(store, profile, result, context)
-        if (status != null) states[profile] = ServerAccountUi(status)
+        if (readings.another(profile, panel)) states.remove(profile)
+        if (!asked && panel.localOnly) return
+        readings.read(profile, { withContext(Dispatchers.IO) { ServerVkAccount.status(panel, cert, overSsh = asked) } }) { result ->
+            // what the list read over SSH stands: «Туннель» alone cannot ask that way
+            if (!asked && result.outcome is ServerVkAccount.Outcome.Failed && states[profile]?.status != null) return@read
+            val status = take(store, profile, result, context)
+            if (status != null) states[profile] = ServerAccountUi(status)
+        }
     }
 
     /**
      * Gives the server an account — a sign-in's or pasted [cookies], or a [token] — unless the phone holds its [userId]
      * (Q26: «Перенести» is the way then). True when the server took it.
      */
-    suspend fun give(store: SettingsStore, profile: Int, cookies: String, token: String, userId: String, via: String, context: Context): Boolean {
+    suspend fun give(store: SettingsStore, profile: Int, cookies: String, token: String, userId: String, via: String, context: Context): Boolean = readings.act(profile) {
         if (via != VIA_MOVE && OneAccountOnePlace.phoneHolds(userId, store.vkAccounts.first().map { it.key })) {
             states[profile] = (states[profile] ?: ServerAccountUi()).copy(line = context.getString(R.string.server_account_on_phone))
-            return false
+            return@act false
         }
-        if (swgServer(store, profile)) return swgAct(store, profile, context, cookies, token, userId, remove = false)
-        val (panel, cert) = store.serverPanelWithCert(profile) ?: return false
+        if (swgServer(store, profile)) return@act swgAct(store, profile, context, cookies, token, userId, remove = false)
+        val (panel, cert) = store.serverPanelWithCert(profile) ?: return@act false
         val result = withContext(Dispatchers.IO) { ServerVkAccount.give(panel, cert, cookies, token, via) }
-        val status = take(store, profile, result, context) ?: return false
+        val status = take(store, profile, result, context) ?: return@act false
         // a pasted token's id is the server's to learn: one the phone holds goes back off the server (Q26)
         if (via != VIA_MOVE && OneAccountOnePlace.phoneHolds(status.userId, store.vkAccounts.first().map { it.key })) {
             withContext(Dispatchers.IO) { ServerVkAccount.remove(panel, cert) }.let { take(store, profile, it, context) }
             states[profile] = (states[profile] ?: ServerAccountUi()).copy(line = context.getString(R.string.server_account_on_phone))
-            return false
+            return@act false
         }
-        return true
+        true
     }
 
     /** «Перенести»: the phone's account [key] goes to the server and leaves the phone (Q26). True when it moved. */
@@ -172,14 +180,14 @@ internal object ServerAccounts {
         return true
     }
 
-    suspend fun remove(store: SettingsStore, profile: Int, context: Context): Boolean {
-        if (swgServer(store, profile)) return swgAct(store, profile, context, "", "", "", remove = true)
-        val (panel, cert) = store.serverPanelWithCert(profile) ?: return false
+    suspend fun remove(store: SettingsStore, profile: Int, context: Context): Boolean = readings.act(profile) {
+        if (swgServer(store, profile)) return@act swgAct(store, profile, context, "", "", "", remove = true)
+        val (panel, cert) = store.serverPanelWithCert(profile) ?: return@act false
         val result = withContext(Dispatchers.IO) { ServerVkAccount.remove(panel, cert) }
-        val status = take(store, profile, result, context) ?: return false
+        val status = take(store, profile, result, context) ?: return@act false
         // the server's way went back to «Свой звонок» with its account (D8): so it is read here too (the review's F17)
         states[profile] = ServerAccountUi(status.copy(vkCalls = ""))
-        return true
+        true
     }
 
     const val VIA_SIGN_IN = "sign-in"
@@ -221,11 +229,13 @@ internal fun ServerVkBlock(profile: Int) {
         return
     }
     val status = ui.status
+    val asking = ServerAccounts.readings.asking(profile)
     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
         Column(Modifier.weight(1f)) {
             Text(stringResource(R.string.accounts_server_account), style = Type.body, color = colors.text)
             when {
-                status == null && ui.unreachable -> Text(stringResource(R.string.server_account_unreachable), style = Type.sub, color = colors.muted)
+                status == null && asking -> Text(stringResource(R.string.server_account_asking), style = Type.sub, color = colors.muted)
+                status == null && ui.unreachable -> Text(ui.line.orEmpty(), style = Type.sub, color = colors.muted)
                 status == null -> Unit
                 // card p3-teams-guests (as the server's panel says it, call-providers/out/panel.png): the account is the
                 // reserve of the server's VK Teams guests — unused while VK lets them in, in use when it does not
@@ -260,7 +270,7 @@ internal fun ServerVkBlock(profile: Int) {
             ui.line ?: stringResource(R.string.server_account_under), style = Type.sub,
             color = if (ui.line != null) colors.danger else colors.muted,
         )
-    } else if (ui.line != null) {
+    } else if (ui.line != null && (status != null || !ui.unreachable && !asking)) {
         Text(ui.line, style = Type.sub, color = colors.danger)
     }
 }

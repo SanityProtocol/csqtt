@@ -59,7 +59,6 @@ import com.csqtt.client.SettingsStore
 import com.csqtt.client.TunnelManager
 import com.csqtt.client.TunnelStart
 import com.csqtt.client.pickUnlessItEndsTheTunnel
-import com.csqtt.client.reconnectRun
 import com.csqtt.client.reconnectTap
 import com.csqtt.client.runViewFlow
 import com.csqtt.client.serverWaits
@@ -69,6 +68,7 @@ import com.csqtt.client.ui.components.BottomBar
 import com.csqtt.client.ui.components.Header
 import com.csqtt.client.ui.components.LocalSheetFoot
 import com.csqtt.client.ui.components.MessageHost
+import com.csqtt.client.ui.components.RUNNING_MARK
 import com.csqtt.client.ui.components.TabBadge
 import com.csqtt.client.ui.design.Csq
 import com.csqtt.client.ui.design.Icons
@@ -155,8 +155,8 @@ internal fun Shell(
     // card p3-apply-bar: the run as the screens see it, collected once here for the bar, the sheets and the rows; null
     // until the store has answered, which is not «no run»
     val seen by remember(context) { runViewFlow(context).map { RunSeen(it) } }.collectAsStateWithLifecycle(initialValue = null)
-    val reconnect = remember(context, nav, owners, store) { { applyBarTap(context, nav, owners, store) } }
     val vpn = rememberVpnStart()
+    val reconnect = remember(context, nav, owners, store, vpn) { { applyBarTap(context, nav, owners, store, vpn) } }
     // a «Подключиться» whose read-back made the profile ends here, with the app's one start (§0 item 26, change 1); on the
     // app's scope, so the start is made whatever becomes of the screen meanwhile
     LaunchedEffect(owners, vpn) {
@@ -227,14 +227,17 @@ private class RunSeen(val run: RunView?)
  * draft. Each is stored first ([Drafts.storeAll]), so the check and the reconnect read it — and a sheet closed by a
  * refusal has nothing left to lose.
  */
-internal fun applyBarTap(context: Context, nav: NavModel, owners: AppOwners, store: SettingsStore) {
+internal fun applyBarTap(context: Context, nav: NavModel, owners: AppOwners, store: SettingsStore, vpn: VpnStart) {
     TunnelManager.scope.launch(Dispatchers.Main) {
         owners.drafts.storeAll()
         val tap = reconnectTap(
             TunnelManager.taken.value,
             target = TunnelManager.switchTarget,
             blocker = { profile -> SettingsStore(context, ProfileScope.Fixed(profile)).startBlocker() },
-            reconnect = { reconnectRun(context) },
+            reconnect = {
+                vpn.reconnect()
+                true
+            },
         )
         if (tap !is ReconnectTap.Blocked) return@launch
         TunnelStart.logReconnectBlocked(tap.blocker)
@@ -416,5 +419,4 @@ private fun tabBadges(): Map<Tab, TabBadge> {
 }
 
 private const val QUESTION_MARK = "!"
-private const val RUNNING_MARK = "…"
 private const val MANY = "99+"

@@ -37,6 +37,22 @@ class NotificationThrottleTest {
         assertTrue(throttle.shouldPost("Переподключение…", "a", 100, screenOn = true))
     }
 
+    /** The sharing's button goes at its tap (card p3-share-small); the number of its devices waits as the figures do. */
+    @Test
+    fun aSharingThatBeginsOrEndsIsPostedAtOnce() {
+        val throttle = NotificationThrottle(5_000)
+        val state = ConnectionState.Connected(3)
+        fun posts(share: String?, nowMs: Long): Boolean {
+            val parts = NoticeParts(tunnelNoticeFor(state, "", 3, 3), "Хельсинки", null, share)
+            return throttle.shouldPost(parts.atOnce(state), parts.said, nowMs, screenOn = true)
+        }
+        assertTrue(posts(null, 0))
+        assertTrue(posts("раздача: 1 устройство", 100))
+        assertFalse(posts("раздача: 2 устройства", 200))
+        assertTrue(posts(null, 300))
+        assertFalse(posts(null, 400))
+    }
+
     @Test
     fun invalidateLetsTheNextPostThrough() {
         val throttle = NotificationThrottle(5_000)

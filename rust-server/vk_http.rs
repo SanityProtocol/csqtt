@@ -6,7 +6,7 @@
 //! at a Chrome version drawn once for this server and kept (the operator's D2). Dion's requests (card p3-dion) go the same
 //! way from a desktop Chrome, and its websocket through rustls.
 
-use crate::vk_web::{self, Family, Web};
+use crate::vk_web::{self, Family, Page, Web};
 use anyhow::{Context, Result, bail};
 use primp::{Client, ImpersonateOS};
 use serde_json::Value;
@@ -34,8 +34,8 @@ pub type BoxFuture<'a, T> = std::pin::Pin<Box<dyn Future<Output = T> + Send + 'a
 
 /// The server's VK requests go through this, so that a test can stand in for VK.
 pub trait Http: Send + Sync {
-    /// A form POST of the account's way, from VK's site, with the account's cookies when given.
-    fn post<'a>(&'a self, url: &'a str, body: String, cookie: Option<&'a str>) -> BoxFuture<'a, Result<Reply>>;
+    /// A form POST of the account's way, from `page` (None: VK's site), with the account's cookies when given.
+    fn post<'a>(&'a self, url: &'a str, body: String, cookie: Option<&'a str>, page: Option<Page>) -> BoxFuture<'a, Result<Reply>>;
 
     /// One request of a VK Teams guest (card p3-teams-guests), as its web page sends it (`vk_teams::Post::request`).
     fn send<'a>(&'a self, post: &'a crate::vk_teams::Post) -> BoxFuture<'a, Result<Reply>>;
@@ -105,11 +105,11 @@ impl Https {
 }
 
 impl Http for Https {
-    fn post<'a>(&'a self, url: &'a str, body: String, cookie: Option<&'a str>) -> BoxFuture<'a, Result<Reply>> {
+    fn post<'a>(&'a self, url: &'a str, body: String, cookie: Option<&'a str>, page: Option<Page>) -> BoxFuture<'a, Result<Reply>> {
         Box::pin(async move {
             let web = &self.clients().await?.account;
             // VK's mobile site: the server's browser is Chrome on Android (the review's F2)
-            let mut request = vk_web::Request::post(url, web.vk_page(), vk_web::Body::Form(body));
+            let mut request = vk_web::Request::post(url, page.unwrap_or_else(|| web.vk_page()), vk_web::Body::Form(body));
             request.cookie = cookie.filter(|cookie| !cookie.is_empty()).map(str::to_owned);
             if request.cookie.as_deref().is_some_and(|cookie| cookie.contains(['\r', '\n'])) {
                 bail!("cookie с переводом строки");

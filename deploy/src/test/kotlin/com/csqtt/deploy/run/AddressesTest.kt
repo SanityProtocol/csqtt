@@ -236,14 +236,14 @@ class AddressesTest {
         }
         // and run.sh holds its plan to the same before it makes anything, then keeps the panel's in the instance's env
         val create = body("action_create")
-        val guard = create.indexOf("case \"\$(plan public_ip)\$(plan panel_host)\" in *[!A-Za-z0-9.:_-]*) run_result failed-cleaned")
+        val guard = create.indexOf("case \"\$(plan public_ip)\$(plan panel_host)\$(plan own_ip)\" in *[!A-Za-z0-9.:_-]*) run_result failed-cleaned")
         assertTrue(guard in 0 until create.indexOf("run_phase stage 10"))
         assertEquals(2, Regex("printf 'CSQTT_PANEL_HOST=%s\\\\n' \"\\$\\(plan panel_host\\)\"").findAll(create).count())
         val guardLine = create.substring(guard).lineSequence().first()
         for ((addresses, refused) in listOf("203.0.113.7 panel.example.net" to false, "2001:db8::1 203.0.113.7" to false, " " to false,
-            "a\$(id).example.net 203.0.113.7" to true, "203.0.113.7 a/b" to true, "203.0.113.7 'a b'" to true)) {
-            val out = sh("plan() { case \$1 in public_ip) printf '%s' \"\$A\" ;; panel_host) printf '%s' \"\$B\" ;; esac; }\n" +
-                "run_result() { echo \"refused: \$2\"; exit 0; }\nset -- $addresses\nA=\${1:-} B=\${2:-}\n$guardLine\necho taken\n")
+            "a\$(id).example.net 203.0.113.7" to true, "203.0.113.7 a/b" to true, "203.0.113.7 'a b'" to true, "a.example.net a.example.net 203.0.113.7" to false, "a.example.net a.example.net 'a;b'" to true)) {
+            val out = sh("plan() { case \$1 in public_ip) printf '%s' \"\$A\" ;; panel_host) printf '%s' \"\$B\" ;; own_ip) printf '%s' \"\$C\" ;; esac; }\n" +
+                "run_result() { echo \"refused: \$2\"; exit 0; }\nset -- $addresses\nA=\${1:-} B=\${2:-} C=\${3:-}\n$guardLine\necho taken\n")
             assertEquals(addresses, if (refused) "refused: the plan's address is no address\n" else "taken\n", out)
         }
     }
@@ -331,7 +331,12 @@ class AddressesTest {
                 val silent = Outside.check(swapped)
                 assertFalse(silent.udp)
                 assertTrue(silent.panel is PanelAnswer.NoAnswer)
-                assertEquals("127.0.0.2, UDP ${udp.localPort} не отвечает снаружи: откройте порт в файрволе хостера", silent.cause(swapped))
+                // both silent: both named, for the owner opens what the words name (item 45)
+                assertEquals("127.0.0.2, UDP ${udp.localPort} и панель (127.0.0.1, TCP ${panel.localPort}) не отвечают снаружи: откройте оба порта в файрволе хостера",
+                    silent.cause(swapped))
+                assertEquals("127.0.0.2, UDP ${udp.localPort} не отвечает снаружи: откройте порт в файрволе хостера",
+                    silent.copy(panel = PanelAnswer.Status(200)).cause(swapped))
+                assertEquals("127.0.0.2, UDP ${udp.localPort} не отвечает снаружи: откройте порт в файрволе хостера", silent.copy(panel = null).cause(swapped))
                 assertEquals("панель (127.0.0.1, TCP ${panel.localPort}) не отвечает снаружи: откройте порт в файрволе хостера",
                     silent.copy(udp = true).cause(swapped))
                 // a panel behind the user's own proxy is not asked at all, whatever its address
@@ -374,7 +379,7 @@ class AddressesTest {
         // both resolve: the ports are asked, and a silent one is the port's cause, named with its address
         val silent = Outside.check(c, resolver("neither"))
         assertNull(silent.unresolved)
-        assertEquals("fwd.example.net, UDP $udpPort не отвечает снаружи: откройте порт в файрволе хостера", silent.cause(c))
+        assertEquals("fwd.example.net, UDP $udpPort и панель (panel.example.net, TCP $tcpPort) не отвечают снаружи: откройте оба порта в файрволе хостера", silent.cause(c))
         // a panel behind the user's own proxy is not asked about, so its name is not either
         val local = connection("fwd.example.net", udpPort, "panel.example.net", tcpPort, "127.0.0.1")
         assertNull(Outside.check(local, resolver("panel.example.net")).unresolved)

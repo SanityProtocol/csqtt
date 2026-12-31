@@ -2,8 +2,8 @@ package com.csqtt.client
 
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import org.junit.After
-import org.junit.Assert.assertFalse
-import org.junit.Assert.assertTrue
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
 import org.junit.Test
 import org.junit.runner.RunWith
 
@@ -26,16 +26,16 @@ class StartOnDionTest {
     @Test
     fun theRunsParametersSetTheLinesProvider() {
         TunnelManager.fakeRun(null, dionFirst)
-        assertTrue(TunnelManager.startOnDion.value)
+        assertEquals(true, TunnelManager.startOnDion.value)
         TunnelManager.fakeRun(null, dionFirst.copy(provider = Provider.VK))
-        assertFalse(TunnelManager.startOnDion.value)
+        assertEquals(false, TunnelManager.startOnDion.value)
         val serverDion = dionFirst.copy(
             vkHashes = "", vkHashMode = CsqttConstants.VkAutoHash.MODE_SERVER, vkAuthMode = "server",
             serverLogins = """{"v":1,"groups":[[{"u":"1:a","p":"x","a":["turn:192.0.2.1:3478?transport=udp"],"e":1,"k":"d"}]]}""",
         )
         TunnelManager.fakeRun(null, serverDion)
-        assertTrue("«С сервера» by its logins' kind", TunnelManager.startOnDion.value)
+        assertEquals("«С сервера» by its logins' kind", true, TunnelManager.startOnDion.value)
         TunnelManager.fakeRun(null, null)
-        assertFalse("no run, no Dion", TunnelManager.startOnDion.value)
+        assertNull("no run: the profile says it", TunnelManager.startOnDion.value)
     }
 }

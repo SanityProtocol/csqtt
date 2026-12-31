@@ -12,6 +12,8 @@ import androidx.compose.ui.test.SemanticsNodeInteraction
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsOn
 import androidx.compose.ui.test.assertIsNotDisplayed
+import androidx.compose.ui.test.hasAnyAncestor
+import androidx.compose.ui.test.hasAnyDescendant
 import androidx.compose.ui.test.hasClickAction
 import androidx.compose.ui.test.hasContentDescription
 import androidx.compose.ui.test.hasSetTextAction
@@ -49,8 +51,9 @@ import org.junit.runner.RunWith
  * the main screen and puts it back, the connection's eye refuses and says why, and a profile that is picked comes onto
  * the main screen (the operator, 2026-11-29); the swipe shows the row's actions in the row; a rename and its revert;
  * TalkBack's move makes the order the user's own; a long press let go in place picks nothing, and one that is dragged
- * moves the row and says nothing; «Добавить профиль» leaves the sheet open under it; a delete asks first, and its
- * message has «Вернуть»; a profile that came while the sheet stood is brought into sight and marked for a moment.
+ * moves the row and says nothing; «Добавить профиль» and the (+) beside «Пинг» leave the sheet open under them; a delete
+ * asks first, and its message has «Вернуть»; a profile that came while the sheet stood is brought into sight and marked
+ * for a moment.
  */
 @RunWith(AndroidJUnit4::class)
 class ProfilesSheetTest {
@@ -210,6 +213,16 @@ class ProfilesSheetTest {
             ShellTestKit.shell("input keyevent 4")
             compose.waitUntil(5_000) { !shown("QR-код") }
             assertTrue("«Профили» closed when «Добавить профиль» was opened", shown(SHEET))
+            // the round (+) beside the sheet's «Пинг» is «Главная»'s own control (csqtt 2.6.1 item 7): the same way in, the
+            // sheet left open under it. «Главная»'s (+) is drawn under the sheet with the same name (its bottom button has the
+            // words, not this name): there are two, and the one tapped is in the window that says «Мои профили» (the review's F1)
+            val plus = hasContentDescription("Добавить профиль")
+            assertEquals("«Главная»'s (+) and the sheet's", 2, compose.onAllNodes(plus).fetchSemanticsNodes().size)
+            compose.onNode(plus and hasAnyAncestor(hasAnyDescendant(hasText(SHEET)))).performClick()
+            compose.waitUntil(5_000) { shown("QR-код") }
+            ShellTestKit.shell("input keyevent 4")
+            compose.waitUntil(5_000) { !shown("QR-код") }
+            assertTrue("«Профили» closed when its (+) was opened", shown(SHEET))
 
             // a swipe left shows the same actions in the row: rename
             row("Гамма").performTouchInput { swipeLeft() }

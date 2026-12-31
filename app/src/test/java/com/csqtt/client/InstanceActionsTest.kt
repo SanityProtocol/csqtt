@@ -34,9 +34,10 @@ class InstanceActionsTest {
         assertEquals(listOf("Подключиться", "Перезапустить"), view.row())
         assertTrue("the recommended one is the primary button", view.actions[0].primary)
         assertFalse(view.actions[1].primary)
-        assertEquals(listOf("Удалить", "Удалить вместе с базой"), view.menu())
-        assertTrue(view.more.all { it.danger && !it.primary })
-        assertEquals("набранное подтверждение", view.more[1].sub)
+        assertEquals(listOf("Сертификат панели", "Удалить", "Удалить вместе с базой"), view.menu())
+        assertFalse(view.more[0].danger)
+        assertTrue(view.more.drop(1).all { it.danger } && view.more.none { it.primary })
+        assertEquals("набранное подтверждение", view.more[2].sub)
         assertEquals("Профиля на телефоне нет: «Подключиться» создаст его и включит VPN", view.note)
     }
 
@@ -180,6 +181,8 @@ class InstanceActionsTest {
         // a server that does not run: the same words, what the phone holds for it
         val stopped = views(Reports.report(more = Reports.ours("0a1b2c", 1, state = "inactive")), listOf(ServerProfile(0, "Хельсинки", host, 41111, vps))).single()
         assertEquals("остановлен" to Tone.Muted, stopped.state)
+        // item 21 of 2.6.1: a server of ours gives its panel's sign-in over SSH, running or not; a stock one and leftovers do not
+        assertEquals(listOf("0a1b2c", "0a1b2c", null, null), listOf(ours, stopped, stock, left).map { it.panelReadId })
         // its removal is the engine's second offer, and still not a button of the row: behind ⋮, with its question
         assertEquals(listOf("Запустить"), stopped.row())
         assertTrue("Удалить" in stopped.menu())

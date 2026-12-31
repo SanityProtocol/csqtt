@@ -86,6 +86,16 @@ class SwgPanelsTest {
         assertTrue(install.cancellable)
         assertFalse(install.copy(phase = "swg install").cancellable)
         assertFalse(install.copy(phase = "uninstall").cancellable)
+        // …until it has been silent for long (2.6.1 item 31); the note's words
+        val silent = install.copy(phase = "swg install").beat("the swgPanel installer: quiet 11, stoppable")
+        assertTrue(silent.cancellable && silent.waitingFor == null)
+        assertFalse(install.copy(phase = "swg install").beat("the swgPanel installer: quiet 9").cancellable)
+        assertNull(RunTexts.quiet("the swgPanel installer"))
+        assertEquals(listOf("Установщик молчит 5 минут", "Установщик молчит 21 минуту", "Удаление молчит 12 минут"), listOf(
+            RunTexts.quietNote(Work.SwgInstall, Quiet(5, false)).first, RunTexts.quietNote(Work.SwgInstall, Quiet(21, true)).first,
+            RunTexts.quietNote(Work.SwgUninstall, Quiet(12, true)).first))
+        assertFalse("остановить" in RunTexts.quietNote(Work.SwgInstall, Quiet(5, false)).second)
+        assertTrue("остановить установку" in RunTexts.quietNote(Work.SwgInstall, Quiet(21, true)).second)
         assertFalse(RunProgress(RunRequest(Work.SwgCreate, "x"), "x", 0).cancellable)
         // card p3-swg-connect: a server's device asked of a panel is no run to stop either, and reads like a read-back
         assertFalse(RunProgress(RunRequest(Work.SwgConnect, "csqtt1"), "csqtt1", 0).cancellable)
@@ -135,5 +145,39 @@ class SwgPanelsTest {
         assertEquals("Профиль на телефоне: «Albania 2»", SwgRows.note(listOf(p1), 56002))
         assertEquals("Профили на телефоне: «Albania 2», «Albania 3»", SwgRows.note(mine, 56002))
         assertEquals("На сервере UDP 56004, в профиле «Albania 2» — 56002. «Обновить с сервера» прочитает данные из панели", SwgRows.note(mine, 56004))
+    }
+
+    /** Card p3-swg-actions: what a row can do through its panel, and where «В панели» leads. */
+    @Test
+    fun aRowActsOnlyWhereThePanelSaysItCan() {
+        val up = com.csqtt.deploy.inspect.SwgServer("csqtt1", 56002, true, 9)
+        fun node(server: String, more: String = "") = SwgNodeView.of(JSONObject("""{"id":"n 1","name":"n"$more,"servers":[$server]}"""))
+        val now = node("""{"iface":"csqtt1","port":56002,"state":"running","devices":0}""")
+        assertEquals(0, now.servers.single().devices)
+        assertEquals(SwgRows.Acts(restart = true, remove = true), SwgRows.acts(now, up))
+        // no `devices`: a panel before 1.8.14 — nothing new, and nothing dead
+        val older = node("""{"iface":"csqtt1","port":56002,"state":"running"}""")
+        assertNull(older.servers.single().devices)
+        assertEquals(SwgRows.Acts(), SwgRows.acts(older, up))
+        assertEquals(SwgRows.Acts(), SwgRows.acts(null, up))
+        // stopped, in the panel or on the box: only its delete; a failover node's: neither
+        assertEquals(SwgRows.Acts(remove = true), SwgRows.acts(node("""{"iface":"csqtt1","state":"stopped","devices":2}"""), up))
+        assertEquals(SwgRows.Acts(remove = true), SwgRows.acts(now, up.copy(running = false)))
+        assertEquals(SwgRows.Acts(), SwgRows.acts(node("""{"iface":"csqtt1","state":"running","devices":2}""", ""","failover_of":"n0""""), up))
+        assertEquals(SwgRows.Acts(leaving = true), SwgRows.acts(node(""), up))
+        for (work in listOf(Work.SwgRestart, Work.SwgRemove)) assertFalse(RunProgress(RunRequest(work, "csqtt1"), "csqtt1", 0).cancellable)
+    }
+
+    @Test
+    fun theDeletesQuestionSaysHowManyLoseItAndNeverWho() {
+        val mine = listOf(ServerProfile(4, "Albania 2", "157.228.66.67", 56002, vps = 1))
+        val three = Confirmations.swgRemove("csqtt1", 3, mine)
+        assertEquals("Удалить csqtt1?", three.title)
+        assertTrue(three.lead!!.startsWith("Этот сервер потеряют 3 устройства") && "нельзя" in three.lead)
+        assertTrue(three.facts.any { "новая ссылка" in it.second } && three.danger && three.dropByDefault)
+        assertTrue(Confirmations.swgRemove("csqtt1", 1, mine).lead!!.startsWith("Этот сервер потеряет 1 устройство"))
+        assertTrue(Confirmations.swgRemove("csqtt1", 0, mine).lead!!.startsWith("На сервере нет устройств"))
+        assertEquals(listOf(4), three.request.tunnelProfiles)
+        assertFalse(Confirmations.swgRestart("csqtt1", mine).danger)
     }
 }

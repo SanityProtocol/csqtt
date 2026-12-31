@@ -64,7 +64,7 @@ class TunVpnService : VpnService() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (intent == null) {
-            if (TunnelManager.running.value && !stopRequested) {
+            if (TunnelManager.running.value && !stopRequested && !TunnelManager.proxyRun) {
                 Log.i(TAG, "TunVpnService restarted by Android with null intent, recovering active VPN")
                 val ip = activeClientIp
                 val dns = activeDns
@@ -146,6 +146,7 @@ class TunVpnService : VpnService() {
                 settings = SettingsStore(applicationContext, ProfileScope.Run).vpnSettings.first(),
                 installed = ::isPackageInstalled,
             )
+            ShareManager.resolvers(VpnPlan.guestResolvers(plan, dns))
 
             val existing = synchronized(interfaceLock) {
                 vpnInterface?.takeIf {
@@ -401,6 +402,7 @@ class TunVpnService : VpnService() {
     private fun stopVpn() {
         sendJob?.cancel()
         sendJob = null
+        ShareManager.vpnEnds()
         synchronized(interfaceLock) {
             try {
                 vpnInterface?.close()

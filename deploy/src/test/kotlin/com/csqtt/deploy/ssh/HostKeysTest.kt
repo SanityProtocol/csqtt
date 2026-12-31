@@ -23,6 +23,8 @@ class HostKeysTest {
         }
     }
 
+    private fun verifier(pins: HostKeyPins, host: String, port: Int) = TofuVerifier(pins, SshTarget(host, port, "root", SshAuth.Password("p")))
+
     private fun ecKey(): PublicKey =
         KeyPairGenerator.getInstance("EC").apply { initialize(ECGenParameterSpec("secp256r1")) }.generateKeyPair().public
 
@@ -30,13 +32,13 @@ class HostKeysTest {
     fun theFirstKeyIsPinnedTheSameKeyPassesAnotherIsAQuestion() {
         val pins = MemoryPins()
         val first = ecKey()
-        val verifier = TofuVerifier(pins)
+        val verifier = verifier(pins, "VPS.example ", 2222)
         assertTrue(verifier.verify("VPS.example ", 2222, first))
         assertEquals(HostKeys.fingerprint(first), pins.pinned("vps.example", 2222))
-        assertTrue(TofuVerifier(pins).verify("vps.example", 2222, first))
+        assertTrue(verifier(pins, "vps.example", 2222).verify("vps.example", 2222, first))
 
         val other = ecKey()
-        val again = TofuVerifier(pins)
+        val again = verifier(pins, "vps.example", 2222)
         assertFalse(again.verify("vps.example", 2222, other))
         val change = again.change!!
         assertEquals(HostKeys.fingerprint(first), change.pinned)
@@ -44,8 +46,21 @@ class HostKeysTest {
         // the pin stays the old key until the user trusts the new one: nothing is trusted automatically (D1)
         assertEquals(HostKeys.fingerprint(first), pins.pinned("vps.example", 2222))
         // another port of the same host is another server
-        assertTrue(TofuVerifier(pins).verify("vps.example", 22, other))
-        assertNull(TofuVerifier(pins).change)
+        val another = verifier(pins, "vps.example", 22)
+        assertTrue(another.verify("vps.example", 22, other))
+        assertNull(another.change)
+    }
+
+    @Test
+    fun aConnectionThroughTheVpnIsHeldToTheServersOwnPin() {
+        // sshj names its socket's port, which is then the core's on 127.0.0.1 and another one each time
+        val pins = MemoryPins()
+        val first = ecKey()
+        assertTrue(verifier(pins, "vps.example", 22).verify("vps.example", 40_001, first))
+        assertEquals(mapOf("vps.example:22" to HostKeys.fingerprint(first)), pins.map)
+        val changed = verifier(pins, "vps.example", 22)
+        assertFalse(changed.verify("vps.example", 40_002, ecKey()))
+        assertEquals("vps.example" to 22, changed.change!!.host to changed.change!!.port)
     }
 
     @Test

@@ -1,5 +1,8 @@
 package com.csqtt.client
 
+import com.csqtt.deploy.inspect.ServerTitle
+import com.csqtt.deploy.inspect.SwgHost
+import com.csqtt.deploy.inspect.SwgServer
 import com.csqtt.deploy.run.SwgRelayed
 import org.json.JSONArray
 import org.json.JSONObject
@@ -84,7 +87,8 @@ internal sealed interface SwgAnswer {
         val synced: Boolean = false) : SwgAnswer
     /** 401 or 404 with no `panel` in it: a panel before 1.8.12 (API.md), or not a panel at all. */
     data object TooOld : SwgAnswer
-    data class Unreachable(val reason: String) : SwgAnswer
+    /** [unsent]: the panel was not reached at all, so it took nothing; else a call may have landed and its answer been lost. */
+    data class Unreachable(val reason: String, val unsent: Boolean = false) : SwgAnswer
     data object CertificateChanged : SwgAnswer
 }
 
@@ -133,8 +137,8 @@ internal object SwgApi {
         val trust = PinTrust(way.pin)
         var c: HttpURLConnection? = null
         return try {
-            c = (url.openConnection() as HttpsURLConnection).apply {
-                sslSocketFactory = SSLContext.getInstance("TLS").apply { init(null, arrayOf(trust), null) }.socketFactory
+            c = TunnelDial.connect(url, TunnelDial.PANEL, refused = { trust.refused }) {
+                (this as HttpsURLConnection).sslSocketFactory = SSLContext.getInstance("TLS").apply { init(null, arrayOf(trust), null) }.socketFactory
                 hostnameVerifier = HostnameVerifier { host, session -> trust.byPin || getDefaultHostnameVerifier().verify(host, session) }
                 connectTimeout = TIMEOUT_MS
                 readTimeout = TIMEOUT_MS
@@ -153,7 +157,7 @@ internal object SwgApi {
             val stream = if (code in 200..299) c.inputStream else c.errorStream
             Raw.Got(code, stream?.bufferedReader()?.use { it.readText() }.orEmpty(), trust.byPin)
         } catch (e: Exception) {
-            Raw.Failed(if (trust.refused) SwgAnswer.CertificateChanged else SwgAnswer.Unreachable(e.message ?: e.javaClass.simpleName))
+            Raw.Failed(if (trust.refused) SwgAnswer.CertificateChanged else SwgAnswer.Unreachable(e.message ?: e.javaClass.simpleName, unsent = c == null))
         } finally {
             runCatching { c?.disconnect() }
         }
@@ -167,6 +171,8 @@ internal object SwgApi {
         @Volatile var refused = false
 
         override fun checkServerTrusted(chain: Array<out X509Certificate>, authType: String) {
+            // (one check for each way tried: what an earlier one found is not this one's)
+            byPin = false
             try {
                 system.checkServerTrusted(chain, authType)
             } catch (e: Exception) {
@@ -200,13 +206,26 @@ internal object SwgApi {
 
     fun defaults(way: SwgWay, token: String, node: String): SwgAnswer = call(way, token, "GET", "nodes/${seg(node)}/csqtt/defaults")
 
-    fun createServer(way: SwgWay, token: String, node: String, iface: String, host: String, port: Int, subnet: String): SwgAnswer =
+    /** [title]: the server's name; sent where there is one, as a panel before 1.8.14 knows none. */
+    fun createServer(way: SwgWay, token: String, node: String, iface: String, host: String, port: Int, subnet: String, title: String = ""): SwgAnswer =
         call(way, token, "POST", "nodes/${seg(node)}/csqtt",
-            JSONObject().put("iface", iface).put("host", host).put("port", port).put("subnet", subnet))
+            JSONObject().put("iface", iface).put("host", host).put("port", port).put("subnet", subnet).apply { if (title.isNotEmpty()) put("title", title) })
+
+    /** swgPanel 1.8.14 (card p3-server-title): the server called [title] ("" for none), never restarted; the answer has it as it was kept. */
+    fun renameServer(way: SwgWay, token: String, node: String, iface: String, title: String): SwgAnswer =
+        call(way, token, "POST", "nodes/${seg(node)}/csqtt/${seg(iface)}/title", JSONObject().put("title", title))
 
     fun device(way: SwgWay, token: String, node: String, iface: String, label: String, hashes: List<String>): SwgAnswer =
         call(way, token, "POST", "nodes/${seg(node)}/csqtt/${seg(iface)}/device",
             JSONObject().put("label", label).put("hashes", JSONArray(hashes.take(6))))
+
+    /** swgPanel 1.8.14 (card p3-swg-actions): any csqtt server of the node; the answer's `online` false = at the node's next sync. */
+    fun restartServer(way: SwgWay, token: String, node: String, iface: String): SwgAnswer =
+        call(way, token, "POST", "nodes/${seg(node)}/csqtt/${seg(iface)}/restart", JSONObject())
+
+    /** The server and the devices that are on no other; the same delete again answers `not_found`. */
+    fun deleteServer(way: SwgWay, token: String, node: String, iface: String): SwgAnswer =
+        call(way, token, "POST", "nodes/${seg(node)}/csqtt/${seg(iface)}/delete", JSONObject())
 
     /** Card 2 `calls` (swgPanel 1.8.13): the server's own VK or Dion sign-in, relayed and kept nowhere; `needs_26` before 2.6. */
     fun account(way: SwgWay, token: String, node: String, iface: String, kind: String, cookies: String = "", vkToken: String = "",
@@ -220,7 +239,7 @@ internal object SwgApi {
         return call(way, token, "POST", "nodes/${seg(node)}/csqtt/${seg(iface)}/account", body)
     }
 
-    private fun seg(s: String): String = URLEncoder.encode(s, "UTF-8").replace("+", "%20")
+    internal fun seg(s: String): String = URLEncoder.encode(s, "UTF-8").replace("+", "%20")
 }
 
 /** A node as the panel answers it (`GET nodes/…`). */
@@ -237,11 +256,17 @@ internal data class SwgNodeView(val id: String, val name: String, val kind: Stri
     }
 }
 
-/** One csqtt server of a node: `state` stopped, failed (with [reason]), running or starting. */
-internal data class SwgServerView(val iface: String, val port: Int, val line: String, val build: String, val state: String, val reason: String) {
+/**
+ * One csqtt server of a node: `state` stopped, failed (with [reason]), running or starting. [devices]: how many devices lose
+ * it when it is deleted; null from a panel before 1.8.14, which has neither a restart nor a delete for the app. [title]: its
+ * name, "" for none; null from a panel that keeps no names.
+ */
+internal data class SwgServerView(val iface: String, val port: Int, val line: String, val build: String, val state: String, val reason: String,
+    val devices: Int? = null, val title: String? = null) {
     companion object {
         fun of(o: JSONObject) = SwgServerView(o.optString("iface"), o.optInt("port"), o.optString("line"), o.optString("build"),
-            o.optString("state"), o.optString("reason"))
+            o.optString("state"), o.optString("reason"), if (o.has("devices")) o.optInt("devices") else null,
+            if (!o.has("title")) null else if (o.isNull("title")) "" else ServerTitle.clean(o.optString("title")))
     }
 }
 
@@ -315,6 +340,29 @@ internal object SwgRows {
         runsOn != null && mine.any { it.index == runsOn } -> ConnectSlot.On
         mine.isEmpty() -> ConnectSlot.ReadAndConnect
         else -> ConnectSlot.Connect
+    }
+
+    /**
+     * What a row can do through its panel (card p3-swg-actions), by the node as the panel lists it ([node]; null: not read).
+     * [leaving]: the panel has no such server and the box's list still does — deleted, and not checked since.
+     */
+    data class Acts(val restart: Boolean = false, val remove: Boolean = false, val leaving: Boolean = false, val rename: Boolean = false)
+
+    fun acts(node: SwgNodeView?, server: SwgServer): Acts {
+        // (a failover node is the panel's own copy: nothing of it is changed from here)
+        if (node == null || node.failoverOf.isNotEmpty()) return Acts()
+        val listed = node.servers.firstOrNull { it.iface == server.iface } ?: return Acts(leaving = true)
+        val can = listed.devices != null
+        return Acts(restart = can && server.running && listed.state != "stopped", remove = can, rename = listed.title != null)
+    }
+
+    /** What the panel calls the node's server [iface]; "" for none, and where the panel was not read or keeps no names. */
+    fun title(node: SwgNodeView?, iface: String): String = node?.servers?.firstOrNull { it.iface == iface }?.title.orEmpty()
+
+    /** Where «В панели» leads: the server's own page once its node is known, else the panel's main page; null with no address. */
+    fun page(host: SwgHost, node: SwgNodeView?, iface: String): String? {
+        val url = host.pagesUrl ?: host.nodePanelUrl.takeIf { it.startsWith("https://") } ?: return null
+        return if (node == null) url else url.trimEnd('/') + "/#/node/${SwgApi.seg(node.id)}/${SwgApi.seg(iface)}"
     }
 
     /** The row's line: the standalone card's words for the phone's profiles; a moved port's, as a standalone card says it. */

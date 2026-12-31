@@ -1,6 +1,9 @@
 package com.csqtt.client
 
-import android.content.ClipboardManager
+import android.app.Instrumentation
+import android.content.Intent
+import android.net.Uri
+import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.semantics.getOrNull
 import androidx.compose.ui.test.SemanticsMatcher
@@ -10,7 +13,8 @@ import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.v2.createEmptyComposeRule
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
-import androidx.compose.ui.test.performTextInput
+import androidx.compose.ui.test.performSemanticsAction
+import androidx.compose.ui.text.AnnotatedString
 import androidx.lifecycle.Lifecycle
 import androidx.test.core.app.ActivityScenario
 import androidx.test.espresso.Espresso
@@ -25,12 +29,14 @@ import org.junit.BeforeClass
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
+import java.io.File
+import java.time.LocalDate
 
 /**
  * «О приложении» of «Настройки» (P3 B6b-1): each row opens its sheet or screen and Back closes it; «О приложении» names this
- * build without a version in SanityProtocol's line, links our channel, and «Собрать отчёт» copies the phone's lines and
- * the log as «Логи» copies it — a password written into the log reaches it hidden; «Лицензии» lists the app's licence and every
- * third-party component, with a search;
+ * build without a version in SanityProtocol's line, links our channel, and «Собрать отчёт» shares a .txt file of the
+ * phone's lines and the log as «Логи» shares it — a password written into the log reaches it hidden; «Лицензии» lists the
+ * app's licence and every third-party component, with a search;
  * «Монитор ресурсов» samples while it is open and not after it is closed (K3).
  */
 @RunWith(AndroidJUnit4::class)
@@ -67,6 +73,27 @@ class SettingsAboutTest {
             .config[SemanticsProperties.Text].first { clock.matches(it.text) }.text
     }
 
+    /** The share sheet [tap] asks Android for, caught before it opens. */
+    private fun caughtChooser(tap: () -> Unit): Intent {
+        val instrumentation = InstrumentationRegistry.getInstrumentation()
+        var caught: Intent? = null
+        val monitor = object : Instrumentation.ActivityMonitor() {
+            override fun onStartActivity(intent: Intent): Instrumentation.ActivityResult? {
+                if (intent.action != Intent.ACTION_CHOOSER) return null
+                caught = intent
+                return Instrumentation.ActivityResult(0, null)
+            }
+        }
+        instrumentation.addMonitor(monitor)
+        try {
+            tap()
+            compose.waitUntil(5_000) { caught != null }
+        } finally {
+            instrumentation.removeMonitor(monitor)
+        }
+        return caught!!
+    }
+
     private fun settings(scenario: ActivityScenario<MainActivity>) {
         compose.waitUntil(10_000) { shown("Главная") }
         scenario.onActivity { it.nav.open(Routes.settings()) }
@@ -90,17 +117,21 @@ class SettingsAboutTest {
             assertTrue("SanityProtocol's line carries no version", shown("эта сборка: приложение, сервер, установка"))
             assertTrue(shown("t.me/swgPanel"))
 
-            // the report: written into the log, a password reaches the copy hidden
+            // the report: a tap opens Android's share sheet (caught here, not shown) with a text file named by its day; an
+            // earlier day's file leaves the cache; written into the log, a password reaches the file hidden
             TunnelManager.updateLog("b6b_about_test", "password=$PLANTED", 2)
-            row("Собрать отчёт для разработчиков").performScrollTo().performClick()
-            compose.waitUntil(5_000) { shown("Отчёт скопирован") }
-            var copied = ""
-            InstrumentationRegistry.getInstrumentation().runOnMainSync {
-                copied = context.getSystemService(ClipboardManager::class.java).primaryClip?.getItemAt(0)?.text?.toString().orEmpty()
-            }
-            assertTrue(copied.startsWith("Версия приложения: "))
-            assertTrue("the log under the phone's lines", copied.contains("password=${LogRedaction.HIDDEN}"))
-            assertFalse("a secret reached the report", copied.contains(PLANTED))
+            val earlier = File(context.cacheDir, "shared/csqtt-report-2000-01-01.txt").apply { parentFile!!.mkdirs(); writeText("old") }
+            val chooser = caughtChooser { row("Собрать отчёт для разработчиков").performScrollTo().performClick() }
+            @Suppress("DEPRECATION") val send = chooser.getParcelableExtra<Intent>(Intent.EXTRA_INTENT)!!
+            assertEquals(Intent.ACTION_SEND, send.action)
+            assertEquals("text/plain", send.type)
+            @Suppress("DEPRECATION") val uri = send.getParcelableExtra<Uri>(Intent.EXTRA_STREAM)!!
+            assertEquals(reportFileName(LocalDate.now()), uri.lastPathSegment)
+            assertFalse("an earlier day's report stayed", earlier.exists())
+            val report = context.contentResolver.openInputStream(uri)!!.use { it.readBytes().decodeToString() }
+            assertTrue(report.startsWith("Версия приложения: "))
+            assertTrue("the log under the phone's lines", report.contains("password=${LogRedaction.HIDDEN}"))
+            assertFalse("a secret reached the report", report.contains(PLANTED))
 
             // «Лицензии» (card p3-third-party, the operator: «C»): the app's own licence on top, then every third-party
             // component in one list with a search; a component opens with its copyright line and its licence's text
@@ -108,14 +139,18 @@ class SettingsAboutTest {
             compose.waitUntil(5_000) { open(scenario, Routes.LICENCES) && shown("лицензия CSQTT · © amurcanov") && shown("adler2 2.0.1") }
             row("лицензия CSQTT · © amurcanov").performClick()
             // the licence is one text: its line is a part of it
-            compose.waitUntil(5_000) { compose.onAllNodes(hasText("Required Notice: Copyright 2026 amurcanov.", substring = true)).fetchSemanticsNodes().isNotEmpty() }
+            val notice = hasText("Required Notice: Copyright 2026 amurcanov.", substring = true)
+            compose.waitUntil(5_000) { compose.onAllNodes(notice).fetchSemanticsNodes().isNotEmpty() }
             Espresso.pressBack()
-            compose.onNode(hasSetTextAction()).performTextInput("primp-h2")
+            compose.waitUntil(5_000) { compose.onAllNodes(notice).fetchSemanticsNodes().isEmpty() }
+            // set, not typed: typing raises the keyboard, which can come up late, over the next screen, and take the test's Back
+            compose.onNode(hasSetTextAction()).performSemanticsAction(SemanticsActions.SetText) { it(AnnotatedString("primp-h2")) }
             compose.waitUntil(5_000) { shown("primp-h2 0.4.15") && !shown("adler2 2.0.1") }
             row("primp-h2 0.4.15").performClick()
             compose.waitUntil(5_000) { shown("Copyright (c) 2017 h2 authors") && shown("Текст лицензии") }
             Espresso.pressBack()
-            compose.waitUntil(5_000) { shown("primp-h2 0.4.15") && open(scenario, Routes.LICENCES) }
+            // the component's name is on its own screen too: the next Back waits for that screen to go
+            compose.waitUntil(5_000) { !shown("Текст лицензии") && shown("primp-h2 0.4.15") && open(scenario, Routes.LICENCES) }
             Espresso.pressBack()
             compose.waitUntil(5_000) { !open(scenario, Routes.LICENCES) && open(scenario, Routes.ABOUT) }
             Espresso.pressBack()

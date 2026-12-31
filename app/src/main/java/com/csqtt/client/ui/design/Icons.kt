@@ -22,8 +22,9 @@ import androidx.compose.ui.unit.dp
  * stroke and round ends. Each is built on first use; DesignTokensTest builds them all, so a mistyped path fails in CI.
  */
 internal object Icons {
-    private fun stroke(vararg paths: String): Lazy<ImageVector> = lazy {
-        ImageVector.Builder(defaultWidth = 24.dp, defaultHeight = 24.dp, viewportWidth = 24f, viewportHeight = 24f).apply {
+    /** [width]: a glyph wider than the 24 grid (its height stays 24); [Btn] draws it at its own width. */
+    private fun stroke(vararg paths: String, width: Float = 24f): Lazy<ImageVector> = lazy {
+        ImageVector.Builder(defaultWidth = width.dp, defaultHeight = 24.dp, viewportWidth = width, viewportHeight = 24f).apply {
             for (path in paths) {
                 addPath(
                     pathData = addPathNodes(path), stroke = SolidColor(Color.Black), strokeLineWidth = 1.8f,
@@ -73,6 +74,11 @@ internal object Icons {
         "M10.3 21a1.94 1.94 0 0 0 3.4 0", "m2 2 20 20",
     )
     val wifi by stroke("M12 20h.01", "M2 8.82a15 15 0 0 1 20 0", "M5 12.859a10 10 0 0 1 14 0", "M8.5 16.429a5 5 0 0 1 7 0")
+    // «Раздать VPN» (card p3-share-screens): Lucide's «radio»
+    val hotspot by stroke(
+        "M4.9 19.1C1 15.2 1 8.8 4.9 4.9", "M7.8 16.2c-2.3-2.3-2.3-6.1 0-8.5", circle(12f, 12f, 2f),
+        "M16.2 7.8c2.3 2.3 2.3 6.1 0 8.5", "M19.1 4.9C23 8.8 23 15.1 19.1 19",
+    )
     val alert by stroke(circle(12f, 12f, 10f), "M12 8v4", "M12 16h.01")
     val shield by stroke(
         "M20 13c0 5-3.5 7.5-7.66 8.95a1 1 0 0 1-.67-.01C7.5 20.5 4 18 4 13V6a1 1 0 0 1 1-1c2 0 4.5-1.2 6.24-2.72a1.17 1.17 0 0 1 1.52 0C14.51 3.81 17 5 19 5a1 1 0 0 1 1 1z",
@@ -129,8 +135,11 @@ internal object Icons {
     val file by stroke("M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z", "M14 2v4a2 2 0 0 0 2 2h4", "M10 9H8", "M16 13H8", "M16 17H8")
     val external by stroke("M15 3h6v6", "M10 14 21 3", "M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6")
     val phone by stroke(rect(5f, 2f, 14f, 20f, 2f), "M12 18h.01")
-    // «Перенести аккаунт с телефона» (card p3-vk-server-calls; the operator, 2026-12-04: icon A): a phone and an arrow out
-    val phoneMove by stroke(rect(2f, 3.5f, 10f, 17f, 2f), "M7 17h.01", "M15 12h7", "m19 9 3 3-3 3")
+    // «Перенести аккаунт с телефона» (card p3-vk-server-calls; the operator, 2026-12-18, csqtt 2.6.1 item 3: «arrow on the
+    // left, pointing left. Phone icon centered», the phone as before, not slimmer): the phone of 2026-12-04 in the middle of
+    // a grid 34 wide, its arrow mirrored to the left with the same gap. One glyph for every account the phone hands to a
+    // server (VK's today, Dion's next)
+    val phoneMove by stroke(rect(12f, 3.5f, 10f, 17f, 2f), "M17 17h.01", "M9 12H2", "m5 9-3 3 3 3", width = 34f)
     val user by stroke("M19 21v-2a4 4 0 0 0-4-4H9a4 4 0 0 0-4 4v2", circle(12f, 7f, 4f))
     val activity by stroke("M22 12h-4l-3 9L9 3l-3 9H2")
     // «Отключить VPN» of a paused tunnel (P3 B4b-2)
@@ -159,9 +168,9 @@ internal object Icons {
     val all: List<ImageVector>
         get() = listOf(
             key, cloud, terminal, list, arrowLeft, close, check, loader, warning, info, chevronRight, eye, eyeOff, more,
-            viewList, viewOne, sort, pin, bellOff, wifi, alert, shield, c,
+            viewList, viewOne, sort, pin, bellOff, wifi, hotspot, alert, shield, c,
             pencil, trash, plus, qr, clipboard, server, image, refresh, copy, chevronUp, chevronDown, lock,
-            switch, link, chevrons, help, phone, user, activity, search, power, globe, layers, upDown, file, external, share, settings,
+            switch, link, chevrons, help, phone, phoneMove, user, activity, search, power, globe, layers, upDown, file, external, share, settings,
             users, gauge, send, code, stop, play, download,
         )
 }

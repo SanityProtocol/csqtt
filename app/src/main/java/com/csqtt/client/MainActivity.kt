@@ -26,6 +26,8 @@ import com.csqtt.client.ui.design.isDarkMode
 import com.csqtt.client.ui.design.systemBars
 import com.csqtt.client.ui.legacy.utils.parseCsqttLink
 import com.csqtt.client.ui.home.HomeLayoutSwitch
+import com.csqtt.client.ui.share.ShareWords
+import com.csqtt.client.ui.share.openShareSetup
 import com.csqtt.client.ui.shell.FirstFrame
 import com.csqtt.client.ui.shell.LegacyEffects
 import com.csqtt.client.ui.shell.HeaderActions
@@ -59,6 +61,10 @@ class MainActivity : ComponentActivity() {
         const val EXTRA_TAB = "com.csqtt.client.TAB"
         /** S9: a message's notification was tapped — the list of the servers' messages opens. */
         const val EXTRA_MESSAGES = "com.csqtt.client.MESSAGES"
+        /** «Раздать VPN»: the notification that the phone is set up, or is not, was tapped. */
+        const val EXTRA_SHARE_SETUP = "com.csqtt.client.SHARE_SETUP"
+        /** «Как исключить» of the notification of «Только прокси»: its guide. */
+        const val EXTRA_PROXY_GUIDE = "com.csqtt.client.PROXY_GUIDE"
 
         @Volatile
         var activeActivities = 0
@@ -75,6 +81,7 @@ class MainActivity : ComponentActivity() {
         activeActivities++
         // what a run that ended well said while the app was in the background is no news once it is in front (§0 item 26)
         ServerNews.clear(this)
+        SharePairing.seen(this)
         ManlCaptchaWebViewManager.checkAndShowPendingCaptcha(this)
         checkSystemStop()
     }
@@ -92,31 +99,11 @@ class MainActivity : ComponentActivity() {
         // on the process's scope: a Back or a recreate within the grace must not lose the check (review F3)
         TunnelManager.scope.launch(Dispatchers.Main) {
             delay(SYSTEM_STOP_GRACE_MS)
-            val was = runCatching { store.tunnelWasRunningState() }.getOrNull() ?: return@launch
-            val runOn = TunnelManager.running.value || TunnelManager.starting.value || TunnelManager.stopping.value ||
-                TunnelManager.autoPausedForWifi.value
-            StopCause.systemStop(
-                wasRunning = was.running,
-                savedBoot = was.boot,
-                bootNow = store.bootCount(),
-                savedUpdate = was.update,
-                updateNow = store.appUpdateTime(),
-                userStopped = lastExitWasTheUsers(app),
-                runOn = runOn,
-                failure = TunnelManager.failure.value,
-            )?.let { TunnelManager.recordRunFailure(it, app) }
+            val cause = runCatching { AfterRestart.cause(app, store, TunnelManager.failure.value) }.getOrNull() ?: return@launch
+            // «Подключаться после перезагрузки»: the app opened before Android said «booted», or where a phone maker keeps it from the app
+            if (cause == StopCause.REBOOTED && AfterRestart.connect(app, store)) return@launch
+            TunnelManager.recordRunFailure(cause, app)
         }
-    }
-
-    /** Android's own «Остановить» (API 30+ records why the last process ended; review F2). */
-    private fun lastExitWasTheUsers(context: Context): Boolean {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return false
-        return runCatching {
-            val reason = context.getSystemService(android.app.ActivityManager::class.java)
-                .getHistoricalProcessExitReasons(context.packageName, 0, 1).firstOrNull()?.reason
-            reason == android.app.ApplicationExitInfo.REASON_USER_REQUESTED ||
-                reason == android.app.ApplicationExitInfo.REASON_USER_STOPPED
-        }.getOrDefault(false)
     }
 
     // B5f2: back in front (a permission dialog and the location settings return here too) while a run uses a list rule,
@@ -156,6 +143,8 @@ class MainActivity : ComponentActivity() {
             openServer(intent)
             openTab(intent)
             openMessages(intent)
+            openShare(intent)
+            openProxyGuide(intent)
         }
 
         TunnelManager.initObservers(this)
@@ -217,6 +206,7 @@ class MainActivity : ComponentActivity() {
                         tabContent = { tab -> LegacyTab(tab, homeLayout, tunnelLeft) },
                     )
                     UpdateOfferDialog()
+                    ShareWords()
                     LegacyEffects()
                     UpdateCheckSchedule()
                 }
@@ -270,6 +260,23 @@ class MainActivity : ComponentActivity() {
         openServer(intent)
         openTab(intent)
         openMessages(intent)
+        openShare(intent)
+        openProxyGuide(intent)
+    }
+
+    /** [EXTRA_SHARE_SETUP], read once: the set-up over «Главная», which looks at the phone anew. */
+    private fun openShare(intent: Intent?) {
+        if (intent?.getBooleanExtra(EXTRA_SHARE_SETUP, false) != true) return
+        intent.removeExtra(EXTRA_SHARE_SETUP)
+        nav.select(Tab.Home)
+        openShareSetup(nav)
+    }
+
+    /** [EXTRA_PROXY_GUIDE], read once. */
+    private fun openProxyGuide(intent: Intent?) {
+        if (intent?.getBooleanExtra(EXTRA_PROXY_GUIDE, false) != true) return
+        intent.removeExtra(EXTRA_PROXY_GUIDE)
+        nav.open(Routes.proxyGuide())
     }
 
     /** [EXTRA_MESSAGES], read once: a recreate must not open the list again. */

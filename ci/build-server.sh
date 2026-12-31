@@ -16,7 +16,7 @@ mkdir -p "$W/src/rust-client" && cp -a "$SRC/rust-client/vendor" "$W/src/rust-cl
 # it may lack NOTICE (2.5.3 has LICENSE alone), and a file it has but does not embed changes nothing
 for f in LICENSE NOTICE; do [ ! -f "$SRC/$f" ] || cp -a "$SRC/$f" "$W/src/"; done
 rm -rf "$W/src/rust-server/target"
-docker run --rm -v "$W:/w" -v "$REG:/tmp/ch/registry" -e CARGO_HOME=/tmp/ch -e ARCH="$ARCH" \
+docker run --rm --pull never -v "$W:/w" -v "$REG:/tmp/ch/registry" -e CARGO_HOME=/tmp/ch -e ARCH="$ARCH" \
   -u "$(id -u):$(id -g)" -e HOME=/tmp "$IMAGE" bash -c '
 set -euo pipefail
 case "$ARCH" in

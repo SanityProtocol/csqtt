@@ -100,10 +100,13 @@ class ConnectionVisualsTest {
         // with settings missing a tap does not connect, and the card under the button says what to do
         assertNull(connectionVisuals(ConnectionState.Idle, configurationValid = false).hint)
         assertNull(connectionVisuals(ConnectionState.Idle, cooldown = true).hint)
-        assertNull(connectionVisuals(ConnectionState.Failed("x")).hint)
+        // a run that ended by itself: a tap connects again (the operator, 2026-12-18)
+        assertEquals(R.string.home_hint_start, connectionVisuals(ConnectionState.Failed("x")).hint)
+        assertNull(connectionVisuals(ConnectionState.Failed("x"), configurationValid = false).hint)
         assertEquals(R.string.home_hint_resume, connectionVisuals(ConnectionState.PausedOnWifi).hint)
         assertEquals(R.string.home_hint_resume, connectionVisuals(ConnectionState.PausedForWork).hint)
-        assertEquals(R.string.home_hint_captcha, connectionVisuals(ConnectionState.CaptchaNeeded).hint)
+        // its button under the time says what to do
+        assertNull(connectionVisuals(ConnectionState.CaptchaNeeded).hint)
         // card p3-server-gone (Q2 «A»): nothing to do — the line says the tunnel comes back by itself
         assertEquals(R.string.home_hint_server_waiting, connectionVisuals(ConnectionState.WaitingForServer).hint)
         for (state in listOf(ConnectionState.Connecting, ConnectionState.Connected(3), ConnectionState.Reconnecting, ConnectionState.Stopping)) {

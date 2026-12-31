@@ -86,6 +86,15 @@ internal fun RoutesListSheet(arg: String, close: () -> Unit) {
     var whiteListDraft by rememberSaveable { mutableStateOf<String?>(null) }
 
     val view = stored
+    // a rule the owner forced: their list, locked, and the user's own beside it
+    val forcedRule = view?.serverRule?.takeIf { view.forced }
+    if (view != null && forcedRule != null) {
+        ForcedListSheet(
+            profile, ips, forcedRule, view.added,
+            onChange = { change -> writeRoutes(owners.drafts, store, profile) { store.saveForcedAdditions(change) } }, close = close,
+        )
+        return
+    }
     val routing = view?.routing
     val storedWhite = if (ips) routing?.ipIsWhitelist else routing?.domainIsWhitelist
     val storedBlack = (if (ips) routing?.directIpsBlack else routing?.directDomainsBlack)?.let { parse(it).joinToString("\n") }
@@ -207,7 +216,8 @@ internal fun RulesTransferSheet(profileArg: String, close: () -> Unit) {
     suspend fun exported(): String = RoutingRulesExport.json(store.routesView.first().inForce.rules, apps, domains, ipsOn)
     suspend fun import(text: String, source: ImportSource) {
         val view = store.routesView.first()
-        val shown = view.inForce
+        // under a forced rule the file goes into the profile's own rules, which wait: the server's are not theirs to start from
+        val shown = if (view.forced) view.ownRules else view.inForce
         when (val parsed = RoutingRulesImport.parse(text, apps, domains, ipsOn, shown.rules, source)) {
             is RoutingImportResult.Refused -> say(parsed.reason, ok = false)
             is RoutingImportResult.Ready -> {
@@ -224,7 +234,8 @@ internal fun RulesTransferSheet(profileArg: String, close: () -> Unit) {
                     context.getString(R.string.routes_imported, parts.joinToString(", ")),
                     plan.skipped.takeIf { it > 0 }?.let { russianPlural(context, R.plurals.routes_imported_skipped, it) },
                     plan.overCap.takeIf { it > 0 }?.let { russianPlural(context, R.plurals.routes_imported_over_cap, it) },
-                    context.getString(R.string.routes_imported_live).takeIf { TunnelManager.running.value && TunnelManager.runTargetProfile() == profile },
+                    context.getString(R.string.routes_imported_waits).takeIf { view.forced },
+                    context.getString(R.string.routes_imported_live).takeIf { !view.forced && TunnelManager.running.value && TunnelManager.runTargetProfile() == profile },
                 )
                 say(lines.joinToString(" "), ok = true)
             }

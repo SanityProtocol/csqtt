@@ -23,7 +23,7 @@ tar -C "$SRC" --exclude=./.git --exclude=./.build --exclude=./.campaign --exclud
   --exclude=./deploy/build --exclude=./deploy-cli/build -cf - . | tar -C "$W/src" -xf -
 read -r -a XARGS <<< "${CSQTT_DOCKER_ARGS:-}"
 run() {  # run <image> <script>: the tree at /w/src, caches mounted, as the calling user
-  docker run --rm ${XARGS[@]+"${XARGS[@]}"} -v "$W:/w" -v "$REG:/tmp/ch/registry" -v "$GH:/tmp/gh" -v "$CI:/ci:ro" \
+  docker run --rm --pull never ${XARGS[@]+"${XARGS[@]}"} -v "$W:/w" -v "$REG:/tmp/ch/registry" -v "$GH:/tmp/gh" -v "$CI:/ci:ro" \
     -e CARGO_HOME=/tmp/ch -e GRADLE_USER_HOME=/tmp/gh -u "$(id -u):$(id -g)" -e HOME=/tmp "$1" bash -c "$2"
 }
 if [ -n "$SOCKS" ]; then
@@ -41,7 +41,7 @@ sed -i '/^distributionSha256Sum=/d' "$P"; echo "distributionSha256Sum=$GRADLE_SH
 run "${CSQTT_ANDROID_IMAGE:-csqtt-ci-android}" "
 set -euo pipefail
 cd /w/src && chmod +x gradlew && printf 'sdk.dir=%s\n' \"\$ANDROID_HOME\" > local.properties
-./gradlew --no-daemon --console=plain -q -I /ci/unsigned.init.gradle.kts -I /ci/third-party.init.gradle.kts :app:thirdPartyAndroid
+/ci/gradle.sh --no-daemon --console=plain -q -I /ci/unsigned.init.gradle.kts -I /ci/third-party.init.gradle.kts :app:thirdPartyAndroid
 cp app/build/third-party/android.json /w/out/"
 run "${CSQTT_SERVER_IMAGE:-csqtt-ci-server}" '
 set -euo pipefail

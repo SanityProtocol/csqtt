@@ -704,6 +704,11 @@ inv_stores() {
 		# CLIENT_COUNT_FILE; no other does, and the database is not read here: card p3-inspect-facts)
 		is_clients=''
 		[ ! -f "$is_d/clients.count" ] || is_clients=$(head -n 1 "$is_d/clients.count" 2>/dev/null | tr -cd '0-9' | cut -c1-9)
+		# the name its owner gave a server of ours, encoded (run.sh title_put)
+		is_title=''
+		case $is_d in /var/lib/sanityprotocol/csqtt/*)
+			[ ! -f "$is_d/title" ] || is_title=$(head -n 1 "$is_d/title" 2>/dev/null | tr -cd 'A-Za-z0-9_-' | cut -c1-400) ;;
+		esac
 		# a config dir that is a link (moved to another disk, #5): its removal takes the link, never what it points to (B11b
 		# review F3: the listing says where the data stays)
 		is_link=''
@@ -712,7 +717,7 @@ inv_stores() {
 		is_moved=''
 		[ ! -f "$is_d/.sanity-moved" ] || is_moved=$(head -n 1 "$is_d/.sanity-moved" | tr -cd 'a-z0-9-')
 		csqtt_emit INV store "dir=$is_d" "files=$is_files" "lock=$is_lock" "schema=${is_schema%,}" "env_keys=${is_keys%,}" \
-			"public_ip=$is_ip" "domain=$is_domain" "kept_flags=$is_kflags" "kept_release=$is_krel" "link=$is_link" "moved=$is_moved" "kept_docker=$is_kdock" "docker_flags=$is_dflags" "clients=$is_clients"
+			"public_ip=$is_ip" "domain=$is_domain" "kept_flags=$is_kflags" "kept_release=$is_krel" "link=$is_link" "moved=$is_moved" "kept_docker=$is_kdock" "docker_flags=$is_dflags" "clients=$is_clients" "title=$is_title"
 	done
 }
 

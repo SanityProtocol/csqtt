@@ -16,6 +16,8 @@ data class ServerRoutingRule(
      * must still refuse to start («Whitelist пуст») instead of becoming a device-wide rule.
      */
     val packagesListed: Boolean = packages.isNotEmpty(),
+    /** The owner's rule holds whatever the profile chose (2.6.1, card p3-controls-app); the user may add to it ([with]). */
+    val forced: Boolean = false,
 )
 
 /** A rule the server sent, and the entries left out of it (M-56 / D23). */
@@ -68,6 +70,7 @@ internal fun parseServerRoutingRuleChecked(value: String): ParsedServerRoutingRu
             ips = ips,
             domainsIsWhite = domainsWhite,
             packagesListed = packagesListed,
+            forced = json.opt("forced") == true,
         ),
         skipped,
     )

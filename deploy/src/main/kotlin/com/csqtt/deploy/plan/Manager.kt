@@ -14,6 +14,7 @@ import com.csqtt.deploy.inspect.Installation
 import com.csqtt.deploy.inspect.Inventory
 import com.csqtt.deploy.inspect.Owner
 import com.csqtt.deploy.inspect.ProtocolLine
+import com.csqtt.deploy.inspect.Runtime
 import kotlin.random.Random
 
 /** A server build's version, as its label or startup string names it: 2.5.3, 2.5.1-2 (swg's), 2.6.0. */
@@ -54,6 +55,13 @@ enum class Action {
     RESTART,
     START,
 
+    /** «Перенести в Docker» and «Вынести из Docker» (2.6.1 item 10): ours, the same store and build run the other way. */
+    INTO_DOCKER,
+    OUT_OF_DOCKER,
+
+    /** «Сертификат панели» (2.6.1 item 39): the panel's certificate from its owner's own files on the box. */
+    CERTIFICATE,
+
     /** «Починить»: ours, the same release again with the store kept; a broken stock 2.5 install, the same move as UPDATE. */
     REPAIR,
 
@@ -76,7 +84,8 @@ enum class Action {
 
 /**
  * One action offered on an installation. [confirm] is what the user types to confirm a destructive choice (M-110–M-112),
- * set when one would lose clients or settings; [warning] is said before it.
+ * set when one would lose clients or settings: [Manager.TYPED], or [Manager.TYPED_WITH_BASE] where the base goes too. The
+ * question's title names the server. [warning] is said before it.
  */
 data class Offer(val action: Action, val recommended: Boolean = false, val folded: Boolean = false, val confirm: String? = null,
     val warning: String? = null)
@@ -91,6 +100,13 @@ data class Entry(val installation: Installation, val compatibility: Compatibilit
 data class BoxIssue(val code: String, val detail: String, val repairable: Boolean, val subject: String = "")
 
 object Manager {
+    /** Typed for a removal, in any case (the operator, 2026-12-25: the server's name in it was too hard to type on a phone). */
+    const val TYPED = "УДАЛИТЬ"
+    const val TYPED_WITH_BASE = "УДАЛИТЬ С БАЗОЙ"
+
+    /** The words for the removal of what is left of [install]: its stores go with it. */
+    private fun typedForLeftovers(install: Installation) = if (install.stores.isEmpty()) TYPED else TYPED_WITH_BASE
+
     private val STOCK = setOf(Owner.APP_STANDARD, Owner.APP_SIDE, Owner.SIDE_TOOL)
 
     /**
@@ -106,10 +122,10 @@ object Manager {
     /**
      * The list's entries, from the classification and the inventory it was made from (B6 verify R2: required, so no caller
      * gets the weaker list): a holder the claims do not show is found in it (a listener), and a move whose new instance cannot
-     * be made is named instead of offered.
+     * be made is named instead of offered. [docker]: the box can run ours in Docker (DockerMode.refusal is null).
      */
-    fun entries(classification: Classification, carried: Version, inv: Inventory): List<Entry> =
-        classification.installations.map { entry(it, classification, carried, inv) }
+    fun entries(classification: Classification, carried: Version, inv: Inventory, docker: Boolean = false): List<Entry> =
+        classification.installations.map { entry(it, classification, carried, inv, docker) }
 
     /**
      * Every box problem, named (B6 review F10): B14, B24, B15 and our own S1 get «Исправить»; the rest are said, never dropped,
@@ -174,7 +190,7 @@ object Manager {
     fun hasDatabase(install: Installation): Boolean =
         install.stores.any { store -> store.files.any { it in setOf("csqtt.db", "passwords.json", "passwords.json.imported") } }
 
-    private fun entry(install: Installation, classification: Classification, carried: Version, inv: Inventory): Entry {
+    private fun entry(install: Installation, classification: Classification, carried: Version, inv: Inventory, docker: Boolean): Entry {
         val compatibility = compatibility(install, carried)
         // Docker stopped: what it holds is unseen. A move would race its container back onto the port, a removal would delete
         // the store of an install that only waits for its daemon (B5 review F1)
@@ -183,7 +199,7 @@ object Manager {
             Owner.SWG_BARE, Owner.SWG_DOCKER -> Entry(install, compatibility, emptyList(), "Управляется swg-panel")
             Owner.MRTT, Owner.MRTT_BETA -> Entry(install, compatibility, emptyList(), "Другой протокол (MRTT)")
             Owner.HANDMADE, Owner.UNKNOWN -> Entry(install, compatibility, emptyList(), "Чужая установка")
-            Owner.OURS -> ours(install, compatibility, classification, carried, inv)
+            Owner.OURS -> ours(install, compatibility, classification, carried, inv, docker)
             in STOCK -> stock(install, compatibility, classification, inv)
             else -> Entry(install, compatibility, emptyList(), "Чужая установка")
         }
@@ -192,12 +208,12 @@ object Manager {
     /** Another live server has this one's port or interface: nothing that would start this one again; removal, which B11
      *  bounds to this installation's own objects, folded and typed. */
     private fun held(install: Installation, compatibility: Compatibility, held: Held) = Entry(install, compatibility,
-        listOf(Offer(Action.REMOVE, folded = true, confirm = "удалить ${install.name}",
+        listOf(Offer(Action.REMOVE, folded = true, confirm = TYPED,
             warning = "${held.what} занят ${held.by}: удаление его не тронет")),
         "${held.what.replaceFirstChar { it.uppercase() }} занят: ${held.by}")
 
     private fun ours(install: Installation, compatibility: Compatibility, classification: Classification, carried: Version,
-        inv: Inventory): Entry {
+        inv: Inventory, docker: Boolean): Entry {
         // in the app's folders under a name no run takes, with names that disagree, or a container someone ran by hand: said,
         // nothing offered (P3 plan §0 item 26b, D2; the operator, 2026-12-10: «Say why, offer nothing risky»)
         val id = InstanceId.of(install, classification.installations)
@@ -217,7 +233,7 @@ object Manager {
         val newer = compatibility == Compatibility.NEWER_THAN_APP
         val installed = Version.parse(install.build?.version.orEmpty())
         val update = !newer && installed != null && carried > installed
-        val purge = Offer(Action.REMOVE_WITH_STORE, folded = true, confirm = "удалить ${install.name} вместе с базой")
+        val purge = Offer(Action.REMOVE_WITH_STORE, folded = true, confirm = TYPED_WITH_BASE)
         // a newer instance (another phone's app) is run, connected to and removed, never rebuilt from our older core (F4).
         // No «Переустановить начисто» (the operator, 2026-12-02): «Удалить вместе с базой» and «Создать новый» do the same
         val offers = when (install.state) {
@@ -225,6 +241,11 @@ object Manager {
                 Offer(Action.CONNECT, recommended = !update),
                 if (update) Offer(Action.UPDATE, recommended = true) else null,
                 Offer(Action.RESTART),
+                // on the app's own build alone, whose server reads the files; a panel on 127.0.0.1 needs no certificate
+                if (installed == carried && !install.claims.panelLocal) Offer(Action.CERTIFICATE) else null,
+                // on the app's own build alone: 2.6.0 has no SOCKS5 in Docker, and an update goes first anyway
+                if (installed != carried) null else if (install.runtime == Runtime.DOCKER) Offer(Action.OUT_OF_DOCKER)
+                else if (docker) Offer(Action.INTO_DOCKER) else null,
                 Offer(Action.REMOVE),
                 purge,
             )
@@ -241,7 +262,7 @@ object Manager {
                 listOfNotNull(
                     if (restorable) Offer(Action.RESTORE, recommended = true) else null,
                     Offer(Action.REMOVE_LEFTOVERS, recommended = !restorable && !newer, folded = newer,
-                        confirm = if (install.stores.isNotEmpty()) "удалить ${install.name}" else null),
+                        confirm = if (install.stores.isNotEmpty()) TYPED_WITH_BASE else null),
                 )
             }
         }.sortedByDescending { it.recommended }
@@ -255,12 +276,11 @@ object Manager {
 
     private fun stock(install: Installation, compatibility: Compatibility, classification: Classification, inv: Inventory): Entry {
         heldBy(install, classification, inv)?.let { return held(install, compatibility, it) }
-        val confirm = "удалить ${install.name}"
         // the store a move of ours left behind (no unit of its own since): its leftovers are removed, never moved a second time
         // onto that instance's ports (B12 review F5); a stock server installed on it again (an old app run again) is an install
         if (install.units.isEmpty() && install.containers.isEmpty()) {
             install.stores.firstOrNull { it.movedTo.isNotEmpty() }?.let { moved ->
-                return Entry(install, compatibility, listOf(Offer(Action.REMOVE_LEFTOVERS, recommended = true, confirm = confirm)),
+                return Entry(install, compatibility, listOf(Offer(Action.REMOVE_LEFTOVERS, recommended = true, confirm = typedForLeftovers(install))),
                     "Перенесена в ${moved.movedTo}: здесь осталась её прежняя база")
             }
         }
@@ -269,11 +289,11 @@ object Manager {
         // an install cut off, and gets the move (B6 review F2)
         if (install.state == InstallState.LEFTOVER && install.units.isEmpty() && install.containers.isEmpty() &&
             install.broken.none { it in MOVABLE }) {
-            return Entry(install, compatibility, listOf(Offer(Action.REMOVE_LEFTOVERS, recommended = true, confirm = confirm)), null)
+            return Entry(install, compatibility, listOf(Offer(Action.REMOVE_LEFTOVERS, recommended = true, confirm = typedForLeftovers(install))), null)
         }
         // no «Подключиться» on a stock install (the operator, 2026-12-02: deferred): nothing here reads its connection back
         // the server goes, the store stays (§6.10), typed: it is someone else's install
-        val remove = Offer(Action.REMOVE, folded = true, confirm = confirm)
+        val remove = Offer(Action.REMOVE, folded = true, confirm = TYPED)
         val blocking = install.broken.filterNot { it in MOVABLE }
         val domain = install.stores.firstOrNull { it.domain.isNotEmpty() }?.domain
         val noMove = when {
@@ -283,7 +303,7 @@ object Manager {
             domain != null -> "Панель на домене $domain: переезд её сертификат по домену не сохранит, он пока не поддерживается"
             blocking.isNotEmpty() -> "Сначала нужно разобраться: ${blocking.joinToString()}"
             classification.installations.count { it.owner == Owner.OURS } >= MAX_OURS -> "На сервере уже $MAX_OURS наших экземпляров"
-            // the instance the move becomes must be possible (no free /24 under a 10/8 route…): named, not offered (N3)
+            // the instance the move becomes must be possible (no free /24 among the box's own networks…): named, not offered (N3)
             else -> try {
                 Proposer.proposeMove(install, classification, inv)
                 null

@@ -7,6 +7,40 @@ pub struct FdReceiver {
     listener: tokio::io::unix::AsyncFd<std::os::fd::OwnedFd>,
 }
 
+/// A descriptor with the text sent beside it, and the connection both came on.
+#[cfg(unix)]
+pub struct Received {
+    pub file: File,
+    pub text: Vec<u8>,
+    pub connection: Connection,
+}
+
+/// Card p3-share-path: the share tun is served while the app keeps its connection open.
+#[cfg(unix)]
+pub struct Connection(tokio::io::unix::AsyncFd<std::os::fd::OwnedFd>);
+
+#[cfg(unix)]
+impl Connection {
+    /// Returns when the other end closed, or died.
+    pub async fn closed(&self) {
+        use nix::{
+            errno::Errno,
+            sys::socket::{MsgFlags, recv},
+        };
+        use std::os::fd::AsRawFd;
+        loop {
+            let Ok(mut ready) = self.0.readable().await else {
+                return;
+            };
+            match recv(self.0.get_ref().as_raw_fd(), &mut [0u8; 64], MsgFlags::empty()) {
+                Ok(1..) | Err(Errno::EINTR) => {}
+                Err(Errno::EAGAIN) => ready.clear_ready(),
+                Ok(0) | Err(_) => return,
+            }
+        }
+    }
+}
+
 #[cfg(unix)]
 impl FdReceiver {
     pub fn bind(name: &str) -> Result<Self> {
@@ -42,6 +76,10 @@ impl FdReceiver {
     }
 
     pub async fn receive(&self, cancel: &CancellationToken) -> Result<File> {
+        self.receive_with_text(cancel).await.map(|received| received.file)
+    }
+
+    pub async fn receive_with_text(&self, cancel: &CancellationToken) -> Result<Received> {
         use nix::{
             cmsg_space,
             errno::Errno,
@@ -93,7 +131,7 @@ impl FdReceiver {
                 Err(_) => continue,
             };
 
-            let mut data = [0u8; 1];
+            let mut data = [0u8; 64];
             let mut got_file = None;
             'conn: loop {
                 tokio::select! {
@@ -136,6 +174,7 @@ impl FdReceiver {
                                         }
                                     }
                                 }
+                                let length = message.bytes;
                                 let mut received = owned.into_iter();
                                 let descriptor = received.next();
                                 drop(received);
@@ -151,7 +190,7 @@ impl FdReceiver {
                                         &[1],
                                         MsgFlags::MSG_NOSIGNAL,
                                     );
-                                    got_file = Some(file);
+                                    got_file = Some((file, data[..length].to_vec()));
                                     break 'conn;
                                 }
                                 ready.clear_ready();
@@ -164,8 +203,8 @@ impl FdReceiver {
                 }
             }
 
-            if let Some(file) = got_file {
-                return Ok(file);
+            if let Some((file, text)) = got_file {
+                return Ok(Received { file, text, connection: Connection(connection) });
             }
         }
     }
@@ -201,7 +240,7 @@ impl FdReceiver {
 }
 
 #[cfg(all(test, unix))]
-mod tests {
+pub(crate) mod tests {
     use super::FdReceiver;
     use nix::sys::socket::{
         AddressFamily, ControlMessage, MsgFlags, SockFlag, SockType, UnixAddr, connect, sendmsg,
@@ -218,6 +257,10 @@ mod tests {
     use tokio_util::sync::CancellationToken;
 
     fn send_fd(name: &str, file: &File) -> OwnedFd {
+        send_fd_with_text(name, file, &[1])
+    }
+
+    pub(crate) fn send_fd_with_text(name: &str, file: &File, text: &[u8]) -> OwnedFd {
         let socket = socket(
             AddressFamily::Unix,
             SockType::Stream,
@@ -230,8 +273,7 @@ mod tests {
             &UnixAddr::new_abstract(name.as_bytes()).unwrap(),
         )
         .unwrap();
-        let payload = [1u8];
-        let slices = [IoSlice::new(&payload)];
+        let slices = [IoSlice::new(text)];
         let controls = [ControlMessage::ScmRights(&[file.as_raw_fd()])];
         sendmsg::<UnixAddr>(
             socket.as_raw_fd(),
@@ -244,7 +286,7 @@ mod tests {
         socket
     }
 
-    fn receive_ack(socket: &OwnedFd) -> u8 {
+    pub(crate) fn receive_ack(socket: &OwnedFd) -> u8 {
         let mut ack = [0u8; 1];
         let received =
             unsafe { libc::recv(socket.as_raw_fd(), ack.as_mut_ptr().cast(), ack.len(), 0) };

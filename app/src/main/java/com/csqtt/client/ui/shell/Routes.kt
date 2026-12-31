@@ -28,6 +28,9 @@ import com.csqtt.client.ui.settings.BackupSheet
 import com.csqtt.client.ui.settings.LicenceScreen
 import com.csqtt.client.ui.settings.LicencesScreen
 import com.csqtt.client.ui.settings.MonitorSheet
+import com.csqtt.client.ui.settings.ProxyGuideSheet
+import com.csqtt.client.ui.settings.ProxyInfoSheet
+import com.csqtt.client.ui.settings.ProxyPasswordDialog
 import com.csqtt.client.ui.settings.RestoreConfirmDialog
 import com.csqtt.client.ui.settings.SettingsScreen
 import com.csqtt.client.ui.settings.WhatsNewSheet
@@ -35,6 +38,7 @@ import com.csqtt.client.ui.settings.WifiAddDialog
 import com.csqtt.client.ui.settings.WifiRulesSheet
 import com.csqtt.client.ui.server.HostKeyDialog
 import com.csqtt.client.ui.server.InstanceDetailsSheet
+import com.csqtt.client.ui.server.ServerCertSheet
 import com.csqtt.client.ui.server.JournalSheet
 import com.csqtt.client.ui.server.LoginKeyDialog
 import com.csqtt.client.ui.server.RunConfirm
@@ -42,7 +46,11 @@ import com.csqtt.client.ui.server.RunLogSheet
 import com.csqtt.client.ui.server.SshKeysSheet
 import com.csqtt.client.ui.server.VpsDeleteDialog
 import com.csqtt.client.ui.server.VpsListSheet
+import com.csqtt.client.ui.server.ServerRenameDialog
 import com.csqtt.client.ui.server.VpsRenameDialog
+import com.csqtt.client.ui.share.ShareAskDialog
+import com.csqtt.client.ui.share.ShareSetupScreen
+import com.csqtt.client.ui.share.ShareSheet
 import com.csqtt.client.ui.tunnel.HashesSheet
 import com.csqtt.client.ui.tunnel.InfoDialog
 import com.csqtt.client.ui.tunnel.RiskDialog
@@ -54,6 +62,7 @@ import com.csqtt.client.ui.tunnel.ServerVkMoveSheet
 import com.csqtt.client.ui.tunnel.ServerVkPasteSheet
 import com.csqtt.client.ui.tunnel.DionAccountsSheet
 import com.csqtt.client.ui.tunnel.DionSignInDialog
+import com.csqtt.client.ui.tunnel.ServerDionMoveSheet
 import com.csqtt.client.ui.tunnel.ServerDionPasteSheet
 import com.csqtt.client.ui.tunnel.ServerDionRemoveDialog
 import com.csqtt.client.ui.tunnel.ServerVkRemoveDialog
@@ -87,9 +96,10 @@ internal object Routes {
     const val SERVER_VK_PASTE = "server-vk-paste"
     const val SERVER_VK_MOVE = "server-vk-move"
     const val SERVER_VK_REMOVE = "server-vk-remove"
-    // «Аккаунт Dion сервера» (card p3-dion): the sign-in for the server, paste, «Убрать»
+    // «Аккаунт Dion сервера» (card p3-dion): the sign-in for the server, paste, «Перенести», «Убрать»
     const val DION_SIGN_IN = "dion-sign-in"
     const val SERVER_DION_PASTE = "server-dion-paste"
+    const val SERVER_DION_MOVE = "server-dion-move"
     const val SERVER_DION_REMOVE = "server-dion-remove"
     // «Аккаунты Dion» (card p3-dion-account): the phone's Dion accounts and an own server's
     const val DION_ACCOUNTS = "dion-accounts"
@@ -99,6 +109,8 @@ internal object Routes {
     const val INFO = "info"
     const val VPS_LIST = "vps-list"
     const val VPS_RENAME = "vps-rename"
+    const val SERVER_RENAME = "server-rename"
+    const val SERVER_CERT = "server-cert"
     const val VPS_DELETE = "vps-delete"
     const val SSH_KEYS = "ssh-keys"
     const val HOST_KEY = "host-key"
@@ -128,10 +140,23 @@ internal object Routes {
     const val MONITOR = "monitor"
     // S9 (card p3-b8-notices): «Сообщения от сервера», from Home's card and its header icon, and from the notification
     const val MESSAGES = "messages"
+    // «Раздать VPN» (card p3-share-screens): the set-up, the sheet, the questions
+    const val SHARE_SETUP = "share-setup"
+    const val SHARE = "share"
+    const val SHARE_ASK = "share-ask"
+
+    // «Только прокси» (card p3-proxy-screens): its «?», its guide, «Новый пароль»
+    const val PROXY_INFO = "proxy-info"
+    const val PROXY_GUIDE = "proxy-guide"
+    const val PROXY_PASSWORD = "proxy-password"
 
     /** A run's question that is no offer of an installation's: «Создать новый», and «Исправить» a problem of the box. */
     const val CONFIRM_CREATE = "create"
     const val CONFIRM_FIX = "fix"
+
+    /** A swgPanel server's, through its panel (card p3-swg-actions): the target is its interface. */
+    const val CONFIRM_SWG_RESTART = "swg-restart"
+    const val CONFIRM_SWG_REMOVE = "swg-remove"
 
     /** A csqtt:// link waiting for the user's answer (M-70, M-71), by the id [PendingLink] keeps it under. */
     fun linkImport(id: String) = Dest(LINK_IMPORT, Layer.Dialog, id)
@@ -192,6 +217,7 @@ internal object Routes {
 
     fun dionAccounts(profile: Int) = Dest(DION_ACCOUNTS, Layer.Sheet, profile.toString())
     fun serverDionPaste(profile: Int) = Dest(SERVER_DION_PASTE, Layer.Sheet, profile.toString())
+    fun serverDionMove(profile: Int) = Dest(SERVER_DION_MOVE, Layer.Sheet, profile.toString())
     fun serverDionRemove(profile: Int) = Dest(SERVER_DION_REMOVE, Layer.Dialog, profile.toString())
     fun turnSubnets(profile: Int) = Dest(TURN_SUBNETS, Layer.Sheet, profile.toString())
 
@@ -204,6 +230,12 @@ internal object Routes {
     // «Сервер»'s sheets and questions (B4a) carry the VPS record they are about, by its index
     fun vpsList() = Dest(VPS_LIST, Layer.Sheet)
     fun vpsRename(vps: Int) = Dest(VPS_RENAME, Layer.Dialog, vps.toString())
+
+    /** «Переименовать» of a server of VPS [vps]: [key] in its list, or the interface of one on its swgPanel node ([onPanel]). */
+    fun serverRename(vps: Int, key: String, onPanel: Boolean = false) = Dest(SERVER_RENAME, Layer.Dialog, "$vps|${if (onPanel) "swg" else "own"}|$key")
+
+    /** «Сертификат панели» of server [key] in the list of VPS [vps]. */
+    fun serverCert(vps: Int, key: String) = Dest(SERVER_CERT, Layer.Sheet, "$vps|$key")
     fun vpsDelete(vps: Int) = Dest(VPS_DELETE, Layer.Dialog, vps.toString())
 
     /** «Ключ SSH» of the access form of [target]: a record's index, or DeployOwner.NEW_VPS for a VPS not stored yet. */
@@ -221,7 +253,7 @@ internal object Routes {
      * the instance a move becomes. A removal's question is a dialog, the rest a sheet.
      */
     fun runConfirm(vps: Int, kind: String, target: String = "", seed: Long = 0) =
-        Dest(RUN_CONFIRM, if (kind.startsWith("REMOVE")) Layer.Dialog else Layer.Sheet, "$vps|$kind|$target|$seed")
+        Dest(RUN_CONFIRM, if (kind.startsWith("REMOVE") || kind == CONFIRM_SWG_REMOVE) Layer.Dialog else Layer.Sheet, "$vps|$kind|$target|$seed")
 
     /** «Вход без пароля» ([on]) or «Отключить вход без пароля» of VPS [vps] (P3 B4b-2). */
     fun loginKey(vps: Int, on: Boolean) = Dest(LOGIN_KEY, Layer.Dialog, "$vps|${if (on) "on" else "off"}")
@@ -247,7 +279,7 @@ internal object Routes {
     fun copyRules(profile: Int) = Dest(COPY_RULES, Layer.Sheet, profile.toString())
 
     /** The sheets and dialogs that are parts of a screen: they close with it when a tab is shown (NavModel.select). */
-    val screenParts = setOf(WIFI_RULES, WIFI_ADD, BACKUP, WHATS_NEW, MONITOR)
+    val screenParts = setOf(WIFI_RULES, WIFI_ADD, BACKUP, WHATS_NEW, MONITOR, PROXY_INFO, PROXY_GUIDE, PROXY_PASSWORD)
 
     /** «Настройки»: a screen over the tabs, opened by the header's gear. */
     fun settings() = Dest(SETTINGS, Layer.Screen)
@@ -263,6 +295,15 @@ internal object Routes {
     fun licence(key: String) = Dest(LICENCE, Layer.Screen, key)
     fun monitor() = Dest(MONITOR, Layer.Sheet)
     fun messages() = Dest(MESSAGES, Layer.Sheet)
+
+    fun shareSetup() = Dest(SHARE_SETUP, Layer.Screen)
+    fun share() = Dest(SHARE, Layer.Sheet)
+    /** [topic] of [com.csqtt.client.ui.share.ShareAsk]. */
+    fun shareAsk(topic: String) = Dest(SHARE_ASK, Layer.Dialog, topic)
+
+    fun proxyInfo() = Dest(PROXY_INFO, Layer.Sheet)
+    fun proxyGuide() = Dest(PROXY_GUIDE, Layer.Sheet)
+    fun proxyPassword() = Dest(PROXY_PASSWORD, Layer.Dialog)
 
     /** «Восстановить полную копию?» of the file [PendingRestore] keeps under [id] (U4). */
     fun restoreConfirm(id: String) = Dest(RESTORE_CONFIRM, Layer.Dialog, id)
@@ -291,12 +332,15 @@ internal object Routes {
         DION_SIGN_IN to { dest, close -> DionSignInDialog(dest.arg, close) },
         DION_ACCOUNTS to { dest, close -> DionAccountsSheet(dest.arg, close) },
         SERVER_DION_PASTE to { dest, close -> ServerDionPasteSheet(dest.arg, close) },
+        SERVER_DION_MOVE to { dest, close -> ServerDionMoveSheet(dest.arg, close) },
         SERVER_DION_REMOVE to { dest, close -> ServerDionRemoveDialog(dest.arg, close) },
         TURN_SUBNETS to { dest, close -> TurnSubnetsSheet(dest.arg, close) },
         RISK to { dest, close -> RiskDialog(dest.arg, close) },
         INFO to { dest, close -> InfoDialog(dest.arg, close) },
         VPS_LIST to { _, close -> VpsListSheet(close) },
         VPS_RENAME to { dest, close -> VpsRenameDialog(dest.arg, close) },
+        SERVER_RENAME to { dest, close -> ServerRenameDialog(dest.arg, close) },
+        SERVER_CERT to { dest, close -> ServerCertSheet(dest.arg, close) },
         VPS_DELETE to { dest, close -> VpsDeleteDialog(dest.arg, close) },
         SSH_KEYS to { dest, close -> SshKeysSheet(dest.arg, close) },
         HOST_KEY to { dest, close -> HostKeyDialog(dest.arg, close) },
@@ -323,6 +367,12 @@ internal object Routes {
         LICENCE to { dest, close -> LicenceScreen(dest.arg, close) },
         MONITOR to { _, close -> MonitorSheet(close) },
         MESSAGES to { _, close -> com.csqtt.client.ui.home.MessagesSheet(close) },
+        SHARE_SETUP to { _, close -> ShareSetupScreen(close) },
+        SHARE to { _, close -> ShareSheet(close) },
+        SHARE_ASK to { dest, close -> ShareAskDialog(dest.arg, close) },
+        PROXY_INFO to { _, close -> ProxyInfoSheet(close) },
+        PROXY_GUIDE to { _, close -> ProxyGuideSheet(close) },
+        PROXY_PASSWORD to { _, close -> ProxyPasswordDialog(close) },
     )
 
     /** Set by instrumented tests only: routes of their own beside the app's. */

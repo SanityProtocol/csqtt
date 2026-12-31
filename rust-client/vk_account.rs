@@ -29,7 +29,7 @@ use uuid::Uuid;
 
 // VK's request shapes and the answer table are the server's too («С сервера», plan VK-ACCOUNT-ENTRY §4c.1): one copy
 pub use crate::vk_calls::{
-    Answer, Gate, PREVIEW_API_VERSION, Site, VK_APP_ID, form, owned, required_string,
+    Answer, Gate, Site, call_preview_endpoint, call_preview_fields, form, owned, required_string,
 };
 #[cfg(test)]
 use crate::vk_calls::{UNUSABLE_CODES, validated_api_url};
@@ -593,12 +593,8 @@ impl Account {
             if attempt > 0 {
                 tokio::time::sleep(Duration::from_millis(250)).await;
             }
-            let link = format!("https://vk.com/call/join/{hash}");
-            let token = self.current_token();
-            let fields = owned(&[("access_token", &*token), ("link", link.as_str())]);
-            let endpoint = format!(
-                "https://api.vk.ru/method/messages.getCallPreview?v={PREVIEW_API_VERSION}&client_id={VK_APP_ID}"
-            );
+            let fields = call_preview_fields(&self.current_token(), hash);
+            let endpoint = call_preview_endpoint();
             let answer = retry(2, || self.transport.post(&endpoint, &fields, Site::Vk)).await;
             match answer {
                 Ok(value) => match Answer::of(&value, Site::Vk) {

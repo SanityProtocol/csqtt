@@ -228,7 +228,7 @@ class VkAccessTest {
                 // said before any tap, with «Токен» and «Войти в VK»; no hint that a tap connects
                 compose.waitUntil(10_000) { shown("Войдите в VK") && shown(needed) }
                 assertTrue(shown("Токен"))
-                assertFalse(shown("Нажмите, чтобы подключиться"))
+                assertFalse(shown("Нажмите С, чтобы подключиться"))
                 // the tap opens the sign-in: nothing starts, no stop is recorded
                 compose.onNode(hasContentDescription("Включить VPN")).performClick()
                 var route: String? = null
@@ -239,7 +239,7 @@ class VkAccessTest {
                 assertFalse(TunnelManager.running.value)
                 assertEquals(null, TunnelManager.failure.value)
                 compose.waitUntil(10_000) { shown("Войдите в аккаунт VK") }
-                compose.onAllNodes(hasContentDescription("Закрыть")).onLast().performClick()
+                compose.onAllNodes(hasText("Отмена")).onLast().performClick()
                 compose.waitUntil(5_000) { shown(needed) }
             }
             // «Одно подключение»: a line under the time, and its two buttons
@@ -265,8 +265,7 @@ class VkAccessTest {
             for (layout in listOf(HomeLayout.List, HomeLayout.One)) {
                 runBlocking { store.saveHomeLayout(layout) }
                 ActivityScenario.launch(MainActivity::class.java).use {
-                    // «Список профилей» says a tap connects; «Одно подключение» has no such hint, only the state
-                    compose.waitUntil(10_000) { shown(if (layout == HomeLayout.List) "Нажмите, чтобы подключиться" else "Отключено") }
+                    compose.waitUntil(10_000) { shown("Нажмите С, чтобы подключиться") }
                     assertFalse("$layout", shown(refused) || shown(needed))
                     assertFalse("$layout", shown("Войдите в VK"))
                 }
@@ -285,7 +284,7 @@ class VkAccessTest {
                 compose.waitUntil(10_000) { shown("Выбрать аккаунт") && shown(StopCause.VK_CHOOSE_ACCOUNT) }
                 assertFalse(shown(SIGN_IN))
                 runBlocking { own.saveVkAccessToken(token('b'), "7700099") }
-                compose.waitUntil(10_000) { !shown(StopCause.VK_CHOOSE_ACCOUNT) && shown("Нажмите, чтобы подключиться") }
+                compose.waitUntil(10_000) { !shown(StopCause.VK_CHOOSE_ACCOUNT) && shown("Нажмите С, чтобы подключиться") }
             }
             // a stop that asks to choose an account, and then no account is left: it ends, and «Войдите в VK» says the
             // rest — never both cards (the review of 4b72f5a, F4)
@@ -585,9 +584,9 @@ class VkAccessTest {
                 route?.first == Routes.VK_SIGN_IN
             }
             assertEquals(LINK, Routes.vkSignInArg(route!!.second))
-            // its own ✕ closes it (the question before the first sign-in is answered in this test's setup)
+            // its own «Отмена» closes it (the question before the first sign-in is answered in this test's setup)
             compose.waitUntil(10_000) { shown("Войдите в аккаунт VK") }
-            compose.onAllNodes(hasContentDescription("Закрыть")).onLast().performClick()
+            compose.onAllNodes(hasText("Отмена")).onLast().performClick()
             compose.waitUntil(5_000) { shown(REMOVED) }
             assertEquals(VkAccess.Hashes, runBlocking { link.vkAccess.first() })
             // with an account on the phone the note has no sign-in: only «Свои хеши»
@@ -627,7 +626,7 @@ class VkAccessTest {
     @Test
     fun theHashesSheetSaysWhereToGetAHashUnderTheOwnHashesOnBothSheets() {
         runBlocking { own.saveVkAccess(VkAccess.Hashes) }
-        val hint = "Как получить: в VK — Звонки → Создать звонок → Скопировать ссылку."
+        val hint = "Или в самом VK: Звонки → Создать звонок → Скопировать ссылку."
         ActivityScenario.launch(MainActivity::class.java).use {
             for (profile in listOf(OWN, LINK)) {
                 runBlocking {

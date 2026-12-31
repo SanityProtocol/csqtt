@@ -4,7 +4,7 @@ use crate::{
     lock_unpoison, log_event,
     model::{
         Database, TrafficCounters, TrafficSnapshot, cached_now, derive_wrap_key, get_next_ip,
-        is_expired, now, resolve_session_ip, secret_eq, secret_tag,
+        is_expired, is_overdue, now, resolve_session_ip, secret_eq, secret_tag,
     },
     packet::{PACKET_CAPACITY, PacketBuf, PacketBuffer},
     tokio_io::{IoCounters, PacketOutput},
@@ -35,6 +35,11 @@ type Aes128CtrCore = ctr::CtrCore<aes::Aes128, ctr::flavors::Ctr128BE>;
 pub(crate) const MAX_ACTIVE_SESSIONS: usize = 3072;
 const CONTROL_EVENT_CAPACITY: usize = 1024;
 const CONTROL_TASK_CAPACITY: usize = 128;
+/// [`send_chunked`]'s pace: the client's queue of a stream takes 16 packets (rust-client turn.rs) and VK's relay about 2 Mbit/s
+/// a stream; a GETCONF goes out twice, so two copies of a set come at once: 8 pieces each 30 ms, 1.6 Mbit/s. The messages go
+/// beside a long rule for a moment; what is lost then, the client asks for again.
+const CHUNKS_AT_ONCE: usize = 4;
+const CHUNKS_PAUSE: Duration = Duration::from_millis(30);
 const DB_LOCK_TIMEOUT: Duration = Duration::from_secs(5);
 const TRAFFIC_FLUSH_INTERVAL: Duration = Duration::from_secs(30);
 const SESSION_SETUP_IDLE_MS: u64 = 15_000;
@@ -177,6 +182,7 @@ fn is_dpi_control(plain: &[u8]) -> bool {
         || plain.starts_with(b"ROUTING:")
         || plain.starts_with(b"HASHES:")
         || plain.starts_with(b"NOTICE:")
+        || plain.starts_with(b"NETWORKS:")
         || plain.starts_with(NOTICE_ACK)
         || plain.starts_with(b"WORKERS:")
         || plain.starts_with(b"GETWORKERS:")
@@ -223,8 +229,26 @@ fn keeps_worker(mask: u128, worker_id: u64) -> bool {
 /// p3-rtp-header-like-vk): this server keeps a replay window a kind for a client that sent `r1`, so the client may number
 /// its voice and video apart. `ice-v1` (card p3-ice-in-channel): this server answers ICE checks and checks a client that
 /// checks, so the client waits for its checks' answers and keeps consent going.
-fn connect_tunconf(ip: &str, dns: &str, port: impl std::fmt::Display, workers: u16) -> String {
-    pad_tunconf(&format!("TUNCONF:{ip}:{dns}:{port}:stream-v1:workers={workers}:keep-v1:call-v1:rtp-v1:ice-v1"))
+/// Each word goes only to a client that says its own in `caps=`: other apps (Rawline) refuse a line with anything after
+/// `workers=`, and to a client with no `caps=` the line is 2.5's to the byte. `keep-v1` has no word of its own there and
+/// goes with `c1`: `c1` is younger than KEEP, so every client that says it can read `keep-v1` (`h1` is older).
+/// To a client that says `o1`, on the stream they go to: `says-set` and `says-rule` ([`says`]).
+fn connect_tunconf(ip: &str, dns: &str, port: impl std::fmt::Display, workers: u16, caps: &ClientCaps, says: &str) -> String {
+    let mut line = format!("TUNCONF:{ip}:{dns}:{port}:stream-v1:workers={workers}");
+    for (said, word) in [(caps.call, ":keep-v1:call-v1"), (caps.rtp, ":rtp-v1"), (caps.ice, ":ice-v1")] {
+        if said {
+            line.push_str(word);
+        }
+    }
+    line.push_str(says);
+    pad_tunconf(&line)
+}
+
+/// Card p3-core-words: the connect line comes for sure (the GETCONF is repeated until it does), what is sent after it may be
+/// lost whole. So it says that the client settings follow, and whether a rule does: a client that gets none of a rule that
+/// was announced asks again, and takes its loss for no «the server has no rule».
+fn says(rule: bool) -> &'static str {
+    if rule { ":says-set:says-rule" } else { ":says-set" }
 }
 
 #[inline(always)]
@@ -312,6 +336,7 @@ pub fn record_packet_dpi(
         b"ROUTING:".as_slice(),
         b"HASHES:".as_slice(),
         b"NOTICE:".as_slice(),
+        b"NETWORKS:".as_slice(),
         NOTICE_ACK,
         b"WORKERS:".as_slice(),
         b"GETWORKERS:".as_slice(),
@@ -844,6 +869,31 @@ pub struct StreamDebugSnapshot {
     pub down_packets: u64,
 }
 
+/// What sessions carried after the last [flush_traffic] and before their end, up and down by password: the engine adds, the next flush takes.
+/// Everything here and there moves by swap, so no byte is counted twice whoever comes first.
+#[derive(Default)]
+pub struct EndedTraffic(std::sync::Mutex<HashMap<String, (u64, u64)>>);
+
+impl EndedTraffic {
+    fn add(&self, session: &Session) {
+        let (up, down) = (session.up_bytes.swap(0, Ordering::Relaxed), session.down_bytes.swap(0, Ordering::Relaxed));
+        if up != 0 || down != 0 {
+            let mut ended = lock_unpoison(&self.0);
+            let sum = ended.entry(session.password.clone()).or_default();
+            *sum = (sum.0.saturating_add(up), sum.1.saturating_add(down));
+        }
+    }
+}
+
+/// The password's counters were set to zero: what was carried and not saved yet goes with them.
+pub fn zero_unsaved_traffic(app: &App, password: &str) {
+    lock_unpoison(&app.ended_traffic.0).remove(password);
+    for session in app.sessions.iter().filter(|session| session.password == password) {
+        session.up_bytes.store(0, Ordering::Relaxed);
+        session.down_bytes.store(0, Ordering::Relaxed);
+    }
+}
+
 pub struct Session {
     pub id: u64,
     pub address: SocketAddr,
@@ -865,8 +915,17 @@ pub struct Session {
     pub handshake_done: AtomicBool,
     pub has_tunnel: AtomicBool,
     /// S9 (card p3-b8-notices): this session said `n1` on worker ≤ 1 and was accepted — it gets its password's messages
-    /// now and at every change (set under `App::notice_send`)
+    /// now and at every change
     pub reads_notices: AtomicBool,
+    /// Its NOTICE sends, a connection's and a push's, one at a time: two would interleave their chunks. `reads_notices` is set
+    /// and the messages are read under it, so a change between the two reaches this phone
+    notice_send: tokio::sync::Mutex<()>,
+    /// Card p3-controls-server: its client said `o1` (set at admission, under the db lock): the sessions that did not end when
+    /// «only apps that follow the restrictions» goes on
+    pub follows: AtomicBool,
+    /// Card p3-networks: its client said `w1` and was accepted: it can carry the home networks of its password
+    pub carries: AtomicBool,
+    pub networks_told: crate::networks::Told,
     pub stream_debug: StreamDebugMetrics,
     pub cancel_token: CancellationToken,
 }
@@ -903,6 +962,10 @@ impl Session {
             handshake_done: AtomicBool::new(true),
             has_tunnel: AtomicBool::new(false),
             reads_notices: AtomicBool::new(false),
+            notice_send: tokio::sync::Mutex::new(()),
+            follows: AtomicBool::new(false),
+            carries: AtomicBool::new(false),
+            networks_told: Default::default(),
             stream_debug: StreamDebugMetrics::new(stream_debug_active),
             cancel_token: CancellationToken::new(),
         })
@@ -1634,11 +1697,9 @@ pub(crate) enum ProtocolCommand {
         worker_id: u16,
         desired_count: u16,
     },
+    /// The datagram that asked for the tunnel, once it is there
     InjectTun {
         session_id: u64,
-        // swg-panel: the sending session's assigned tunnel address, so the executor can drop a spoofed source
-        // on this pre-tunnel path exactly as write_ingress_packet does on the steady-state path.
-        ip: [u8; 4],
         payload: Vec<u8>,
     },
     UpdateEpoch {
@@ -1659,6 +1720,8 @@ pub(crate) enum ProtocolCommand {
         requester_session_id: u64,
     },
     ReplaceCredentials(Arc<CredentialSet>),
+    /// Card p3-networks: the home networks and the device each is given to, whole
+    SetNetworks(crate::networks::Table),
     DropSession {
         session_id: u64,
     },
@@ -1739,6 +1802,8 @@ enum ControlEvent {
         local_ip: Option<IpAddr>,
         password: Arc<str>,
         request: crate::turn_logins::Request,
+        /// It came in the short form, through a DNS question (card p3-dns-question): so does its answer go.
+        short: bool,
     },
 }
 
@@ -1809,9 +1874,11 @@ pub async fn start(app: Arc<App>) -> Result<ProtocolRuntime> {
         let shared = EngineShared {
             global_up: app.bytes_from_client.clone(),
             global_down: app.bytes_to_client.clone(),
+            ended_traffic: app.ended_traffic.clone(),
             ice_lock: app.ice_lock.clone(),
             dtls_only: app.dtls_only.clone(),
             ice_unknown: app.ice_unknown.clone(),
+            networks: app.networks.clone(),
         };
         move || {
             let (credentials, epochs) = latest_engine_state();
@@ -1931,6 +1998,45 @@ pub fn drop_password_sessions(app: &Arc<App>, password: &str) {
     }
 }
 
+/// Card p3-controls-server: «only apps that follow the restrictions» went on: the sessions admitted without the word end, but for the
+/// owner's main password's. One whose GETCONF is still being handled (no address yet) is judged there.
+pub async fn drop_unfollowing_sessions(app: &Arc<App>) {
+    let main = app.db.read().await.main_password.clone();
+    let ids: Vec<u64> = app
+        .sessions
+        .iter()
+        .filter(|session| {
+            session.password != main && !session.follows.load(Ordering::Acquire) && lock_unpoison(&session.tunnel_ip).is_some()
+        })
+        .map(|session| session.id)
+        .collect();
+    for session_id in ids {
+        let _ = command(app, ProtocolCommand::DropSession { session_id });
+        if let Some((_, removed)) = app.sessions.remove_if(&session_id, |_, current| current.id == session_id) {
+            removed.cancel_token.cancel();
+        }
+    }
+}
+
+/// Card p3-controls-server: the owner takes one binding of a key away (the store's change is the caller's, under the db lock): the
+/// device's sessions end, and its app, connecting again, is refused for a while (`UNBOUND_REST_SECS`).
+pub fn cut_unbound_device(app: &Arc<App>, password: &str, device: u128) {
+    evict_device(app, password, DeviceKey::Id(device), "the owner unbound it");
+}
+
+/// Card p3-controls-server: [cut_unbound_device] and the store's change with it, for the panels. False: the key has no such binding.
+pub async fn unbind_device(app: &Arc<App>, password: &str, device: u128, bound_at: i64) -> bool {
+    {
+        let mut db = app.db.write().await;
+        if !db.unbind_device(password, device, bound_at, now()) {
+            return false;
+        }
+        app.db_persistence.submit(db.clone());
+    }
+    cut_unbound_device(app, password, device);
+    true
+}
+
 pub fn drop_all_sessions(app: &Arc<App>) {
     let ids = app
         .sessions
@@ -1983,7 +2089,7 @@ pub async fn compact_memory(app: &Arc<App>) -> Result<bool> {
         .map_err(|_| anyhow!("dataplane stopped before memory compaction"))
 }
 
-fn command(app: &Arc<App>, command_value: ProtocolCommand) -> Result<()> {
+pub(crate) fn command(app: &Arc<App>, command_value: ProtocolCommand) -> Result<()> {
     app.dataplane
         .get()
         .ok_or_else(|| anyhow!("dataplane is not initialized"))?
@@ -2058,10 +2164,13 @@ struct ProtocolEngine {
     by_peer: HashMap<EndpointKey, usize>,
     by_id: HashMap<u64, usize>,
     routes: RouteTable,
+    /// Card p3-networks: read only for a packet to or from an address outside the /24
+    networks: crate::networks::Table,
     control_tx: mpsc::Sender<ControlEvent>,
     stream_debug_active: Arc<AtomicBool>,
     global_up: Arc<AtomicU64>,
     global_down: Arc<AtomicU64>,
+    ended_traffic: Arc<EndedTraffic>,
     rng: SmallRng,
     setup_scratch: PacketBuffer,
     stale_slots: Vec<usize>,
@@ -2142,10 +2251,13 @@ struct StreamRepairLog {
 struct EngineShared {
     global_up: Arc<AtomicU64>,
     global_down: Arc<AtomicU64>,
+    ended_traffic: Arc<EndedTraffic>,
     /// Card p3-ice-in-channel: the lock's switch and the unknown count (App's); card p3-server-panel-fixes: «Только DTLS»
     ice_lock: Arc<AtomicBool>,
     dtls_only: Arc<AtomicBool>,
     ice_unknown: Arc<AtomicU64>,
+    /// Card p3-networks: what a dataplane made anew starts with
+    networks: Arc<crate::networks::Networks>,
 }
 
 impl ProtocolEngine {
@@ -2167,10 +2279,12 @@ impl ProtocolEngine {
             by_peer: HashMap::with_capacity(HOT_TABLE_RESERVE),
             by_id: HashMap::with_capacity(HOT_TABLE_RESERVE),
             routes: RouteTable::new(),
+            networks: shared.networks.table(),
             control_tx,
             stream_debug_active,
             global_up: shared.global_up,
             global_down: shared.global_down,
+            ended_traffic: shared.ended_traffic,
             rng,
             setup_scratch: PacketBuffer::new(),
             stale_slots: Vec::with_capacity(256),
@@ -2416,6 +2530,7 @@ impl ProtocolEngine {
             self.wall_now,
             self.debug_enabled,
         );
+        self.ended_traffic.add(&session.cold.public);
         self.by_peer
             .remove(&EndpointKey::new(session.peer, session.local_ip));
         self.by_id.remove(&session.id);
@@ -2474,6 +2589,14 @@ impl ProtocolEngine {
     fn open_turn_request(&self, packet: &[u8]) -> Option<(Arc<str>, crate::turn_logins::Request)> {
         self.credentials.entries.iter().find_map(|credential| {
             crate::turn_logins::open_request(packet, &credential.turn, self.wall_now)
+                .map(|request| (credential.password.clone(), request))
+        })
+    }
+
+    /// [`Self::open_turn_request`] of the short form.
+    fn open_short_turn_request(&self, packet: &[u8]) -> Option<(Arc<str>, crate::turn_logins::Request)> {
+        self.credentials.entries.iter().find_map(|credential| {
+            crate::turn_logins::open_short_request(packet, &credential.turn, self.wall_now)
                 .map(|request| (credential.password.clone(), request))
         })
     }
@@ -2744,7 +2867,7 @@ impl ProtocolEngine {
             .map(|session| session.peer.to_string())
             .unwrap_or_default();
         eprintln!(
-            "[CSQTT] dropped uplink IPv4 packet from {peer}: source address is not the session tunnel IP (total {})",
+            "[CSQTT] dropped uplink IPv4 packet from {peer}: source address is neither the session tunnel IP nor one of its networks towards the tunnel (total {})",
             self.uplink_source_drops
         );
     }
@@ -3543,7 +3666,7 @@ impl ProtocolEngine {
                 if self
                     .reassembler
                     .process_fragment_from(peer, frag_slice, now, |assembled| {
-                        if uplink_source_matches(assembled, tunnel_ip) {
+                        if uplink_source_matches(assembled, tunnel_ip) || self.networks.passes(assembled, tunnel_ip) {
                             written = sink.write_tun(assembled);
                         } else {
                             spoofed = true;
@@ -3576,7 +3699,7 @@ impl ProtocolEngine {
                 break;
             }
             let slice = &rem[..pkt_len];
-            if !uplink_source_matches(slice, tunnel_ip) {
+            if !uplink_source_matches(slice, tunnel_ip) && !self.networks.passes(slice, tunnel_ip) {
                 self.record_uplink_source_drop(slot);
                 offset += pkt_len;
                 continue;
@@ -3957,7 +4080,7 @@ impl ProtocolEngine {
     }
 
     fn handle_tun_packet(&mut self, packet: &mut [u8], sink: &mut impl PacketOutput) {
-        let Some(key) = RouteTable::packet_key(packet) else {
+        let Some(key) = RouteTable::packet_key(packet).or_else(|| self.networks.key_of(packet)) else {
             return;
         };
         let active_clients = self.routes.active_client_count();
@@ -3968,6 +4091,17 @@ impl ProtocolEngine {
         let headroom = sink.client_data_headroom(key, active_clients, active_streams);
         if headroom > 0 {
             let _ = self.send_down_key(key, packet, headroom, sink);
+        }
+    }
+}
+
+/// An engine that ends, at a clean stop or to be made anew, puts aside what its sessions carried: the last pass was up to a second ago, and a
+/// session of its that leaves the server's list from here on is known to no engine.
+impl Drop for ProtocolEngine {
+    fn drop(&mut self) {
+        for (_, session) in &mut self.sessions {
+            session.publish_counters(&self.global_up, &self.global_down, self.wall_now, self.debug_enabled);
+            self.ended_traffic.add(&session.cold.public);
         }
     }
 }
@@ -4025,6 +4159,26 @@ impl DataplaneLogic for ProtocolEngine {
                     local_ip,
                     password,
                     request,
+                    short: false,
+                });
+                return;
+            }
+        }
+        // the same request out of a DNS name (card p3-dns-question), handed on by port 53's listener: only from an address
+        // of this machine, which no datagram from outside carries. Every such request comes from that one address, so there
+        // is no «one a source» here: the listener's own share a second bounds them
+        if crate::turn_logins::may_be_short_request(packet)
+            && self.turn_budget > 0
+            && local_ip == Some(peer.ip())
+        {
+            self.turn_budget -= 1;
+            if let Some((password, request)) = self.open_short_turn_request(packet) {
+                let _ = self.control_tx.try_send(ControlEvent::TurnRequest {
+                    peer,
+                    local_ip,
+                    password,
+                    request,
+                    short: true,
                 });
                 return;
             }
@@ -4114,19 +4268,10 @@ impl DataplaneLogic for ProtocolEngine {
             } => {
                 self.activate_tunnel(session_id, ip, registration_id, worker_id, desired_count);
             }
-            ProtocolCommand::InjectTun {
-                session_id,
-                ip,
-                payload,
-            } => {
-                // swg-panel: the same source guard as write_ingress_packet — never write a spoofed source to TUN.
-                if uplink_source_matches(&payload, Some(ip))
-                    && let Some(slot) = self.by_id.get(&session_id).copied()
-                    && sink.write_tun(&payload)
-                {
-                    let session = &mut self.sessions[slot];
-                    session.up_total = session.up_total.saturating_add(payload.len() as u64);
-                    session.record_debug_up(payload.len() as u64, self.debug_enabled);
+            ProtocolCommand::InjectTun { session_id, payload } => {
+                // ActivateTunnel came before it: the same path and the same source guard as every later datagram
+                if let Some(slot) = self.by_id.get(&session_id).copied() {
+                    self.write_ingress_packet(slot, &payload, sink);
                 }
             }
             ProtocolCommand::UpdateEpoch {
@@ -4219,6 +4364,7 @@ impl DataplaneLogic for ProtocolEngine {
                 }
                 self.credentials = credentials;
             }
+            ProtocolCommand::SetNetworks(table) => self.networks = table,
             ProtocolCommand::DropSession { session_id } => {
                 if let Some(slot) = self.by_id.get(&session_id).copied() {
                     self.remove_slot_with_reason(slot, "requested-session-drop");
@@ -4326,18 +4472,22 @@ impl DataplaneLogic for ProtocolEngine {
                     .public
                     .last_inbound
                     .store(wall_now.saturating_sub(idle_ms / 1_000), Ordering::Relaxed);
-                if (session.registration_id.is_none() && idle_ms >= SESSION_SETUP_IDLE_MS)
+                // ended by the server, and the word of it (DropSession, DropPassword) found the queue full
+                if session.cold.public.cancel_token.is_cancelled()
+                    || (session.registration_id.is_none() && idle_ms >= SESSION_SETUP_IDLE_MS)
                     || (session.registration_id.is_some() && idle_ms >= SESSION_AUTH_IDLE_MS)
                 {
                     self.stale_slots.push(slot);
                 }
             }
             while let Some(slot) = self.stale_slots.pop() {
-                let reason = hot_session_idle_reason(
-                    self.sessions
-                        .get(slot)
-                        .is_some_and(|session| session.registration_id.is_some()),
-                );
+                let reason = self.sessions.get(slot).map_or("gone", |session| {
+                    if session.cold.public.cancel_token.is_cancelled() {
+                        "ended-by-the-server"
+                    } else {
+                        hot_session_idle_reason(session.registration_id.is_some())
+                    }
+                });
                 self.remove_slot_with_reason(slot, reason);
             }
             let mut ended = std::mem::take(&mut self.ice_ended);
@@ -4725,8 +4875,7 @@ fn parse_getconf_identity(payload: &[u8]) -> Option<(&str, u64, &str, DeviceKey)
         if password.is_empty() || password.len() > 128 || session_salt.len() > 128 {
             return None;
         }
-        let device = DeviceKey::from_getconf(&parts, devices_enabled());
-        return Some((password, generation_id, session_salt, device));
+        return Some((password, generation_id, session_salt, DeviceKey::from_getconf(&parts)));
     }
     if parts.len() >= 4 {
         let legacy_pass = parts.get(2)?.trim();
@@ -4767,12 +4916,15 @@ fn is_idle_keepalive(payload: &[u8]) -> bool {
 #[inline(always)]
 fn should_flush_udp_immediately(payload: &[u8]) -> bool {
     // control messages only (send_plain); tunnel data goes through send_data_client. A non-priority control packet is
-    // dropped when the TX headroom is gone, and HASHES has no retry, so it is priority like ROUTING; NOTICE likewise (S9)
+    // dropped when the TX headroom is gone, and HASHES has no retry, so it is priority like ROUTING; TURNLOGINS and NOTICE (S9)
+    // likewise, and NETWORKS, which is said again only a minute later
     payload.starts_with(b"GETCONF:")
         || payload.starts_with(b"TUNCONF:")
         || payload.starts_with(b"ROUTING:")
         || payload.starts_with(b"HASHES:")
+        || payload.starts_with(b"TURNLOGINS:")
         || payload.starts_with(b"NOTICE:")
+        || payload.starts_with(b"NETWORKS:")
         || payload.starts_with(b"WORKERS:")
         || payload.starts_with(b"GETWORKERS:")
         || payload.starts_with(b"TUNWORKERS:")
@@ -4952,11 +5104,11 @@ async fn control_loop(app: Arc<App>, mut receiver: mpsc::Receiver<ControlEvent>)
                     app.db_persistence.submit(db.clone());
                 }
             }
-            ControlEvent::TurnRequest { peer, local_ip, password, request } => {
+            ControlEvent::TurnRequest { peer, local_ip, password, request, short } => {
                 // not under the job permits: an answer may wait on VK for seconds, and vk_server's limits (a source,
                 // a password, one in flight a request) bound what a flood costs before VK is asked
                 let app = app.clone();
-                tokio::spawn(async move { answer_turn_request(app, peer, local_ip, password, request).await });
+                tokio::spawn(async move { answer_turn_request(app, peer, local_ip, password, request, short).await });
             }
         }
     }
@@ -4999,25 +5151,31 @@ async fn answer_turn_request(
     local_ip: Option<IpAddr>,
     password: Arc<str>,
     request: crate::turn_logins::Request,
+    short: bool,
 ) {
-    // a source past its share is dropped before anything else is looked at
-    if !app.vk.admit(peer.ip(), crate::vk_server::now_secs()) {
+    // a source past its share is dropped before anything else is looked at; through DNS every request has one source, and
+    // the listener has counted them
+    if !short && !app.vk.admit(peer.ip(), crate::vk_server::now_secs()) {
         return;
     }
-    let logins = match app.vk.take_direct(&password, &request, peer.ip(), crate::vk_server::now_secs()) {
+    // the owner switched the way off; another server's listener on this machine may still hand its questions on
+    if short && dns_way_closed(&*app.db.read().await) {
+        return;
+    }
+    let source = if short { crate::vk_server::Source::Dns } else { crate::vk_server::Source::Address(peer.ip()) };
+    let step = app.vk.take_direct(&password, &request, source, crate::vk_server::now_secs());
+    let fresh = matches!(step, crate::vk_server::DirectStep::Fresh { .. });
+    let logins = match step {
         crate::vk_server::DirectStep::Ignore => return,
         crate::vk_server::DirectStep::Again(logins) => logins,
         crate::vk_server::DirectStep::Fresh { password, request } => {
-            let device = match request.device {
-                Some(id) if devices_enabled() => DeviceKey::Id(id),
-                _ => DeviceKey::Legacy,
-            };
+            let device = request.device.map_or(DeviceKey::Legacy, DeviceKey::Id);
             // the first groups now, the rest through the tunnel at the run's first connect; an answer within the
             // client's wait whatever VK does — «busy» then, and the logins being made kept for its next ask (F3)
             let streams = u32::from(request.streams);
             let made = {
                 let (app, password) = (app.clone(), password.clone());
-                tokio::spawn(async move { turn_logins_for(&app, &password, device, streams, true).await })
+                tokio::spawn(async move { turn_logins_for(&app, &password, device, streams, LoginsFor::Direct).await })
             };
             let logins = match tokio::time::timeout(crate::vk_server::DIRECT_ANSWER_WITHIN, made).await {
                 Ok(Ok(logins)) => logins,
@@ -5032,17 +5190,30 @@ async fn answer_turn_request(
                 "INFO",
                 "VK",
                 &format!(
-                    "Логины TURN напрямую: pass={}{} групп {}{}",
+                    "Логины TURN {}: pass={}{} групп {}{}",
+                    if short { "через DNS" } else { "напрямую" },
                     secret_tag(&password),
                     device.log_tag(),
                     logins.groups.len(),
                     if logins.refused.is_empty() { String::new() } else { format!(", отказ {}", logins.refused) }
                 ),
             );
-            app.vk.answered(&password, &request, peer.ip(), &logins, crate::vk_server::now_secs());
+            app.vk.answered(&password, &request, source, &logins, crate::vk_server::now_secs());
             logins
         }
     };
+    if short {
+        let keys = crate::turn_logins::Keys::of(&password);
+        // one that does not fit is not answered: a refusal would end the phone's direct tries too
+        match crate::turn_logins::seal_short_answer(&keys, request.ask, &logins) {
+            Some(payload) => {
+                let _ = command(&app, ProtocolCommand::SendRaw { peer, local_ip, payload });
+            }
+            None if fresh => log_event(&app, "WARN", "VK", "Логин TURN не уместился в ответ DNS"),
+            None => {}
+        }
+        return;
+    }
     // sealed anew for each request answered, a resend's too: no two answers alike (the review's F2)
     for payload in crate::turn_logins::seal_answer(&crate::turn_logins::Keys::of(&password), request.ask, &logins) {
         let _ = command(&app, ProtocolCommand::SendRaw { peer, local_ip, payload });
@@ -5061,16 +5232,27 @@ fn turn_logins_streams(asked: u32, limit: u32, direct: bool) -> (u32, u32) {
     (if direct { asked.min(crate::vk_server::DIRECT_MAX_STREAMS) } else { asked }, limit)
 }
 
+/// What a client's logins are made for: a direct request, a connect's push, or a push that also makes the first group again
+/// while it has hours left (card p3-from-server-start).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LoginsFor {
+    Direct,
+    Connect,
+    Early,
+}
+
 async fn turn_logins_for(
     app: &Arc<App>,
     password: &str,
     device: DeviceKey,
     streams: u32,
-    direct: bool,
+    way: LoginsFor,
 ) -> crate::turn_logins::Logins {
     use crate::turn_logins::{Logins, VERSION, refusal};
     let refused = |why: &str| Logins { version: VERSION, refused: why.to_owned(), ..Default::default() };
-    let (limit, asker, order) = {
+    let asked_as = device.id();
+    let direct = way == LoginsFor::Direct;
+    let (limit, device, asker, order, no_dns) = {
         let db = app.db.read().await;
         let Ok(access) = getconf_credential_access(&db, password) else {
             return refused(refusal::DENIED);
@@ -5081,23 +5263,35 @@ async fn turn_logins_for(
         // a direct request names its device itself: no more of a password's devices wait — got logins, never connected
         // — than its B6 limit (the review's F2; the operator on the verify's N2, 2026-12-04: «только ждущие»); a connected
         // session's device is B6's to count
-        let asker = match (&access, direct) {
-            (_, false) => crate::vk_server::Asker::Connected,
-            (CredentialAccess::Slot(key), true) => crate::vk_server::Asker::Direct {
-                waiting: Some(
-                    db.passwords.get(key).map_or(crate::model::DEFAULT_DEVICE_LIMIT, crate::model::PasswordEntry::device_limit)
-                        as usize,
-                ),
-            },
-            (CredentialAccess::Main, true) => crate::vk_server::Asker::Direct { waiting: None },
+        // card p3-limits-server: a key of one device under swg-panel has one entry for whichever device it is
+        let one = newest_replaces(&db, &access);
+        let asker = if direct {
+            let waiting = if one { None } else { device_limit_access(&db, &access) };
+            crate::vk_server::Asker::Direct { waiting: waiting.map(|limit| limit as usize) }
+        } else if way == LoginsFor::Early {
+            crate::vk_server::Asker::Early
+        } else {
+            crate::vk_server::Asker::Connected
         };
+        let device = if one { DeviceKey::Legacy } else { device };
+        // card p3-controls-server: a device the owner's switches would turn away gets no logins either, or it would take the
+        // waiting place of one that has its own. The request does not say `o1`, so an id is given the benefit of the doubt: its
+        // GETCONF is judged on the word. A connected session was admitted: its push goes on
+        if direct
+            && let CredentialAccess::Slot(key) = &access
+            && let Some(why) = db.turns_away(key, asked_as, true, crate::model::now())
+        {
+            return refused(if why == crate::owner_controls::DENIED_DEACTIVATED { refusal::DENIED } else { refusal::DEVICES });
+        }
+        let no_dns = dns_way_closed(&db);
         // the provider order and the Dion room (card p3-dion) from this snapshot: the server keeps no copy of either
-        (resolve_worker_limit_access(&db, &access).unwrap_or(u32::from(MAX_STREAM_WORKERS_U16)), asker, db.call_order())
+        (resolve_worker_limit_access(&db, &access).unwrap_or(u32::from(MAX_STREAM_WORKERS_U16)), device, asker, db.call_order(), no_dns)
     };
     let (now, limit) = turn_logins_streams(streams, limit, direct);
     match app.vk.issue_in(password, device, now, asker, &order).await {
         Ok(mut logins) => {
             logins.streams = limit;
+            logins.no_dns = no_dns;
             logins
         }
         Err(why) => {
@@ -5109,16 +5303,26 @@ async fn turn_logins_for(
     }
 }
 
+/// Whether a client asks no name of this server (card p3-dns-question): its owner closed the way. Under swg-panel the node says
+/// it is open (card p3-dns-swg); one that does not hands nothing over, and a phone would name the server's address for nothing.
+fn dns_way_closed(db: &crate::model::Database) -> bool {
+    if crate::swgpanel::run_by_swg() { db.swg_net_dns.is_none() } else { db.net_dns_off }
+}
+
 /// «С сервера» (D5a): the logins of a client that reads `TURNLOGINS`, sent on its worker-1 session, chunked as HASHES.
-async fn push_turn_logins(app: &Arc<App>, password: &str, device: DeviceKey, session_id: u64, streams: u32) {
-    let logins = turn_logins_for(app, password, device, streams, false).await;
+async fn push_turn_logins(app: &Arc<App>, password: &str, device: DeviceKey, session_id: u64, streams: u32, way: LoginsFor) {
+    let logins = turn_logins_for(app, password, device, streams, way).await;
+    // nothing the client must hear at every sweep: it holds hours, or none since its connect (a run on its own call)
+    if way == LoginsFor::Early && !logins.refused.is_empty() && !app.vk.hears_a_refusal(password, device) {
+        return;
+    }
     let Ok(json) = serde_json::to_string(&logins) else {
         return;
     };
-    send_chunked(&ControlWriter { app, session_id }, "TURNLOGINS", &json).await;
+    send_chunked(&ControlWriter { app, session_id }, "TURNLOGINS", json).await;
 }
 
-/// «С сервера» (D5a): every few minutes, fresh logins to each connected client whose group ends within the hour — one
+/// «С сервера» (D5a): every few minutes, fresh logins to each connected client whose group ends soon — one
 /// sweep over the issued logins, no timer a client (review 2, Round 9).
 pub async fn turn_logins_sweep(app: Arc<App>) {
     let mut ticker = tokio::time::interval(crate::vk_server::SWEEP_EVERY);
@@ -5126,12 +5330,15 @@ pub async fn turn_logins_sweep(app: Arc<App>) {
     loop {
         ticker.tick().await;
         for (password, device, session_id) in app.vk.due(|session_id| app.sessions.contains_key(&session_id)) {
+            if !app.vk.still_due(&password, device) {
+                continue;
+            }
             let streams = app
                 .sessions
                 .get(&session_id)
                 .map(|session| session.desired_stream_count.load(Ordering::Acquire) as u32)
                 .unwrap_or(0);
-            push_turn_logins(&app, &password, device, session_id, streams).await;
+            push_turn_logins(&app, &password, device, session_id, streams, LoginsFor::Early).await;
         }
     }
 }
@@ -5176,17 +5383,8 @@ async fn process_ingress_before_tunnel_event(
                 "TUN",
                 &format!("{address}: tunnel setup pending: {error}"),
             );
-        } else if let Some(ip) = *lock_unpoison(&session.tunnel_ip) {
-            // swg-panel: ensure_control_tunnel resolved (and set) this session's assigned address; carry it so
-            // the executor can drop a spoofed source. No address ⇒ nothing to attribute the packet to ⇒ drop.
-            let _ = command(
-                &app,
-                ProtocolCommand::InjectTun {
-                    session_id,
-                    ip,
-                    payload,
-                },
-            );
+        } else {
+            let _ = command(&app, ProtocolCommand::InjectTun { session_id, payload });
         }
     }
 }
@@ -5364,11 +5562,44 @@ fn getconf_credential_access(
     Err("DENIED:wrong_password")
 }
 
+/// Card p3-limits-server: how many devices of a credential may be on at once; none: no limit — the owner's main password on
+/// a standalone server. Under swg-panel that password is the instance's, and one device, as before the card.
+fn device_limit_access(db: &Database, access: &CredentialAccess) -> Option<u32> {
+    let desired = crate::swgpanel::run_by_swg();
+    match access {
+        CredentialAccess::Main => desired.then_some(crate::model::DESIRED_DEVICE_LIMIT),
+        CredentialAccess::Slot(key) => db.passwords.get(key).map(|entry| db.device_limit_of(entry, desired)),
+    }
+}
+
+/// Card p3-limits-server: whether the newest device of a credential replaces the other, whatever app either is: under
+/// swg-panel at a limit of 1, as when every client there was its password's one device. Standalone a limit of 1 refuses
+/// (`decide_admission`), as it has since B6b.
+fn newest_replaces(db: &Database, access: &CredentialAccess) -> bool {
+    crate::swgpanel::run_by_swg() && device_limit_access(db, access) == Some(1)
+}
+
+/// Card p3-limits-server: the streams a client is told and holds. «Потоки» is a cap: the smaller of the client's own count and
+/// the limit. Its count is GETCONF's field 5 first (the run's own number, on every stream), else the one agreed before, so
+/// that a raised limit is not held down by a count agreed under the lower one; a client that says neither gets the limit.
+/// With no limit the agreed count comes first, as before the card.
+fn effective_streams(limit: Option<u16>, asked: u16, agreed: u16) -> u16 {
+    let agreed = Some(agreed).filter(|count| (3..=MAX_STREAM_WORKERS_U16).contains(count));
+    let asked = Some(asked).filter(|count| *count > 0);
+    match limit {
+        Some(limit) => asked.or(agreed).unwrap_or(limit).min(limit),
+        None => agreed.or(asked).unwrap_or(3),
+    }
+}
+
 fn resolve_worker_limit_access(db: &Database, access: &CredentialAccess) -> Option<u32> {
+    // card p3-limits-server: under swg-panel only what desired.json wrote on the password counts; a group's or the owner's
+    // value from before a take-over does not
+    let desired = crate::swgpanel::run_by_swg();
     match access {
         CredentialAccess::Main => db
             .main_workers
-            .filter(|&w| (3..=MAX_STREAM_WORKERS_U16 as u32).contains(&w)),
+            .filter(|&w| !desired && (3..=MAX_STREAM_WORKERS_U16 as u32).contains(&w)),
         CredentialAccess::Slot(key) => {
             if let Some(entry) = db.passwords.get(key) {
                 if let Some(w) = entry.workers
@@ -5376,7 +5607,8 @@ fn resolve_worker_limit_access(db: &Database, access: &CredentialAccess) -> Opti
                 {
                     return Some(w);
                 }
-                if !entry.group_id.is_empty()
+                if !desired
+                    && !entry.group_id.is_empty()
                     && let Some(group) = db.groups.get(&entry.group_id)
                     && let Some(w) = group.workers
                     && (3..=MAX_STREAM_WORKERS_U16 as u32).contains(&w)
@@ -5734,8 +5966,8 @@ fn purge_replaced_worker_sessions(
 /// B6 (D21): which of a password's devices a session belongs to. A client of 2.6 sends `dev=<32 hex>` after the six fields
 /// every 2.5 client sends (an HMAC of its install key and the password, B6c), so each of its devices has its own runs and
 /// tunnel address. A client that sends none — 2.5.x, csq-socks, the iOS app — is the password's one `Legacy` device, and
-/// so is every client of the 2.1 format and of a server run by swg-panel (`--desired`, whose node knows a user by the
-/// row's address until P4): one device per password, as before B6.
+/// so is every client of the 2.1 format. Told apart on every server since card p3-limits-server: this is parsed on the
+/// dataplane, which has no store, and the limit then says what a second device meets.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 pub enum DeviceKey {
     #[default]
@@ -5744,10 +5976,7 @@ pub enum DeviceKey {
 }
 
 impl DeviceKey {
-    fn from_getconf(parts: &[&str], devices_on: bool) -> Self {
-        if !devices_on {
-            return Self::Legacy;
-        }
+    fn from_getconf(parts: &[&str]) -> Self {
         parts
             .iter()
             .skip(6)
@@ -5762,6 +5991,14 @@ impl DeviceKey {
             .map_or(Self::Legacy, Self::Id)
     }
 
+    /// The id its client sent; none for the legacy device.
+    fn id(self) -> Option<u128> {
+        match self {
+            Self::Legacy => None,
+            Self::Id(id) => Some(id),
+        }
+    }
+
     /// For the log: ` dev=` and the id's first 8 hex digits, as the client logs it; nothing for the legacy device.
     fn log_tag(self) -> String {
         match self {
@@ -5769,11 +6006,6 @@ impl DeviceKey {
             Self::Id(id) => format!(" dev={:08x}", (id >> 96) as u32),
         }
     }
-}
-
-/// B6: a standalone server tells devices apart; one run by swg-panel keeps one device per password until P4.
-fn devices_enabled() -> bool {
-    crate::swgpanel::desired_path().is_none()
 }
 
 /// What a client announced in GETCONF: a field `caps=<name>,<name>…` after the six fields every 2.5 client sends. A
@@ -5795,6 +6027,12 @@ struct ClientCaps {
     /// `n1`: reads `NOTICE:` and confirms each message with `NOTICEACK:` (S9, card p3-b8-notices) — said only by an app's
     /// run, which stores and shows them
     notices: bool,
+    /// `o1` (card p3-controls-server): holds to the owner's restrictions — the streams limit, a forced rule, the client settings —
+    /// and sends a device id. It is the app's word, not a proof
+    follows: bool,
+    /// `w1` (card p3-networks): a router's program that takes traffic to the networks behind it, and whose owner allowed that;
+    /// reads `NETWORKS:`
+    carries: bool,
 }
 
 impl ClientCaps {
@@ -5813,6 +6051,8 @@ impl ClientCaps {
                 "r1" => caps.rtp = true,
                 "i1" => caps.ice = true,
                 "n1" => caps.notices = true,
+                "o1" => caps.follows = true,
+                "w1" => caps.carries = true,
                 _ => {}
             }
         }
@@ -5868,8 +6108,27 @@ fn link_hashes_for_access(db: &Database, access: &CredentialAccess) -> Vec<Strin
 /// Card p3-teams-links: the server's VK Teams links ride in a field of their own, `teams` — never in `hashes`, which an
 /// app before the card takes for VK hashes and puts in place of the owner's set. The message goes when either list holds
 /// one; an app before the card ignores a message whose `hashes` is empty (ReceivedHashes takes 1–16).
-fn hashes_message(caps: &ClientCaps, worker_id: u16, rejected: bool, hashes: &[String], teams: &[String], dion: &[String], prov: &str) -> Option<String> {
-    if !caps.hashes || rejected || worker_id > 1 || (hashes.is_empty() && teams.is_empty() && dion.is_empty()) {
+///
+/// Card p3-controls-server: `set`, the client settings the owner fixed — for a client that said `o1` (`Some`), and then always,
+/// also empty and with no links to send, so that «nothing is fixed any more» arrives. With it, where the owner fixed them, the
+/// server's way of calls and its provider (card p3-controls-app), as a link names them: a phone on a plain link knows only those of
+/// the day its link was made, and `prov` alone says the provider of the links sent here, which under «С сервера» are none.
+///
+/// Card p3-dns-word: `no_dns` beside `set`, true and false both, the word the logins carry ([`dns_way_closed`]): a client on
+/// its own call reads no logins, and one that keeps the last word it heard must hear that the way is open again.
+#[allow(clippy::too_many_arguments)]
+fn hashes_message(
+    caps: &ClientCaps,
+    worker_id: u16,
+    rejected: bool,
+    hashes: &[String],
+    teams: &[String],
+    dion: &[String],
+    prov: &str,
+    set: Option<&(crate::owner_controls::ClientSet, &'static str, &'static str, bool)>,
+) -> Option<String> {
+    let no_links = !caps.hashes || (hashes.is_empty() && teams.is_empty() && dion.is_empty());
+    if rejected || worker_id > 1 || (no_links && set.is_none()) {
         return None;
     }
     let mut message = serde_json::json!({ "version": 1, "hashes": hashes });
@@ -5883,6 +6142,16 @@ fn hashes_message(caps: &ClientCaps, worker_id: u16, rejected: bool, hashes: &[S
     // and «Провайдер» when it is Dion (the review's F15): a phone on a plain link follows the owner's change; none is VK
     if prov == crate::model::PROV_DION {
         message["prov"] = serde_json::json!(prov);
+    }
+    if let Some((set, way, main, no_dns)) = set {
+        message["set"] = serde_json::json!(set);
+        message["no_dns"] = serde_json::json!(no_dns);
+        if set.calls {
+            message["calls"] = serde_json::json!(way);
+        }
+        if set.prov {
+            message["prov"] = serde_json::json!(main);
+        }
     }
     serde_json::to_string(&message).ok()
 }
@@ -5926,13 +6195,13 @@ fn notices_message(db: &Database, password: &str, now: i64, standalone: bool) ->
 
 async fn notices_json(app: &Arc<App>, password: &str) -> Result<String> {
     let db = db_read(app).await?;
-    Ok(notices_message(&db, password, crate::model::now(), devices_enabled()))
+    Ok(notices_message(&db, password, crate::model::now(), !crate::swgpanel::run_by_swg()))
 }
 
 /// S9: an ack held already costs a read lock; a new one is recorded under the write lock and its row queued there, so it
 /// is ahead of any snapshot that drops it (an edit's)
 async fn take_notice_ack(app: &Arc<App>, password: &str, id: &str, rev: u32) {
-    let (now, standalone) = (crate::model::now(), devices_enabled());
+    let (now, standalone) = (crate::model::now(), !crate::swgpanel::run_by_swg());
     match db_read(app).await {
         Ok(db) if db.notice_ack_is_new(id, rev, password, now, standalone) => {}
         _ => return,
@@ -5944,34 +6213,31 @@ async fn take_notice_ack(app: &Arc<App>, password: &str, id: &str, rev: u32) {
 }
 
 /// S9: after a change of the messages (the panel's, or desired.json's), every session that reads them gets its
-/// password's set again — under `notice_send`, so no connection's send or other push interleaves with it
-pub async fn push_notices(app: &Arc<App>) {
-    let _sending = app.notice_send.lock().await;
-    let targets: Vec<(u64, String)> = app
-        .sessions
-        .iter()
-        .filter(|entry| entry.value().reads_notices.load(Ordering::Acquire))
-        .map(|entry| (entry.value().id, entry.value().password.clone()))
-        .collect();
-    if targets.is_empty() {
-        return;
-    }
-    let (now, standalone) = (crate::model::now(), devices_enabled());
-    let sets: Vec<(u64, String)> = match db_read(app).await {
-        Ok(db) => targets
-            .into_iter()
-            .map(|(id, password)| (id, notices_message(&db, &password, now, standalone)))
-            .collect(),
-        Err(_) => return,
-    };
-    for (session_id, json) in sets {
-        send_chunked(&ControlWriter { app, session_id }, "NOTICE", &json).await;
+/// password's set again, each on a task of its own: a long set is paced (card p3-core-words)
+pub fn push_notices(app: &Arc<App>) {
+    for entry in app.sessions.iter().filter(|entry| entry.value().reads_notices.load(Ordering::Acquire)) {
+        send_notices(app, entry.value(), entry.value().password.clone());
     }
 }
 
+/// The password's whole set of messages to one session, the empty one too, and from here on the pushes reach it. One set of
+/// a session at a time, read when its turn comes: none goes out after a newer one.
+fn send_notices(app: &Arc<App>, session: &Arc<Session>, password: String) {
+    let (app, session) = (app.clone(), session.clone());
+    tokio::spawn(async move {
+        let _sending = session.notice_send.lock().await;
+        session.reads_notices.store(true, Ordering::Release);
+        if let Ok(json) = notices_json(&app, &password).await {
+            send_chunked(&ControlWriter { app: &app, session_id: session.id }, "NOTICE", json).await;
+        }
+    });
+}
+
 /// Sends `json` as `<PREFIX>:START:<n>`, `<PREFIX>:<i>:<n>:<base64 gzip>` in 650-byte chunks, `<PREFIX>:FINISH:<n>`:
-/// ROUTING's framing, which S8's HASHES shares.
-async fn send_chunked(writer: &ControlWriter<'_>, prefix: &str, json: &str) {
+/// ROUTING's framing, which S8's HASHES shares. A pause after every [`CHUNKS_AT_ONCE`]: sent at once, a long set ran over
+/// the queues on its way and did not come whole (card p3-core-words). It ends with its session.
+/// `json` is let go of before the first pause: after a restart many phones' sets are on their way at once.
+async fn send_chunked(writer: &ControlWriter<'_>, prefix: &str, json: String) {
     use base64::Engine;
     use flate2::Compression;
     use flate2::write::GzEncoder;
@@ -5984,7 +6250,9 @@ async fn send_chunked(writer: &ControlWriter<'_>, prefix: &str, json: &str) {
     } else {
         json.as_bytes().to_vec()
     };
+    drop(json);
     let encoded = base64::engine::general_purpose::STANDARD.encode(&payload_bytes);
+    drop(payload_bytes);
     let chunk_size = 650;
     let total_chunks = encoded.len().div_ceil(chunk_size).max(1);
     let _ = writer.write(format!("{prefix}:START:{total_chunks}").as_bytes()).await;
@@ -5993,6 +6261,12 @@ async fn send_chunked(writer: &ControlWriter<'_>, prefix: &str, json: &str) {
         let end = std::cmp::min(i * chunk_size, encoded.len());
         let chunk = if start < encoded.len() { &encoded[start..end] } else { "" };
         let _ = writer.write(format!("{prefix}:{i}:{total_chunks}:{chunk}").as_bytes()).await;
+        if i % CHUNKS_AT_ONCE == 0 {
+            tokio::time::sleep(CHUNKS_PAUSE).await;
+            if !writer.app.sessions.contains_key(&writer.session_id) {
+                return;
+            }
+        }
     }
     let _ = writer.write(format!("{prefix}:FINISH:{total_chunks}").as_bytes()).await;
 }
@@ -6030,20 +6304,27 @@ fn device_addresses(
     (own, held)
 }
 
-/// B6: every address a live session holds — a password's other devices hold pool addresses no row records, so a new
-/// row or an imported one must not take them.
+/// B6: every address a live session holds — the owner's further devices hold pool addresses no row records, and a session
+/// may outlive its row's claim, so a new row or an imported one must not take them.
 pub fn held_addresses(app: &Arc<App>) -> std::collections::HashSet<[u8; 4]> {
+    held_addresses_without(app, &[])
+}
+
+/// [held_addresses] but for the sessions of `gone`: passwords removed just now, whose sessions are about to end.
+pub fn held_addresses_without(app: &Arc<App>, gone: &[String]) -> std::collections::HashSet<[u8; 4]> {
     app.sessions
         .iter()
+        .filter(|entry| !gone.contains(&entry.value().password))
         .filter_map(|entry| *lock_unpoison(&entry.value().tunnel_ip))
         .collect()
 }
 
 /// B6: the tunnel address of a session of `password`'s `device`, chosen under the db write lock (`db`): the one the device
-/// already has; else the one it had last (`remembered`) while no session holds it and no other row records it; else
-/// the password's own — the row's, `.2` for the owner — unless another device of the password holds it; else the lowest
-/// pool address no row has and no live session holds. Empty when none is left (NOCONF). A password's only device, the
-/// legacy one above all, gets the password's own address, as before B6.
+/// already has; else the one it had last (`remembered`) while it is the password's and free; else the password's own — the
+/// row's, `.2` for the owner — or a further one of its row, the first no other device of it holds; else the lowest free pool
+/// address, which the row keeps until it is given back (card p3-limits-server: addresses belong to the key; admission bounds how
+/// many it can need). The owner's password has no row: its further devices hold addresses nothing records, as before.
+/// Empty when none is left (NOCONF). A password's only device gets the password's own address, as before B6.
 #[allow(clippy::too_many_arguments)]
 fn device_tunnel_ip(
     app: &Arc<App>,
@@ -6056,8 +6337,8 @@ fn device_tunnel_ip(
     changed: &mut bool,
 ) -> String {
     let (device_ip, held) = device_addresses(app, password, device, session_id);
-    let own = match access {
-        CredentialAccess::Main => crate::model::owner_tunnel_ip(),
+    let mine: Vec<[u8; 4]> = match access {
+        CredentialAccess::Main => crate::tun_device::parse_ipv4(&crate::model::owner_tunnel_ip()).into_iter().collect(),
         CredentialAccess::Slot(slot_key) => {
             let needs_ip = db
                 .passwords
@@ -6071,35 +6352,45 @@ fn device_tunnel_ip(
                 entry.ip = ip;
                 *changed = true;
             }
-            entry.ip.clone()
+            entry.addresses().collect()
         }
     };
-    let own_ip = crate::tun_device::parse_ipv4(&own);
+    let owner = *access == CredentialAccess::Main;
     let remembered = remembered.filter(|address| {
-        !held.contains(address)
-            && (own_ip == Some(*address)
-                || !db.passwords.values().any(|entry| {
-                    crate::tun_device::parse_ipv4(&entry.ip) == Some(*address)
-                }))
+        mine.contains(address) || (owner && !db.passwords.values().any(|entry| entry.addresses().any(|taken| taken == *address)))
     });
-    choose_device_ip(device_ip.or(remembered), own, &held, || get_next_ip(db, &held))
-}
-
-/// B6: `device_ip` when the device has one (live, or remembered and free); else the password's `own` unless another
-/// device holds it; else `next_free`.
-fn choose_device_ip(
-    device_ip: Option<[u8; 4]>,
-    own: String,
-    held: &std::collections::HashSet<[u8; 4]>,
-    next_free: impl FnOnce() -> Option<String>,
-) -> String {
-    if let Some(ip) = device_ip {
+    if let Some(ip) = choose_device_ip(device_ip, remembered, &mine, &held) {
         return std::net::Ipv4Addr::from(ip).to_string();
     }
-    match crate::tun_device::parse_ipv4(&own) {
-        Some(ip) if held.contains(&ip) => next_free().unwrap_or_default(),
-        _ => own,
+    if mine.is_empty() {
+        return String::new(); // the pool gave the row no address of its own
     }
+    // card p3-controls-server: a further address of this key that went back a moment ago rests for every other key only
+    let resting = match access {
+        CredentialAccess::Slot(slot_key) => db.take_back_resting(slot_key, &held, now()),
+        CredentialAccess::Main => None,
+    };
+    let Some(ip) = resting.map(|ip| std::net::Ipv4Addr::from(ip).to_string()).or_else(|| get_next_ip(db, &held)) else {
+        return String::new();
+    };
+    if let CredentialAccess::Slot(slot_key) = access
+        && let Some(entry) = db.passwords.get_mut(slot_key)
+    {
+        entry.extra_ips.push(ip.clone());
+        *changed = true;
+    }
+    ip
+}
+
+/// B6: the address the device has (`live`: its other workers' or its older run's); else its last one (`remembered`) or the
+/// first of the password's (`mine`, its own first) that no other device holds. None: each of them is another device's.
+fn choose_device_ip(
+    live: Option<[u8; 4]>,
+    remembered: Option<[u8; 4]>,
+    mine: &[[u8; 4]],
+    held: &std::collections::HashSet<[u8; 4]>,
+) -> Option<[u8; 4]> {
+    live.or_else(|| remembered.into_iter().chain(mine.iter().copied()).find(|address| !held.contains(address)))
 }
 
 /// B6b: a device keeps its slot against a newcomer while its client sends anything. A 2.6 phone sleeps with its screen
@@ -6113,7 +6404,7 @@ const DEVICE_LIVE_SECS: u64 = 600;
 #[derive(Debug, PartialEq, Eq)]
 enum Admission {
     Admit,
-    /// admitted once these silent devices, stalest first, have given way
+    /// admitted once these devices — silent ones, stalest first, or the one the newest replaces — have given way
     Evict(Vec<DeviceKey>),
     /// `DENIED:device_limit`
     Refuse,
@@ -6132,7 +6423,13 @@ struct Occupant {
 /// devices and an old app in whatever order they connect (the operator, 2026-11-23: "up to 4 with three new apps";
 /// counting it while it carried refused a phone just updated from 2.5, or the last 2.6 phone after a server restart).
 /// Lowering a limit cuts nobody: it holds for the next device.
-fn decide_admission(device: DeviceKey, limit: u32, occupants: &[Occupant], now: u64) -> Admission {
+///
+/// `newest_replaces` (card p3-limits-server, under swg-panel at a limit of 1): every other device gives way, silent or not.
+fn decide_admission(device: DeviceKey, limit: u32, occupants: &[Occupant], now: u64, newest_replaces: bool) -> Admission {
+    if newest_replaces {
+        let others: Vec<DeviceKey> = occupants.iter().map(|occupant| occupant.device).filter(|other| *other != device).collect();
+        return if others.is_empty() { Admission::Admit } else { Admission::Evict(others) };
+    }
     if device == DeviceKey::Legacy || occupants.iter().any(|occupant| occupant.device == device) {
         return Admission::Admit;
     }
@@ -6180,7 +6477,7 @@ fn password_occupants(app: &Arc<App>, password: &str, session_id: u64) -> Vec<Oc
     occupants
 }
 
-/// B6b: whether a GETCONF of `password`'s `device` is admitted; the owner's main password has no limit.
+/// B6b: whether a GETCONF of `password`'s `device` is admitted; the owner's main password has no limit standalone.
 fn device_admission(
     app: &Arc<App>,
     db: &Database,
@@ -6190,31 +6487,21 @@ fn device_admission(
     session_id: u64,
     now: u64,
 ) -> Admission {
-    let limit = match access {
-        CredentialAccess::Main => return Admission::Admit,
-        CredentialAccess::Slot(key) => db
-            .passwords
-            .get(key)
-            .map_or(crate::model::DEFAULT_DEVICE_LIMIT, crate::model::PasswordEntry::device_limit),
-    };
-    if device == DeviceKey::Legacy {
+    let Some(limit) = device_limit_access(db, access) else {
         return Admission::Admit;
-    }
-    decide_admission(device, limit, &password_occupants(app, password, session_id), now)
+    };
+    decide_admission(device, limit, &password_occupants(app, password, session_id), now, newest_replaces(db, access))
 }
 
-/// B6b: the password's own address: the row's, `.2` for the owner.
-fn own_address(db: &Database, access: &CredentialAccess) -> Option<[u8; 4]> {
+/// B6b: the password's addresses: the row's own and further ones, `.2` for the owner.
+fn own_addresses(db: &Database, access: &CredentialAccess) -> Vec<[u8; 4]> {
     match access {
-        CredentialAccess::Main => crate::tun_device::parse_ipv4(&crate::model::owner_tunnel_ip()),
-        CredentialAccess::Slot(key) => db
-            .passwords
-            .get(key)
-            .and_then(|entry| crate::tun_device::parse_ipv4(&entry.ip)),
+        CredentialAccess::Main => crate::tun_device::parse_ipv4(&crate::model::owner_tunnel_ip()).into_iter().collect(),
+        CredentialAccess::Slot(key) => db.passwords.get(key).map(|entry| entry.addresses().collect()).unwrap_or_default(),
     }
 }
 
-/// B6b: a silent device gives way: its sessions end as a stop would end them (its address is free once they are gone).
+/// B6b: a device gives way: its sessions end as a stop would end them (its address is free once they are gone).
 fn evict_device(app: &Arc<App>, password: &str, device: DeviceKey, why: &str) {
     let candidates = app
         .sessions
@@ -6236,32 +6523,30 @@ fn evict_device(app: &Arc<App>, password: &str, device: DeviceKey, why: &str) {
         "INFO",
         "SESSION",
         &format!(
-            "Device{} of password {} gave way after {DEVICE_LIVE_SECS} s without a packet: {why}",
+            "Device{} of password {} gave way: {why}",
             device.log_tag().replacen(" dev=", " ", 1),
             crate::model::secret_tag(password)
         ),
     );
 }
 
-/// B6b: the pool is full: the stalest silent device, of any password, holding an address no other row records (a second
-/// or later device's), or this password's `own` (a silent old run of the same phone: an app updated from 2.5 is a new
-/// device beside its old run's legacy sessions), so that a device that carries gets an address before one that vanished
-/// keeps it.
+/// B6b: the pool is full: the stalest silent device holding an address no other row records (the owner's further devices'),
+/// or one of this password's `own` (a silent old run of the same phone: an app updated from 2.5 is a new device beside its
+/// old run's legacy sessions), so that a device that carries gets an address before one that vanished keeps it. A further
+/// address of another key is that key's, and goes back ahead of need (`Database::give_back_idle_extra_ips`).
 fn stalest_silent_extra_device(
     app: &Arc<App>,
     db: &Database,
-    own: Option<[u8; 4]>,
+    own: &[[u8; 4]],
     now: u64,
 ) -> Option<(String, DeviceKey)> {
     let mut recorded = db
         .passwords
         .values()
-        .filter_map(|entry| crate::tun_device::parse_ipv4(&entry.ip))
+        .flat_map(crate::model::PasswordEntry::addresses)
         .collect::<std::collections::HashSet<_>>();
     recorded.extend(crate::tun_device::parse_ipv4(&crate::model::owner_tunnel_ip()));
-    if let Some(own) = own {
-        recorded.remove(&own);
-    }
+    recorded.retain(|address| !own.contains(address));
     let mut devices: std::collections::HashMap<(String, DeviceKey), (u64, bool)> = std::collections::HashMap::new();
     for entry in app.sessions.iter() {
         let session = entry.value();
@@ -6493,10 +6778,14 @@ async fn handle_getconf(
         routing_rule,
         link_hashes,
         link_calls,
-        server_worker_limit,
+        client_set,
+        effective_desired_count,
+        logins_device,
     ) = {
         let mut db = db_write(app).await?;
         let mut changed = false;
+        // what the store keeps beside the credentials: no reload of them for it
+        let mut noted = false;
         let mut reject_session = false;
         let access = getconf_credential_access(&db, password);
         let server_worker_limit = access
@@ -6525,15 +6814,8 @@ async fn handle_getconf(
                     .unwrap_or(0)
             }
         };
-        let effective_desired_count = if let Some(limit) = server_worker_limit {
-            limit as u16
-        } else if (3..=MAX_STREAM_WORKERS_U16).contains(&current_session_desired) {
-            current_session_desired
-        } else if desired_count > 0 {
-            desired_count
-        } else {
-            3
-        };
+        let effective_desired_count =
+            effective_streams(server_worker_limit.map(|limit| limit as u16), desired_count, current_session_desired);
         let max_allowed = if let Some(limit) = server_worker_limit {
             limit as u16
         } else {
@@ -6545,6 +6827,19 @@ async fn handle_getconf(
         } else {
             access
         };
+        // card p3-controls-server: the owner's two switches, before the device limit: a device they turn away makes no other
+        // give way. The owner's main password is exempt from both
+        let access = match access {
+            Ok(CredentialAccess::Slot(key)) => {
+                let at = now();
+                noted |= db.note_unfollowing(&key, device.id(), caps.follows, at);
+                match db.turns_away(&key, device.id(), caps.follows, at) {
+                    Some(refusal) => Err(refusal),
+                    None => Ok(CredentialAccess::Slot(key)),
+                }
+            }
+            other => other,
+        };
         let authorization_rejected = access.is_err();
         // B6b: a device beyond the password's limit is refused unless silent devices give way, before anything is
         // admitted or addressed (the epoch lock serialises the password's GETCONFs, so two newcomers never share a slot)
@@ -6552,16 +6847,25 @@ async fn handle_getconf(
             Ok(access) => device_admission(app, &db, access, password, device, session.id, now().max(0) as u64),
             Err(_) => Admission::Admit,
         };
-        if let Admission::Evict(silent) = &admission {
-            for gone in silent {
-                evict_device(app, password, *gone, "the password's device limit");
+        let replaces = access.as_ref().is_ok_and(|access| newest_replaces(&db, access));
+        if let Admission::Evict(others) = &admission {
+            let why = if replaces {
+                "one device at a time, and a newer one connected".to_owned()
+            } else {
+                format!("the password's device limit, after {DEVICE_LIVE_SECS} s without a packet")
+            };
+            for gone in others {
+                evict_device(app, password, *gone, &why);
                 epoch.forget(*gone);
             }
         }
+        // what «С сервера» keeps this client's logins under, as turn_logins_for has it
+        let logins_device = if replaces { DeviceKey::Legacy } else { device };
         let mut tunnel_ip = None;
         let mut routing_rule = None;
         let mut link_hashes = Vec::new();
         let mut link_calls = crate::teams_links::LinkCalls::default();
+        let mut client_set = None;
         let response = match access {
             Err(response) => {
                 reject_session = true;
@@ -6572,8 +6876,10 @@ async fn handle_getconf(
                 "DENIED:device_limit".to_owned()
             }
             Ok(access) => match epoch.admit(device, generation_id, session_salt) {
-                PasswordEpochDecision::Current | PasswordEpochDecision::Replaced => {
+                decision @ (PasswordEpochDecision::Current | PasswordEpochDecision::Replaced) => {
                     set_public_epoch(session, generation_id, session_salt);
+                    session.follows.store(caps.follows, Ordering::Release);
+                    session.carries.store(caps.carries && device != DeviceKey::Legacy, Ordering::Release);
                     session
                         .worker_id
                         .store(u64::from(worker_id), Ordering::Release);
@@ -6582,9 +6888,9 @@ async fn handle_getconf(
                         .store(u64::from(effective_desired_count), Ordering::Release);
                     // B6: the address before the purge, while the device's older run still shows the one it had; it is
                     // the session's at once, so the next choice — under this same lock — sees it taken
-                    // only where devices are told apart: under --desired every client is its password's legacy device on
-                    // its row's address, and a remembered one could outlive a row the panel removed and added again
-                    let remembered = devices_enabled().then(|| epoch.address_of(device)).flatten();
+                    // card p3-limits-server: what a lowered limit left over goes back first
+                    changed |= db.settle_extra_ips(&held_addresses(app), crate::swgpanel::run_by_swg());
+                    let remembered = epoch.address_of(device);
                     let mut ip_str = device_tunnel_ip(
                         app,
                         &mut db,
@@ -6601,11 +6907,16 @@ async fn handle_getconf(
                         && let Some((holder, gone)) = stalest_silent_extra_device(
                             app,
                             &db,
-                            own_address(&db, &access),
+                            &own_addresses(&db, &access),
                             now().max(0) as u64,
                         )
                     {
-                        evict_device(app, &holder, gone, "the address pool is full");
+                        evict_device(
+                            app,
+                            &holder,
+                            gone,
+                            &format!("the address pool is full, after {DEVICE_LIVE_SECS} s without a packet"),
+                        );
                         if holder == password {
                             epoch.forget(gone);
                         }
@@ -6623,6 +6934,7 @@ async fn handle_getconf(
                     if let Some(ip) = crate::tun_device::parse_ipv4(&ip_str) {
                         *lock_unpoison(&session.tunnel_ip) = Some(ip);
                         epoch.remember(device, ip);
+                        db.address_used.insert(ip, now());
                     }
                     purge_stale_password_sessions(
                         app,
@@ -6642,6 +6954,12 @@ async fn handle_getconf(
                         session.id,
                     );
                     if !ip_str.is_empty() {
+                        // card p3-controls-server: the device's place, taken under the locks the check above was made under, so
+                        // two newcomers never share one
+                        if let (CredentialAccess::Slot(key), Some(id)) = (&access, device.id()) {
+                            noted |= db.bind_device(key, id, matches!(decision, PasswordEpochDecision::Replaced), now());
+                        }
+                        client_set = caps.follows.then(|| (db.client_set.clone(), db.vk_calls(), db.prov(), dns_way_closed(&db)));
                         tunnel_ip = crate::tun_device::parse_ipv4(&ip_str);
                         routing_rule = resolve_routing_rule_access(&db, &access).cloned();
                         // S8: only a client that announced it reads HASHES:, so the work is done only for one
@@ -6649,14 +6967,15 @@ async fn handle_getconf(
                             link_hashes = link_hashes_for_access(&db, &access);
                             link_calls = crate::teams_links::link_calls(&db);
                         }
-                        connect_tunconf(&ip_str, &dns, client_port, effective_desired_count)
+                        let words = if caps.follows && worker_id <= 1 { says(routing_rule.is_some()) } else { "" };
+                        connect_tunconf(&ip_str, &dns, client_port, effective_desired_count, &caps, words)
                     } else {
                         "NOCONF".to_owned()
                     }
                 }
             },
         };
-        if changed {
+        if changed || noted {
             app.db_persistence.submit(db.clone());
         }
         (
@@ -6668,7 +6987,9 @@ async fn handle_getconf(
             routing_rule,
             link_hashes,
             link_calls,
-            server_worker_limit,
+            client_set,
+            effective_desired_count,
+            logins_device,
         )
     };
     if authorization_rejected && created_epoch {
@@ -6695,16 +7016,6 @@ async fn handle_getconf(
             },
         )?;
     }
-    let current_session_desired = session.desired_stream_count.load(Ordering::Acquire) as u16;
-    let effective_desired_count = if let Some(limit) = server_worker_limit {
-        limit as u16
-    } else if (3..=MAX_STREAM_WORKERS_U16).contains(&current_session_desired) {
-        current_session_desired
-    } else if desired_count > 0 {
-        desired_count
-    } else {
-        3
-    };
     log_getconf_result(
         app,
         session,
@@ -6725,6 +7036,8 @@ async fn handle_getconf(
         session
             .desired_stream_count
             .store(u64::from(effective_desired_count), Ordering::Release);
+        // card p3-networks: before the address is this session's on the dataplane, whose networks went to it is settled
+        crate::networks::settle(app);
         command(
             app,
             ProtocolCommand::ActivateTunnel {
@@ -6737,6 +7050,7 @@ async fn handle_getconf(
         )?;
     }
     writer.write(response.as_bytes()).await?;
+    let mut routing = None;
     if !reject_session
         && worker_id <= 1
         && let Some(stored) = routing_rule
@@ -6760,7 +7074,7 @@ async fn handle_getconf(
         {
             log_event(app, "WARNING", "ROUTING", &warning);
         }
-        let json_val = serde_json::json!({
+        let mut json_val = serde_json::json!({
             "version": 2,
             "name": rule.name,
             "mode": if rule.is_whitelist { "whitelist" } else { "blacklist" },
@@ -6774,30 +7088,51 @@ async fn handle_getconf(
             "ip_is_whitelist": rule.ip_is_whitelist,
             "ips": &rule.ips
         });
-        send_chunked(writer, "ROUTING", &serde_json::to_string(&json_val).unwrap_or_default()).await;
+        // card p3-controls-server: only to a client that said it holds to it
+        if rule.forced && caps.follows {
+            json_val["forced"] = true.into();
+        }
+        routing = Some(serde_json::to_string(&json_val).unwrap_or_default());
     }
-    // S8: the hashes the participant's link carries, to a client that reads HASHES:, after the rule, worker ≤ 1 as it
-    if let Some(json) = hashes_message(&caps, worker_id, reject_session, &link_hashes, &link_calls.teams, &link_calls.dion, link_calls.prov) {
-        send_chunked(writer, "HASHES", &json).await;
-    }
+    // S8: the hashes the participant's link carries, to a client that reads HASHES:, worker ≤ 1 as the rule
+    let hashes = hashes_message(&caps, worker_id, reject_session, &link_hashes, &link_calls.teams, &link_calls.dion, link_calls.prov, client_set.as_ref());
     // «С сервера» (D5a): a client on it gets its logins at every connect (the same ones while they have an hour), and
     // the sweep sends it fresh ones while it stays; off the GETCONF answer's path, which never waits on VK
     if caps.turn_logins && !reject_session && worker_id <= 1 {
-        app.vk.watch(password, device, session.id);
+        app.vk.watch(password, logins_device, session.id);
         let (app, password, session_id) = (app.clone(), password.to_owned(), session.id);
         let streams = u32::from(desired_count);
-        tokio::spawn(async move { push_turn_logins(&app, &password, device, session_id, streams).await });
+        tokio::spawn(async move {
+            push_turn_logins(&app, &password, logins_device, session_id, streams, LoginsFor::Connect).await;
+            // the groups it needs now went first; then its first group anew, if that ends within hours and nobody waits
+            if app.vk.idle() && app.vk.first_ends_early(&password, logins_device) {
+                push_turn_logins(&app, &password, logins_device, session_id, streams, LoginsFor::Early).await;
+            }
+        });
     }
     drop(epoch);
+    // On a task of their own (card p3-core-words): a long rule is paced for seconds, and neither the epoch lock nor one of the
+    // few places for control tasks waits on it; the settings go ahead of it.
+    if hashes.is_some() || routing.is_some() {
+        let (app, session_id) = (app.clone(), session.id);
+        tokio::spawn(async move {
+            let writer = ControlWriter { app: &app, session_id };
+            for (prefix, json) in [("HASHES", hashes), ("ROUTING", routing)] {
+                if let Some(json) = json {
+                    send_chunked(&writer, prefix, json).await;
+                    tokio::time::sleep(CHUNKS_PAUSE).await;
+                }
+            }
+        });
+    }
     // S9: the password's whole set of messages, the empty one too (a message deleted on the server leaves the phone so),
-    // after HASHES; from here on the pushes reach this session as well. After the epoch lock is let go: a push holds
-    // `notice_send` for a while, and the password's other streams must not wait on it for their TUNCONF (the review's F7)
+    // beside the rule
     if sends_notices(&caps, worker_id, reject_session) {
-        let _sending = app.notice_send.lock().await;
-        session.reads_notices.store(true, Ordering::Release);
-        if let Ok(json) = notices_json(app, password).await {
-            send_chunked(writer, "NOTICE", &json).await;
-        }
+        send_notices(app, session, password.to_owned());
+    }
+    // card p3-networks: what this router carries, if it said it can; an answer that is asked for again has it again
+    if !reject_session {
+        crate::networks::tell(app, session, Instant::now(), Duration::ZERO);
     }
     if reject_session {
         drop_exact_session(app, session);
@@ -6845,6 +7180,8 @@ async fn ensure_control_tunnel(app: &Arc<App>, session: &Arc<Session>) -> Result
         .ok()
         .filter(|count| (1..=MAX_STREAM_WORKERS_U16).contains(count) && worker_id <= *count)
         .unwrap_or_default();
+    // card p3-networks: as in handle_getconf
+    crate::networks::settle(app);
     command(
         app,
         ProtocolCommand::ActivateTunnel {
@@ -6950,30 +7287,57 @@ pub async fn flush_traffic(app: &Arc<App>) {
         return;
     };
     let mut traffic = TrafficSnapshot::default();
+    let mut carried = std::mem::take(&mut *lock_unpoison(&app.ended_traffic.0));
     for entry in app.sessions.iter() {
         let session = entry.value();
         let up = session.up_bytes.swap(0, Ordering::Relaxed);
         let down = session.down_bytes.swap(0, Ordering::Relaxed);
-        if up == 0 && down == 0 {
-            continue;
+        // card p3-limits-server: when the address was last used (`give_back_idle_extra_ips`, below)
+        if let Some(ip) = *lock_unpoison(&session.tunnel_ip) {
+            let last = session.last_inbound.load(Ordering::Relaxed) as i64;
+            db.address_used.entry(ip).and_modify(|used| *used = last.max(*used)).or_insert(last);
         }
-        if let Some(password) = db.passwords.get_mut(&session.password) {
+        if up != 0 || down != 0 {
+            let sum = carried.entry(session.password.clone()).or_default();
+            *sum = (sum.0.saturating_add(up), sum.1.saturating_add(down));
+        }
+    }
+    for (name, (up, down)) in carried {
+        if let Some(password) = db.passwords.get_mut(&name) {
             password.up_bytes = password.up_bytes.saturating_add(up as i64);
             password.down_bytes = password.down_bytes.saturating_add(down as i64);
-            traffic.passwords.insert(
-                session.password.clone(),
-                TrafficCounters {
-                    up_bytes: password.up_bytes,
-                    down_bytes: password.down_bytes,
-                },
-            );
-        } else if session.password == db.main_password {
+            let counters = TrafficCounters { up_bytes: password.up_bytes, down_bytes: password.down_bytes };
+            traffic.passwords.insert(name, counters);
+        } else if name == db.main_password {
             db.main_up_bytes = db.main_up_bytes.saturating_add(up as i64);
             db.main_down_bytes = db.main_down_bytes.saturating_add(down as i64);
             traffic.main = Some(TrafficCounters {
                 up_bytes: db.main_up_bytes,
                 down_bytes: db.main_down_bytes,
             });
+        }
+    }
+    if db.passwords.values().any(|entry| !entry.extra_ips.is_empty()) {
+        let given_back = db.give_back_idle_extra_ips(&held_addresses(app), app.started, now());
+        for (password, address) in &given_back {
+            let silent: std::collections::HashSet<DeviceKey> = app
+                .sessions
+                .iter()
+                .filter(|session| session.password == *password && *lock_unpoison(&session.tunnel_ip) == Some(*address))
+                .map(|session| session.device)
+                .collect();
+            for device in silent {
+                evict_device(app, password, device, "the address pool is nearly full, and it sent nothing for an hour");
+            }
+            log_event(
+                app,
+                "INFO",
+                "SESSION",
+                &format!("The address pool is nearly full: password {} gave an unused further address back", secret_tag(password)),
+            );
+        }
+        if !given_back.is_empty() {
+            app.db_persistence.submit(db.clone());
         }
     }
     drop(db);
@@ -7078,14 +7442,14 @@ fn prune_public_sessions(app: &Arc<App>, current_wall: u64) {
     }
 }
 
-async fn run_password_janitor_cycle(app: &Arc<App>) {
+pub(crate) async fn run_password_janitor_cycle(app: &Arc<App>) {
     let expired = {
         let Ok(db) = db_read(app).await else {
             return;
         };
         db.passwords
             .iter()
-            .filter(|(_, entry)| is_expired(entry))
+            .filter(|(_, entry)| is_overdue(entry, db.restored.as_ref()))
             .map(|(password, _)| password.clone())
             .collect::<Vec<String>>()
     };
@@ -7095,7 +7459,7 @@ async fn run_password_janitor_cycle(app: &Arc<App>) {
             let Ok(mut db) = db_write(app).await else {
                 continue;
             };
-            if !db.passwords.get(&password).is_some_and(is_expired) {
+            if !db.passwords.get(&password).is_some_and(|entry| is_overdue(entry, db.restored.as_ref())) {
                 continue;
             }
             db.passwords.remove(&password);
@@ -7135,6 +7499,24 @@ pub async fn password_janitor(app: Arc<App>) {
         run_password_janitor_cycle(&app).await;
     }
 }
+
+#[cfg(test)]
+#[path = "limits_tests.rs"]
+mod limits_tests;
+
+#[cfg(test)]
+#[path = "controls_tests.rs"]
+mod controls_tests;
+#[cfg(test)]
+#[path = "networks_tests.rs"]
+mod networks_tests;
+#[cfg(test)]
+#[path = "engine_tests.rs"]
+mod engine_tests;
+
+#[cfg(test)]
+#[path = "address_rest_tests.rs"]
+mod address_rest_tests;
 
 #[cfg(test)]
 mod tests {
@@ -7178,26 +7560,26 @@ mod tests {
     fn hashes_sent_only_with_capability() {
         let set = vec!["hash-a".to_owned(), "hash-b".to_owned()];
         let h1 = ClientCaps { hashes: true, ..Default::default() };
-        let json = hashes_message(&h1, 1, false, &set, &[], &[], "").expect("a client with h1, worker 1, accepted");
+        let json = hashes_message(&h1, 1, false, &set, &[], &[], "", None).expect("a client with h1, worker 1, accepted");
         assert_eq!(json, r#"{"hashes":["hash-a","hash-b"],"version":1}"#);
-        assert!(hashes_message(&ClientCaps::default(), 1, false, &set, &[], &[], "").is_none(), "an old client takes it for tunnel data");
-        assert!(hashes_message(&h1, 2, false, &set, &[], &[], "").is_none(), "worker <= 1 only, as ROUTING");
-        assert!(hashes_message(&h1, 1, true, &set, &[], &[], "").is_none(), "a rejected session");
-        assert!(hashes_message(&h1, 1, false, &[], &[], &[], "").is_none(), "an empty set never replaces a working one");
+        assert!(hashes_message(&ClientCaps::default(), 1, false, &set, &[], &[], "", None).is_none(), "an old client takes it for tunnel data");
+        assert!(hashes_message(&h1, 2, false, &set, &[], &[], "", None).is_none(), "worker <= 1 only, as ROUTING");
+        assert!(hashes_message(&h1, 1, true, &set, &[], &[], "", None).is_none(), "a rejected session");
+        assert!(hashes_message(&h1, 1, false, &[], &[], &[], "", None).is_none(), "an empty set never replaces a working one");
         // card p3-teams-links: Teams links in a field of their own, never among the hashes; a Teams-only message goes too
         let teams = vec!["https://calls.myteam.mail.ru/join/abcdefghijklmnopqrstuvwxyz012345".to_owned()];
-        let with: serde_json::Value = serde_json::from_str(&hashes_message(&h1, 1, false, &set, &teams, &[], "").unwrap()).unwrap();
+        let with: serde_json::Value = serde_json::from_str(&hashes_message(&h1, 1, false, &set, &teams, &[], "", None).unwrap()).unwrap();
         assert_eq!(with["hashes"], serde_json::json!(set));
         assert_eq!(with["teams"], serde_json::json!(teams));
-        let only: serde_json::Value = serde_json::from_str(&hashes_message(&h1, 1, false, &[], &teams, &[], "").unwrap()).unwrap();
+        let only: serde_json::Value = serde_json::from_str(&hashes_message(&h1, 1, false, &[], &teams, &[], "", None).unwrap()).unwrap();
         assert_eq!(only["hashes"], serde_json::json!([]), "an app before the card ignores a message with no hash");
         // card p3-dion: the server's Dion room in a field of its own; a room alone goes too
         let room = vec!["https://dion.vc/event/kqz-mtr-wpa".to_owned()];
-        let dion: serde_json::Value = serde_json::from_str(&hashes_message(&h1, 1, false, &[], &[], &room, "").unwrap()).unwrap();
+        let dion: serde_json::Value = serde_json::from_str(&hashes_message(&h1, 1, false, &[], &[], &room, "", None).unwrap()).unwrap();
         assert_eq!((dion["dion"].clone(), dion["hashes"].clone()), (serde_json::json!(room), serde_json::json!([])));
         assert!(dion.get("teams").is_none() && dion.get("prov").is_none(), "VK, the default, is said by nothing");
         // the review's F15: Dion first reaches a phone on a plain link through the push
-        let first: serde_json::Value = serde_json::from_str(&hashes_message(&h1, 1, false, &[], &[], &room, "dion").unwrap()).unwrap();
+        let first: serde_json::Value = serde_json::from_str(&hashes_message(&h1, 1, false, &[], &[], &room, "dion", None).unwrap()).unwrap();
         assert_eq!(first["prov"], "dion");
         assert!(!json.contains("teams") && !json.contains("prov"), "no Teams links, VK first: today's message, byte for byte");
     }
@@ -7241,7 +7623,7 @@ mod tests {
     fn hashes_never_carry_token() {
         // the message holds the hash list and its version, nothing else: no field can carry a VK token (M-169)
         let h1 = ClientCaps { hashes: true, ..Default::default() };
-        let json = hashes_message(&h1, 0, false, &["x".to_owned()], &[], &[], "").unwrap();
+        let json = hashes_message(&h1, 0, false, &["x".to_owned()], &[], &[], "", None).unwrap();
         let value: serde_json::Value = serde_json::from_str(&json).unwrap();
         let mut keys: Vec<&str> = value.as_object().unwrap().keys().map(String::as_str).collect();
         keys.sort_unstable();
@@ -7268,6 +7650,8 @@ mod tests {
         assert!(is_control_payload(b"NOTICEACK:m7f3a2c:2"));
         assert!(!is_control_payload(b"NOTICE:START:1"), "the client never sends a set");
         assert!(should_flush_udp_immediately(b"NOTICE:1:1:H4sI"));
+        assert!(should_flush_udp_immediately(b"NETWORKS:{}") && is_dpi_control(b"NETWORKS:{}"));
+        assert!(should_flush_udp_immediately(b"TURNLOGINS:1:1:H4sI"));
         assert!(is_dpi_control(b"NOTICE:FINISH:1") && is_dpi_control(b"NOTICEACK:a:1"));
         // an IPv4 packet whose header starts with N (IHL 14) is tunnel data, not an ack
         assert!(!is_control_payload(&[0x4e, 0x00, 0x00, 0x54, 0, 0, 0, 0]));
@@ -7384,7 +7768,7 @@ mod tests {
         }
     }
 
-    fn fixture_engine(password: &str) -> (ProtocolEngine, mpsc::Receiver<ControlEvent>) {
+    pub(super) fn fixture_engine(password: &str) -> (ProtocolEngine, mpsc::Receiver<ControlEvent>) {
         fixture_engine_of(&[password])
     }
 
@@ -7401,15 +7785,17 @@ mod tests {
             EngineShared {
                 global_up: Arc::new(AtomicU64::new(0)),
                 global_down: Arc::new(AtomicU64::new(0)),
+                ended_traffic: Default::default(),
                 ice_lock: Arc::new(AtomicBool::new(false)),
                 dtls_only: Arc::new(AtomicBool::new(false)),
                 ice_unknown: Arc::new(AtomicU64::new(0)),
+                networks: Default::default(),
             },
         );
         (engine, control_rx)
     }
 
-    fn fixture_wire() -> Vec<u8> {
+    pub(super) fn fixture_wire() -> Vec<u8> {
         hex::decode(crate::wire_protocol::CLIENT_GETCONF_AUDIO_FIXTURE).unwrap()
     }
 
@@ -7500,6 +7886,40 @@ mod tests {
         engine.on_tick(&mut NoSink);
         engine.on_udp(source(1), None, &mut again, &mut NoSink);
         assert_eq!(taken(&mut events).len(), 1, "the next tick");
+    }
+
+    #[test]
+    fn a_short_request_is_taken_from_the_servers_own_machine_only() {
+        use crate::turn_logins::{Keys, new_ask, short_request};
+        let (mut engine, mut events) = fixture_engine_of(&["pass-1", "pass-2"]);
+        let now = engine.wall_now;
+        let own: IpAddr = "203.0.113.7".parse().unwrap();
+        let mine = new_ask().unwrap();
+        let ask = |ask| short_request(&Keys::of("pass-2"), ask, now, 20, Some(5)).unwrap();
+        let mut taken = move || match events.try_recv().ok()? {
+            ControlEvent::TurnRequest { password, request, short, .. } => Some((password.to_string(), request.ask, short)),
+            _ => None,
+        };
+        let from_here = |port| SocketAddr::new(own, port);
+        // from anywhere else, or to an address not known, it is any unknown datagram
+        for (peer, to) in [("198.51.100.1:53", Some(own)), ("203.0.113.8:53", Some(own)), ("203.0.113.7:53", None)] {
+            let setups = engine.setup_budget;
+            engine.on_udp(peer.parse().unwrap(), to, &mut ask(mine), &mut NoSink);
+            assert!(taken().is_none(), "{peer}");
+            assert_eq!(setups - engine.setup_budget, 1, "{peer}");
+        }
+        engine.on_udp(from_here(40000), Some(own), &mut ask(mine), &mut NoSink);
+        assert_eq!(taken(), Some(("pass-2".to_owned(), mine, true)));
+        // several in one tick from the one address, up to the tick's budget
+        for port in 0..20 {
+            engine.on_udp(from_here(41000 + port), Some(own), &mut ask(new_ask().unwrap()), &mut NoSink);
+        }
+        assert_eq!(std::iter::from_fn(&mut taken).count(), TURN_REQUESTS_PER_TICK - 1);
+        // the direct form from there is the direct form still
+        engine.on_tick(&mut NoSink);
+        let mut direct = crate::turn_logins::request(&Keys::of("pass-1"), mine, now, 20, None).unwrap();
+        engine.on_udp(from_here(42000), Some(own), &mut direct, &mut NoSink);
+        assert_eq!(taken(), Some(("pass-1".to_owned(), mine, false)));
     }
 
     #[test]
@@ -7681,11 +8101,37 @@ mod tests {
         assert!(parse_getconf_identity(b"GETCONF:9000||1|salt").is_none());
     }
 
+    /// The connect line a GETCONF (its text after `GETCONF:`) is answered with.
+    fn line_for(getconf: &str) -> String {
+        let caps = ClientCaps::from_getconf(&getconf.split('|').collect::<Vec<_>>());
+        connect_tunconf("10.66.67.2", "1.1.1.1", 9000, 20, &caps, "")
+    }
+
+    /// Rawline (phone and desktop) refuses a line with anything after `workers=`: a client that says no `caps=` gets
+    /// 2.5's line to the byte, and one that says some of the words gets the answers to those alone.
+    #[test]
+    fn the_connect_line_answers_only_the_words_a_client_said() {
+        const PLAIN: &str = "TUNCONF:10.66.67.2:1.1.1.1:9000:stream-v1:workers=20";
+        // 2.5's six fields (Rawline, a 2.5 app), and 2.1's form: a device id before the password, no caps either
+        assert_eq!(line_for("9000|pw|7|salt|1|20"), PLAIN);
+        assert_eq!(line_for("9000|device-1|pw|7|salt|1|20"), PLAIN);
+        assert_eq!(line_for("9000|caps=c1|7|salt|1|20"), PLAIN, "field 1 is the password");
+        assert_eq!(line_for("9000|pw|7|salt|1|20|caps=h1"), PLAIN);
+        assert_eq!(line_for("9000|pw|7|salt|1|20|caps=h1,c1"), format!("{PLAIN}:keep-v1:call-v1"));
+        assert_eq!(line_for("9000|pw|7|salt|1|20|caps=r1"), format!("{PLAIN}:rtp-v1"));
+        assert_eq!(line_for("9000|pw|7|salt|1|20|caps=i1"), format!("{PLAIN}:ice-v1"));
+        // every form the released 2.6.0 core says (csq-socks 1.2.0 runs it too; «С сервера» adds t1, the app n1)
+        for caps in ["h1,c1,r1,i1", "h1,t1,c1,r1,i1", "h1,c1,r1,i1,n1", "h1,t1,c1,r1,i1,n1"] {
+            let said = format!("9000|pw|7|salt|1|20|caps={caps}|dev=3491150b7870d83656cfb30a122e662e");
+            assert_eq!(line_for(&said), format!("{PLAIN}:keep-v1:call-v1:rtp-v1:ice-v1"), "{caps}");
+        }
+    }
+
     /// Card p3-dynamic-streams: the connect line says `keep-v1` after `workers=`, where no app reads a routing rule; a
     /// client's KEEP is a control payload, never tunnel data, and the server's KEPT goes out at once.
     #[test]
     fn the_connect_line_offers_the_keep_where_no_app_reads_a_rule() {
-        let line = connect_tunconf("10.66.67.2", "1.1.1.1", 9000, 20);
+        let line = line_for("9000|pw|7|salt|1|20|caps=h1,c1,r1,i1");
         // card p3-rtcp-idle-like-call (S3): `call-v1` after `keep-v1`, the fifth field still starting `workers=`
         // card p3-rtp-header-like-vk: `rtp-v1` after `call-v1`; card p3-ice-in-channel: `ice-v1` after `rtp-v1`
         assert_eq!(line, "TUNCONF:10.66.67.2:1.1.1.1:9000:stream-v1:workers=20:keep-v1:call-v1:rtp-v1:ice-v1");
@@ -8757,9 +9203,9 @@ mod tests {
         let id = DeviceKey::Id(0x3491150b7870d83656cfb30a122e662e);
         // our 2.6 client (B6c): after caps; the case of the digits does not matter
         let ours = "9000|pw|7|salt|1|10|caps=h1|dev=3491150b7870d83656cfb30a122e662e";
-        assert_eq!(DeviceKey::from_getconf(&parts(ours), true), id);
+        assert_eq!(DeviceKey::from_getconf(&parts(ours)), id);
         assert_eq!(
-            DeviceKey::from_getconf(&parts("9000|pw|7|salt|1|10|caps=h1|dev=3491150B7870D83656CFB30A122E662E"), true),
+            DeviceKey::from_getconf(&parts("9000|pw|7|salt|1|10|caps=h1|dev=3491150B7870D83656CFB30A122E662E")),
             id
         );
         // every 2.5 client, and an id that is not 32 hex digits: the legacy device
@@ -8772,14 +9218,12 @@ mod tests {
             "9000|pw|7|salt|1|10|caps=h1|dev=+491150b7870d83656cfb30a122e662e",
             "9000|pw|7|salt|1|10|caps=h1|dev=3491150b7870d83656cfb30a122e66zz",
         ] {
-            assert_eq!(DeviceKey::from_getconf(&parts(request), true), L, "{request}");
+            assert_eq!(DeviceKey::from_getconf(&parts(request)), L, "{request}");
         }
         // a password or a salt that reads "dev=…" is no id (fields 0-5)
         let fields = "9000|dev=3491150b7870d83656cfb30a122e662e|7|dev=3491150b7870d83656cfb30a122e662e|1|10";
-        assert_eq!(DeviceKey::from_getconf(&parts(fields), true), L);
-        // a server run by swg-panel reads none
-        assert_eq!(DeviceKey::from_getconf(&parts(ours), false), L);
-        // the GETCONF parse carries it (a test runs as a standalone server); the 2.1 format is always the legacy device
+        assert_eq!(DeviceKey::from_getconf(&parts(fields)), L);
+        // the GETCONF parse carries it, on every server; the 2.1 format is always the legacy device
         assert_eq!(
             parse_getconf_identity(format!("GETCONF:{ours}").as_bytes()),
             Some(("pw", 7, "salt", id))
@@ -8849,19 +9293,19 @@ mod tests {
     #[test]
     fn a_device_keeps_its_address_and_another_takes_a_free_one() {
         let held = |addresses: &[[u8; 4]]| addresses.iter().copied().collect::<std::collections::HashSet<_>>();
-        let own = || "10.66.67.3".to_owned();
-        let next = || Some("10.66.67.9".to_owned());
+        let (own, further, other) = ([10, 66, 67, 3], [10, 66, 67, 9], [10, 66, 67, 7]);
         // the device has an address (its other workers, its older run): it keeps it, whatever else is free
-        assert_eq!(choose_device_ip(Some([10, 66, 67, 7]), own(), &held(&[]), next), "10.66.67.7");
-        // the password's first device, the legacy one alone as before B6: the password's own address
-        assert_eq!(choose_device_ip(None, own(), &held(&[]), next), "10.66.67.3");
-        assert_eq!(choose_device_ip(None, own(), &held(&[[10, 66, 67, 4]]), next), "10.66.67.3");
-        // another device holds the password's own: the lowest free one, or none left (NOCONF)
-        assert_eq!(choose_device_ip(None, own(), &held(&[[10, 66, 67, 3]]), next), "10.66.67.9");
-        assert_eq!(choose_device_ip(None, own(), &held(&[[10, 66, 67, 3]]), || None), "");
-        // the owner's own is .2; a row with no address and a full pool has none (NOCONF, as before)
-        assert_eq!(choose_device_ip(None, "10.66.67.2".to_owned(), &held(&[]), next), "10.66.67.2");
-        assert_eq!(choose_device_ip(None, String::new(), &held(&[]), next), "");
+        assert_eq!(choose_device_ip(Some(other), Some(further), &[own, further], &held(&[])), Some(other));
+        // the password's first device: the password's own address
+        assert_eq!(choose_device_ip(None, None, &[own], &held(&[])), Some(own));
+        assert_eq!(choose_device_ip(None, None, &[own, further], &held(&[other])), Some(own));
+        // the one it had last, while no other device holds it
+        assert_eq!(choose_device_ip(None, Some(further), &[own, further], &held(&[])), Some(further));
+        assert_eq!(choose_device_ip(None, Some(further), &[own, further], &held(&[further])), Some(own));
+        // another device holds the password's own: a further one of the password's, or none of it is free
+        assert_eq!(choose_device_ip(None, None, &[own, further], &held(&[own])), Some(further));
+        assert_eq!(choose_device_ip(None, None, &[own, further], &held(&[own, further])), None);
+        assert_eq!(choose_device_ip(None, None, &[], &held(&[])), None);
     }
 
     #[test]
@@ -8912,7 +9356,7 @@ mod tests {
         let now = 10_000;
         let live = |device| Occupant { device, last_inbound: now - 5 };
         let silent = |device, secs: u64| Occupant { device, last_inbound: now - secs };
-        let admit = |device, limit, occupants: &[Occupant]| decide_admission(device, limit, occupants, now);
+        let admit = |device, limit, occupants: &[Occupant]| decide_admission(device, limit, occupants, now, false);
         // under the limit
         assert_eq!(admit(d, 3, &[live(a), live(b)]), Admission::Admit);
         // at it while everyone carries: refused
@@ -8935,6 +9379,13 @@ mod tests {
         // a limit lowered below the devices holding a slot: the silent ones give way if they make room, or nobody does
         assert_eq!(admit(d, 2, &[silent(a, 700), silent(b, 900), live(c)]), Admission::Evict(vec![b, a]));
         assert_eq!(admit(d, 1, &[silent(a, 700), silent(b, 900), live(c)]), Admission::Refuse);
+        // card p3-limits-server, under swg-panel at a limit of 1: the newest replaces every other one, whatever app either is
+        let newest = |device, occupants: &[Occupant]| decide_admission(device, 1, occupants, now, true);
+        assert_eq!(newest(a, &[]), Admission::Admit);
+        assert_eq!(newest(a, &[live(a)]), Admission::Admit);
+        assert_eq!(newest(b, &[live(a)]), Admission::Evict(vec![a]));
+        assert_eq!(newest(L, &[live(a)]), Admission::Evict(vec![a]));
+        assert_eq!(newest(a, &[live(L), silent(b, 700), live(a)]), Admission::Evict(vec![L, b]));
     }
 
     #[test]
@@ -9217,15 +9668,8 @@ mod tests {
         let current_session_desired = 0u16;
         let server_worker_limit: Option<u32> = None;
 
-        let effective_desired_count = if let Some(limit) = server_worker_limit {
-            limit as u16
-        } else if (3..=MAX_STREAM_WORKERS_U16).contains(&current_session_desired) {
-            current_session_desired
-        } else if desired_count > 0 {
-            desired_count
-        } else {
-            3
-        };
+        let effective_desired_count =
+            effective_streams(server_worker_limit.map(|limit| limit as u16), desired_count, current_session_desired);
         assert_eq!(effective_desired_count, 3);
 
         let active_carriers: std::collections::HashSet<u16> = [1, 2, 3].into_iter().collect();

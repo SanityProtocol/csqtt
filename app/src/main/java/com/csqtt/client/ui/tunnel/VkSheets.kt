@@ -1,16 +1,9 @@
 package com.csqtt.client.ui.tunnel
 
-import android.graphics.Outline
-import android.view.View
 import android.view.ViewGroup
-import android.view.ViewOutlineProvider
-import android.view.WindowManager
 import android.widget.FrameLayout
 import androidx.compose.animation.core.animateFloatAsState
-import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.Row
@@ -18,10 +11,8 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.systemBarsPadding
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.CircularProgressIndicator
@@ -30,7 +21,6 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -40,10 +30,8 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
-import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.selected
@@ -51,9 +39,6 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
-import androidx.compose.ui.window.Dialog
-import androidx.compose.ui.window.DialogProperties
-import androidx.compose.ui.window.DialogWindowProvider
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
@@ -81,12 +66,12 @@ import com.csqtt.client.ui.components.ChipKind
 import com.csqtt.client.ui.components.DialogFrame
 import com.csqtt.client.ui.components.Field
 import com.csqtt.client.ui.components.IconBtn
+import com.csqtt.client.ui.components.PageWindow
 import com.csqtt.client.ui.components.NowLine
 import com.csqtt.client.ui.components.Sheet
 import com.csqtt.client.ui.components.TextBtn
 import com.csqtt.client.ui.design.Csq
 import com.csqtt.client.ui.design.Icons
-import com.csqtt.client.ui.design.Shape
 import com.csqtt.client.ui.design.Type
 import com.csqtt.client.ui.profiles.copiedText
 import com.csqtt.client.ui.shell.LocalNav
@@ -263,8 +248,8 @@ internal fun VkAccountsSheet(profileArg: String, close: () -> Unit) {
     val hasPanel by produceState<Boolean?>(null, profile) { value = store.serverPanelWithCert(profile) != null || store.swgRefs()[profile] != null }
     val serverName by produceState("", profile) { value = store.profileEntries.first().firstOrNull { it.index == profile }?.name.orEmpty() }
     val own = hasPanel == true
-    // opened before «Туннель» read the panel (from «Главная»'s stop): the sheet reads it itself (the review's F8)
-    LaunchedEffect(own) { if (own && ServerAccounts.states[profile] == null) ServerAccounts.refresh(store, profile, context) }
+    // each opening asks the panel: it may answer now, or its account may have changed (item 43)
+    LaunchedEffect(own) { if (own) ServerAccounts.refresh(store, profile, context) }
     // a token being typed is dropped when the sheet is left, not when the screen is made again under it
     val leave = {
         SecretDrafts.clear(tokenDraftKey(profile))
@@ -433,7 +418,7 @@ internal suspend fun finishSignIn(store: SettingsStore, profile: Int, forServer:
 }
 
 /**
- * The sign-in to VK (the canvas, F-VkSignIn), in a window of its own: VK's page needs the height and the keyboard. It
+ * The sign-in to VK, over the whole screen ([PageWindow]): VK's page needs the height and the keyboard. It
  * is a route of the shell, so it is still there after the screen was made again (U4); the page then starts over, with
  * VK's own session kept in its cookies. What it ends on — the account's cookies and the web token minted with them — is
  * stored for the phone. The first sign-in of the app is asked about before it ([AfterRiskQuestion]).
@@ -497,57 +482,24 @@ private fun VkSignInPage(store: SettingsStore, profile: Int, forServer: Boolean,
     }
     val pageAlpha by animateFloatAsState(if (ready && error == null) 1f else 0f, label = "vk-page")
 
-    Dialog(onDismissRequest = close, properties = DialogProperties(usePlatformDefaultWidth = false, decorFitsSystemWindows = false)) {
-        val view = LocalView.current
-        val window = (view.parent as? DialogWindowProvider)?.window
-        val dim = colors.scrim.alpha
-        SideEffect { window?.setDimAmount(dim) }
-        // the page's fields stay above the keyboard
-        DisposableEffect(window) {
-            val before = window?.attributes?.softInputMode
-            window?.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE)
-            onDispose { if (before != null) window.setSoftInputMode(before) }
-        }
-        Box(Modifier.fillMaxSize().systemBarsPadding().imePadding().padding(16.dp), contentAlignment = Alignment.Center) {
-            Column(
-                Modifier.widthIn(max = 480.dp).fillMaxSize().clip(Shape.dialog).background(colors.surface).border(1.dp, colors.line, Shape.dialog)
-                    .padding(start = 18.dp, end = 18.dp, top = 14.dp, bottom = 12.dp),
-                verticalArrangement = Arrangement.spacedBy(10.dp),
-            ) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text(
-                        stringResource(if (phase == VkAuthPhase.TOKEN) R.string.vk_sign_in_token else R.string.vk_sign_in_title),
-                        style = Type.dialogTitle, color = colors.text, modifier = Modifier.weight(1f).semantics { heading() },
-                    )
-                    IconBtn(Icons.close, stringResource(R.string.action_close), close, small = true)
+    PageWindow(stringResource(if (phase == VkAuthPhase.TOKEN) R.string.vk_sign_in_token else R.string.vk_sign_in_title), close) {
+        AndroidView(
+            factory = { ctx ->
+                FrameLayout(ctx).apply {
+                    isFocusable = false
+                    isFocusableInTouchMode = false
+                    descendantFocusability = ViewGroup.FOCUS_AFTER_DESCENDANTS
+                    addView(webView, FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT))
+                    post { webView.requestFocus() }
                 }
-                if (phase == VkAuthPhase.LOGIN) Text(stringResource(R.string.vk_sign_in_note), style = Type.sub, color = colors.muted)
-                Box(Modifier.fillMaxWidth().weight(1f), contentAlignment = Alignment.Center) {
-                    AndroidView(
-                        factory = { ctx ->
-                            FrameLayout(ctx).apply {
-                                isFocusable = false
-                                isFocusableInTouchMode = false
-                                descendantFocusability = ViewGroup.FOCUS_AFTER_DESCENDANTS
-                                val radius = 16f * ctx.resources.displayMetrics.density
-                                outlineProvider = object : ViewOutlineProvider() {
-                                    override fun getOutline(view: View, outline: Outline) = outline.setRoundRect(0, 0, view.width, view.height, radius)
-                                }
-                                clipToOutline = true
-                                addView(webView, FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT))
-                                post { webView.requestFocus() }
-                            }
-                        },
-                        modifier = Modifier.fillMaxSize().alpha(pageAlpha),
-                    )
-                    if (!ready && error == null) CircularProgressIndicator(color = colors.accent)
-                    error?.let { message ->
-                        Column(Modifier.padding(16.dp), horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                            Text(message, style = Type.body, color = colors.danger, textAlign = TextAlign.Center)
-                            Btn(stringResource(R.string.action_close), close, kind = BtnKind.Primary)
-                        }
-                    }
-                }
+            },
+            modifier = Modifier.fillMaxSize().alpha(pageAlpha),
+        )
+        if (!ready && error == null) CircularProgressIndicator(color = colors.accent)
+        error?.let { message ->
+            Column(Modifier.padding(16.dp), horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                Text(message, style = Type.body, color = colors.danger, textAlign = TextAlign.Center)
+                Btn(stringResource(R.string.action_close), close, kind = BtnKind.Primary)
             }
         }
     }

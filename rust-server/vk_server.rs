@@ -29,9 +29,10 @@
 use crate::dion_server::Dion;
 use crate::protocol::DeviceKey;
 use crate::turn_logins::{self, Login, Logins, refusal};
-use crate::vk_calls::{self, Answer, Gate, Site};
+use crate::vk_calls::{self, Answer, Gate, NoLink, Site};
 use crate::vk_http::{Http, Reply};
 use crate::vk_teams::{self, Refusal};
+use crate::vk_web::{Page, VK_CALLS, until_sent};
 use anyhow::{Context, Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -58,6 +59,14 @@ pub const DIRECT_MAX_STREAMS: u32 = STREAMS_PER_GROUP;
 pub const DIRECT_ANSWER_WITHIN: Duration = Duration::from_secs(12);
 /// A group with less than this left is made again (at a reconnect, or by the sweep while the client runs).
 const REFRESH_BELOW_SECS: u64 = 60 * 60;
+/// A connected client's FIRST group is made again when less than this is left of it (card p3-from-server-start): whoever
+/// leaves the tunnel can start again for about 4 h without reaching the server, and one group starts a run. Not every group,
+/// and never while the ACCOUNT makes the logins: its login holds two relay hosts to VK's end + 10 min, 38 hosts were seen
+/// (M17), and a first group made every 3.5 h instead of 6.5 h would hold 1.9 times as many for it.
+const FIRST_REFRESH_BELOW_SECS: u64 = 4 * 60 * 60;
+/// After a login that could not be made no early renewal is tried for anybody for this long: the group it is for has hours
+/// left, and the sweep would ask VK again every 5 minutes for each client.
+const EARLY_RETRY_SECS: u64 = 30 * 60;
 pub const SWEEP_EVERY: Duration = Duration::from_secs(5 * 60);
 /// A params answer on a host a login already holds is asked again on the same session, then on a new one.
 const PARAMS_PER_SESSION: usize = 3;
@@ -74,11 +83,18 @@ const DIRECT_PER_SOURCE_PER_MIN: u32 = 60;
 /// address — the one probe left that named the server; the operator, 2026-12-09: «Fix now»).
 const ANSWERED_KEEP_SECS: u64 = 2 * turn_logins::REQUEST_WINDOW_SECS;
 const KEY_FILE: &str = "vk-account.key";
-const SEALED_FILE: &str = "vk-account.sealed";
+pub(crate) const SEALED_FILE: &str = "vk-account.sealed";
 /// The issued logins, sealed with the account's key: a restart keeps rule (a) and «the same ones to a reconnect» (F5)
 const LOGINS_FILE: &str = "vk-logins.sealed";
 /// The account mint's words for VK's 429: the mint's caller reads it as a limit ([Refused::Limited]).
 const MINT_LIMITED: &str = "VK просит подождать";
+/// And its words when VK says the cookies sign no one in, or gives no token for another reason.
+const MINT_SIGNED_OUT: &str = "вход в VK закончился";
+const MINT_NO_TOKEN: &str = "VK не выдал токен";
+/// Between two links of a check: a person looking through them, never a burst.
+pub(crate) const CHECK_SPACING: Duration = Duration::from_millis(1500);
+/// VK's answer about one link: whoever pressed is waiting.
+const CHECK_WAITS: Duration = Duration::from_secs(20);
 /// The live test's switch (card p3-teams-guests, M-T11 (c)): `off` — the server tries no guest, as if VK had closed them.
 pub const GUESTS_ENV: &str = "CSQTT_VK_GUESTS";
 /// A guest that got no answer (20 s at most, three tries a request) is not asked again for this long while the server
@@ -256,7 +272,7 @@ pub(crate) fn write_private(path: &std::path::Path, bytes: &[u8]) -> Result<()> 
     std::fs::rename(&temporary, path).with_context(|| format!("запись {}", path.display()))
 }
 
-const VK_AAD: &[u8] = b"csqtt vk account";
+pub(crate) const VK_AAD: &[u8] = b"csqtt vk account";
 
 fn seal(key: &[u8; 32], plain: &[u8]) -> Result<String> {
     seal_with(key, VK_AAD, plain)
@@ -422,6 +438,9 @@ struct Client {
 pub enum Asker {
     /// A connected session: B6 admitted its device.
     Connected,
+    /// A connected session too, whose first group is made again when it ends within [FIRST_REFRESH_BELOW_SECS]; an early
+    /// renewal that fails takes nothing away.
+    Early,
     /// A direct request before any tunnel: `waiting` is how many of the password's devices may hold logins without having
     /// connected yet (its B6 device limit; None: no limit — the owner's password).
     Direct { waiting: Option<usize> },
@@ -563,14 +582,22 @@ pub struct VkServer {
     call: tokio::sync::Mutex<Option<String>>,
     gate: Gate,
     table: StdMutex<Table>,
+    /// No early renewal before this ([EARLY_RETRY_SECS])
+    early_after: StdMutex<u64>,
     issuing: tokio::sync::Mutex<()>,
     direct: StdMutex<Direct>,
     /// The live worker-1 session of each client that reads `TURNLOGINS` (pushes, the sweep).
     pushes: StdMutex<HashMap<(String, DeviceKey), u64>>,
     /// Card p3-teams-links: wakes the keeper of the server's VK Teams links at once (the way became «По ссылкам»)
     pub teams_wake: tokio::sync::Notify,
+    /// Card p3-keeper-again: a link is lacking and the keeper asks for it again within minutes, not at its hour (the panel says which)
+    pub teams_soon: std::sync::atomic::AtomicBool,
     /// When each of the server's VK Teams links was last joined by its check (in memory: a pass runs at start)
     teams_checked: StdMutex<HashMap<String, u64>>,
+    /// The owner's press on «Ссылка VK» being answered ([crate::teams_links]): one at a time
+    pub(crate) vk_making: tokio::sync::Mutex<()>,
+    /// What the last check found of each VK link, by its hash: whether its call was there, and when (in memory)
+    vk_checked: StdMutex<HashMap<String, (bool, u64)>>,
 }
 
 #[derive(Default)]
@@ -584,9 +611,18 @@ struct Direct {
     in_flight: HashSet<turn_logins::Ask>,
 }
 
+/// Where a direct request came from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Source {
+    Address(std::net::IpAddr),
+    /// A DNS question (card p3-dns-question): the resolver's address says nothing of who asks, and one ask comes through
+    /// several.
+    Dns,
+}
+
 struct Answered {
     at: u64,
-    source: std::net::IpAddr,
+    source: Source,
     password: String,
     logins: Logins,
 }
@@ -638,11 +674,15 @@ impl VkServer {
             call: tokio::sync::Mutex::new(None),
             gate: Gate::default(),
             table: StdMutex::new(table),
+            early_after: StdMutex::new(0),
             issuing: tokio::sync::Mutex::new(()),
             direct: StdMutex::new(Direct::default()),
             pushes: StdMutex::new(HashMap::new()),
             teams_wake: tokio::sync::Notify::new(),
+            teams_soon: std::sync::atomic::AtomicBool::new(false),
             teams_checked: StdMutex::new(HashMap::new()),
+            vk_making: tokio::sync::Mutex::new(()),
+            vk_checked: StdMutex::new(HashMap::new()),
         }
     }
 
@@ -722,7 +762,7 @@ impl VkServer {
             if cookies.contains(['\r', '\n']) {
                 bail!("cookie с переводом строки");
             }
-            let (token, _until, user_id, rotated) = self.mint_from(&cookies).await?;
+            let (token, _until, user_id, rotated) = self.mint_from(&cookies, vk_calls::VK_APP_ID, None).await?;
             account.cookies = rotated;
             account.user_id = user_id;
             Some((token, now_secs()))
@@ -772,9 +812,14 @@ impl VkServer {
     }
 
     async fn post(&self, url: &str, fields: &[(String, String)], cookie: Option<&str>) -> Result<Reply> {
+        self.post_from(None, url, fields, cookie).await
+    }
+
+    /// The same, from `page` (None: VK's site).
+    async fn post_from(&self, page: Option<Page>, url: &str, fields: &[(String, String)], cookie: Option<&str>) -> Result<Reply> {
         let mut last = None;
         for attempt in 0..3u64 {
-            match self.http.post(url, vk_calls::form(fields), cookie).await {
+            match self.http.post(url, vk_calls::form(fields), cookie, page).await {
                 // VK asked to wait: said as its rate limit, so the gate holds every fetch (as the core reads a 429)
                 Ok(reply) if reply.status == 429 => {
                     return Ok(Reply {
@@ -792,15 +837,11 @@ impl VkServer {
         Err(last.unwrap_or_else(|| anyhow!("запрос к VK не выполнен")))
     }
 
-    /// A web token from `cookies`: (token, its end, the user id, the cookies with the rotated ones merged).
-    async fn mint_from(&self, cookies: &str) -> Result<(String, u64, String, String)> {
-        let reply = self
-            .post(
-                vk_calls::WEB_TOKEN_ENDPOINT,
-                &vk_calls::owned(&[("version", "1"), ("app_id", "6287487"), ("access_token", "")]),
-                Some(cookies),
-            )
-            .await?;
+    /// A web token of VK's web app `app`, asked from its `page`, from `cookies`: (token, its end, the user id, the cookies with
+    /// the rotated ones merged).
+    async fn mint_from(&self, cookies: &str, app: u64, page: Option<Page>) -> Result<(String, u64, String, String)> {
+        let fields = vk_calls::owned(&[("version", "1"), ("app_id", &app.to_string()), ("access_token", "")]);
+        let reply = self.post_from(page, vk_calls::WEB_TOKEN_ENDPOINT, &fields, Some(cookies)).await?;
         if reply.status == 429 {
             // VK asked to wait: the next mint waits out the gate's pause, never asks again at once (the verify of F10)
             let pause = self.gate.hold();
@@ -814,9 +855,9 @@ impl VkServer {
                 .map(Value::to_string)
                 .unwrap_or_default();
             if info.to_ascii_lowercase().contains("unauthorized") {
-                bail!("VK не принял cookie: вход в VK закончился");
+                bail!("VK не принял cookie: {MINT_SIGNED_OUT}");
             }
-            bail!("VK не выдал токен: {}", info.chars().take(80).collect::<String>());
+            bail!("{MINT_NO_TOKEN}: {}", info.chars().take(80).collect::<String>());
         };
         Ok((token, until, user_id, merge_cookies(cookies, &reply.set_cookies)))
     }
@@ -849,6 +890,8 @@ impl VkServer {
     /// The account's token for a request: a pasted one as it is; for cookies, the last minted while it is fresh, else
     /// a new mint (its rotated cookies kept). `stale`: the token VK just called stale — mint past it.
     async fn token(&self, stale: Option<&str>) -> Result<String, Refused> {
+        // the account is read once its turn has come: a mint before this one has rotated the cookies
+        let mut held = self.token.lock().await;
         let account = self.account().filter(|account| account.refused.is_empty()).ok_or(Refused::NoAccount)?;
         if account.cookies.is_empty() {
             if stale == Some(account.token.as_str()) {
@@ -857,37 +900,200 @@ impl VkServer {
             }
             return Ok(account.token);
         }
-        let mut held = self.token.lock().await;
         if let Some((token, minted)) = held.as_ref()
             && now_secs() < minted + TOKEN_REMINT_SECS
             && stale != Some(token.as_str())
         {
             return Ok(token.clone());
         }
-        match self.mint_from(&account.cookies).await {
-            Ok((token, _until, _user, rotated)) => {
-                {
-                    let mut kept = crate::lock_unpoison(&self.account);
-                    if let Some(kept) = kept.as_mut()
-                        && kept.cookies == account.cookies
-                    {
-                        kept.cookies = rotated;
-                        if let Err(error) = self.store.save(kept) {
-                            eprintln!("[VK SERVER] Новые cookie не записаны: {error:#}");
-                        }
-                    }
-                }
+        match self.mint_kept(&account, vk_calls::VK_APP_ID, None).await {
+            Ok(token) => {
                 *held = Some((token.clone(), now_secs()));
                 Ok(token)
             }
-            Err(error) if error.to_string().contains("вход в VK закончился") => {
-                self.refuse_account("вход в VK закончился".to_owned());
+            Err(error) if error.to_string().contains(MINT_SIGNED_OUT) => {
+                self.refuse_account(MINT_SIGNED_OUT.to_owned());
                 Err(Refused::NoAccount)
             }
             // card p3-dion (the review's F11): VK's limit holds the gate — never the reserve's turn (D30)
             Err(error) if error.to_string().contains(MINT_LIMITED) => Err(Refused::Limited(format!("{error:#}"))),
             Err(error) => Err(Refused::Busy(format!("{error:#}"))),
         }
+    }
+
+    /// A token minted from `account`'s cookies, the rotated ones kept. Its caller holds [Self::token]'s lock: two mints at once
+    /// would each rotate the same cookies.
+    async fn mint_kept(&self, account: &Account, app: u64, page: Option<Page>) -> Result<String> {
+        let (token, _until, _user, rotated) = self.mint_from(&account.cookies, app, page).await?;
+        let mut kept = crate::lock_unpoison(&self.account);
+        if let Some(kept) = kept.as_mut()
+            && kept.cookies == account.cookies
+        {
+            kept.cookies = rotated;
+            if let Err(error) = self.store.save(kept) {
+                eprintln!("[VK SERVER] Новые cookie не записаны: {error:#}");
+            }
+        }
+        Ok(token)
+    }
+
+    /// «Создать ссылку» (card p3-vk-link): one planned call of the server's account, as VK's Calls site plans it, and its hash. One
+    /// press, one `calls.start` VK reads: a connection that never opened is tried again, a lost answer never, as it may be a call
+    /// made. Never waits out a pause of VK's.
+    pub(crate) async fn vk_link_made(&self) -> Result<String, NoLink> {
+        if !self.account_works() {
+            return Err(NoLink::new("account", "рабочего аккаунта VK у сервера нет"));
+        }
+        let wait = self.gate.wait();
+        if wait > crate::teams_links::PRESS_WAITS {
+            return Err(NoLink::new("wait", format!("пауза VK, ещё {} с", wait.as_secs())));
+        }
+        self.gate.pass().await;
+        let (token, signed_in) = self.calls_token().await?;
+        let body = vk_calls::form(&vk_calls::call_start_fields(&token, now_secs()));
+        let endpoint = vk_calls::call_start_endpoint();
+        let (asked, tries) = until_sent(|| self.http.post(&endpoint, body.clone(), None, Some(VK_CALLS))).await;
+        if tries > 1 {
+            eprintln!("[VK SERVER] calls.start: попыток соединения: {tries}");
+        }
+        let reply = match asked {
+            Ok(reply) => reply,
+            Err(error) => return Err(NoLink::new("no_answer", format!("calls.start: {error:#}"))),
+        };
+        let made = vk_calls::call_started(reply.status, &reply.body);
+        match (&made, Answer::of(&reply.body, Site::Vk)) {
+            (Ok(_), _) => self.gate.succeeded(),
+            (Err(_), _) if reply.status == 429 => {
+                self.gate.hold();
+            }
+            // held for the account's other requests too, as any of its answers of this kind
+            (Err(_), answer @ (Answer::RateLimited(..) | Answer::Captcha)) => {
+                self.fail(answer);
+            }
+            (Err(no), _) if no.why == "account" && signed_in => return Err(self.account_said(no.detail.clone()).await),
+            _ => {}
+        }
+        made
+    }
+
+    /// The token `calls.start` takes, and whether a sign-in's cookies gave it: VK's Calls site's, minted anew; a pasted one as it is.
+    async fn calls_token(&self) -> Result<(String, bool), NoLink> {
+        let error = {
+            let _one = self.token.lock().await;
+            let gone = || NoLink::new("account", "рабочего аккаунта VK у сервера нет");
+            let account = self.account().filter(|account| account.refused.is_empty()).ok_or_else(gone)?;
+            if account.cookies.is_empty() {
+                return Ok((account.token, false));
+            }
+            match self.mint_kept(&account, vk_calls::CALLS_APP_ID, Some(VK_CALLS)).await {
+                Ok(token) => return Ok((token, true)),
+                Err(error) => format!("{error:#}"),
+            }
+        };
+        Err(if error.contains(MINT_SIGNED_OUT) {
+            self.account_said(error).await
+        } else if error.contains(MINT_LIMITED) {
+            NoLink::new("wait", error)
+        } else if error.contains(MINT_NO_TOKEN) {
+            NoLink::new("refused", error)
+        } else {
+            NoLink::new("no_answer", error)
+        })
+    }
+
+    /// VK's Calls site did not take the account. That alone ends nothing: the account is asked for its ordinary token anew, and
+    /// that answer decides, as it does for a login.
+    async fn account_said(&self, detail: String) -> NoLink {
+        let held = self.token.lock().await.as_ref().map(|(token, _)| token.clone());
+        match self.token(held.as_deref()).await {
+            Err(Refused::NoAccount) => NoLink::new("account", detail),
+            _ => NoLink::new("refused", detail),
+        }
+    }
+
+    /// Card p3-vk-link: what VK says of each of `links` (a hash, or any link that ends in one), a letter a link in their order: `a`
+    /// the call is there, `d` VK says it is not, `u` anything else — and why the rest was not asked, if it was not. Asked with the
+    /// server's account and joining nothing, one after another, [CHECK_SPACING] apart. An answer that VK does not take the
+    /// account strikes nothing: a login's own request finds that out.
+    pub(crate) async fn vk_links_checked(&self, links: &[String]) -> (String, Option<NoLink>) {
+        let mut says = String::new();
+        let mut cut = None;
+        for link in links {
+            let Some(hash) = vk_calls::link_hash(link) else {
+                says.push('u');
+                continue;
+            };
+            if !says.is_empty() {
+                tokio::time::sleep(CHECK_SPACING).await;
+            }
+            match self.vk_link_says(hash).await {
+                Ok(said) => says.push(said),
+                Err(no) => {
+                    cut = Some(no);
+                    break;
+                }
+            }
+        }
+        says.extend(std::iter::repeat_n('u', links.len() - says.len()));
+        (says, cut)
+    }
+
+    /// One link's letter; an error stops the check.
+    async fn vk_link_says(&self, hash: &str) -> Result<char, NoLink> {
+        let wait = self.gate.wait();
+        if wait > crate::teams_links::PRESS_WAITS {
+            return Err(NoLink::new("wait", format!("пауза VK, ещё {} с", wait.as_secs())));
+        }
+        self.gate.pass().await;
+        let refused = |refused: Refused| match refused {
+            Refused::Limited(why) => NoLink::new("wait", why),
+            Refused::Busy(why) => NoLink::new("no_answer", why),
+            Refused::NoAccount | Refused::Devices => NoLink::new("account", "рабочего аккаунта VK у сервера нет"),
+        };
+        let mut token = self.token(None).await.map_err(refused)?;
+        let mut renewed = self.account().is_none_or(|account| account.cookies.is_empty());
+        loop {
+            let (endpoint, fields) = (vk_calls::call_preview_endpoint(), vk_calls::call_preview_fields(&token, hash));
+            // the request's tries alone are bounded: a mint cut off would lose the cookies it rotated
+            let reply = match tokio::time::timeout(CHECK_WAITS, self.post(&endpoint, &fields, None)).await {
+                Ok(Ok(reply)) => reply,
+                Ok(Err(error)) => return Err(NoLink::new("no_answer", format!("getCallPreview: {error:#}"))),
+                Err(_) => return Err(NoLink::new("no_answer", "getCallPreview: ответа нет")),
+            };
+            return match Answer::of(&reply.body, Site::Vk) {
+                Answer::Ok if (200..300).contains(&reply.status) && reply.body.get("response").is_some() => {
+                    self.gate.succeeded();
+                    Ok('a')
+                }
+                Answer::DeadCall(..) => Ok('d'),
+                Answer::Unusable(17, message) => Err(NoLink::new("confirm", format!("getCallPreview: 17 {message}"))),
+                Answer::StaleToken(..) if !renewed => {
+                    renewed = true;
+                    token = self.token(Some(&token)).await.map_err(refused)?;
+                    continue;
+                }
+                Answer::StaleToken(code, message) | Answer::Unusable(code, message) => {
+                    Err(NoLink::new("account", format!("getCallPreview: {code} {message}")))
+                }
+                answer @ (Answer::RateLimited(..) | Answer::Captcha) => {
+                    self.fail(answer);
+                    Err(NoLink::new("wait", "getCallPreview: VK просит подождать"))
+                }
+                Answer::Ok | Answer::GuestClosed(..) | Answer::StaleSession(..) | Answer::Other(..) => Ok('u'),
+            };
+        }
+    }
+
+    /// What a press on «Проверить» found of `link`.
+    pub fn vk_link_seen(&self, link: &str, alive: bool) {
+        if let Some(hash) = vk_calls::link_hash(link) {
+            crate::lock_unpoison(&self.vk_checked).insert(hash.to_owned(), (alive, now_secs()));
+        }
+    }
+
+    /// When a VK link was last checked since the server started, and whether its call was there; None: not yet, or VK did not say.
+    pub fn vk_checked_at(&self, link: &str) -> Option<(bool, u64)> {
+        crate::lock_unpoison(&self.vk_checked).get(vk_calls::link_hash(link)?).copied()
     }
 
     /// What a non-Ok answer means for the server.
@@ -1166,6 +1372,11 @@ impl VkServer {
         Ok(link)
     }
 
+    /// How long the next guest waits at the gate now.
+    pub(crate) fn guests_wait(&self) -> std::time::Duration {
+        self.guest_gate.wait()
+    }
+
     /// The check of one of the server's links (D20, hourly): a fresh guest joins it and hangs up the call the answer
     /// names. `DeadLink`: no guest can join it any more — the keeper replaces it; any other failure says nothing of the link.
     pub(crate) async fn teams_link_joins(&self, link: &str) -> Result<(), GuestFail> {
@@ -1296,7 +1507,7 @@ impl VkServer {
                 return Err(Refused::Devices);
             }
             let held = table.clients.get(&key).map(|client| client.groups.clone()).unwrap_or_default();
-            let connected = asker == Asker::Connected || table.clients.get(&key).is_some_and(|client| client.connected);
+            let connected = !matches!(asker, Asker::Direct { .. }) || table.clients.get(&key).is_some_and(|client| client.connected);
             let fresh = |group: &&Vec<Login>| group.len() == LOGINS_PER_GROUP && earliest(group) >= now + REFRESH_BELOW_SECS;
             let slots: Vec<Option<Vec<Login>>> = (0..wanted).map(|index| held.get(index).filter(fresh).cloned()).collect();
             // groups past this ask (a direct one asks for the first two) stay the client's for its next full ask while
@@ -1305,52 +1516,35 @@ impl VkServer {
             (slots, beyond, table.hosts.keys().cloned().collect::<HashSet<String>>(), connected)
         };
         let mut failure = None;
-        'groups: for slot in slots.iter_mut().filter(|slot| slot.is_none()) {
+        for slot in slots.iter_mut().filter(|slot| slot.is_none()) {
             let mut group = Vec::with_capacity(LOGINS_PER_GROUP);
-            while group.len() < LOGINS_PER_GROUP {
-                match self.mint(&taken, order).await {
-                    // a Dion guest's login names one relay host that holds ≥ 120 allocations (D-M2, D-M4): it fills every
-                    // place left (card p3-dion, plan §15.4 S4) — left to the VK guest's split, a one-host login would take
-                    // one place and a second guest the other. A reconnect's dropped relays stay far inside its count.
-                    Ok((login, Maker::Dion)) => {
-                        while group.len() < LOGINS_PER_GROUP {
-                            group.push(login.clone());
-                        }
-                    }
-                    // a guest's login names two relay hosts with ten allocations on each, its own (M-T1): it fills the
-                    // group's two places itself, one host each — the decided shape (plan CALL-PROVIDERS §3.5, the review's
-                    // F6). A login on one host takes one place, and the next guest the other.
-                    Ok((login, Maker::VkGuest)) => {
-                        for place in split_by_host(&login) {
-                            if group.len() < LOGINS_PER_GROUP {
-                                group.push(place);
-                            }
-                        }
-                    }
-                    Ok((login, Maker::VkAccount)) => {
-                        {
-                            // rule (a) and the drop hold are the account's: its relays a host are its own ten
-                            let mut table = crate::lock_unpoison(&self.table);
-                            let held_to = login.until + END_MARGIN_SECS + HOST_HOLD_AFTER_END_SECS;
-                            for host in hosts_of(&login) {
-                                taken.insert(host.clone());
-                                let until = table.hosts.entry(host).or_insert(0);
-                                *until = (*until).max(held_to);
-                            }
-                            table.account_made.insert(login.username.clone(), login.until + END_MARGIN_SECS);
-                        }
-                        group.push(login);
-                    }
-                    Err(refused) => {
-                        failure = Some(refused);
-                        if !group.is_empty() {
-                            *slot = Some(group);
-                        }
-                        break 'groups;
-                    }
+            let made = self.fill_group(&mut group, &mut taken, order).await;
+            if !group.is_empty() {
+                *slot = Some(group);
+            }
+            if let Err(refused) = made {
+                self.hold_early();
+                failure = Some(refused);
+                break;
+            }
+        }
+        // card p3-from-server-start: the first group again while it still has hours — last, on top of what the client needs now
+        // (a group just made is not early); one that cannot be made leaves the client the group it holds
+        let early = asker == Asker::Early
+            && failure.is_none()
+            && slots.first().and_then(Option::as_ref).is_some_and(|first| {
+                let table = crate::lock_unpoison(&self.table);
+                self.renews_early(&table, first, now_secs())
+            });
+        if early && let Some(Some(first)) = slots.first_mut() {
+            let mut group = Vec::with_capacity(LOGINS_PER_GROUP);
+            match self.fill_group(&mut group, &mut taken, order).await {
+                Ok(()) => *first = group,
+                Err(refused) => {
+                    self.hold_early();
+                    eprintln!("[VK SERVER] Первая группа заранее не обновлена, остаётся прежняя: {refused:?}");
                 }
             }
-            *slot = Some(group);
         }
         // the places filled in order; a place VK gave nothing for ends the list (later groups keep theirs next time)
         let groups: Vec<Vec<Login>> = slots.into_iter().map_while(|slot| slot).collect();
@@ -1374,16 +1568,111 @@ impl VkServer {
             version: turn_logins::VERSION,
             streams: (groups.len() as u32 * STREAMS_PER_GROUP).min(streams.max(1)),
             groups,
-            refused: String::new(),
+            ..Default::default()
         })
     }
 
-    /// Whether a client's groups need making again soon (the sweep): one ends within the hour.
+    /// [group] filled to its two logins, each host the account's logins name taken in [taken] and the table. An error leaves
+    /// what was made before it in [group].
+    async fn fill_group(&self, group: &mut Vec<Login>, taken: &mut HashSet<String>, order: &Order) -> Result<(), Refused> {
+        while group.len() < LOGINS_PER_GROUP {
+            match self.mint(taken, order).await? {
+                // a Dion guest's login names one relay host that holds ≥ 120 allocations (D-M2, D-M4): it fills every
+                // place left (card p3-dion, plan §15.4 S4) — left to the VK guest's split, a one-host login would take
+                // one place and a second guest the other. A reconnect's dropped relays stay far inside its count.
+                (login, Maker::Dion) => {
+                    while group.len() < LOGINS_PER_GROUP {
+                        group.push(login.clone());
+                    }
+                }
+                // a guest's login names two relay hosts with ten allocations on each, its own (M-T1): it fills the
+                // group's two places itself, one host each — the decided shape (plan CALL-PROVIDERS §3.5, the review's
+                // F6). A login on one host takes one place, and the next guest the other.
+                (login, Maker::VkGuest) => {
+                    for place in split_by_host(&login) {
+                        if group.len() < LOGINS_PER_GROUP {
+                            group.push(place);
+                        }
+                    }
+                }
+                (login, Maker::VkAccount) => {
+                    {
+                        // rule (a) and the drop hold are the account's: its relays a host are its own ten
+                        let mut table = crate::lock_unpoison(&self.table);
+                        let held_to = login.until + END_MARGIN_SECS + HOST_HOLD_AFTER_END_SECS;
+                        for host in hosts_of(&login) {
+                            taken.insert(host.clone());
+                            let until = table.hosts.entry(host).or_insert(0);
+                            *until = (*until).max(held_to);
+                        }
+                        table.account_made.insert(login.username.clone(), login.until + END_MARGIN_SECS);
+                    }
+                    group.push(login);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether a client's groups need making again soon (the sweep): one ends within the hour, or its first within
+    /// [FIRST_REFRESH_BELOW_SECS]. A client that holds none was asked for at its connect (a run on its own call among them,
+    /// that only keeps what the server has): not again while the server lately could not make a login (the review's F1).
     fn needs_refresh(&self, key: &(String, DeviceKey), now: u64) -> bool {
+        let table = crate::lock_unpoison(&self.table);
+        let Some(client) = table.clients.get(key) else {
+            return now >= *crate::lock_unpoison(&self.early_after);
+        };
+        client.groups.iter().any(|group| earliest(group) < now + REFRESH_BELOW_SECS)
+            || client.groups.first().is_some_and(|first| self.renews_early(&table, first, now))
+    }
+
+    /// [needs_refresh] now: the sweep's look right before each client's push — one that failed holds the next ones.
+    pub fn still_due(&self, password: &str, device: DeviceKey) -> bool {
+        self.needs_refresh(&(password.to_owned(), device), now_secs())
+    }
+
+    /// Whether a refusal of a sweep's push is the client's to hear: a group it holds ends within the hour. One with hours left
+    /// loses nothing, and one that holds none heard it at its connect.
+    pub fn hears_a_refusal(&self, password: &str, device: DeviceKey) -> bool {
+        let soon = now_secs() + REFRESH_BELOW_SECS;
         crate::lock_unpoison(&self.table)
             .clients
-            .get(key)
-            .is_none_or(|client| client.groups.iter().any(|group| earliest(group) < now + REFRESH_BELOW_SECS))
+            .get(&(password.to_owned(), device))
+            .is_some_and(|client| client.groups.iter().any(|group| earliest(group) < soon))
+    }
+
+    /// Whether no logins are being made right now. An early renewal at a connect does not start while some are: every client comes
+    /// back at once after an update, and a phone may wait for its first logins (the review's F4). The sweep makes it then.
+    pub fn idle(&self) -> bool {
+        self.issuing.try_lock().is_ok()
+    }
+
+    /// No early renewal for [EARLY_RETRY_SECS].
+    fn hold_early(&self) {
+        *crate::lock_unpoison(&self.early_after) = now_secs() + EARLY_RETRY_SECS;
+    }
+
+    /// Whether a client's [first] group is made again now, with an hour or more left (with less it is any group's renewal):
+    /// not while the account makes the logins — after a restart, until one is made, whoever made this group — nor soon after a
+    /// login that could not be made.
+    fn renews_early(&self, table: &Table, first: &[Login], now: u64) -> bool {
+        let by_account = match *crate::lock_unpoison(&self.minting) {
+            Some(maker) => maker == Maker::VkAccount,
+            None => first.iter().any(|login| table.account_made.contains_key(&login.username)),
+        };
+        (now + REFRESH_BELOW_SECS..now + FIRST_REFRESH_BELOW_SECS).contains(&earliest(first))
+            && now >= *crate::lock_unpoison(&self.early_after)
+            && !by_account
+    }
+
+    /// Whether a client's first group is one to renew early: the connect's second push.
+    pub fn first_ends_early(&self, password: &str, device: DeviceKey) -> bool {
+        let table = crate::lock_unpoison(&self.table);
+        table
+            .clients
+            .get(&(password.to_owned(), device))
+            .and_then(|client| client.groups.first())
+            .is_some_and(|first| self.renews_early(&table, first, now_secs()))
     }
 
     // ------------------------------------------------------------ the direct request (Q30)
@@ -1401,11 +1690,17 @@ impl VkServer {
     /// The first look at an admitted direct request (no VK yet), one its password's key opened within its window (the
     /// dataplane's trial, F22): a resend of an ask already answered, of one still being made, one too soon after its
     /// password's last.
-    pub fn take_direct(&self, password: &str, request: &turn_logins::Request, source: std::net::IpAddr, now: u64) -> DirectStep {
+    pub fn take_direct(&self, password: &str, request: &turn_logins::Request, source: Source, now: u64) -> DirectStep {
         let mut direct = crate::lock_unpoison(&self.direct);
         direct.answered.retain(|_, answered| answered.at + ANSWERED_KEEP_SECS > now);
-        if let Some(answered) = direct.answered.get(&request.ask) {
-            return if answered.source == source && answered.password == password {
+        if let Some(answered) = direct.answered.get_mut(&request.ask) {
+            // through DNS an answered ask is answered to whoever asks it again: a resolver asks twice, another one asks the
+            // same, and the answer it brings opens under the password only. One that came through DNS is the first address's
+            // that asks it directly, and no other's: the phone's own way may open while the DNS answer does not get back
+            if answered.source == Source::Dns && answered.password == password {
+                answered.source = source;
+            }
+            return if (answered.source == source || source == Source::Dns) && answered.password == password {
                 DirectStep::Again(answered.logins.clone())
             } else {
                 DirectStep::Ignore
@@ -1423,7 +1718,7 @@ impl VkServer {
     }
 
     /// A fresh ask's answer, kept for the ask's resends.
-    pub fn answered(&self, password: &str, request: &turn_logins::Request, source: std::net::IpAddr, logins: &Logins, now: u64) {
+    pub fn answered(&self, password: &str, request: &turn_logins::Request, source: Source, logins: &Logins, now: u64) {
         let mut direct = crate::lock_unpoison(&self.direct);
         direct.in_flight.remove(&request.ask);
         direct.answered.insert(request.ask, Answered { at: now, source, password: password.to_owned(), logins: logins.clone() });
@@ -1436,7 +1731,7 @@ impl VkServer {
         crate::lock_unpoison(&self.pushes).insert((password.to_owned(), device), session_id);
     }
 
-    /// The clients the sweep sends to now: those whose session is still `alive` and a group ends within the hour.
+    /// The clients the sweep sends to now: those whose session is still `alive` and a group ends soon ([needs_refresh]).
     pub fn due(&self, alive: impl Fn(u64) -> bool) -> Vec<(String, DeviceKey, u64)> {
         let now = now_secs();
         let mut pushes = crate::lock_unpoison(&self.pushes);
@@ -1575,6 +1870,8 @@ pub(crate) mod tests {
     pub(crate) struct Script {
         answers: StdMutex<VecDeque<(String, Value, Vec<String>)>>,
         pub(crate) sent: StdMutex<Vec<(String, String, Option<String>)>>,
+        /// The page each of [Self::sent] came from ("": VK's site)
+        pub(crate) pages: StdMutex<Vec<&'static str>>,
         /// VK Teams, as a healthy one answers unless a queued answer (None: a transport failure) says otherwise
         guest_answers: StdMutex<VecDeque<(String, Option<(u16, Value)>)>>,
         pub(crate) guest_sent: StdMutex<Vec<(String, String)>>,
@@ -1586,6 +1883,10 @@ pub(crate) mod tests {
         dion_frames: StdMutex<VecDeque<Value>>,
         dion_joins: std::sync::atomic::AtomicUsize,
         dion_slugs: std::sync::atomic::AtomicUsize,
+        /// Failures with no connection, one a queued `__cut`
+        cuts: StdMutex<Vec<anyhow::Error>>,
+        /// Called with each Dion request's path as it is sent
+        pub(crate) dion_watch: StdMutex<Option<Box<dyn Fn(&str) + Send>>>,
     }
 
     type DionAnswer = (u16, Value, Vec<String>);
@@ -1643,12 +1944,12 @@ pub(crate) mod tests {
             self.answers.lock().unwrap().push_back((method.to_owned(), value, Vec::new()));
         }
 
-        fn answer_with_cookies(&self, method: &str, value: Value, cookies: &[&str]) {
+        pub(crate) fn answer_with_cookies(&self, method: &str, value: Value, cookies: &[&str]) {
             self.answers.lock().unwrap().push_back((method.to_owned(), value, cookies.iter().map(|c| c.to_string()).collect()));
         }
 
         /// An HTTP status with no JSON body (a 429, a 5xx).
-        fn answer_status(&self, method: &str, status: u16) {
+        pub(crate) fn answer_status(&self, method: &str, status: u16) {
             self.answers.lock().unwrap().push_back((method.to_owned(), serde_json::json!({"__status": status}), Vec::new()));
         }
 
@@ -1738,6 +2039,9 @@ pub(crate) mod tests {
             Box::pin(async move {
                 let path = call.url.strip_prefix(crate::dion::API).unwrap_or(&call.url).to_owned();
                 self.0.dion_sent.lock().unwrap().push((path.clone(), call.cookie.clone(), call.bearer.clone()));
+                if let Some(watch) = &*self.0.dion_watch.lock().unwrap() {
+                    watch(&path);
+                }
                 let queued = {
                     let mut answers = self.0.dion_answers.lock().unwrap();
                     answers.iter().position(|(name, _)| *name == path).map(|at| answers.remove(at).unwrap().1)
@@ -1774,13 +2078,21 @@ pub(crate) mod tests {
             })
         }
 
-        fn post<'a>(&'a self, url: &'a str, body: String, cookie: Option<&'a str>) -> BoxFuture<'a, Result<Reply>> {
+        fn post<'a>(&'a self, url: &'a str, body: String, cookie: Option<&'a str>, page: Option<Page>) -> BoxFuture<'a, Result<Reply>> {
             Box::pin(async move {
                 let method = method_of(url, &body);
+                self.0.pages.lock().unwrap().push(page.map_or("", |page| page.origin));
                 self.0.sent.lock().unwrap().push((method.clone(), body, cookie.map(str::to_owned)));
-                let mut answers = self.0.answers.lock().unwrap();
-                let at = answers.iter().position(|(name, _, _)| *name == method).with_context(|| format!("no answer for {method}"))?;
-                let (_, body, set_cookies) = answers.remove(at).unwrap();
+                // as a real answer: whoever waits for a lock gets to it meanwhile
+                tokio::task::yield_now().await;
+                let (_, body, set_cookies) = {
+                    let mut answers = self.0.answers.lock().unwrap();
+                    let at = answers.iter().position(|(name, _, _)| *name == method).with_context(|| format!("no answer for {method}"))?;
+                    answers.remove(at).unwrap()
+                };
+                if body.get("__cut").is_some() {
+                    return Err(self.0.cuts.lock().unwrap().pop().unwrap());
+                }
                 if let Some(status) = body.get("__status").and_then(Value::as_u64) {
                     return Ok(Reply { status: status as u16, set_cookies, body: Value::Null });
                 }
@@ -1812,16 +2124,16 @@ pub(crate) mod tests {
         dir
     }
 
-    fn minted(user: u64) -> Value {
+    pub(crate) fn minted(user: u64) -> Value {
         serde_json::json!({"type": "okay", "data": {"access_token": "vk1.a.web", "expires": 1, "user_id": user}})
     }
 
-    fn session_answers(script: &Script) {
+    pub(crate) fn session_answers(script: &Script) {
         script.answer("messages.getCallToken", serde_json::json!({"response": {"token": "ct", "api_base_url": "https://calls.okcdn.ru/fb.do"}}));
         script.answer("auth.anonymLogin", serde_json::json!({"session_key": "sk"}));
     }
 
-    fn params(host: &str) -> Value {
+    pub(crate) fn params(host: &str) -> Value {
         let end = now_secs() + 8 * 3600;
         serde_json::json!({"turn_server": {"username": format!("{end}:u-{host}"), "credential": "c", "urls": [format!("turn:{host}:3478?transport=udp")]}})
     }
@@ -1833,7 +2145,7 @@ pub(crate) mod tests {
             "urls": [format!("turn:{first}:19302"), format!("turn:{second}:19302")]}})
     }
 
-    fn given_cookies(script: &Script) -> Given {
+    pub(crate) fn given_cookies(script: &Script) -> Given {
         script.answer_with_cookies("web_token", minted(777), &["remixir=new; path=/", "httoken=; Max-Age=0"]);
         Given { cookies: "remixsid=s; remixir=old; httoken=h".into(), token: String::new(), via: "sign-in".into() }
     }
@@ -2002,7 +2314,7 @@ pub(crate) mod tests {
         let first = opened("pw", [1; 8], now);
         // a resend is a request of its own of the same ask (the review's F2)
         let resend = opened("pw", [1; 8], now + 2);
-        let source: std::net::IpAddr = "198.51.100.7".parse().unwrap();
+        let source = Source::Address("198.51.100.7".parse().unwrap());
         let DirectStep::Fresh { password, request } = vk.take_direct("pw", &first, source, now) else { panic!() };
         assert_eq!((password.as_str(), &request), ("pw", &first));
         assert_eq!(vk.take_direct("pw", &resend, source, now + 2), DirectStep::Ignore, "a resend while it is made");
@@ -2012,8 +2324,10 @@ pub(crate) mod tests {
         let logins = Logins { version: turn_logins::VERSION, refused: refusal::BUSY.into(), ..Default::default() };
         vk.answered(&password, &request, source, &logins, now + 7);
         assert_eq!(vk.take_direct("pw", &resend, source, now + 8), DirectStep::Again(logins.clone()), "a resend after");
-        let other: std::net::IpAddr = "203.0.113.99".parse().unwrap();
+        let other = Source::Address("203.0.113.99".parse().unwrap());
         assert_eq!(vk.take_direct("pw", &first, other, now + 8), DirectStep::Ignore, "never reflected to another address");
+        assert_eq!(vk.take_direct("pw", &resend, Source::Dns, now + 8), DirectStep::Again(logins.clone()), "the same ask through DNS");
+        assert_eq!(vk.take_direct("new", &first, Source::Dns, now + 8), DirectStep::Ignore, "through DNS, another password's");
         assert_eq!(vk.take_direct("new", &opened("new", [1; 8], now + 8), source, now + 8), DirectStep::Ignore, "another password's");
         assert!(matches!(vk.take_direct("pw", &opened("pw", [2; 8], now + 9), source, now + 9), DirectStep::Fresh { .. }), "a new ask");
         // another password's request is its own
@@ -2034,6 +2348,25 @@ pub(crate) mod tests {
         assert!(vk.admit(flood, now + 61), "the next minute");
     }
 
+    #[test]
+    fn an_ask_through_dns_is_made_once_and_is_then_the_first_addresss_that_asks_it_directly() {
+        let dir = dir("dns-ask");
+        let vk = server(&dir, &Arc::new(Script::default()));
+        let now = 1_000_000;
+        let request = turn_logins::Request { ask: [1; 8], at: now, streams: 10, device: Some(7) };
+        assert!(matches!(vk.take_direct("pw", &request, Source::Dns, now), DirectStep::Fresh { .. }));
+        assert_eq!(vk.take_direct("pw", &request, Source::Dns, now + 1), DirectStep::Ignore, "another resolver, while it is made");
+        let logins = Logins { version: turn_logins::VERSION, refused: refusal::BUSY.into(), ..Default::default() };
+        vk.answered("pw", &request, Source::Dns, &logins, now + 2);
+        assert_eq!(vk.take_direct("pw", &request, Source::Dns, now + 3), DirectStep::Again(logins.clone()));
+        let [phone, other] = ["198.51.100.7", "203.0.113.99"].map(|at| Source::Address(at.parse().unwrap()));
+        assert_eq!(vk.take_direct("new", &request, phone, now + 3), DirectStep::Ignore, "another password's");
+        assert_eq!(vk.take_direct("pw", &request, phone, now + 4), DirectStep::Again(logins.clone()), "the direct way opened");
+        assert_eq!(vk.take_direct("pw", &request, phone, now + 5), DirectStep::Again(logins.clone()), "its resend");
+        assert_eq!(vk.take_direct("pw", &request, other, now + 5), DirectStep::Ignore, "a replay from another address");
+        assert_eq!(vk.take_direct("pw", &request, Source::Dns, now + 6), DirectStep::Again(logins), "and still through DNS");
+    }
+
     #[tokio::test(start_paused = true)]
     async fn the_sweep_takes_live_clients_whose_group_ends_within_the_hour() {
         let dir = dir("sweep");
@@ -2043,7 +2376,7 @@ pub(crate) mod tests {
         {
             let mut table = vk.table.lock().unwrap();
             table.clients.insert(("a".into(), DeviceKey::Id(1)), Client { groups: vec![vec![login(now + 600, "h1"), login(now + 9000, "h2")]], connected: true });
-            table.clients.insert(("b".into(), DeviceKey::Id(1)), Client { groups: vec![vec![login(now + 9000, "h3"), login(now + 9000, "h4")]], connected: true });
+            table.clients.insert(("b".into(), DeviceKey::Id(1)), Client { groups: vec![vec![login(now + 18_000, "h3"), login(now + 18_000, "h4")]], connected: true });
         }
         vk.watch("a", DeviceKey::Id(1), 11);
         vk.watch("b", DeviceKey::Id(1), 12);
@@ -2053,6 +2386,125 @@ pub(crate) mod tests {
         assert!(vk.due(|_| true).iter().all(|(password, _, _)| password != "c"), "a gone session is forgotten");
     }
 
+
+    /// The [index]-th group of ("pw", device 1) set to end in `left` seconds.
+    fn ends_in(vk: &VkServer, index: usize, left: u64) {
+        let mut table = vk.table.lock().unwrap();
+        let client = table.clients.get_mut(&("pw".to_owned(), DeviceKey::Id(1))).unwrap();
+        for login in &mut client.groups[index] {
+            login.until = now_secs() + left;
+        }
+    }
+
+    // card p3-from-server-start: whoever leaves the tunnel holds one group for about 4 h
+    #[tokio::test(start_paused = true)]
+    async fn a_connected_clients_first_group_is_made_again_under_four_hours_once_and_the_others_at_one() {
+        let dir = dir("early");
+        let script = Arc::new(Script::default());
+        let vk = guest_server(&dir, &script);
+        let made = || script.guest_steps("rapi/auth/guest");
+        let first = vk.issue("pw", DeviceKey::Id(1), 20, Asker::Connected).await.unwrap();
+        vk.watch("pw", DeviceKey::Id(1), 7);
+        ends_in(&vk, 0, 4 * 3600 + 60);
+        ends_in(&vk, 1, 3600 + 60);
+        assert!(vk.due(|_| true).is_empty() && !vk.first_ends_early("pw", DeviceKey::Id(1)), "both have their time left");
+        ends_in(&vk, 0, 4 * 3600 - 60);
+        assert_eq!(vk.due(|_| true).len(), 1, "the sweep takes it");
+        assert!(vk.first_ends_early("pw", DeviceKey::Id(1)), "and so does a connect");
+        // a direct request must be answered in seconds, and a connect's first push must not wait: neither makes it again
+        vk.issue("pw", DeviceKey::Id(1), 10, Asker::Direct { waiting: Some(1) }).await.unwrap();
+        vk.issue("pw", DeviceKey::Id(1), 20, Asker::Connected).await.unwrap();
+        assert_eq!(made(), 2, "nothing made again yet");
+        let early = vk.issue("pw", DeviceKey::Id(1), 20, Asker::Early).await.unwrap();
+        assert_eq!(made(), 3, "one guest: the first group's");
+        assert_ne!(early.groups[0][0].username, first.groups[0][0].username);
+        assert!(earliest(&early.groups[0]) > now_secs() + 7 * 3600);
+        assert_eq!(early.groups[1][0].username, first.groups[1][0].username, "the second keeps its place and its hour");
+        // the sweep and a connect at once: the second finds it made
+        assert_eq!(vk.issue("pw", DeviceKey::Id(1), 20, Asker::Early).await.unwrap(), early);
+        assert_eq!(made(), 3, "never twice");
+        assert!(vk.due(|_| true).is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_early_renewal_that_fails_takes_nothing_and_none_is_tried_for_half_an_hour() {
+        let dir = dir("earlyfail");
+        let script = Arc::new(Script::default());
+        let vk = guest_server(&dir, &script);
+        vk.issue("pw", DeviceKey::Id(1), 20, Asker::Connected).await.unwrap();
+        vk.watch("pw", DeviceKey::Id(1), 7);
+        ends_in(&vk, 0, 2 * 3600);
+        let held = vk.issue("pw", DeviceKey::Id(1), 20, Asker::Connected).await.unwrap();
+        script.guest_answer("rapi/auth/guest", Some((429, Value::Null)));
+        assert_eq!(vk.issue("pw", DeviceKey::Id(1), 20, Asker::Early).await.unwrap(), held, "no refusal: the old group stays");
+        assert_eq!(script.guest_steps("rapi/auth/guest"), 3);
+        assert!(vk.due(|_| true).is_empty(), "not asked again at every sweep");
+        assert_eq!(vk.issue("pw", DeviceKey::Id(1), 20, Asker::Early).await.unwrap(), held);
+        assert_eq!(script.guest_steps("rapi/auth/guest"), 3);
+        // the half hour over: tried again, and made
+        *vk.early_after.lock().unwrap() = now_secs();
+        assert_eq!(vk.due(|_| true).len(), 1);
+        assert_ne!(vk.issue("pw", DeviceKey::Id(1), 20, Asker::Early).await.unwrap().groups[0], held.groups[0]);
+    }
+
+    // the review's F1: a run on its own call tells the server it keeps the logins, and the server has none to give
+    #[tokio::test(start_paused = true)]
+    async fn a_client_the_server_has_no_logins_for_is_not_asked_for_at_every_sweep_nor_told_so_again() {
+        let dir = dir("nologins");
+        let script = Arc::new(Script::default());
+        let vk = guest_server(&dir, &script);
+        for device in [1, 2] {
+            vk.watch("pw", DeviceKey::Id(device), device as u64);
+        }
+        assert_eq!(vk.due(|_| true).len(), 2, "nothing failed yet");
+        script.guest_answer("rapi/auth/guest", Some((429, Value::Null)));
+        assert!(vk.issue("pw", DeviceKey::Id(1), 20, Asker::Connected).await.is_err());
+        assert!(!vk.still_due("pw", DeviceKey::Id(2)), "the sweep's next one waits too");
+        assert!(vk.due(|_| true).is_empty(), "half an hour, not every five minutes");
+        assert!(!vk.hears_a_refusal("pw", DeviceKey::Id(1)), "it heard that at its connect");
+        *vk.early_after.lock().unwrap() = now_secs();
+        assert_eq!(vk.due(|_| true).len(), 2, "then tried again");
+        // one that holds a group ending within the hour is asked for at every sweep and hears a refusal, as before
+        vk.issue("pw", DeviceKey::Id(1), 20, Asker::Connected).await.unwrap();
+        ends_in(&vk, 0, 2 * 3600);
+        assert!(!vk.hears_a_refusal("pw", DeviceKey::Id(1)), "hours left");
+        ends_in(&vk, 1, 1800);
+        vk.hold_early();
+        assert!(vk.still_due("pw", DeviceKey::Id(1)) && vk.hears_a_refusal("pw", DeviceKey::Id(1)));
+        // while logins are made nobody else's early renewal joins the queue (F4)
+        assert!(vk.idle());
+        let making = vk.issuing.lock().await;
+        assert!(!vk.idle());
+        drop(making);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_account_never_renews_a_first_group_early() {
+        let dir = dir("earlyaccount");
+        let script = Arc::new(Script::default());
+        let vk = server(&dir, &script);
+        vk.give(given_cookies(&script)).await.unwrap();
+        session_answers(&script);
+        script.answer("vchat.startConversation", serde_json::json!({}));
+        script.answer("vchat.getConversationParams", params("10.0.0.1"));
+        session_answers(&script);
+        script.answer("vchat.getConversationParams", params("10.0.0.2"));
+        vk.issue("pw", DeviceKey::Id(1), 10, Asker::Connected).await.unwrap();
+        vk.watch("pw", DeviceKey::Id(1), 7);
+        ends_in(&vk, 0, 2 * 3600);
+        let sent = script.methods().len();
+        assert!(vk.due(|_| true).is_empty(), "its hosts are the account's few: an hour, as every group");
+        vk.issue("pw", DeviceKey::Id(1), 10, Asker::Early).await.unwrap();
+        assert_eq!(script.methods().len(), sent, "no request to VK");
+        // after a restart nothing has been made yet: the group's own maker says it (the review's F2)
+        let again = server(&dir, &script);
+        again.watch("pw", DeviceKey::Id(1), 8);
+        ends_in(&again, 0, 2 * 3600);
+        assert_eq!(again.minting(), None);
+        assert!(again.due(|_| true).is_empty() && !again.first_ends_early("pw", DeviceKey::Id(1)), "a restart changes nothing");
+        ends_in(&vk, 0, 1800);
+        assert_eq!(vk.due(|_| true).len(), 1);
+    }
 
     #[tokio::test(start_paused = true)]
     async fn the_table_outlives_a_restart_a_group_keeps_its_place_and_a_host_is_held_past_vks_end() {
@@ -2509,6 +2961,180 @@ pub(crate) mod tests {
         assert!(vk.issue("pw", DeviceKey::Id(1), 10, Asker::Connected).await.is_err());
         let sent = script.guest_field("vchat.startConversation", 0, "conversationId").unwrap();
         assert_eq!(script.guest_field("vchat.hangupConversation", 0, "conversationId").unwrap(), sent);
+    }
+
+    /// A planned call's answer with its link.
+    pub(crate) fn planned(hash: &str) -> Value {
+        serde_json::json!({"response": {"call_id": "c", "join_link": format!("https://vk.ru/call/join/{hash}")}})
+    }
+
+    fn signed_out() -> Value {
+        serde_json::json!({"type": "error", "error_info": "unauthorized"})
+    }
+
+    fn vk_error(code: i64) -> Value {
+        serde_json::json!({"error": {"error_code": code, "error_msg": "m"}})
+    }
+
+    const HASH: &str = "Vv2Ww3Xx4Yy5Zz6Aa7Bb8-_";
+
+    /// Card p3-vk-link: the Calls site's own token, from its page, then one planned call; the cookies the mint rotated are kept, also
+    /// for a mint that waited for this one.
+    #[tokio::test(start_paused = true)]
+    async fn a_vk_link_is_planned_from_the_calls_site_with_the_accounts_cookies() {
+        let script = Arc::new(Script::default());
+        let vk = server(&dir("link"), &script);
+        assert_eq!(vk.vk_link_made().await.unwrap_err().why, "account");
+        assert!(script.methods().is_empty(), "no account: nothing is asked");
+        vk.give(given_cookies(&script)).await.unwrap();
+        script.answer_with_cookies("web_token", minted(777), &["remixir=third; path=/"]);
+        script.answer("calls.start", planned(HASH));
+        script.answer_with_cookies("web_token", minted(777), &["remixir=fourth; path=/"]);
+        let (made, renewed) = tokio::join!(vk.vk_link_made(), vk.token(Some("vk1.a.web")));
+        assert_eq!((made.as_deref(), renewed.is_ok()), (Ok(HASH), true));
+        let sent = script.sent.lock().unwrap().clone();
+        let calls_site = sent.iter().position(|(method, body, _)| method == "web_token" && body.contains("app_id=51542479")).unwrap();
+        let start = sent.iter().position(|(method, _, _)| method == "calls.start").unwrap();
+        assert_eq!([calls_site, start].map(|at| script.pages.lock().unwrap()[at]), ["https://calls.vk.ru"; 2]);
+        assert_eq!(script.pages.lock().unwrap()[0], "", "the ordinary mint is VK's site's");
+        assert!(sent[start].1.contains("access_token=vk1.a.web") && sent[start].2.is_none(), "the token and no cookies");
+        // whichever mint went first, the other took the cookies it left
+        let mints: Vec<_> = sent.iter().filter(|(method, _, _)| method == "web_token").map(|(_, _, cookie)| cookie.clone().unwrap()).collect();
+        assert!(mints[1].contains("remixir=new") && mints[2].contains("remixir=third"), "{mints:?}");
+        assert!(vk.store.load().unwrap().unwrap().cookies.contains("remixir=fourth"));
+    }
+
+    /// One press, one `calls.start`: a lost answer or a 5xx may be a call made.
+    #[tokio::test(start_paused = true)]
+    async fn a_planned_call_whose_answer_is_lost_is_not_asked_again() {
+        for lost in [None, Some(502)] {
+            let script = Arc::new(Script::default());
+            let vk = server(&dir("link-lost"), &script);
+            vk.give(given_cookies(&script)).await.unwrap();
+            script.answer("web_token", minted(777));
+            if let Some(status) = lost {
+                script.answer_status("calls.start", status);
+            }
+            assert_eq!(vk.vk_link_made().await.unwrap_err().why, "no_answer");
+            assert_eq!(script.methods(), ["web_token", "web_token", "calls.start"], "{lost:?}");
+            assert_eq!(vk.status().state, "ok");
+        }
+    }
+
+    /// A connection cut before the request sent nothing: the press goes on, and its call is one.
+    #[tokio::test]
+    async fn a_planned_call_whose_connection_never_opened_is_tried_again() {
+        let script = Arc::new(Script::default());
+        for _ in 0..7 {
+            let cut = crate::vk_web::tests::no_connection().await.context("VK не ответил");
+            script.cuts.lock().unwrap().push(cut);
+        }
+        // only now: a paused clock runs ahead while a real connection is made
+        tokio::time::pause();
+        let vk = server(&dir("link-cut"), &script);
+        vk.give(given_cookies(&script)).await.unwrap();
+        script.answer("web_token", minted(777));
+        script.answer("calls.start", serde_json::json!({"__cut": true}));
+        script.answer("calls.start", serde_json::json!({"__cut": true}));
+        script.answer("calls.start", serde_json::json!({"response": {"join_link": format!("https://vk.com/call/join/{HASH}")}}));
+        assert_eq!(vk.vk_link_made().await.as_deref(), Ok(HASH));
+        assert_eq!(script.methods(), ["web_token", "web_token", "calls.start", "calls.start", "calls.start"]);
+        // cut every time: said after some seconds, and the account is not to blame
+        script.answer("web_token", minted(777));
+        (0..9).for_each(|_| script.answer("calls.start", serde_json::json!({"__cut": true})));
+        assert_eq!((vk.vk_link_made().await.unwrap_err().why, vk.status().state), ("no_answer", "ok"));
+        assert_eq!(script.methods().iter().filter(|method| *method == "calls.start").count(), 3 + 5);
+    }
+
+    /// Card p3-vk-link, the check: a letter a link; only VK's «not found» is dead; what VK says of the account strikes nothing.
+    #[tokio::test(start_paused = true)]
+    async fn a_check_asks_link_by_link_and_only_vks_not_found_is_dead() {
+        let links = |hashes: &[&str]| hashes.iter().map(|hash| (*hash).to_owned()).collect::<Vec<_>>();
+        let script = Arc::new(Script::default());
+        let vk = server(&dir("check"), &script);
+        let (says, cut) = vk.vk_links_checked(&links(&["alive-0123456789"])).await;
+        assert_eq!((says.as_str(), cut.unwrap().why, script.methods().len()), ("u", "account", 0));
+        vk.give(given_cookies(&script)).await.unwrap();
+        let alive = || serde_json::json!({"response": {"call_id": "c"}});
+        [alive(), vk_error(951), vk_error(1), vk_error(960), serde_json::json!({})].into_iter().for_each(|answer| script.answer("messages.getCallPreview", answer));
+        let started = tokio::time::Instant::now();
+        let asked = links(&["https://vk.com/call/join/alive-0123456789?x=1", "https://vk.ru/call/join/invented-0123456/", "odd-012345678901", "short", "closed-012345678", "empty-0123456789"]);
+        let (says, cut) = vk.vk_links_checked(&asked).await;
+        assert_eq!((says.as_str(), cut), ("aduuuu", None));
+        assert!(started.elapsed() >= CHECK_SPACING * 4, "one after another, apart");
+        assert!(script.sent.lock().unwrap()[1].1.contains("join%2Falive-0123456789&") || script.sent.lock().unwrap()[1].1.ends_with("join%2Falive-0123456789"));
+        // a stale token is minted again, once, and the same link asked again
+        script.answer("messages.getCallPreview", vk_error(5));
+        script.answer("web_token", minted(777));
+        script.answer("messages.getCallPreview", alive());
+        assert_eq!(vk.vk_links_checked(&links(&["alive-0123456789"])).await, ("a".to_owned(), None));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_check_vk_cuts_short_keeps_what_it_has_and_asks_no_more() {
+        let asked: Vec<String> = (1..=3).map(|n| format!("hash-012345678901{n}")).collect();
+        for (answer, why) in [(Some(vk_error(9)), "wait"), (Some(vk_error(14)), "wait"), (Some(vk_error(18)), "account"), (Some(vk_error(17)), "confirm"), (None, "no_answer")] {
+            let script = Arc::new(Script::default());
+            let vk = server(&dir("check-cut"), &script);
+            vk.give(given_cookies(&script)).await.unwrap();
+            script.answer("messages.getCallPreview", serde_json::json!({"response": {}}));
+            answer.into_iter().for_each(|answer| script.answer("messages.getCallPreview", answer));
+            let (says, cut) = vk.vk_links_checked(&asked).await;
+            assert_eq!((says.as_str(), cut.unwrap().why, vk.status().state), ("auu", why, "ok"));
+            assert!(!script.sent.lock().unwrap().iter().any(|(_, body, _)| body.contains("0123456789013")), "the third is not asked");
+        }
+    }
+
+    /// The Calls site not taking the account does not end it: the ordinary token's answer does.
+    #[tokio::test(start_paused = true)]
+    async fn only_the_ordinary_sign_in_ends_the_account_a_link_was_refused() {
+        for at_mint in [true, false] {
+            let script = Arc::new(Script::default());
+            let vk = server(&dir("link-refused"), &script);
+            vk.give(given_cookies(&script)).await.unwrap();
+            for (ordinary, why, state) in [(minted(777), "refused", "ok"), (signed_out(), "account", "broken")] {
+                if at_mint {
+                    script.answer("web_token", signed_out());
+                } else {
+                    script.answer("web_token", minted(777));
+                    script.answer("calls.start", vk_error(5));
+                }
+                script.answer("web_token", ordinary);
+                assert_eq!((vk.vk_link_made().await.unwrap_err().why, vk.status().state), (why, state), "at the mint: {at_mint}");
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_pasted_token_is_used_as_it_is_and_a_link_it_is_refused_ends_nothing() {
+        let script = Arc::new(Script::default());
+        let vk = server(&dir("link-token"), &script);
+        script.answer("users.get", serde_json::json!({"response": [{"id": 5}]}));
+        let token = "vk1.a.abcdefghijklmnopqrstuvwxyz";
+        vk.give(Given { cookies: String::new(), token: token.into(), via: String::new() }).await.unwrap();
+        script.answer("calls.start", planned(HASH));
+        assert_eq!(vk.vk_link_made().await.as_deref(), Ok(HASH));
+        script.answer("calls.start", vk_error(5));
+        assert_eq!((vk.vk_link_made().await.unwrap_err().why, vk.status().state), ("account", "ok"));
+        assert_eq!(script.methods(), ["users.get", "calls.start", "calls.start"]);
+        assert!(script.sent.lock().unwrap()[1].1.contains(&format!("access_token={token}")));
+    }
+
+    /// VK's limit and its captcha hold the account's gate, and a press says so at once instead of waiting it out.
+    #[tokio::test(start_paused = true)]
+    async fn a_limit_on_a_planned_call_holds_the_account_and_the_next_press_says_so() {
+        for (answer, why, captcha) in [(vk_error(9), "wait", false), (serde_json::json!({"__status": 429}), "wait", false), (vk_error(14), "refused", true)] {
+            let script = Arc::new(Script::default());
+            let vk = server(&dir("link-limit"), &script);
+            vk.give(given_cookies(&script)).await.unwrap();
+            script.answer("web_token", minted(777));
+            script.answer("calls.start", answer);
+            assert_eq!(vk.vk_link_made().await.unwrap_err().why, why);
+            assert_eq!(vk.status().captcha.is_some(), captcha);
+            let sent = script.methods().len();
+            assert_eq!(vk.vk_link_made().await.unwrap_err().why, "wait");
+            assert_eq!(script.methods().len(), sent, "nothing is asked in the pause");
+        }
     }
 
     #[test]

@@ -109,7 +109,7 @@ class TunnelPauseTest {
         // the run keeps its first cause: the review's F1 of p3-b4b2-pause
         assertEquals(CoreFatal.Stop(StopCause.PASSWORD_REFUSED), RunKeeps.onFatal("handshake_rejected", "FATAL_AUTH: неверный пароль подключения"))
         assertEquals(CoreFatal.Stop(StopCause.DEVICE_LIMIT), RunKeeps.onFatal("handshake_rejected", "FATAL_AUTH: достигнут лимит устройств для этого пароля"))
-        assertEquals(CoreFatal.Stop("FATAL_AUTH: срок действия пароля истёк"), RunKeeps.onFatal("handshake_rejected", "FATAL_AUTH: срок действия пароля истёк"))
+        assertEquals(CoreFatal.Stop(StopCause.KEY_EXPIRED), RunKeeps.onFatal("handshake_rejected", "FATAL_AUTH: срок действия пароля истёк"))
     }
 
     @Test

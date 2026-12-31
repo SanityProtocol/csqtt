@@ -8,6 +8,7 @@
 package com.csqtt.deploy.run
 
 import com.csqtt.deploy.bundle.Bundle
+import com.csqtt.deploy.inspect.ServerTitle
 import com.csqtt.deploy.plan.Proposal
 import com.csqtt.deploy.ssh.RootRunner
 import com.csqtt.deploy.wire.LineCodec
@@ -18,6 +19,19 @@ import java.security.SecureRandom
 /** The server build the engine installs: its bytes for the box's architecture, and the version its `--version` names. */
 class Core(val bytes: ByteArray, val version: String) {
     val sha256: String = sha256Hex(bytes)
+}
+
+/**
+ * The core's own file on its release (2.6.1 item 13): csqtt-linux-<arch>, the very bytes the app carries, uploaded beside the
+ * root filesystems at a release. The box fetches it itself where the run's inspection reached that file; a build whose release
+ * is not out yet answers 404 there, and then, or when the fetch fails or brings other bytes, the client uploads its copy.
+ */
+object CoreRelease {
+    fun url(version: String, arch: String): String = "https://github.com/SanityProtocol/csqtt/releases/download/v$version/csqtt-linux-$arch"
+
+    /** The inspection asked for [url] and its server has the file. */
+    fun reached(url: String, preflight: com.csqtt.deploy.inspect.Preflight): Boolean =
+        preflight.reach.any { it["url"] == url && it["dns"] == "1" && it["https"] == "ok" }
 }
 
 /** A new instance's credentials: made here, sent once, never persisted; the panel may change them afterwards. */
@@ -88,9 +102,19 @@ object CreateRun {
      * [publicIp]: «Адрес подключения», what clients dial and the panel's links name (an address or a domain; the server's
      * `--public-ip`). [panelHost]: «Адрес панели», what the panel is opened at and its certificate is for; kept with the
      * instance, returned by the read-back.
+     *
+     * [backup]: the copy the server starts from, everybody in it (card p3-backup). [fromBackup] alone, with [resumeOf]: the run
+     * that was cut off had one, which the box still holds; without it that run fails, and never makes an empty server. [ownIp]:
+     * the server's own address, for a copy of a server that was at it though clients dial a domain now.
+     *
+     * [title]: the name its owner gives the server, "" for none ([ServerTitle]: encoded, so the plan stays one line a key).
+     *
+     * [certFiles]: the panel's certificate from its owner's own files on the box ([OwnCert]), checked there before anything is made.
      */
     fun plan(p: Proposal, publicIp: String, core: Core, credentials: Credentials, resumeOf: String? = null,
-        rootfs: RootfsChoice? = null, panelHost: String = publicIp): RunPlan = RunPlan(
+        rootfs: RootfsChoice? = null, panelHost: String = publicIp, backup: BackupSeal.OnTheWay? = null,
+        fromBackup: Boolean = backup != null, ownIp: String = publicIp, title: String = "",
+        certFiles: CertFiles? = null): RunPlan = RunPlan(
         action = "create",
         values = linkedMapOf(
             "id" to p.id, "iface" to p.iface, "subnet" to p.subnet, "udp" to p.udpPort.toString(), "web" to p.webPort.toString(),
@@ -99,12 +123,28 @@ object CreateRun {
             // what the run re-checks before it makes anything (§1.4): still free, or it fails cleaned
             "ports" to "${p.udpPort} ${p.webPort}",
         ) + (if (resumeOf != null) mapOf("resume" to "1", "resume_of" to resumeOf) else emptyMap()) +
+            (if (fromBackup) mapOf("backup" to "1", "own_ip" to plain(ownIp)) else emptyMap()) +
+            ServerTitle.encode(title).let { if (it.isEmpty()) emptyMap() else mapOf("title" to it) } +
+            (if (certFiles != null) mapOf("cert_from" to certFiles.chain, "cert_key" to certFiles.key) else emptyMap()) +
             if (p.docker) dockerKeys(checkNotNull(rootfs) { "a Docker create needs its root filesystem" }) else emptyMap(),
         secrets = linkedMapOf("main_password" to credentials.mainPassword, "web_pass" to credentials.webPass,
-            "secret_path" to credentials.secretPath),
+            "secret_path" to credentials.secretPath) + (if (backup != null) mapOf("backup_key" to backup.key) else emptyMap()),
         core = core.bytes,
         rootfs = (rootfs?.source as? DockerMode.Source.Upload)?.bytes?.takeIf { p.docker },
+        backup = backup?.bytes,
     )
+
+    /** A kept create plan («Продолжить») whose server was to start from a copy. */
+    fun fromBackup(text: String): Boolean = text.lines().any { it == "backup=1" }
+
+    /** The certificate files of a kept create plan («Продолжить»); null for none. */
+    fun certFilesOfKeptPlan(text: String): CertFiles? {
+        fun value(key: String) = text.lines().firstOrNull { it.startsWith("$key=") }.orEmpty().substringAfter('=')
+        return value("cert_from").takeIf { it.isNotEmpty() }?.let { CertFiles(it, value("cert_key")) }
+    }
+
+    /** The name a kept create plan gives its server («Продолжить»); "" for none. */
+    fun titleOfKeptPlan(text: String): String = ServerTitle.decode(text.lines().firstOrNull { it.startsWith("title=") }.orEmpty().substringAfter('='))
 
     /** The two addresses land in the env file systemd and Docker read: an address's or a name's characters only. */
     private fun plain(address: String): String =
@@ -220,19 +260,30 @@ object UpdateRun {
         // an instance in Docker (P2 B13c): no unit to re-check; its new image stands on the root filesystem the plan names
         if (install.units.isEmpty() && install.containers.isNotEmpty()) {
             val choice = checkNotNull(rootfs) { "an update in Docker needs its root filesystem" }
-            // the host's copy of its build, as the inspection hashed it: another phone's update since fails this one cleaned
-            // (M-150; B13c review F3)
-            val bin = "/opt/sanityprotocol/csqtt/$id/current/csqtt-server"
-            val sha = inv.exeAt(bin)?.sha
             return RunPlan("update", linkedMapOf("id" to id, "version" to core.version, "core_sha" to core.sha256) +
-                (if (sha != null) mapOf("expect_bin" to bin, "expect_sha" to sha) else emptyMap()) +
-                CreateRun.dockerKeys(choice), core = core.bytes, rootfs = CreateRun.upload(choice))
+                expects(install, inv, id) + CreateRun.dockerKeys(choice), core = core.bytes, rootfs = CreateRun.upload(choice))
         }
-        val unit = install.units.first()
-        val sha = inv.exeAt(unit.exec)?.sha
-        return RunPlan("update", linkedMapOf(
-            "id" to id, "version" to core.version, "core_sha" to core.sha256, "expect_unit" to unit.id,
-        ) + (if (sha != null) mapOf("expect_bin" to unit.exec, "expect_sha" to sha) else emptyMap()), core = core.bytes)
+        return RunPlan("update", linkedMapOf("id" to id, "version" to core.version, "core_sha" to core.sha256) + expects(install, inv, id),
+            core = core.bytes)
+    }
+
+    /**
+     * What the run re-checks: the unit, where it has one, and the binary as the inspection hashed it (the host's copy, in
+     * Docker): another phone's update since fails this one cleaned (M-150; B13c review F3).
+     */
+    private fun expects(install: com.csqtt.deploy.inspect.Installation, inv: com.csqtt.deploy.inspect.Inventory, id: String): Map<String, String> {
+        val unit = install.units.firstOrNull()
+        val bin = unit?.exec ?: "/opt/sanityprotocol/csqtt/$id/current/csqtt-server"
+        val sha = inv.exeAt(bin)?.sha
+        return (if (unit != null) mapOf("expect_unit" to unit.id) else emptyMap()) +
+            (if (sha != null) mapOf("expect_bin" to bin, "expect_sha" to sha) else emptyMap())
+    }
+
+    /** «Перенести в Docker» ([rootfs]: its image's root filesystem) or, with none, «Вынести из Docker»: the installed build, its store in place. */
+    fun convert(install: com.csqtt.deploy.inspect.Installation, inv: com.csqtt.deploy.inspect.Inventory, rootfs: RootfsChoice?): RunPlan {
+        val id = idOf(install) ?: throw IllegalArgumentException("${install.name} is not an instance of ours")
+        return RunPlan("convert", linkedMapOf("id" to id) + expects(install, inv, id) +
+            (rootfs?.let(CreateRun::dockerKeys) ?: mapOf("mode" to "systemd")), rootfs = rootfs?.let(CreateRun::upload))
     }
 
     /** An instance of ours in Docker, running or kept: its update and restore carry a root filesystem (P2 B13c). */
@@ -264,6 +315,14 @@ object Maintenance {
         val result = root.runScript(Bundle.bytes("lib/marker.sh") + Bundle.bytes("run.sh"), listOf("journal", id, lines.toString()), 60_000)
         val report = LineCodec.parse(result.stdoutText) as? Report.Complete ?: return emptyList()
         return report.lines.filter { it.kind == "JOURNAL" }.map { it.fields.firstOrNull().orEmpty() }
+    }
+
+    /** «Переименовать»: instance [id] is called [title] from now on ("" for none). A file, never a run: the server goes on as it was. */
+    fun rename(root: RootRunner, id: String, title: String) {
+        // (no empty argument through the login shells between: "-" is none, and no name's encoding)
+        val said = root.runScript(Bundle.bytes("lib/marker.sh") + Bundle.bytes("run.sh"), listOf("title", id, ServerTitle.encode(title).ifEmpty { "-" }), 60_000)
+        val line = (LineCodec.parse(said.stdoutText) as? Report.Complete)?.lines?.singleOrNull { it.kind == "TITLE" }
+        if (line?.fields?.firstOrNull() != "ok") throw RenameRefused(line?.fields?.getOrNull(1) ?: "run.sh title gave no report (exit ${said.exitStatus})")
     }
 
     /**
@@ -339,7 +398,14 @@ class Connection(val host: String, val udpPort: Int, val webPort: Int, val webBi
      */
     val vkCalls: String? = null,
     /** The server's main call provider (card p3-dion): `vk` or `dion`; null when the server is older and says nothing. */
-    val prov: String? = null) {
+    val prov: String? = null,
+    /** The name its owner gave the server ([ServerTitle]); "" for none. */
+    val title: String = "",
+    /**
+     * The owner's own files the panel's certificate comes from (csqtt 2.6.1 item 39); null: none. With them: the names of the one in
+     * place, its last day («14.03.2027») or, once that is past, [certOver], and why the newest pair was not taken ("": it was).
+     */
+    val certFiles: CertFiles? = null, val certNames: String = "", val certUntil: String = "", val certOver: String = "", val certWhy: String = "") {
     val panelPath: String get() = "/" + secretPath.trim('/').let { if (it.isEmpty()) "" else "$it/" }
     val panelUrl: String get() = "https://${if (':' in panelHost) "[$panelHost]" else panelHost}:$webPort$panelPath"
 
@@ -350,6 +416,9 @@ class Connection(val host: String, val udpPort: Int, val webPort: Int, val webBi
 }
 
 class ReadBackFailed(val reason: String) : Exception(reason)
+
+/** «Переименовать» changed nothing, in run.sh's words. */
+class RenameRefused(val reason: String) : Exception(reason)
 
 object ReadBack {
     /** The connection to instance `sqc-<id>`, read on the box as root; [fallbackHost] when the box names no public address. */
@@ -383,6 +452,9 @@ object ReadBack {
             certLe = f["cert_le"]?.takeIf { it.isNotEmpty() },
             vkCalls = f["vk_calls"]?.takeIf { it == "own" || it == "hashes" },
             prov = f["prov"]?.takeIf { it == "vk" || it == "dion" },
+            title = ServerTitle.decode(f["title"].orEmpty()),
+            certFiles = f["cert_from"]?.takeIf { it.isNotEmpty() }?.let { CertFiles(it, f["cert_key"].orEmpty()) },
+            certNames = f["cert_names"].orEmpty(), certUntil = f["cert_until"].orEmpty(), certOver = f["cert_over"].orEmpty(), certWhy = f["cert_why"].orEmpty(),
         )
     }
 }

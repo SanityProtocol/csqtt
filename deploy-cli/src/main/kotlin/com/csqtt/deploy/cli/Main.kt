@@ -67,10 +67,11 @@ private const val USAGE = """usage: deploy-cli <command>
   attach <target>         follow the run <target>.state names (or say what state it holds)
   cancel <target>         ask that run to stop at its next safe point
   runs <target>           the runs the box keeps: id, live, result (none and not live: interrupted)
-  create <target> [id=… iface=… subnet=… udp=… web=… slot=… bind=127.0.0.1 mode=docker | resume=<run id>]   «Создать новый» (B8): inspect as root,
+  create <target> [id=… iface=… subnet=… udp=… web=… slot=… bind=127.0.0.1 mode=docker title=… | resume=<run id>]   «Создать новый» (B8): inspect as root,
                           propose a new instance that collides with nothing (the words override the proposal), run it,
                           read the connection back and check it from here: a DTLS ClientHello on its UDP port and the
                           panel over HTTPS, its certificate pinned. The core is the target's core=<file>, core_version=…
+                          backup=<file>: the content of a csqttPanel backup, or an old export, the server starts from
                           resume=<run id>: «Продолжить» a create a reboot or a kill cut off, from the plan its run kept
                           mode=docker (B13a): the instance a container of our own image; its root filesystem the box
                           has, fetches (the release, or the target's rootfs_url=) or is given (the target's rootfs=<file>);
@@ -84,6 +85,8 @@ private const val USAGE = """usage: deploy-cli <command>
   remove <target> <id> [purge]   an instance of ours removed (B11): its store kept for «Восстановить», or with purge, gone
   restore <target> <id>   «Восстановить» a kept store with the target's core: its clients come back
   restart <target> <id>   «Перезапустить» (and «Запустить»): its unit (re)started and verified
+  rename <target> <id> [title]   «Переименовать»: the server's own name, none without one; nothing is restarted
+  convert <target> <id> docker|systemd   «Перенести в Docker», «Вынести из Docker» (2.6.1 item 10): the same store and build
   journal <target> <id> [lines]   «Журнал»: its unit's last lines
   remove-foreign <target> <name> [purge]   a stock systemd install removed (B11b; <name> as inspect prints it, its unit):
                           every object it has listed first, then removed; its store kept, or with purge, gone
@@ -96,10 +99,11 @@ private const val USAGE = """usage: deploy-cli <command>
                           checked from here. resume=<run id>: «Продолжить» a move a reboot or a kill cut off, with its kept plan
   update <target> <id>    an instance of ours to the target's core (B10): stage, switch, verify, rolled back on a failure;
                           then its connection read back (the same passwords and pin) and checked from here
-  swg-install <target> master|node [docker=1] [port=… le=0|1 user=… name=… endpoint=… | panel_url=… ref=… pin=…|auto]
+  swg-install <target> master|node [docker=1] [port=… le=0|1 user=… name=… endpoint=… again=1 | panel_url=… ref=… pin=…|auto]
                           «На swgPanel» (card p3-create-swg): swgPanel installed by its own bootstrap.sh, unattended. A
                           master's password is <target>.swgpass (0600; made there when missing); a node's token is the
-                          target's swg_token=… (its record made in the panel by whoever runs this)
+                          target's swg_token=… (its record made in the panel by whoever runs this); again=1 goes over an
+                          install that was cut off, whose own panel may hold the port
   swg-uninstall <target> [keep]   swgPanel's own uninstaller, every swg component; keep = the panel's data stays
   swg-code <target>       a one-time code from the panel on this box (its swg-app-code)
   swg-api <target> <METHOD> <path> [body]   one app-API call at the panel's local door; the token is the target's swg_app_token=…
@@ -140,8 +144,20 @@ private fun dispatch(args: Array<String>): Int {
         args.size == 3 && args[0] == "update" -> withSession(File(args[1])) { session, p -> update(session, p, File(args[1]), args[2]) }
         args.size in 3..4 && args[0] == "remove" && (args.size == 3 || args[3] == "purge") ->
             withSession(File(args[1])) { session, p -> maintain(session, p, File(args[1]), args[2], if (args.size == 4) "purge" else "remove") }
+        args.size == 4 && args[0] == "convert" && args[3] in setOf("docker", "systemd") ->
+            withSession(File(args[1])) { session, p -> maintain(session, p, File(args[1]), args[2], "convert " + args[3]) }
         args.size == 3 && args[0] in setOf("restore", "restart", "rebuild-manifest") ->
             withSession(File(args[1])) { session, p -> maintain(session, p, File(args[1]), args[2], args[0]) }
+        args.size in 3..4 && args[0] == "rename" -> withSession(File(args[1])) { session, p ->
+            try {
+                com.csqtt.deploy.run.Maintenance.rename(rootOf(session, p), args[2], args.getOrElse(3) { "" })
+                println("renamed ${args[2]}")
+                0
+            } catch (refused: com.csqtt.deploy.run.RenameRefused) {
+                println("not renamed: ${refused.reason}")
+                7
+            }
+        }
         args.size == 3 && args[0] == "repair" -> withSession(File(args[1])) { session, p -> repairBox(session, p, File(args[1]), args[2]) }
         args.size in 3..4 && args[0] == "move" && (args.size == 3 || args[3].startsWith("resume=")) ->
             withSession(File(args[1])) { session, p -> move(session, p, File(args[1]), args[2], args.getOrNull(3)?.removePrefix("resume=")) }
@@ -419,6 +435,7 @@ private fun follow(runner: Runner, coordinator: Coordinator, runId: String, befo
             is RunEvent.Beat -> "waiting: ${event.waitingFor}"
             is RunEvent.Step -> "step ${event.name}: ${event.command}"
             is RunEvent.Output -> "  ${event.line}"
+            is RunEvent.Note -> "note ${event.title}: ${event.text}"
             is RunEvent.Result -> "result ${event.result.kind} at ${event.result.step}: ${event.result.cause} ${event.result.next}".trim()
         })
     }
@@ -500,7 +517,7 @@ private fun rootOf(session: SshSession, p: Properties): RootRunner {
 private fun create(session: SshSession, p: Properties, target: File, words: List<String>): Int {
     val edits = words.associate { it.substringBefore('=') to it.substringAfter('=', "") }
     // every word known and every number a number (B8 review F7: a typo must not fall back to the proposal)
-    val unknown = edits.keys - setOf("id", "iface", "subnet", "udp", "web", "slot", "bind", "resume", "mode")
+    val unknown = edits.keys - setOf("id", "iface", "subnet", "udp", "web", "slot", "bind", "resume", "mode", "backup", "title")
     val notNumbers = listOf("udp", "web", "slot").filter { it in edits && edits.getValue(it).toIntOrNull() == null }
     if (unknown.isNotEmpty() || notNumbers.isNotEmpty() || edits["mode"].let { it != null && it !in setOf("systemd", "docker") }) {
         println("unknown words: ${unknown.joinToString()}; not numbers: ${notNumbers.joinToString()}; mode: systemd or docker")
@@ -538,7 +555,8 @@ private fun create(session: SshSession, p: Properties, target: File, words: List
         println("will: «Продолжить» ${proposal.instance} from run $resumeOf: what it left goes, the create runs again")
         val rootfs = if (proposal.docker) rootfsChoice(preflight, inventory, core, p) ?: return 2 else null
         // (its two addresses as that run had them: what the user typed is kept)
-        return runCreate(remote, root, runner, target, proposal, CreateRun.addressesOfKeptPlan(kept), core, p, resumeOf = resumeOf, rootfs = rootfs)
+        return runCreate(remote, root, runner, target, preflight, proposal, CreateRun.addressesOfKeptPlan(kept), core, p, resumeOf = resumeOf, rootfs = rootfs,
+            fromBackup = CreateRun.fromBackup(kept), title = CreateRun.titleOfKeptPlan(kept))
     }
     val proposed = try {
         Proposer.propose(classification, inventory)
@@ -556,7 +574,7 @@ private fun create(session: SshSession, p: Properties, target: File, words: List
         webBind = if ("bind" in edits) edits["bind"]?.ifEmpty { null } else proposed.webBind,
         docker = docker,
     )
-    val problems = Proposer.problems(proposal, classification, inventory)
+    val problems = Proposer.problems(proposal, classification, inventory, fromCopy = "backup" in edits)
     if (problems.isNotEmpty()) {
         problems.forEach { println("problem ${it.field}: ${it.reason}") }
         return 2
@@ -571,9 +589,11 @@ private fun create(session: SshSession, p: Properties, target: File, words: List
         com.csqtt.deploy.run.DockerMode.hostChanges(preflight) + com.csqtt.deploy.run.DockerMode.sourceWill(rootfs)
     } else emptyList()
     (plan.will + CreateRun.hostChanges(preflight, proposal) + dockerWill).forEach { println("will: $it") }
+    Proposer.subnetNote(proposal.subnet, classification, inventory)?.let { println("will: $it") }
     println("will: clients dial ${addresses.first}; the panel is opened at ${addresses.second}")
     plan.unchanged.forEach { println("unchanged: $it") }
-    return runCreate(remote, root, runner, target, proposal, addresses, core, p, resumeOf = null, rootfs = rootfs)
+    val backup = edits["backup"]?.let { com.csqtt.deploy.run.BackupSeal.forTheWay(File(it).readBytes()) }
+    return runCreate(remote, root, runner, target, preflight, proposal, addresses, core, p, resumeOf = null, rootfs = rootfs, backup = backup, title = edits["title"].orEmpty())
 }
 
 /**
@@ -618,12 +638,14 @@ private fun rootfsChoice(preflight: Preflight, inventory: Inventory, core: Core,
         ?: null.also { println("refused: Docker: the box cannot fetch its root filesystem and the target names no copy of it (rootfs=<file>)") }
 }
 
-private fun runCreate(remote: com.csqtt.deploy.ssh.Remote, root: RootRunner, runner: Runner, target: File,
+private fun runCreate(remote: com.csqtt.deploy.ssh.Remote, root: RootRunner, runner: Runner, target: File, preflight: Preflight,
     proposal: com.csqtt.deploy.plan.Proposal, addresses: Pair<String, String>, core: Core, p: Properties, resumeOf: String?,
-    rootfs: com.csqtt.deploy.run.RootfsChoice? = null): Int {
+    rootfs: com.csqtt.deploy.run.RootfsChoice? = null, backup: com.csqtt.deploy.run.BackupSeal.OnTheWay? = null,
+    fromBackup: Boolean = backup != null, title: String = ""): Int {
     val credentials = Credentials.generate()
     val sshHost = p.prop("host").orEmpty()
-    val runPlan = CreateRun.plan(proposal, addresses.first, core, credentials, resumeOf, rootfs, panelHost = addresses.second)
+    val runPlan = CreateRun.plan(proposal, addresses.first, core, credentials, resumeOf, rootfs, panelHost = addresses.second, backup = backup, fromBackup = fromBackup,
+        ownIp = CreateRun.publicAddress(preflight, sshHost), title = title)
     val coordinator = coordinator(target)
     val runId = Runner.newRunId()
     val before = coordinator.state
@@ -781,7 +803,7 @@ private fun maintain(session: SshSession, p: Properties, target: File, id: Strin
     val remote = session.asRemote()
     val root = RootRunner(remote, Privilege.detect(remote, p.getProperty("sudo_password")))
     // («Восстановить» of a store an instance in Docker kept builds its image again: the release's reach is checked too, B13c)
-    val reach = if (verb == "restore") listOf(com.csqtt.deploy.run.Rootfs.HOST) else emptyList()
+    val reach = if (verb == "restore" || verb == "convert docker") listOf(com.csqtt.deploy.run.Rootfs.HOST) else emptyList()
     val result = root.runScript(Bundle.bytes("lib/marker.sh") + Bundle.bytes("inspect.sh"), reach, deadlineMs = 60_000)
     val report = LineCodec.parse(result.stdoutText) as? Report.Complete ?: return 4.also { println("inspection: report broken") }
     val inventory = Inventory.from(report.lines)
@@ -794,6 +816,13 @@ private fun maintain(session: SshSession, p: Properties, target: File, id: Strin
         "purge" -> com.csqtt.deploy.run.Maintenance.remove(install, purge = true)
         "restart" -> com.csqtt.deploy.run.Maintenance.restart(install)
         "rebuild-manifest" -> com.csqtt.deploy.run.Maintenance.rebuildManifest(install, inventory)
+        "convert systemd" -> com.csqtt.deploy.run.UpdateRun.convert(install, inventory, null)
+        "convert docker" -> {
+            val preflight = Preflight.from(report.lines)
+            com.csqtt.deploy.run.DockerMode.refusal(preflight)?.let { return 2.also { _ -> println("refused: Docker: $it") } }
+            val core = Core(ByteArray(0), p.prop("core_version") ?: return 2.also { println("the target names no core_version=") })
+            com.csqtt.deploy.run.UpdateRun.convert(install, inventory, rootfsChoice(preflight, inventory, core, p) ?: return 2)
+        }
         else -> {
             if (coreRunStopped(report)) return 6
             val corePath = p.prop("core") ?: return 2.also { println("the target names no core=<file>") }
@@ -886,7 +915,7 @@ private fun swgInstall(session: SshSession, p: Properties, target: File, role: S
     val pre = com.csqtt.deploy.inspect.Preflight.from(report.lines)
     val inventory = Inventory.from(report.lines)
     val docker = w["docker"] == "1"
-    com.csqtt.deploy.run.SwgInstall.stops(pre, com.csqtt.deploy.inspect.SwgHost.from(pre, inventory), docker).let { stops ->
+    com.csqtt.deploy.run.SwgInstall.stops(pre, com.csqtt.deploy.inspect.SwgHost.from(pre, inventory), docker, again = w["again"] == "1").let { stops ->
         if (stops.isNotEmpty()) return 2.also { stops.forEach { (stop, detail) -> println("stop: $stop $detail") } }
     }
     val host = p.prop("host").orEmpty()
@@ -900,7 +929,7 @@ private fun swgInstall(session: SshSession, p: Properties, target: File, role: S
             passFile.setReadable(false, false); passFile.setReadable(true, true)
         }
         println("will: master ${master.user}@https://${master.address}:${master.port} tls=${master.tls} docker=$docker node=${master.nodeName}")
-        com.csqtt.deploy.run.SwgInstall.masterPlan(master, passFile.readText().trim())
+        com.csqtt.deploy.run.SwgInstall.masterPlan(master, passFile.readText().trim(), again = w["again"] == "1")
     } else {
         val token = p.prop("swg_token") ?: return 2.also { println("a node needs the target's swg_token=…") }
         val node = com.csqtt.deploy.run.SwgNode(w["panel_url"] ?: return 2.also { println("a node needs panel_url=…") },

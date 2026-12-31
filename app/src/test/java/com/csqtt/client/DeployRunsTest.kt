@@ -1,12 +1,16 @@
 package com.csqtt.client
 
 import com.csqtt.deploy.bundle.Bundle
+import com.csqtt.deploy.inspect.InstallState
+import com.csqtt.deploy.inspect.Installation
 import com.csqtt.deploy.plan.Action
 import com.csqtt.deploy.plan.Proposal
+import com.csqtt.deploy.plan.Proposer
 import com.csqtt.deploy.run.Core
 import com.csqtt.deploy.run.CreateRun
 import com.csqtt.deploy.run.Credentials
 import com.csqtt.deploy.run.RunInfo
+import com.csqtt.deploy.run.RunPlan
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -155,11 +159,71 @@ class DeployRunsTest {
     }
 
     @Test
+    fun `a create from a copy carries it sealed, and is refused once the app has forgotten it - never an empty server`() {
+        val box = Reports.box(Reports.report())
+        val spec = CreateSpec.of(box.draft!!).copy(backup = true)
+        val request = RunRequest(Work.Create, create = spec)
+        assertEquals("Файл копии не сохранился: выберите его ещё раз", refused(request, box))
+        val run = DeployPlans.of(request, box, host, cores, null, credentials, copy = { "everybody".toByteArray() }).plan!!
+        assertEquals("1", run.values["backup"])
+        assertFalse("everybody" in String(run.backup!!))
+        assertTrue(run.secrets.getValue("backup_key").length == 64)
+        // «Продолжить» asks the box for the copy it holds, with nothing sent again
+        val cut = CutRun(RunInfo("20261224-1", active = false, result = "", action = "create"),
+            "action=create\n" + run.values.entries.joinToString("\n") { (key, value) -> "$key=$value" })
+        val again = plan(RunRequest(Work.Resume, resumeOf = "20261224-1"), box, cut).plan!!
+        assertEquals(listOf("1", "1", null, null), listOf(again.values["resume"], again.values["backup"], again.backup, again.secrets["backup_key"]))
+        // the form's note of it survives with the run
+        val record = RunRecord(request, "sqc-abc123", 5, runId = "r1")
+        assertEquals(spec, RunRecord.decode(record.encode())!!.request.create)
+        // «Будет»: what its server let in, the new one lets in too
+        val copy = { lockOff: Boolean, wrapOn: Boolean -> ServerCopy(ByteArray(0), 5, 1, 0, 0, "", 0, 0, true, lockOff, wrapOn) }
+        assertEquals(ProtectionLines.create, ProtectionLines.from(copy(false, false)))
+        assertEquals(emptyList<String>(), ProtectionLines.from(copy(true, true)))
+        assertEquals("Из копии вернутся: 1 клиент и настройки сервера.", copy(true, true).will)
+    }
+
+    @Test
+    fun `a copy's port is refused only where something holds it, and the form says what does`() {
+        val box = Reports.box(Reports.report())
+        // a port below 1024 and one of swgPanel's own pools: people's links name them, and nothing here has them
+        val spec = CreateSpec.of(box.draft!!).copy(udpPort = 56000, webPort = 443, backup = true)
+        val run = DeployPlans.of(RunRequest(Work.Create, create = spec), box, host, cores, null, credentials, copy = { ByteArray(1) }).plan!!
+        assertEquals(listOf("56000", "443", host), listOf("udp", "web", "own_ip").map { run.values[it] })
+        // clients dial a domain: the server's own address goes beside it, and again with «Продолжить»
+        val named = DeployPlans.of(RunRequest(Work.Create, create = spec.copy(connect = "vpn.example.net")), box, host, cores, null, credentials,
+            names = { com.csqtt.deploy.run.NameFacts(checked = false, own = emptySet(), names = emptyMap()) }, copy = { ByteArray(1) }).plan!!
+        val cut = CutRun(RunInfo("20261224-1", active = false, result = "", action = "create"),
+            "action=create\n" + named.values.entries.joinToString("\n") { (key, value) -> "$key=$value" })
+        for (it in listOf(named, plan(RunRequest(Work.Resume, resumeOf = "20261224-1"), box, cut).plan!!)) {
+            assertEquals("vpn.example.net" to host, it.values["public_ip"] to it.values["own_ip"])
+        }
+        val fields = runCatching { DeployPlans.of(RunRequest(Work.Create, create = spec.copy(backup = false)), box, host, cores, null, credentials) }
+        assertEquals(mapOf("udpPort" to "занят", "webPort" to "1024–65535"), (fields.exceptionOrNull() as FieldsRefused).fields)
+
+        val taken = Reports.box(Reports.report(more = Reports.ours("0a1b2c", 1)))
+        val server = taken.classification.installations.single { it.claims.udpPort != null }
+        assertEquals(server, Proposer.portHolder(server.claims.udpPort!!, taken.classification))
+        assertNull(Proposer.portHolder(22, taken.classification))
+        val words = { holder: Installation? -> CreateTexts.copyPortBusy(46000, web = false, holder) }
+        assertEquals("Порт 46000 занят другой программой. Освободите его или выберите другой: тогда клиентам понадобятся новые ссылки.", words(null))
+        assertTrue(words(server).startsWith("Порт 46000 у сервера, который уже есть на этом VPS. Если копия его, восстановите её в его веб-панели."))
+        assertTrue("«Удалить остатки»" in words(server.copy(state = InstallState.LEFTOVER)))
+    }
+
+    @Test
     fun `a create's form is kept with the run, and nothing secret is in it`() {
         val spec = CreateSpec(42001, 42002, "sqc7", "10.77.9.0/24", connect = null, panel = "vpn.example.net", docker = true, localPanel = false, le = false)
         val record = RunRecord(RunRequest(Work.Create, create = spec), "sqc-abc123", 5, runId = "r1")
         assertEquals(record, RunRecord.decode(record.encode()))
         assertEquals(spec, RunRecord.decode(record.encode())!!.request.create)
+        val files = com.csqtt.deploy.run.CertFiles("/etc/ssl/full.pem", "/etc/ssl/key.pem")
+        for (request in listOf(RunRequest(Work.Create, create = spec.copy(files = files)), RunRequest(Work.Certificate, "x", cert = CertSpec(files, "vpn.example.net")),
+            RunRequest(Work.Certificate, "x", cert = CertSpec(null)))) {
+            assertEquals(request, RunRecord.decode(RunRecord(request, "sqc-abc123", 5).encode())!!.request)
+            assertFalse("/etc/ssl" in request.toString())
+        }
+        assertFalse("own files: no Let's Encrypt run", spec.copy(le = true, files = files).certificate)
         assertNull("a run of anything else keeps no form", RunRecord.decode(RunRecord(RunRequest(Work.Update, "x"), "x", 5).encode())!!.request.create)
     }
 
@@ -290,6 +354,28 @@ class DeployRunsTest {
     }
 
     @Test
+    fun `a run that installs a core asks for its file on the release, and the box fetches it only where that file was reached`() {
+        // 2.6.1 item 13: after the image (whose answer decides a Docker run), a create's too, Docker or not
+        val image = "https://github.com/SanityProtocol/csqtt/releases/download/v2.6.0/csqtt-rootfs-amd64.tar.gz"
+        val coreUrl = "https://github.com/SanityProtocol/csqtt/releases/download/v2.6.0/csqtt-linux-amd64"
+        assertEquals(coreUrl, DeployPlans.coreFile("x86_64", "2.6.0"))
+        assertNull(DeployPlans.coreFile("riscv64", "2.6.0"))
+        val core: () -> String? = { coreUrl }
+        for (work in listOf(Work.Create, Work.Update, Work.UpdateFrom21, Work.Repair, Work.Restore, Work.Resume)) assertEquals(listOf(coreUrl), DeployPlans.coreReach(work, core))
+        assertTrue(DeployPlans.coreReach(Work.Create) { null }.isEmpty())
+        for (work in listOf(Work.Restart, Work.Remove, Work.FixBox, Work.SwgInstall, Work.Connect)) {
+            assertTrue("no core, no file", DeployPlans.coreReach(work) { throw AssertionError("asked") }.isEmpty())
+        }
+        // the box reached the file: fetched there; any other answer (a release not out: 404; a filtered host; not asked) → uploaded
+        val plan = RunPlan("update", mapOf("id" to "0a1b2c"), core = ByteArray(8))
+        fun box(https: String?) = Reports.box(Reports.report(more = listOfNotNull(https?.let { "CSQTT_PRE|reach|host=github.com|url=$coreUrl|dns=1|https=$it" })))
+        assertEquals(coreUrl, DeployPlans.fetching(plan, box("ok")).coreUrl)
+        for (https in listOf("missing", "failed", "skipped", null)) assertNull(https, DeployPlans.fetching(plan, box(https)).coreUrl)
+        // a run with no core fetches nothing
+        assertNull(DeployPlans.fetching(RunPlan("restart", mapOf("id" to "0a1b2c")), box("ok")).coreUrl)
+    }
+
+    @Test
     fun `every phase run_sh names has its words`() {
         val script = String(Bundle.bytes("run.sh"))
         val names = Regex("""run_phase (?:"([^"$]+)"|([a-z]+)) """).findAll(script).map { it.groupValues[1].ifEmpty { it.groupValues[2] } }.toSet()
@@ -402,7 +488,9 @@ class DeployRunsTest {
         assertEquals(listOf("Других серверов CSQTT на этом VPS нет."), CreateSummary.unchanged(clean))
         assertEquals(listOf("$ours — без изменений"), CreateSummary.unchanged(oursNow))
         val changes = CreateSummary.changes(clean, spec, host)
-        assertEquals(CreateRun.hostChanges(clean.preflight, draft) + com.csqtt.deploy.run.LeRun.will(clean.preflight, host), changes)
+        // the core first: the box fetches it, else it goes from here (2.6.1 item 13)
+        assertEquals(listOf("Сервер скачает ядро CSQTT 2.6.0 с github.com, а если не сможет — оно уйдёт на сервер отсюда") +
+            CreateRun.hostChanges(clean.preflight, draft) + com.csqtt.deploy.run.LeRun.will(clean.preflight, host), changes)
         // a panel only the user's own proxy reaches: no certificate's lines, no panel port in the firewall
         val local = CreateSummary.changes(clean, spec.copy(localPanel = true), host)
         assertFalse(local.any { "Let's Encrypt" in it || "TCP ${draft.webPort}" in it })
@@ -419,7 +507,7 @@ class DeployRunsTest {
         assertEquals("the read-back, were there one, goes to the profile on that server", 6, remove.request.profile)
 
         val purge = Confirmations.of(oursNow, view, Action.REMOVE_WITH_STORE, 0, host)!!
-        assertEquals("удалить $ours вместе с базой", purge.phrase)
+        assertEquals("the title names the server, the typed words are short", "Удалить $ours вместе с базой?" to "УДАЛИТЬ С БАЗОЙ", purge.title to purge.phrase)
         assertTrue(purge.dropByDefault)
         purge.lead!!.let { lead -> assertTrue(lead, lead.contains("его база клиентов удалится") && lead.contains("вернуть их будет нельзя")) }
         assertEquals(false to "База клиентов: пароли и ссылки всех клиентов", purge.facts.last())
@@ -434,6 +522,20 @@ class DeployRunsTest {
             assertEquals(listOf(6) to false, asked.request.tunnelProfiles to asked.request.pauseTunnel)
         }
         assertEquals(emptyList<Int>(), RunRequest(Work.Create).tunnelProfiles)
+    }
+
+    @Test
+    fun `a server moves into Docker with its image named, and the question says what it costs`() {
+        val docker = "CSQTT_PRE|docker|bin=/usr/bin/docker|version=27.3.1|flavour=docker-ce|enabled=enabled|active=active|rootless=0"
+        val box = Reports.box(Reports.report(more = Reports.ours("0a1b2c", 1) + "CSQTT_PRE|reach|host=github.com|dns=1|https=ok") { if (it.startsWith("CSQTT_PRE|docker|")) docker else it })
+        val asked = Confirmations.of(box, InstanceViews.of(box, 3, host, emptyList()).single(), Action.INTO_DOCKER, 0, host)!!
+        assertEquals("Перенести в Docker: $ours" to "Перенести в Docker", asked.title to asked.button)
+        for (said in listOf("ссылки", "прервутся", "Соберёт образ", "скачает файловую систему образа")) assertTrue(said, asked.will.any { said in it })
+        val planned = plan(asked.request, box)
+        assertEquals("convert" to "docker", planned.plan!!.action to planned.plan!!.values["mode"])
+        assertFalse(planned.fresh || planned.certificate)
+        // a box with no Docker is not offered it
+        assertNull(Confirmations.of(oursNow, InstanceViews.of(oursNow, 3, host, emptyList()).single(), Action.INTO_DOCKER, 0, host))
     }
 
     @Test
@@ -474,6 +576,20 @@ class DeployRunsTest {
     }
 
     @Test
+    fun `a VPS whose 10_77 a wide route covers still takes a new server and a move, on another subnet`() {
+        // 2.6.1 item 11 (a client's VPS): both were refused, «Создать новый» gone from the list
+        val wide = listOf("CSQTT_INV|route|dst=10.0.0.0/8|dev=eth1|table=main")
+        val box = Reports.box(Reports.report("v253main-systemd-noble", more = wide))
+        assertTrue(box.canCreate)
+        assertEquals("172.16.77.0/24", plan(RunRequest(Work.Create), box).plan!!.values["subnet"])
+        val move = RunRequest(Work.Update, box.entries.single().installation.name, seed = 7L)
+        assertEquals("172.16.77.0/24", plan(move, box).plan!!.values["subnet"])
+        // the form's own subnet inside that route is refused by the route's name, under its field
+        val typed = RunRequest(Work.Create, create = CreateSpec.of(box.draft!!).copy(subnet = "10.77.0.0/24"))
+        assertEquals(mapOf("subnet" to "пересекается с 10.0.0.0/8 (eth1)"), refusedFields(typed, box))
+    }
+
+    @Test
     fun `the attention notification stands for the questions of a VPS whose list is not on the screen`() {
         val list = Question(DeployOwner.questionId(3), QuestionPlace.Server, "Проверка «Хельсинки» готова")
         val result = Question(DeployOwner.questionId(5), QuestionPlace.Server, "Установлено: CSQTT 2.6.0")
@@ -506,6 +622,10 @@ class DeployRunsTest {
         // and a server of ours outside Docker says none of it
         val plain = InstanceViews.of(oursOld, 3, host, emptyList()).single()
         assertFalse(Confirmations.of(oursOld, plain, Action.UPDATE, 0, host)!!.will.any { "Docker" in it || "образ" in it })
+        // the runs that put a core on the box say where it comes from (2.6.1 item 13); a restart puts none
+        assertEquals("Сервер скачает ядро CSQTT 2.6.0 с github.com, а если не сможет — оно уйдёт на сервер отсюда",
+            Confirmations.of(oursOld, plain, Action.UPDATE, 0, host)!!.will.last())
+        assertTrue(Confirmations.of(oursOld, plain, Action.RESTART, 0, host)!!.will.none { "ядро" in it })
     }
 
     @Test

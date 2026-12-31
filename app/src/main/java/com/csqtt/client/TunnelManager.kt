@@ -21,6 +21,7 @@ import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.io.File
@@ -133,10 +134,35 @@ internal fun serverWordKey(lineTrim: String): String? = when {
 }
 
 /**
+ * «Логи»'s key of the core's two lines on «С сервера» through the network's DNS (card p3-dns-question; dns_ask.rs): that it is
+ * asked ([LogFilter]'s heartbeat, «Подробные» alone), and that the server's answer came that way; null for any other line.
+ */
+internal fun serverDnsKey(lineTrim: String): String? = when {
+    lineTrim.startsWith("[С СЕРВЕРА] Прямого ответа нет") -> "server_dns_ask"
+    lineTrim.startsWith("[С СЕРВЕРА] Ответ сервера пришёл через DNS") -> "server_dns"
+    else -> null
+}
+
+/** How the core's two lines on packets its downlink queue let go begin (item 24 of 2.6.1; dispatcher.rs, eviction_line). */
+internal const val CORE_DOWNLINK_BURST = "[ПРИЁМ] Данные пришли быстрее"
+internal const val CORE_DOWNLINK_COUNT = "[ПРИЁМ] Вытеснено пакетов из очереди"
+
+/**
+ * «Логи»'s key of the core's line on a downlink burst the phone did not take at once — said once a run, no fault — or of
+ * the count of such packets ([LogFilter]'s heartbeat, «Подробные» alone); null for any other line.
+ */
+internal fun downlinkRecordKey(lineTrim: String): String? = when {
+    lineTrim.startsWith(CORE_DOWNLINK_BURST) -> "downlink_burst"
+    lineTrim.startsWith(CORE_DOWNLINK_COUNT) -> "downlink_evicted"
+    else -> null
+}
+
+/**
  * Card p3-server-gone (plan §2.6): «Логи»'s record of the core's line on the run's wait for its server — its key and whether
  * it is a fault — or null: the wait's start (a roll call or a start nothing answered: a fault; the server's own notice: none),
- * its end, and a roll call that heard neither the server nor VK. The core's lines on its tries and roll calls are not
- * recorded; a failed try's DTLS line is, as any stream's, under its `dtls_err_N` key (review B's F5).
+ * its end, a roll call that heard neither the server nor VK, and one that found the streams' connections dead while a new one
+ * passes (card p3-silent-path). The core's lines on its tries and roll calls are not
+ * recorded; a failed try's DTLS line is, as any stream's (review B's F5; [HandshakeRetries]).
  */
 internal fun serverWaitRecord(lineTrim: String): Pair<String, Boolean>? = when {
     !lineTrim.startsWith("[СЕРВЕР] ") -> null
@@ -145,13 +171,31 @@ internal fun serverWaitRecord(lineTrim: String): Pair<String, Boolean>? = when {
     lineTrim.endsWith("— ожидание сервера") -> "server_wait" to true
     lineTrim.startsWith("[СЕРВЕР] Сервер снова отвечает") -> "server_back" to false
     lineTrim.startsWith("[СЕРВЕР] Не отвечают ни сервер, ни VK") -> "server_no_answer" to false
+    lineTrim.startsWith("[СЕРВЕР] Прежние подключения к VK молчат") -> "server_dead_way" to false
     else -> null
 }
+
+/** Card p3-core-words: «Логи»'s record of words of the server that came and could not be read. */
+internal fun unreadLine(event: TunnelEventParser.Event.Unread): String = when (event.kind) {
+    "ROUTING" -> "[СЕРВЕР] Правила маршрутизации от сервера не прочитаны: действуют прежние"
+    "HASHES" -> "[СЕРВЕР] Настройки от сервера не прочитаны: действуют прежние"
+    "NOTICES" -> "[СЕРВЕР] Сообщения сервера не прочитаны"
+    else -> "[СЕРВЕР] Логины от сервера не прочитаны"
+} + " (${event.why})"
 
 /** A DNS pair by its provider's name ([DnsProviders], the one table); any other pair is the user's own. */
 internal fun dnsProfileName(dns: String): String = DnsProviders.of(dns)?.name ?: "Пользовательский DNS"
 
-internal fun withoutLogStickers(message: String): String = message
+/**
+ * The core's mark on a refusal («FATAL_AUTH: …», a worker's «AUTH_RETRY: …» copy of it): the core, this app's reading of its
+ * lines and csq-socks go by it, and no screen shows it (the operator, 2026-12-25).
+ */
+private val CORE_MARK = Regex("\\b(?:FATAL_[A-Z_]+|(?:AUTH|PROTOCOL)_RETRY):\\s*")
+
+internal fun withoutCoreMarks(text: String): String = text.replace(CORE_MARK, "")
+
+/** Every record of «Логи» and every cause of a stop passes here before it is kept: without stickers and the core's marks. */
+internal fun withoutLogStickers(message: String): String = withoutCoreMarks(message)
     .replace(LOG_STICKERS) { symbol ->
         symbol.value.takeIf { it == "✓" || it == "✗" }.orEmpty()
     }
@@ -168,6 +212,8 @@ internal fun coreBaseCommand(
     params: TunnelParams,
     totalWorkers: Int,
     effectiveAuthMode: String,
+    /** «Раздать VPN» (card p3-share-helper): the core waits for a shared network on this socket. */
+    shareSocket: String? = null,
 ): List<String> = buildList {
     addAll(
         listOf(
@@ -182,9 +228,11 @@ internal fun coreBaseCommand(
     addAll(
         listOf(
             "-listen", "${CsqttConstants.Network.LOCAL_LISTEN_HOST}:${params.port}",
-            "-tun-uds", "csqtt_tun_uds",
         )
     )
+    if (params.proxy == null) addAll(listOf("-tun-uds", "csqtt_tun_uds")) else add("-proxy")
+    // guests are handed to the VPN interface, which a proxy has none of
+    shareSocket?.takeIf { params.proxy == null }?.let { addAll(listOf("-share-uds", it)) }
     add("-vk-hash-mode")
     add(params.vkHashMode)
     if (params.fingerprint.isNotEmpty()) {
@@ -203,6 +251,8 @@ internal fun coreBaseCommand(
     add("-srtp-mode")
     add(params.srtpMode)
     if (params.serverBinds) add("-require-bind")
+    // card p3-from-server-start: «Свой звонок» only because «С сервера» got no logins — the server's push is kept for the next start
+    if (params.serverFallback) add("-keep-server-logins")
     if (params.customTurnIps.isNotBlank()) {
         add("-custom-turn-ips")
         add(params.customTurnIps)
@@ -221,7 +271,7 @@ internal fun coreBaseCommand(
     if (effectiveAuthMode == CsqttConstants.VkAuth.MODE_ACCOUNT) {
         add("-streams-per-hash")
         // a Teams run's account, if VK refuses the guest, takes 3 a VK link (D23: «Динамически»'s, as a new profile's)
-        add((if (coreTeamsRun(params)) CsqttConstants.Tunnel.STREAMS_PER_HASH_DYNAMIC_TOP else PerHashStreams.perLink(params.streamsPerHash)).toString())
+        add(PerHashStreams.perLink(corePerLink(params)).toString())
     }
     if (params.generationId > 0) {
         add("-gen")
@@ -322,6 +372,17 @@ internal fun runStartsOnDion(params: TunnelParams, switched: Boolean): Boolean =
     if (params.vkHashMode == CsqttConstants.VkAutoHash.MODE_SERVER) loginsOnDion(params.serverLogins) else coreOnDion(params, switched)
 
 /**
+ * A start of a profile on the way [access] gets its access from Dion, by what the profile holds — [runStartsOnDion]'s answer
+ * before the run has its parameters (csqtt 2.6.1 item 16: until then a Dion profile's start said «Получение доступа VK…»).
+ * [held]: what the start would hold; [serverOnDion]: the logins the phone keeps of its server are Dion's ([loginsOnDion]), for
+ * «С сервера». [SettingsStore.startsOnDion] reads both.
+ */
+internal fun profileStartsOnDion(access: VkAccess, identity: VkIdentity, held: Held, serverOnDion: Boolean): Boolean = when (access) {
+    VkAccess.Server -> serverOnDion
+    else -> held.dionMain(identity)
+}
+
+/**
  * The server's logins (shared/turn_logins.rs `Logins`) are Dion's: the first group's first login says `k: "d"`. None, or
  * unreadable: not Dion — VK is the server's own calls' default.
  */
@@ -332,31 +393,59 @@ internal fun loginsOnDion(json: String): Boolean = runCatching {
 /** shared/turn_logins.rs `KIND_DION`. */
 private const val LOGIN_KIND_DION = "d"
 
+/** A «По ссылкам» run that enters as the account: the core counts its streams per VK link, every other way's in all. */
+internal fun coreByLinks(params: TunnelParams): Boolean = coreAuthMode(params) == CsqttConstants.VkAuth.MODE_ACCOUNT && !coreTeamsRun(params)
+
+private fun vkLinks(params: TunnelParams): Int = coreHashes(params).count(CallLinks::isVk).coerceAtLeast(1)
+
+/** The streams a VK link gets when the account joins it, 0 — «Динамически»: the owner's total over the links, or the user's own count. */
+internal fun corePerLink(params: TunnelParams): Int = when {
+    params.ownerStreams != null -> OwnerStreams.perLink(params.ownerStreams, vkLinks(params))
+    coreTeamsRun(params) -> CsqttConstants.Tunnel.STREAMS_PER_HASH_DYNAMIC_TOP
+    else -> params.streamsPerHash
+}
+
+/**
+ * The links the core is given: [coreHashes], less the VK links past the owner's total (card p3-controls-app) — each link
+ * takes one stream at the least, so five links would run more than an owner's three.
+ */
+internal fun runLinks(params: TunnelParams): List<String> {
+    val all = coreHashes(params)
+    val total = params.ownerStreams?.takeIf { coreAuthMode(params) == CsqttConstants.VkAuth.MODE_ACCOUNT } ?: return all
+    val vk = all.filter(CallLinks::isVk)
+    val left = vk.drop(OwnerStreams.links(total, vk.size)).toSet()
+    return all.filterNot { it in left }
+}
+
 /**
  * The streams a run's core is asked for (`-n`): what its command line carries and what «Логи» say the run started with.
  * «По хешам» by account: «Потоки на хеш» on every hash the core takes (it makes the total itself, rust-client run_streams).
  */
-internal fun coreStreams(params: TunnelParams, hashes: List<String> = coreHashes(params)): Int =
-    if (coreAuthMode(params) == CsqttConstants.VkAuth.MODE_ACCOUNT && !coreTeamsRun(params)) {
-        PerHashStreams.perLink(params.streamsPerHash) * hashes.size.coerceIn(1, CsqttConstants.Tunnel.CORE_VK_HASHES)
-    } else if (WorkerCountPolicy.dynamic(params.workersPerHash)) {
+internal fun coreStreams(params: TunnelParams, hashes: List<String> = runLinks(params)): Int {
+    val owner = params.ownerStreams?.takeUnless(WorkerCountPolicy::dynamic)
+    return when {
+        // exactly the owner's: the tens are the user's slider's (rust-client `run_streams` takes any count of 3–100)
+        owner != null -> if (coreByLinks(params)) OwnerStreams.onLinks(owner, vkLinks(params)) else OwnerStreams.capped(owner, WorkerCountPolicy.maximum(true))
+        coreByLinks(params) -> PerHashStreams.perLink(corePerLink(params)) * hashes.size.coerceIn(1, CsqttConstants.Tunnel.CORE_VK_HASHES)
         // review F8: a subscription node's power below the top is its top
-        minOf(params.dynamicTop, CsqttConstants.Tunnel.DYNAMIC_TOP)
-    } else {
-        WorkerCountPolicy.normalizeForHashValues(
+        coreDynamic(params) -> minOf(params.dynamicTop, CsqttConstants.Tunnel.DYNAMIC_TOP)
+        else -> WorkerCountPolicy.normalizeForHashValues(
             params.workersPerHash,
             hashes,
             params.allowHashRedistribution || params.vkHashMode == CsqttConstants.VkAutoHash.MODE_AUTO_JS ||
                 params.vkHashMode == CsqttConstants.VkAutoHash.MODE_SERVER,
         )
     }
+}
 
 /**
  * Whether the run's core is started «Динамически» (card p3-dynamic-streams): the slider of its way holds 0 — «Потоки на
  * ссылку» under «По ссылкам», «Потоки» under every other way.
  */
 internal fun coreDynamic(params: TunnelParams): Boolean =
-    if (coreAuthMode(params) == CsqttConstants.VkAuth.MODE_ACCOUNT && !coreTeamsRun(params)) {
+    if (params.ownerStreams != null) {
+        params.ownerStreams == CsqttConstants.Tunnel.DYNAMIC_STREAMS
+    } else if (coreByLinks(params)) {
         params.streamsPerHash == PerHashStreams.DYNAMIC
     } else {
         WorkerCountPolicy.dynamic(params.workersPerHash)
@@ -379,10 +468,11 @@ internal fun onTheAccount(params: TunnelParams): TunnelParams = if (coreTeamsRun
 }
 
 /** The core's secrets, for its environment (the core reads CSQTT_PASSWORD, CSQTT_VK_HASHES and, B6, CSQTT_DEVICE_KEY). */
-internal fun coreSecretEnv(password: String, hashes: List<String>, deviceKey: String = ""): Map<String, String> = buildMap {
+internal fun coreSecretEnv(password: String, hashes: List<String>, deviceKey: String = "", proxyPassword: String = ""): Map<String, String> = buildMap {
     if (password.isNotEmpty()) put("CSQTT_PASSWORD", password)
     if (hashes.isNotEmpty()) put(CsqttConstants.Tunnel.VK_HASHES_ENV, hashes.joinToString(","))
     if (deviceKey.isNotEmpty()) put(CsqttConstants.Tunnel.DEVICE_KEY_ENV, deviceKey)
+    if (proxyPassword.isNotEmpty()) put(CsqttConstants.Tunnel.PROXY_PASSWORD_ENV, proxyPassword)
 }
 
 /**
@@ -495,7 +585,11 @@ object TunnelManager {
     ) {
         val inputLock = Any()
         val readyWorkers = mutableSetOf<Int>()
+
+        /** Moves each time the stream of worker ≤ 1 comes up or ends: the wait of [onFirstStreamUp] is of one life of it. */
+        val firstStreamLife = AtomicLong()
         val dtlsWorkers = mutableSetOf<Int>()
+        val handshakeRetries = HandshakeRetries()
         // the hashes of this process reported dead (CALL_UNAVAILABLE), in every mode (B5h1 review F1)
         val unavailableHashes = mutableSetOf<String>()
         // card p3-dion: the run went on with the reserve provider (a PROVIDER event): a later PROVIDERS_REFUSED is both refusing
@@ -542,7 +636,7 @@ object TunnelManager {
     private var startSwitched = false
 
     private fun publishStartOnDion() {
-        startOnDion.value = currentParams?.let { runStartsOnDion(it, startSwitched) } ?: false
+        startOnDion.value = currentParams?.let { runStartsOnDion(it, startSwitched) }
     }
 
     // Card p3-apply-bar: what the run's start read of its profile (RunRead), beside the parameters made from it. Set
@@ -567,6 +661,39 @@ object TunnelManager {
     /** «Переподключить» was tapped and the run has not yet started again on what the store holds (reconnectRun). */
     internal val reconnecting = MutableStateFlow(false)
 
+    /** The run is one of «Только прокси» (card p3-proxy-run): the phone's VPN is another app's. */
+    internal val proxyRun: Boolean get() = currentParams?.proxy != null
+
+    /** The run's front end for the screens, set with the run ([installRun]); null with no run. */
+    internal val front = MutableStateFlow<RunFront?>(null)
+
+    @Volatile
+    private var proxyStored = false
+
+    /** What the screens, the tile and the widget show as «Прокси»: the run's own mode, with no run the stored switch. */
+    internal val proxyShown = MutableStateFlow(false)
+
+    private fun publishFront() {
+        proxyShown.value = front.value?.let { it.proxy != null } ?: proxyStored
+    }
+
+    internal val proxyNews = MutableStateFlow<ProxyNews?>(null)
+
+    /** Another app logged in to the port in this run: «Ждёт другое приложение» is over. */
+    internal val proxyClient = MutableStateFlow(false)
+
+    /** A VPN run is being replaced by one of «Только прокси»: the other app may take the VPN before the core is replaced. */
+    @Volatile
+    private var proxyNext = false
+
+    /** What a switch under way read of the mode, until its run is installed or the switch is given up. */
+    internal fun switchesTo(proxy: ProxyAccess?) {
+        proxyNext = proxy != null
+    }
+
+    /** What TunVpnService says is about a run that is over: another app has the VPN, or is about to. */
+    private val interfaceIsGone: Boolean get() = proxyRun || proxyNext
+
     /**
      * A run's record and parameters take the place of whatever was there — a start, a switch — or go with the run
      * (nulls). A reconnect that was asked for has its run by then, or has none to wait for: the bar's waiting ends
@@ -576,6 +703,10 @@ object TunnelManager {
         currentRead = read
         startSwitched = false
         currentParams = params
+        front.value = params?.let { RunFront(it.proxy) }
+        proxyClient.value = false
+        publishFront()
+        proxyNext = false
         reconnecting.value = false
         serverFallbackOn.value = params?.serverFallback == true
         if (params?.serverFallback != true) serverFallbackCode.value = ""
@@ -646,6 +777,12 @@ object TunnelManager {
     private val networkPaused = MutableStateFlow(false)
     /** The service waits for a network VK answers on, before the process starts. */
     internal val awaitingNetwork = MutableStateFlow(false)
+
+    /** «Только прокси»: why a run waits although the phone has a network (OTHER_VPN, BLOCKED; [ProxyWait]); null otherwise. */
+    internal val waitsFor = MutableStateFlow<PhysicalNetworkPauseReason?>(null)
+
+    /** [waitsFor] as every surface says it: null while the phone has no network at all, where «Ожидание сети» is the truth. */
+    internal val waitSaid = MutableStateFlow<PhysicalNetworkPauseReason?>(null)
     private val serverSilent = MutableStateFlow(false)
     /**
      * Card p3-server-gone: the core waits for its server (STATS `waiting`): «Ожидание сервера», and a stream count of zero
@@ -680,9 +817,10 @@ object TunnelManager {
     /**
      * Card p3-ping-light (PL-9, the operator 2026-12-15): the run's access is Dion's, so the line under «Подключение…» names
      * Dion. Set from the run's parameters ([runStartsOnDion]) as they are set, at each new process, and at the core's move
-     * to the other provider (`PROVIDER`).
+     * to the other provider (`PROVIDER`). Null while no run has its parameters — a start still being prepared too: the
+     * profile says it then ([profileStartsOnDion]).
      */
-    internal val startOnDion = MutableStateFlow(false)
+    internal val startOnDion = MutableStateFlow<Boolean?>(null)
     /** This process sent its TUNCONF: of a start, only the VPN interface is left. */
     internal val tunconfHere: StateFlow<Boolean> = tunconfThisProcess
     /** P3 §1.9: at rest, where a stream count is no news. */
@@ -892,7 +1030,8 @@ object TunnelManager {
         val recorded = fatal.cause ?: return
         failure.value = recorded
         val appContext = context?.applicationContext ?: return
-        scope.launch(stopCauseWriter) { runCatching { SettingsStore(appContext).saveLastStopCause(recorded) } }
+        val profile = sourceProfile
+        scope.launch(stopCauseWriter) { runCatching { SettingsStore(appContext).saveLastStopCause(recorded, profile) } }
         if (StopCause.announces(MainActivity.isForeground)) StopNotice.post(appContext, recorded, silent, runName())
     }
 
@@ -1033,7 +1172,16 @@ object TunnelManager {
         }
     }
 
+    /** «Только прокси»: the port listens, as the interface is up in the VPN mode. */
+    private fun onProxyListening() {
+        vpnReady.value = true
+        markConnectedIfReady()
+        lastTunnelDiagnostic.value = ""
+        activeScope.launch { activeSettingsStore?.clearTunnelDiagnostic() }
+    }
+
     fun onVpnInterfaceReady(dns: String? = null, builtRule: ServerRoutingRule? = activeServerRoutingRule.value) {
+        if (interfaceIsGone) return
         vpnReady.value = true
         markConnectedIfReady()
         lastTunnelDiagnostic.value = ""
@@ -1054,6 +1202,7 @@ object TunnelManager {
     }
 
     fun onRoutingUpdated(builtRule: ServerRoutingRule? = activeServerRoutingRule.value) {
+        if (interfaceIsGone) return
         vpnReady.value = true
         lastTunnelDiagnostic.value = ""
         activeScope.launch { activeSettingsStore?.clearTunnelDiagnostic() }
@@ -1078,6 +1227,8 @@ object TunnelManager {
     }
 
     fun onVpnInterfaceStopped() {
+        // the proxy may listen already when the interface before it says that it closed
+        if (proxyRun) return
         vpnReady.value = false
     }
 
@@ -1096,6 +1247,7 @@ object TunnelManager {
     }
 
     internal fun onVpnRecoverableFailure(message: String, kind: VpnFailureKind) {
+        if (interfaceIsGone) return
         if (!VpnRecoveryPolicy.keepsTunnelRequested(kind)) {
             onVpnTerminalFailure(message, kind)
             return
@@ -1117,6 +1269,7 @@ object TunnelManager {
         message: String,
         kind: VpnFailureKind = VpnFailureKind.TunEstablishFailed,
     ) {
+        if (interfaceIsGone) return
         vpnReady.value = false
         val diagnostic = VpnRecoveryPolicy.message(kind, message)
         recordTunnelDiagnostic(kind.code, diagnostic)
@@ -1138,8 +1291,10 @@ object TunnelManager {
         val message = when (reason) {
             PhysicalNetworkPauseReason.AIRPLANE_MODE -> "[NET] Режим полёта · ожидание"
             PhysicalNetworkPauseReason.OFFLINE -> "[NET] Сеть отключена · ожидание"
+            // said when the wait for it began (TunnelService.holdForOtherVpn)
+            PhysicalNetworkPauseReason.OTHER_VPN, PhysicalNetworkPauseReason.BLOCKED -> null
         }
-        updateLog("network_pause", message, 2, false, LogLevel.NET)
+        message?.let { updateLog("network_pause", it, 2, false, LogLevel.NET) }
         val identity = processIdentity ?: return
         activeScope.launch {
             if (pausedForNoNetwork.isPaused()) {
@@ -1217,27 +1372,16 @@ object TunnelManager {
                     if (event.worker != 0) readyAhead.update { it + 1 }
                 }
                 armServerSilence(identity)
+                if (event.worker <= 1) onFirstStreamUp(identity, identity.firstStreamLife)
                 if (event.worker == 0 || identity.readyWorkers.add(event.worker)) {
                     updateProcessLog(identity, "ready", "[ВОРКЕР] Поток готов ✓", 20, false, LogLevel.OK)
                 }
             }
+            is TunnelEventParser.Event.Down -> if (event.worker <= 1) identity.firstStreamLife.incrementAndGet()
             is TunnelEventParser.Event.Dtls -> {
                 if (isCurrent(identity)) {
-                    val suffix = event.message.trim()
-                    val isError = suffix.contains("не состоялось") || suffix.contains("ошибка", ignoreCase = true)
-                    val level = if (isError) LogLevel.ERR else LogLevel.OK
-                    if (isError) {
-                        val message = "[DTLS] Поток ${event.worker}: $suffix"
-                        updateProcessLog(identity, "dtls_err_${event.worker}", message, 30, true, level)
-                    } else {
-                        val message = if (suffix.contains("завершено")) {
-                            "[DTLS] Рукопожатие завершено, ключи SRTP установлены ✓"
-                        } else if (suffix.isNotEmpty()) {
-                            "[DTLS] $suffix"
-                        } else {
-                            "[DTLS] Рукопожатие выполняется"
-                        }
-                        updateProcessLog(identity, "dtls_status", message, 30, false, LogLevel.OK)
+                    for (record in identity.handshakeRetries.records(event.worker, event.message.trim())) {
+                        updateProcessLog(identity, record.key, record.message, 30, record.isError, record.level)
                     }
                 }
             }
@@ -1291,7 +1435,7 @@ object TunnelManager {
             is TunnelEventParser.Event.ServerLogins -> {
                 // «С сервера» (D5b): kept for the next start of this server and password; never in «Логи»
                 val params = currentParams
-                if (params != null && params.vkHashMode == CsqttConstants.VkAutoHash.MODE_SERVER) {
+                if (params != null && keepsServerLogins(params)) {
                     // the run's own restarts (a network swap, a crash restart) start from these, not from the ones the
                     // run started with (the review's F1): a swap onto a whitelist network then needs nothing but VK's relays
                     currentParams = params.copy(serverLogins = event.json)
@@ -1304,9 +1448,12 @@ object TunnelManager {
                 }
             }
             is TunnelEventParser.Event.Hashes -> {
-                // an owner's run gets its own hashes back (the main password's set): neither masked nor stored (review F3)
                 val link = sourceLink
-                if (link != null) {
+                setSaid = Said(identity, identity.firstStreamLife.get())
+                noteClientSet(event.set)
+                noteDnsWord(event.noDns)
+                // an owner's run gets its own hashes back (the main password's set): neither masked nor stored (review F3)
+                if (link != null && event.hashes.isNotEmpty()) {
                     // masked in every later line, like the link's; stored for the next connect, a recovery restart included
                     ownerHashes = (ownerHashes + event.hashes).distinct()
                     // the push is the server's whole current set (card p3-teams-links, A2): «Логи» number by it from here
@@ -1349,9 +1496,19 @@ object TunnelManager {
                     }
                 }
             }
+            is TunnelEventParser.Event.Unread -> {
+                updateProcessLog(identity, "server_unread_${event.kind}", unreadLine(event), 40, true)
+                val life = identity.firstStreamLife.get()
+                when (event.kind) {
+                    "ROUTING" -> onRoutingUnread(identity, life)
+                    // the settings held stay: the wait of the first stream takes them back from a silent server only
+                    "HASHES" -> setSaid = Said(identity, life)
+                }
+            }
             is TunnelEventParser.Event.Routing -> {
                 val routingJsonStr = event.routing.trim()
                 if (routingJsonStr.isNotEmpty()) {
+                    val life = identity.firstStreamLife.get()
                     activeScope.launch(Dispatchers.Main) {
                         if (!isCurrent(identity)) return@launch
                         val rule = parseServerRoutingRuleJson(routingJsonStr)
@@ -1360,7 +1517,7 @@ object TunnelManager {
                             return@launch
                         }
                         val (clientIp, dns) = tunconfAddresses()
-                        onRoutingPush(identity, routingJsonStr, rule, clientIp, dns)
+                        onRoutingPush(identity, life, routingJsonStr, rule, clientIp, dns)
                     }
                 }
             }
@@ -1368,6 +1525,17 @@ object TunnelManager {
                 handleServerAssignedWorkers(event.workers, identity)
             }
             is TunnelEventParser.Event.Identity -> noteVkIdentity(event, identity)
+            is TunnelEventParser.Event.Dial -> TunnelDial.answered(event)
+            is TunnelEventParser.Event.Proxy -> currentParams?.proxy?.takeIf { isCurrent(identity) }?.let { proxy ->
+                when {
+                    event.client -> {
+                        proxyClient.value = true
+                        if (proxyNews.value?.access == proxy) proxyNews.value = null
+                    }
+                    event.error == null -> onProxyListening()
+                    else -> handleCriticalError(StopCause.proxyPort(event.error, proxy.port), identity)
+                }
+            }
             is TunnelEventParser.Event.Provider -> {
                 identity.providerSwitched = true
                 if (processIdentity === identity) {
@@ -1640,7 +1808,7 @@ object TunnelManager {
         // routing of the tunnel's start, so what is in force now is sent again (review B1, M-57). The rule itself comes
         // in a ROUTING message of its own (rust-server protocol.rs: worker ≤ 1, after the GETCONF answer); a line that
         // carries one is an older server's
-        onConnectLine(identity, routingJson, newServerRule, clientIp, dns)
+        onConnectLine(identity, identity.firstStreamLife.get(), routingJson, newServerRule, clientIp, dns)
 
         activeContext()?.let { ctx ->
             lastVpnStartAttemptMs = SystemClock.elapsedRealtime()
@@ -1660,8 +1828,41 @@ object TunnelManager {
         }
     }
 
-    private fun startTunVpnService(context: Context, intent: Intent) {
-        context.startService(intent)
+    private fun startTunVpnService(context: Context, intent: Intent) = ProxyMode.open(
+        currentParams?.proxy,
+        proxyNext,
+        configured = tunconfThisProcess.value,
+        tellCore = { tellProxy(context, it, intent.getStringExtra("client_ip").orEmpty(), intent.getStringExtra("dns").orEmpty()) },
+        startVpn = { context.startService(intent) },
+    )
+
+    /** One line at a time, each made of the store as it is then: the last one sent is the newest. */
+    private val proxyLines = Mutex()
+
+    private fun tellProxy(context: Context, proxy: ProxyAccess, clientIp: String, dns: String) {
+        val identity = processIdentity ?: return
+        activeScope.launch {
+            proxyLines.withLock {
+                val settings = SettingsStore(context, ProfileScope.Run).vpnSettings.first()
+                val resolvers = ProxyMode.resolvers(clientIp, dns, activeServerRoutingRule.value, settings)
+                writeProcessCommand(identity, ProxyMode.command(proxy.port, resolvers), "proxy_command_error")
+            }
+        }
+    }
+
+    /** «Только прокси» begins: the phone's VPN is left to the other app, and with it «Раздать VPN», which hands guests to ours. */
+    private fun leaveVpn(context: Context) {
+        vpnReady.value = false
+        ShareManager.off()
+        if (TunVpnService.instance != null) stopVpnInterface(context, processIdentity?.generation)
+    }
+
+    private fun stopVpnInterface(context: Context, generation: Long?) {
+        val stopIntent = Intent(context, TunVpnService::class.java).apply {
+            action = "STOP"
+            stampVpnIntent(this, generation ?: -1L)
+        }
+        try { context.startService(stopIntent) } catch (_: Exception) {}
     }
 
     private const val EXTRA_VPN_GENERATION = "vpn_generation"
@@ -1836,7 +2037,16 @@ object TunnelManager {
             SettingsStore(appContext, ProfileScope.Run).routingOwn.collect { own -> withContext(Dispatchers.Main) { chooseOwnRules(own) } }
         }
         scope.launch {
-            connectionState.map { it.label }.distinctUntilChanged().collect {
+            SettingsStore(appContext, ProfileScope.Run).forcedAdditions.collect { added -> withContext(Dispatchers.Main) { useForcedAdditions(added) } }
+        }
+        scope.launch {
+            SettingsStore(appContext).proxyMode.collect { on ->
+                proxyStored = on
+                publishFront()
+            }
+        }
+        scope.launch {
+            combine(connectionState, proxyShown, waitSaid) { state, proxy, reason -> Triple(state.label, proxy, ProxyWait.of(state, reason)) }.distinctUntilChanged().collect {
                 try {
                     VpnWidgetProvider.updateAllWidgets(appContext)
                     android.service.quicksettings.TileService.requestListeningState(
@@ -2006,6 +2216,7 @@ object TunnelManager {
                     // a newer command took this switch's place (the run's own restart, a stop, another switch): the
                     // reconnect that asked for it is not made by it, and the bar does not wait for it
                     reconnecting.value = false
+                    proxyNext = false
                     return@withLock
                 }
                 val appContext = context.applicationContext
@@ -2068,6 +2279,9 @@ object TunnelManager {
         stopping.value = false
         starting.value = false
         activeWorkers.value = 0
+        // no run is left whose mode the screens would show; the service's own end comes up to a minute later
+        front.value = null
+        publishFront()
     }
 
     // B6: this install's device key, read once a process at its first start (a key that cannot be read leaves the core
@@ -2099,7 +2313,14 @@ object TunnelManager {
             processIdentity = null
             nativeProcessPid = null
         }
-        val hashList = coreHashes(params)
+        if (params.proxy != null) {
+            leaveVpn(context)
+            if (params.proxy.password.isEmpty()) {
+                failStartLocked("proxy_password_error", "Ошибка: ${StopCause.PROXY_PASSWORD}")
+                return
+            }
+        }
+        val hashList = runLinks(params)
 
         val jsHashMode = params.vkHashMode == CsqttConstants.VkAutoHash.MODE_AUTO_JS
         // «С сервера»: no hashes and no account — the server's logins, kept or asked for by the core
@@ -2124,7 +2345,11 @@ object TunnelManager {
         }
 
         val totalWorkers = coreStreams(params, hashList)
-        val cmd = coreBaseCommand(binaryPath, params, totalWorkers, effectiveAuthMode).toMutableList()
+        val cmd = coreBaseCommand(
+            binaryPath, params, totalWorkers, effectiveAuthMode, ShareLink.SOCKET.takeIf { ShareManager.supported },
+        ).toMutableList()
+        // card p3-dns-question: whom the core asks when the server does not answer directly
+        if (serverRun) NetworkDns.now(context)?.let { cmd.addAll(listOf("-network-dns", it)) }
         val isDomainRoutingActive = params.domainRoutingEnabled || params.templateDomains || params.directDomains.isNotBlank()
         if (isDomainRoutingActive) {
             cmd.add("--domain-routing")
@@ -2163,8 +2388,9 @@ object TunnelManager {
         pb.redirectErrorStream(true)
         pb.environment()["LD_LIBRARY_PATH"] = context.applicationInfo.nativeLibraryDir
         pb.environment()[CsqttConstants.Tunnel.PROCESS_ENV_EVENTS] = "1"
+        pb.environment()[CsqttConstants.Tunnel.PROCESS_ENV_OWNER_CONTROLS] = "1"
         pb.environment()["RAYON_NUM_THREADS"] = "2"
-        pb.environment().putAll(coreSecretEnv(params.connectionPassword, hashList, deviceKey))
+        pb.environment().putAll(coreSecretEnv(params.connectionPassword, hashList, deviceKey, params.proxy?.password.orEmpty()))
         pb.environment().putAll(coreLocaleEnv(android.os.LocaleList.getDefault().toLanguageTags()))
 
         val ticket = lifecycleState.reserveProcess(epoch, process == null)
@@ -2236,14 +2462,26 @@ object TunnelManager {
         resetWorkerRecoveryState()
         startLogReader(identity)
         scheduleStartupDiagnostic(identity)
+        if (waitsFor.value != null) {
+            activeScope.launch {
+                ProxyMode.startPaused(waits = { waitsFor.value != null }, gate = pausedForNoNetwork) { command ->
+                    syncNetworkPaused()
+                    writeProcessCommand(identity, command, "network_pause_command_error")
+                }
+            }
+        }
         // A1: a core starts with its rest traffic off; one started while the receiver said «on» is told so at once
         if (screenWord.atStart() != null) activeScope.launch { tellScreen(identity) }
+        // «Раздать VPN»: the shared network goes over before the VPN's own, or the answers to its guests would reach the
+        // phone's kernel, which resets their connections
+        val shared = if (params.proxy == null) ShareManager.coreStarted() else null
         config.value
             ?.trim()
             ?.takeIf { it.startsWith("TUNCONF:") }
             ?.let { retainedConfig ->
                 activeScope.launch {
                     delay(250L)
+                    shared?.let { kotlinx.coroutines.withTimeoutOrNull(1_000L) { it.join() } }
                     if (isCurrent(identity)) ensureVpnStarted(retainedConfig, identity, reason = "startup")
                 }
             }
@@ -2253,6 +2491,8 @@ object TunnelManager {
         activeScope.launch {
             delay(STARTUP_DIAGNOSTIC_MS)
             if (!isCurrent(identity) || activeWorkers.value > 0) return@launch
+            // paused because the other app's VPN is in the way: neither VK nor the server is the reason
+            if (waitsFor.value != null) return@launch
             when (identity.startupProgress.stage()) {
                 TunnelStartupStage.WAITING_FOR_CREDENTIALS -> updateProcessLog(
                     identity,
@@ -2324,6 +2564,20 @@ object TunnelManager {
                         return@forEachLine
                     }
 
+                    // card p3-dns-question: the first login asked for, and got, through the network's DNS
+                    val serverDns = serverDnsKey(lineTrim)
+                    if (serverDns != null) {
+                        updateProcessLog(identity, serverDns, lineTrim, 27, false, LogLevel.NET)
+                        return@forEachLine
+                    }
+
+                    // item 24 of 2.6.1: a download burst the phone did not take at once — never a fault
+                    val downlink = downlinkRecordKey(lineTrim)
+                    if (downlink != null) {
+                        updateProcessLog(identity, downlink, lineTrim, 27, false, LogLevel.NET)
+                        return@forEachLine
+                    }
+
                     // card p3-server-gone: the run's wait for its server, in the core's words (plan §2.6)
                     val serverWait = serverWaitRecord(lineTrim)
                     if (serverWait != null) {
@@ -2356,7 +2610,7 @@ object TunnelManager {
                         lastDiagnostic = lineTrim.take(240)
                     }
 
-                    if (TunnelLogPolicy.isInternalRecovery(lineTrim)) {
+                    if (TunnelLogPolicy.isInternalRecovery(lineTrim) || identity.handshakeRetries.covers(lineTrim)) {
                         return@forEachLine
                     }
 
@@ -2383,25 +2637,8 @@ object TunnelManager {
                         return@forEachLine
                     }
 
-                    if (lineTrim.contains("FATAL_AUTH") || lineTrim.contains("AUTH_RETRY")) {
-                        // (a refused password is StopCause.PASSWORD_REFUSED, the device limit DEVICE_LIMIT)
-                        val reason = when {
-                            lineTrim.contains("истёк") -> "Срок действия пароля истёк"
-                            lineTrim.contains("деактивирован") -> "Аккаунт деактивирован"
-                            else -> "Ошибка авторизации"
-                        }
-                        handleCriticalError(
-                            StopCause.deviceLimit(lineTrim) ?: StopCause.passwordRefused(lineTrim) ?: "\uD83D\uDD12 $reason. Воркеры остановлены.",
-                            identity,
-                        )
-                        return@forEachLine
-                    }
-
-                    if (lineTrim.contains("FATAL_PROTOCOL")) {
-                        handleCriticalError(
-                            "🔁 Клиент и сервер используют разные версии протокола. Выполните деплой из этой версии приложения. Воркеры остановлены.",
-                            identity,
-                        )
+                    if (lineTrim.contains("FATAL_AUTH") || lineTrim.contains("AUTH_RETRY") || lineTrim.contains("FATAL_PROTOCOL")) {
+                        handleCriticalError(StopCause.refused(lineTrim) ?: "Ошибка авторизации", identity)
                         return@forEachLine
                     }
 
@@ -2537,7 +2774,10 @@ object TunnelManager {
                                 text.contains("Перезапуск", true) -> "stream_probe_restart" to 59
                                 // «Динамически»'s grow and shrink (stream_demand.rs): said at every load and every quiet
                                 // minute, «Логи»'s heartbeat (card p3-b6a-logs; the operator, 2026-12-11: «Hide under «Обычные»»)
-                                text.startsWith(CORE_STREAM_LOAD) -> "stream_load" to 59
+                                text.startsWith(CORE_STREAM_LOAD) -> {
+                                    identity.handshakeRetries.streamsWanted()
+                                    "stream_load" to 59
+                                }
                                 text.startsWith(CORE_STREAM_IDLE) -> "stream_idle" to 59
                                 else -> "stream_probe_${text.take(24).hashCode()}" to 59
                             }
@@ -3089,13 +3329,8 @@ object TunnelManager {
             dispatchTunnelStop(
                 preserveWifiAutoPause = preserveWifiAutoPause,
                 notifyController = notifyController,
-                stopVpn = {
-                    val stopIntent = Intent(ctx, TunVpnService::class.java).apply {
-                        action = "STOP"
-                        stampVpnIntent(this, identity?.generation ?: -1L)
-                    }
-                    try { ctx.startService(stopIntent) } catch (_: Exception) {}
-                },
+                // a run of «Только прокси» has no interface, and none is started to be stopped
+                stopVpn = { if (!proxyRun) stopVpnInterface(ctx, identity?.generation) },
                 stopController = {
                     val stopIntent = Intent(ctx, TunnelService::class.java).apply { action = "STOP" }
                     try { ctx.startService(stopIntent) } catch (_: Exception) {}
@@ -3295,14 +3530,29 @@ object TunnelManager {
     private var sentRule: ServerRoutingRule? = null
     private var ownChosen = false
 
-    /** B5b: the core process whose rule is awaited or came ([routingSeen]); under [routingPushLock]. */
-    private var routingProcess: Any? = null
-    private var routingSeen = false
+    /** What the user added to a forced rule on the run's profile, from the one observer of it; under [routingPushLock]. */
+    private var forcedAdditions = ForcedAdditions.NONE
 
     /**
-     * How long after a core process's first connect line a server that sent no rule is taken to have none (the max
-     * review's F1): the server sends its rule only to the stream of worker ≤ 1, after that worker's connect line, and says
-     * nothing when it has none. A rule that comes later still applies, and brings the profile's choice back.
+     * Where a word of the server came last: core process [process], life [life] of its stream of worker ≤ 1 — the count of
+     * [ProcessIdentity.firstStreamLife], which moves at each start and each end, so a word ahead of its life's own start is one less.
+     */
+    private data class Said(val process: Any, val life: Long)
+
+    /** Whether it came in the life that began as [mine]. */
+    private fun Said?.within(process: Any, mine: Long) = this != null && this.process === process && life >= mine - 1
+
+    /** Card p3-controls-app: where the server last said its client settings, none fixed included ([noteClientSet]). */
+    @Volatile
+    private var setSaid: Said? = null
+
+    /** B5b: the core process whose rule is awaited or came, and where a rule last came; under [routingPushLock]. */
+    private var routingProcess: Any? = null
+    private var ruleSaid: Said? = null
+
+    /**
+     * How long after a core process's stream of worker ≤ 1 is up ([onFirstStreamUp]) a server that sent no rule is taken to
+     * have none (the max review's F1): the server sends its rule to that stream only, and says nothing when it has none. A rule that comes later still applies, and brings the profile's choice back.
      */
     @Volatile
     internal var ruleWaitMs = 30_000L
@@ -3314,34 +3564,43 @@ object TunnelManager {
     internal fun resetServerRule() = synchronized(routingPushLock) {
         sentRule = null
         routingProcess = null
-        routingSeen = false
+        ruleSaid = null
     }
 
     /**
      * B5b: a connect line of core process [process]. Its first tells the new core what is in force — the rule kept from
-     * the process before it (a network swap, a crash restart) or the own rules — and waits [ruleWaitMs] for the server's
-     * rule: none by then, the server has none. A later line of the same process — the panel's DNS or group edited, a
+     * the process before it (a network swap, a crash restart) or the own rules; the server's comes, or is taken for none, by
+     * [onFirstStreamUp]. A later line of the same process — the panel's DNS or group edited, a
      * lost interface, a retry — changes nothing of the rule. A line carrying a rule ([json], an older server's) is its push.
      */
-    private fun onConnectLine(process: Any, json: String?, rule: ServerRoutingRule?, clientIp: String, dns: String) {
+    private fun onConnectLine(process: Any, life: Long, json: String?, rule: ServerRoutingRule?, clientIp: String, dns: String) {
         if (json != null && rule != null) {
-            onRoutingPush(process, json, rule, clientIp, dns)
+            onRoutingPush(process, life, json, rule, clientIp, dns)
             return
         }
-        val first = synchronized(routingPushLock) {
-            (routingProcess !== process).also { fresh ->
-                if (fresh) {
-                    routingProcess = process
-                    routingSeen = false
-                }
-            }
-        }
+        val first = synchronized(routingPushLock) { (routingProcess !== process).also { routingProcess = process } }
         if (!first) return
         settleServerRule(newProcess = true, clientIp, dns)
+    }
+
+    /**
+     * The stream of worker ≤ 1 of core process [process] is up: the server says its rule and its client settings to that
+     * stream alone, so [ruleWaitMs] counts from here — nothing said by then: it has none (or is an older one). Counted from
+     * the first connect line, a forced rule and the owner's settings went whenever that stream was slower than the others.
+     * [life] moved meanwhile: the stream ended, and the word may have been lost with it; the wait begins anew when it is back.
+     * Each life is asked for itself ([Said.within]): the server says its rule at each, so one that says none any more has
+     * taken it away, and the user's own routing is back without a reconnect. Words lost on the way are no silence: the core
+     * says so within the wait ([onRoutingUnread], card p3-core-words).
+     */
+    private fun onFirstStreamUp(process: Any, life: AtomicLong) {
+        val mine = life.incrementAndGet()
         activeScope.launch {
             delay(ruleWaitMs)
-            val none = synchronized(routingPushLock) { routingProcess === process && !routingSeen }
-            if (none) noteServerRule(null, null, newProcess = false, clientIp, dns)
+            fun current() = synchronized(routingPushLock) { routingProcess === process && life.get() == mine }
+            if (!current()) return@launch
+            val (clientIp, dns) = tunconfAddresses()
+            noteServerRule(null, null, newProcess = false, clientIp, dns) { current() && !ruleSaid.within(process, mine) }
+            if (!setSaid.within(process, mine)) noteClientSet(null)
         }
     }
 
@@ -3349,31 +3608,117 @@ object TunnelManager {
      * B5b: the rule core process [process] passed on from its server. The first of a process it has not had a connect line
      * of yet (the core does not order the two) also tells the new core.
      */
-    private fun onRoutingPush(process: Any, json: String, rule: ServerRoutingRule, clientIp: String, dns: String) {
+    private fun onRoutingPush(process: Any, life: Long, json: String, rule: ServerRoutingRule, clientIp: String, dns: String) {
         val first = synchronized(routingPushLock) {
-            (routingProcess !== process).also { routingProcess = process; routingSeen = true }
+            (routingProcess !== process).also { routingProcess = process; ruleSaid = Said(process, life) }
         }
         noteServerRule(json, rule, newProcess = first, clientIp, dns)
     }
 
+    /**
+     * Card p3-core-words: the server of core process [process] has a rule and it could not be read — so the silence of
+     * [onFirstStreamUp] lifts nothing: the rule held stays in force, and a run that has none yet takes the one the profile
+     * stored from the server's last word. The server's own, once it is read, replaces it.
+     */
+    private fun onRoutingUnread(process: Any, life: Long) {
+        val (first, held) = synchronized(routingPushLock) {
+            val first = routingProcess !== process
+            routingProcess = process
+            ruleSaid = Said(process, life)
+            first to (sentRule != null)
+        }
+        val (clientIp, dns) = tunconfAddresses()
+        if (first) settleServerRule(newProcess = true, clientIp, dns)
+        val profile = sourceProfile
+        val ctx = observersContext ?: activeContext()
+        if (held || profile < 0 || ctx == null) return
+        activeScope.launch {
+            val stored = runCatching { SettingsStore(ctx, ProfileScope.Fixed(profile)).routesView.first().serverRule }.getOrNull() ?: return@launch
+            val taken = synchronized(routingPushLock) {
+                (routingProcess === process && sourceProfile == profile && sentRule == null).also { if (it) sentRule = stored }
+            }
+            if (taken) settleServerRule(newProcess = false, clientIp, dns)
+        }
+    }
+
     /** A connect line and a push of a stand-in core process, as the parser hands them on (device tests: no core runs). */
-    internal fun connectLineForTest(process: Any, json: String?, rule: ServerRoutingRule?) = onConnectLine(process, json, rule, "", "")
-    internal fun routingPushForTest(process: Any, json: String, rule: ServerRoutingRule) = onRoutingPush(process, json, rule, "", "")
+    internal fun connectLineForTest(process: Any, json: String?, rule: ServerRoutingRule?) = onConnectLine(process, 0L, json, rule, "", "")
+    internal fun firstStreamForTest(process: Any, life: AtomicLong) = onFirstStreamUp(process, life)
+    internal fun routingUnreadForTest(process: Any, life: Long = 0L) = onRoutingUnread(process, life)
+    internal fun routingPushForTest(process: Any, json: String, rule: ServerRoutingRule, life: Long = 0L) =
+        onRoutingPush(process, life, json, rule, "", "")
 
     /**
      * B5b (P3 plan §0 item 21): a rule the server sent — [rule], as [json] came — or none ([json] null: none came in
-     * [ruleWaitMs] after a process's first connect line). It is the run's, stored on the run's profile for the screens
+     * [ruleWaitMs] after a process's first stream was up). It is the run's, stored on the run's profile for the screens
      * (never read back by a run), and put in force unless the profile has «Свои правила»: then it is kept, not applied.
-     * [newProcess]: the first a new core process hears of routing — it is told whatever is in force.
+     * [newProcess]: the first a new core process hears of routing — it is told whatever is in force. [still]: whether it holds,
+     * asked under the lock a rule that comes at the same moment takes.
      */
-    private fun noteServerRule(json: String?, rule: ServerRoutingRule?, newProcess: Boolean, clientIp: String, dns: String) {
+    private fun noteServerRule(
+        json: String?,
+        rule: ServerRoutingRule?,
+        newProcess: Boolean,
+        clientIp: String,
+        dns: String,
+        still: () -> Boolean = { true },
+    ) {
         // the profile the arrival belongs to, not the one a later write would look up
         val profile = sourceProfile
-        synchronized(routingPushLock) { sentRule = rule }
-        if (profile >= 0) (observersContext ?: activeContext())?.let { ctx ->
-            scope.launch(ruleWrites) { runCatching { SettingsStore(ctx, ProfileScope.Fixed(profile)).saveServerRoutingRule(json) } }
+        synchronized(routingPushLock) {
+            if (!still()) return
+            sentRule = rule
+            if (profile >= 0) (observersContext ?: activeContext())?.let { ctx ->
+                scope.launch(ruleWrites) { runCatching { SettingsStore(ctx, ProfileScope.Fixed(profile)).saveServerRoutingRule(json) } }
+            }
         }
         settleServerRule(newProcess, clientIp, dns)
+    }
+
+    /**
+     * Card p3-controls-app: the client settings the run's server says its owner fixed — [set]; null: it says none. Kept on the
+     * run's profile for the next connection. The write is the server's, no change of the user's: the run's record follows it,
+     * so it raises no «Переподключить» ([RunRead.following]).
+     */
+    private fun noteClientSet(set: ClientSet?) {
+        val profile = sourceProfile
+        val link = sourceLink
+        val ctx = observersContext ?: activeContext()
+        if (profile < 0 || ctx == null) return
+        scope.launch(ruleWrites) {
+            runCatching {
+                val store = SettingsStore(ctx, ProfileScope.Fixed(profile))
+                val before = beforeSubscriptionWrite(listOf(profile)) { store.runRead() }
+                store.saveClientSet(set, link)
+                subscriptionWrote(before) { store.runRead() }
+            }
+        }
+    }
+
+    /** The owner's word on the way through DNS (card p3-dns-word), for the next «С сервера» of the run's server and password, whichever way this run is on. */
+    private fun noteDnsWord(closed: Boolean?) {
+        val params = currentParams
+        if (closed == null || params == null) return
+        // as fresh logins do: the run's own restarts start from these
+        if (params.vkHashMode == CsqttConstants.VkAutoHash.MODE_SERVER) {
+            currentParams = params.copy(serverLogins = ServerLoginsCache.withWord(params.serverLogins, closed))
+        }
+        activeContext()?.let { ctx ->
+            activeScope.launch {
+                runCatching { SettingsStore(ctx).saveServerDnsWord(params.peer, params.connectionPassword, closed) }
+            }
+        }
+    }
+
+    /** The user's additions to a forced rule on the run's profile, from the one observer of them ([initObservers]). */
+    internal fun useForcedAdditions(added: ForcedAdditions) {
+        synchronized(routingPushLock) {
+            if (forcedAdditions == added) return
+            forcedAdditions = added
+        }
+        if (!running.value) return
+        val (clientIp, dns) = tunconfAddresses()
+        settleServerRule(newProcess = false, clientIp, dns)
     }
 
     /** B5b: «Правила сервера | Свои правила» of the run's profile, from the one observer of it ([initObservers]). */
@@ -3394,7 +3739,7 @@ object TunnelManager {
     }
 
     /**
-     * What is in force — the server's rule unless «Свои правила» is chosen — computed here, under the lock, from both
+     * What is in force ([ruleInForce]: the server's rule unless «Свои правила» is chosen, a forced one always) — computed here, under the lock, from both
      * inputs, so a push and a choice that race end on the last of each. A connect line ([newProcess]) is a new core
      * process, which starts with the start's routing: it is always told — the server's line, or the own rules when no rule
      * is in force; otherwise an unchanged rule does nothing. Then, as before: the M-55 line, and the VPN made again when
@@ -3405,7 +3750,7 @@ object TunnelManager {
         val newServerRule: ServerRoutingRule?
         synchronized(routingPushLock) {
             previousRule = activeServerRoutingRule.value
-            newServerRule = sentRule.takeUnless { ownChosen }
+            newServerRule = ruleInForce(sentRule, ownChosen, forcedAdditions)
             if (newServerRule == previousRule && !newProcess) return
             activeServerRoutingRule.value = newServerRule
             serverRoutingActive.value = (newServerRule != null)
@@ -3536,6 +3881,12 @@ object TunnelManager {
         writeProcessCommand(identity, "CAPTCHA_RESULT|$result", "captcha_write_err")
     }
 
+    /** Card p3-ssh-via-vpn: [command] to the core of a connected VPN (at rest too); false when none is connected. */
+    internal fun askConnected(command: String): Boolean {
+        val identity = processIdentity ?: return false
+        return currentConnectionState() is ConnectionState.Connected && writeProcessCommand(identity, command, "dial_command_error")
+    }
+
     private fun writeProcessCommand(
         identity: ProcessIdentity,
         command: String,
@@ -3617,6 +3968,8 @@ data class TunnelParams(
     val roomRemade: Boolean = false,
     // «Потоки на хеш» of «По хешам»: the core opens this many streams on every hash it is given
     val streamsPerHash: Int = CsqttConstants.Tunnel.STREAMS_PER_HASH_DEFAULT,
+    // the owner's «Потоки» in place of both counts (card p3-controls-app): the run's total, 0 — «Динамически»; null — the user's
+    val ownerStreams: Int? = null,
     // «Динамически»'s top (card p3-dynamic-streams, review F8): 20, or the profile's subscription power below it
     val dynamicTop: Int = CsqttConstants.Tunnel.DYNAMIC_TOP,
     val customTurnIps: String = "",
@@ -3636,6 +3989,8 @@ data class TunnelParams(
     // D2 (card p3-dtls-password-binding): this server and password had a session with keys bound to the password before
     // (BoundServers): the core never sends the password under a handshake's own keys (`-require-bind`)
     val serverBinds: Boolean = false,
+    // «Только прокси» (card p3-proxy-run): the core opens this port in place of the VPN interface; null — the VPN mode
+    val proxy: ProxyAccess? = null,
 )
 
 /**

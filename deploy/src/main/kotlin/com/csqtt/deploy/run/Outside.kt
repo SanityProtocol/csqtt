@@ -47,6 +47,9 @@ data class OutsideCheck(val udp: Boolean, val panel: PanelAnswer?, val unresolve
     fun cause(connection: Connection): String? = when {
         unresolved != null -> "Домен $unresolved не найден"
         // (through the addresses as they are set, each named: one typed by the user may lead elsewhere, CREATE-NEW-PLAN §1.3)
+        !udp && panel is PanelAnswer.NoAnswer ->
+            "${connection.host}, UDP ${connection.udpPort} и панель (${connection.panelHost}, TCP ${connection.webPort}) не отвечают снаружи: " +
+                "откройте оба порта в файрволе хостера"
         !udp -> "${connection.host}, UDP ${connection.udpPort} не отвечает снаружи: откройте порт в файрволе хостера"
         panel is PanelAnswer.WrongCertificate -> "панель отвечает с другим сертификатом"
         panel is PanelAnswer.NoAnswer ->

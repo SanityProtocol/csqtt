@@ -1,5 +1,6 @@
 package com.csqtt.client.ui.profiles
 
+import com.csqtt.client.ui.settings.modeText
 import android.view.HapticFeedbackConstants
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.animateIntAsState
@@ -33,6 +34,7 @@ import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
 import androidx.compose.material3.LocalMinimumInteractiveComponentSize
 import androidx.compose.material3.Text
+import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
@@ -207,7 +209,7 @@ internal fun profileActs(look: Boolean = false, afterPick: (ProfileEntry) -> Uni
                         deploying = owners.deploy.busy.value,
                     )
                     when (refused) {
-                        DeleteRefusal.Running -> messages.show(context.getString(R.string.profile_delete_running))
+                        DeleteRefusal.Running -> messages.show(context.modeText(R.string.profile_delete_running, R.string.proxy_profile_delete_running))
                         DeleteRefusal.Deploying -> messages.show(context.getString(R.string.profile_delete_deploying))
                         null -> nav.open(Routes.profileDelete(entry.index))
                     }
@@ -860,4 +862,23 @@ internal fun PingButton(rows: List<ProfileEntry>) {
         { if (PingOwner.start(context, rows) == PingStart.NoNetwork) messages.show(noNetwork) },
         kind = BtnKind.Tonal, small = true, icon = Icons.activity,
     )
+}
+
+/**
+ * The round (+) after «Пинг» on a list's heading: «Добавить профиль». The one filled control of «Профили» on «Главная»
+ * (the operator, 2026-11-25), and the same control beside the sheet's «Пинг» (the operator, 2026-12-17, csqtt 2.6.1 item 7).
+ */
+@Composable
+internal fun AddProfileButton() {
+    val nav = LocalNav.current
+    val colors = Csq.colors
+    val add = stringResource(R.string.profiles_add)
+    Box(
+        Modifier.minimumInteractiveComponentSize().size(36.dp).clip(CircleShape).background(colors.accent)
+            .clickable(role = Role.Button) { nav.open(Routes.addProfile()) }
+            .semantics { contentDescription = add },
+        contentAlignment = Alignment.Center,
+    ) {
+        Icon(Icons.plus, contentDescription = null, modifier = Modifier.size(18.dp), tint = colors.onAccent)
+    }
 }

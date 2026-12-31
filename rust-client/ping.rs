@@ -17,7 +17,7 @@ use crate::{
     packet::PacketPool,
     turn::{TurnInbound, TurnOutbound, connect_transport},
     turn_core::ping_wire::{self, Auth, Reply},
-    turn_endpoint::{TurnTransportMode, resolve_turn_endpoints},
+    turn_endpoint::{TurnEndpoint, TurnTransportMode, resolve_turn_endpoints},
     turn_logins::Logins,
     turn_stream::TurnStreamFrame,
 };
@@ -298,7 +298,11 @@ impl Relay {
         if endpoints.is_empty() {
             bail!("нет TURN-адреса для {}", if mode == TurnTransportMode::Udp { "UDP" } else { "TCP" });
         }
-        let (outbound, inbound, _, _) = connect_transport(&endpoints, DpiSplit::OFF).await?;
+        Self::over(&endpoints, DpiSplit::OFF).await
+    }
+
+    async fn over(endpoints: &[TurnEndpoint], dpi_split: DpiSplit) -> Result<Self> {
+        let (outbound, inbound, _, _) = connect_transport(endpoints, dpi_split).await?;
         let datagram = matches!(outbound, TurnOutbound::Udp(_));
         Ok(Self { outbound, inbound, pool: PacketPool::new(4), datagram })
     }
@@ -394,6 +398,17 @@ impl std::fmt::Display for Silent {
 }
 
 impl std::error::Error for Silent {}
+
+/// Card p3-silent-path: whether a relay answers a connection made now, within `wait` — a stream's first Allocate, unsigned, on
+/// a socket of its own: the relay names its realm and allocates nothing.
+pub(crate) async fn relay_answers(endpoint: &TurnEndpoint, dpi_split: DpiSplit, wait: Duration) -> bool {
+    tokio::time::timeout(wait, async {
+        let mut relay = Relay::over(std::slice::from_ref(endpoint), dpi_split).await?;
+        request(&mut relay, &|transaction| ping_wire::allocate(transaction, false, None), None, wait).await
+    })
+    .await
+    .is_ok_and(|answer| answer.is_ok())
+}
 
 /// The allocation of a login (the 401 and a stale nonce answered once each); its auth for the requests after it.
 async fn allocate(relay: &mut Relay, credentials: &TurnCredentials, wait: Duration) -> Result<Auth> {

@@ -83,6 +83,14 @@ class DeployOwnerRunTest {
         }
 
 
+        /** What a server's «Переименовать» told the profiles. */
+        val renamed = java.util.concurrent.CopyOnWriteArrayList<List<Any>>()
+        override suspend fun followTitle(vps: Int, profiles: List<Int>, was: String, title: String) { renamed += listOf(vps, profiles, was, title) }
+
+        /** Which profiles' panels a check found on their server's 127.0.0.1 alone (item 43). */
+        val local = java.util.concurrent.CopyOnWriteArrayList<Map<Int, Boolean>>()
+        override suspend fun panelsLocal(found: Map<Int, Boolean>) { local += found }
+
         /** «Вход без пароля»'s writes, in the order made (with the box's own steps in [order]). */
         val keys = java.util.concurrent.CopyOnWriteArrayList<String>()
         var order: MutableList<String>? = null
@@ -99,6 +107,17 @@ class DeployOwnerRunTest {
         override suspend fun dropKey(vps: Int, password: String?) {
             keys += "drop $vps ${password ?: "kept"}"; order?.add("drop")
         }
+
+        /** The panels the app has an access to already. */
+        val panels = java.util.concurrent.CopyOnWriteArrayList<SwgPanel>()
+        override suspend fun swgPanels(): List<SwgPanel> = panels.toList()
+
+        /** The login of a master's install, kept before it starts, and how each was settled. */
+        var swgPw = ""
+        val settled = java.util.concurrent.CopyOnWriteArrayList<Boolean>()
+        override suspend fun swgPending(vps: Int, login: String, password: String): Boolean { swgPw = password; return true }
+        override suspend fun swgPendingPassword(vps: Int): String = swgPw
+        override suspend fun settleSwg(vps: Int, ok: Boolean) { settled += ok; swgPw = "" }
 
         /** swgPanel's profiles (card p3-swg-connect): the ones written, by the ref they carry. */
         val swgWritten = java.util.concurrent.CopyOnWriteArrayList<SwgRef>()
@@ -124,6 +143,10 @@ class DeployOwnerRunTest {
         /** What each inspection was asked to reach. */
         val reaches = mutableListOf<List<String>>()
         var start: (String, RunPlan) -> StartOutcome = { id, _ -> StartOutcome.Started(id) }
+        /** How the engine's start says its core went (2.6.1 item 13): null, said not at all. */
+        var way: com.csqtt.deploy.run.CoreWay? = null
+        /** The ends of a failed start that removed what its tries left (Box.clean). */
+        val cleans = java.util.concurrent.atomic.AtomicInteger()
         var result: (RunPlan?) -> RunResult = { RunResult("ok", "done", "", "") }
         var attach: ((String, (RunEvent) -> Unit) -> Attached)? = null
         var cancel: CancelOutcome = CancelOutcome.Requested
@@ -133,6 +156,7 @@ class DeployOwnerRunTest {
             Connection("203.0.113.5", 41111, 41222, null, "MainPass16chars00", "admin", "WebPass20characters0", "abcdef123456", "ab".repeat(32), panelHost = "203.0.113.5")
         }
         var journal: List<String> = listOf("line one", "line two")
+        var rename: (String, String) -> Unit = { _, _ -> error("nothing is renamed") }
         var names: (List<String>) -> com.csqtt.deploy.run.NameFacts = { error("no name is asked: $it") }
         var root = true
         /** Every sign-in, by key or by password, and what it was refused with (null: let in). */
@@ -170,6 +194,13 @@ class DeployOwnerRunTest {
                 }
 
                 override fun start(runId: String, plan: RunPlan): StartOutcome = this@Server.start(runId, plan).also { if (it is StartOutcome.Started) started += runId to plan }
+                override fun start(runId: String, plan: RunPlan, watch: com.csqtt.deploy.run.StartWatch): StartOutcome {
+                    way?.let { watch.core(it) }
+                    return start(runId, plan)
+                }
+                override fun clean(watch: com.csqtt.deploy.run.StartWatch) {
+                    cleans.incrementAndGet()
+                }
 
                 override fun attach(runId: String, onEvent: (RunEvent) -> Unit): Attached {
                     attach?.let { return it(runId, onEvent) }
@@ -191,6 +222,7 @@ class DeployOwnerRunTest {
                 override fun keptPlan(runId: String): String? = keptPlan
                 override fun readBack(id: String, fallbackHost: String): Connection = connection().also { readBacks += id }
                 override fun journal(id: String): List<String> = journal
+                override fun rename(id: String, title: String) = this@Server.rename(id, title)
                 override fun swgCode(): Result<String> = Result.success("swga1_" + java.util.Base64.getUrlEncoder().withoutPadding()
                     .encodeToString("""{"u":"","k":"","t":"n.s"}""".toByteArray()))
                 override fun swgApi(token: String, method: String, path: String, body: String): com.csqtt.deploy.run.SwgRelayed =
@@ -252,6 +284,17 @@ class DeployOwnerRunTest {
     private fun checked(report: String = Reports.report(), scope: CoroutineScope = CoroutineScope(Dispatchers.Unconfined)): DeployOwner {
         server.reports = ArrayDeque(listOf(report))
         return owner(scope).also { it.check(3) }
+    }
+
+    /** Item 43: a profile written before the app kept it learns from a check whether its panel is open only on its server. */
+    @Test
+    fun `a check tells each profile that holds a panel whether it is open only on its server`() {
+        fun holder(index: Int, web: Int) = ServerProfile(index, "Мой $index", "203.0.113.5", web - 111, 3, "203.0.113.5", web)
+        phone = listOf(holder(6, 41222), holder(7, 42222), ServerProfile(8, "Без панели", "203.0.113.5", 41111, 3))
+        val two = Reports.ours("0a1b2c", 1).map { it.replace("--web-port 41222", "--web-port 41222 --web-bind 127.0.0.1") } + Reports.ours("0d4e5f", 2)
+        checked(Reports.report(more = two))
+        await("the check's word") { writes.local.isNotEmpty() }
+        assertEquals(listOf(mapOf(6 to true, 7 to false)), writes.local.toList())
     }
 
     private val stateFile get() = File(dir, "3.state")
@@ -331,6 +374,27 @@ class DeployOwnerRunTest {
         second.check(3)
         assertTrue((second.states.value[3] as VpsState.Checked).asked)
         assertFalse(runFile.exists())
+    }
+
+    @Test
+    fun `a create from a copy sends it, says once what the owner must know of it, and keeps none of it`() {
+        val owner = checked()
+        val draft = (owner.states.value[3] as VpsState.Checked).box.draft!!
+        server.reports = ArrayDeque(listOf(Reports.report(), Reports.report(more = Reports.ours(draft.id, 2))))
+        // the run is followed again from its first line after a lost link: its note comes twice
+        server.attach = { runId, onEvent ->
+            val result = RunResult("ok", "done", "", "")
+            if (server.started.firstOrNull { it.first == runId }?.second?.action == "create") repeat(2) { onEvent(RunEvent.Note("У этого сервера другой порт", "Раздайте новые ссылки.")) }
+            onEvent(RunEvent.Result(result))
+            Attached.Done(result)
+        }
+        assertTrue(owner.run(3, RunRequest(Work.Create, create = CreateSpec.of(draft).copy(backup = true)), copy = "everybody-of-the-copy".toByteArray()))
+        val sent = server.started[0].second
+        assertTrue(sent.backup!!.isNotEmpty())
+        val end = ended(owner).end
+        assertTrue(end.ok)
+        assertEquals(1, end.notes.count { it == "У этого сервера другой порт. Раздайте новые ссылки." })
+        for (secret in listOf("everybody-of-the-copy", sent.secrets.getValue("backup_key"))) assertFalse(runFile.readText().contains(secret) || stateFile.readText().contains(secret))
     }
 
     @Test
@@ -540,6 +604,35 @@ class DeployOwnerRunTest {
     }
 
     @Test
+    fun `a rename writes the name, changes the list with no new check, and is there after the process died`() {
+        val owner = checked(Reports.report(more = Reports.ours("0a1b2c", 1, title = "Дом")))
+        fun card(of: DeployOwner) = (of.states.value[3] as VpsState.Checked).box.entries.single { it.installation.name == ours }.installation
+        fun rename(title: String) = kotlinx.coroutines.runBlocking { owner.rename(3, ours, onPanel = false, title, listOf(7)) }
+        val draft = (owner.states.value[3] as VpsState.Checked).box.draft
+        val name = "\"Дача\" $(id)"
+        val calls = ArrayList<Pair<String, String>>()
+        server.rename = { id, title -> calls += id to title }
+        assertNull(rename(name))
+        assertEquals(listOf("0a1b2c" to name), calls)
+        assertEquals(name, card(owner).title)
+        assertEquals(draft, (owner.states.value[3] as VpsState.Checked).box.draft)
+        assertEquals(listOf(listOf<Any>(3, listOf(7), "Дом", name)), writes.renamed.toList())
+        assertTrue("nothing ran on the server", server.started.isEmpty())
+        assertEquals(name, card(owner()).title)
+
+        // refused, or the link lost: the name stays, no profile follows, and it can be asked again
+        for (failure in listOf<Exception>(com.csqtt.deploy.run.RenameRefused("sqc-0a1b2c is not installed"), SshError(SshFailure.TIMEOUT, "x"))) {
+            server.rename = { _, _ -> throw failure }
+            val said = rename("x")
+            assertTrue("$said", !said.isNullOrBlank() && "installed" !in said)
+            assertEquals(name, card(owner).title)
+        }
+        assertEquals(1, writes.renamed.size)
+        // the VPS is free again for a run
+        assertTrue(owner.run(3, RunRequest(Work.Restart, ours)))
+    }
+
+    @Test
     fun `a removal takes the profiles it was told to, and only when it ended well`() {
         val owner = checked(Reports.report(more = Reports.ours("0a1b2c", 1)))
         server.result = { RunResult("failed-cleaned", "stop", "cannot keep its flags", "check the box's disk") }
@@ -733,6 +826,120 @@ class DeployOwnerRunTest {
         val end = (owner.states.value[3] as? VpsState.Ended)?.end ?: said(owner)
         assertTrue("five drops, more than retryPausesMs's two, and still its result: $end", end.ok)
         assertEquals("the first try and the five after it", 6, server.opens.get())
+    }
+
+    /** 2.6.1 item 31: a server that does not come back is not waited for longer than the user wants, in this process or the next. */
+    @Test
+    fun `«Не ждать» ends the wait for a server that does not answer, and what was cut off by a reboot is asked again`() {
+        val swg = "CSQTT_PRE|swg|panel=bare|panel_state=active|node=bare|node_state=active|version=1.8.12|domain=203.0.113.5|port=443|" +
+            "base=|panel_url=http://127.0.0.1:8088|node_key=|recovery=0"
+        val removal = RunRequest(Work.SwgUninstall, swg = SwgSpec(keepData = false))
+        val owner = checked(Reports.report(more = listOf(swg)), CoroutineScope(Dispatchers.IO))
+        await("checked") { owner.states.value[3] is VpsState.Checked }
+        owner.swgRetryPausesMs = List(40) { 300L }
+        server.attach = { _, emit ->
+            emit(RunEvent.Phase("uninstall"))
+            emit(RunEvent.Beat("the swgPanel uninstaller: quiet 12, stoppable"))
+            throw SshError(SshFailure.TIMEOUT, "no answer")
+        }
+        assertTrue(owner.run(3, removal))
+        await("the link lost") { (owner.states.value[3] as? VpsState.Running)?.run?.lost == true }
+        val waiting = (owner.states.value[3] as VpsState.Running).run
+        assertEquals("what the server said of its silence is old news", null to null, waiting.quiet to waiting.waitingFor)
+        owner.stopWaiting(3)
+        val left = ended(owner).end
+        assertEquals(RunEnd.LOST to "Вы решили не ждать", left.kind to left.cause)
+        val opens = server.opens.get()
+        Thread.sleep(900)
+        assertEquals("no more sign-ins", opens, server.opens.get())
+        assertTrue("nothing asked of the run on the server", server.cancels.isEmpty())
+
+        // the next process follows it again, and is told the same
+        val next = owner(CoroutineScope(Dispatchers.IO))
+        next.swgRetryPausesMs = List(40) { 300L }
+        await("followed again") { (next.states.value[3] as? VpsState.Running)?.run?.lost == true }
+        // (between two tries the link may just have been made: the button is not there then)
+        await("left") { next.stopWaiting(3); (next.states.value[3] as? VpsState.Ended)?.end?.kind == RunEnd.LOST }
+
+        // over a session that is there nothing is left (the review's R2): the run would be followed on beside the card
+        val reading = CountDownLatch(1)
+        val answer = CountDownLatch(1)
+        server.attach = { _, _ -> reading.countDown(); answer.await(10, TimeUnit.SECONDS); throw SshError(SshFailure.TIMEOUT, "no answer") }
+        next.followAgain(3)
+        assertTrue(reading.await(10, TimeUnit.SECONDS))
+        val back = (next.states.value[3] as VpsState.Running).run
+        assertFalse(back.lost)
+        assertFalse("a tap meant for «Не ждать» stops nothing in the moment the link is back", back.cancellable)
+        next.stopWaiting(3)
+        assertTrue(next.states.value[3] is VpsState.Running)
+        answer.countDown()
+        await("left again") { next.stopWaiting(3); (next.states.value[3] as? VpsState.Ended)?.end?.kind == RunEnd.LOST }
+
+        // the server is back after a reboot, with no run at work: cut off, and asked again
+        server.attach = { _, _ -> Attached.Interrupted }
+        next.followAgain(3)
+        await("cut off") { (next.states.value[3] as? VpsState.Ended)?.end?.kind == RunEnd.INTERRUPTED }
+        val cut = ended(next).end
+        assertTrue(cut.repeats && RunTexts.left(cut)!!.endsWith("«Повторить» доделает начатое."))
+        server.attach = null
+        assertTrue(next.run(3, cut.request))
+        await("asked again") { server.started.size == 2 }
+        assertEquals("swg-uninstall", server.started.last().second.action)
+    }
+
+    /** 2.6.1 item 31: the install went through while the phone could not reach the server: «Не ждать», then a check, and its panel is there. */
+    @Test
+    fun `after «Не ждать» a check finds the panel the install made, and its login is kept`() {
+        val owner = checked(scope = CoroutineScope(Dispatchers.IO))
+        await("checked") { owner.states.value[3] is VpsState.Checked }
+        owner.swgRetryPausesMs = List(40) { 300L }
+        server.attach = { _, emit ->
+            emit(RunEvent.Phase("swg install"))
+            throw SshError(SshFailure.TIMEOUT, "no answer")
+        }
+        val master = com.csqtt.deploy.run.SwgMaster("203.0.113.5", 443, false, "admin482", "helsinki", "203.0.113.5", docker = false)
+        assertTrue(owner.run(3, RunRequest(Work.SwgInstall, swg = SwgSpec(master = master)), swgPassword = "S3CRET-pw"))
+        await("the link lost, and not waited for") { owner.stopWaiting(3); (owner.states.value[3] as? VpsState.Ended)?.end?.kind == RunEnd.LOST }
+        assertTrue("the login waits for the server to be seen", writes.settled.isEmpty() && writes.swgPw == "S3CRET-pw")
+        server.reports = ArrayDeque(listOf(Reports.report(more = listOf("CSQTT_PRE|swg|panel=bare|panel_state=active|node=bare|node_state=active|" +
+            "version=1.8.12|domain=203.0.113.5|port=443|base=|panel_url=http://127.0.0.1:8088|node_key=|recovery=0"))))
+        owner.check(3)
+        await("the list, with the panel") { (owner.states.value[3] as? VpsState.Checked)?.box?.swg?.role == com.csqtt.deploy.inspect.SwgHost.Role.MASTER }
+        await("its login kept") { writes.settled.toList() == listOf(true) }
+    }
+
+    /** 2.6.1 item 31: a silent installer may be stopped, and the card says so; it is not said to undo anything. */
+    @Test
+    fun `a silent swgPanel installer is said and may be stopped`() {
+        val said = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val swg = "CSQTT_PRE|swg|panel=bare|panel_state=active|node=bare|node_state=active|version=1.8.12|domain=203.0.113.5|port=443|" +
+            "base=|panel_url=http://127.0.0.1:8088|node_key=|recovery=0"
+        val owner = checked(Reports.report(more = listOf(swg)), CoroutineScope(Dispatchers.IO))
+        await("checked") { owner.states.value[3] is VpsState.Checked }
+        val stopped = RunResult("failed-not-rolled-back", "uninstall", "swgPanel's uninstaller was stopped as asked", "try again")
+        server.attach = { _, emit ->
+            emit(RunEvent.Phase("uninstall"))
+            emit(RunEvent.Beat("the swgPanel uninstaller: quiet 6"))
+            assertFalse((owner.states.value[3] as VpsState.Running).run.cancellable)
+            emit(RunEvent.Beat("the swgPanel uninstaller: quiet 12, stoppable"))
+            said.countDown()
+            release.await(10, TimeUnit.SECONDS)
+            Attached.Done(stopped)
+        }
+        assertTrue(owner.run(3, RunRequest(Work.SwgUninstall, swg = SwgSpec(keepData = false))))
+        assertTrue(said.await(10, TimeUnit.SECONDS))
+        val view = (owner.states.value[3] as VpsState.Running).run
+        assertTrue(view.cancellable && view.installing)
+        assertEquals(Quiet(12, true), view.quiet)
+        owner.cancelRun(3)
+        await("told") { server.cancels.size == 1 }
+        assertTrue(log.all.toString(), log.all.any { it.startsWith("Остановка: установщик swgPanel") } && log.all.none { it.startsWith("Отмена:") })
+        release.countDown()
+        await("its end") { owner.states.value[3] is VpsState.Ended }
+        val end = ended(owner).end
+        assertEquals("Удаление остановлено" to "Начатое осталось на сервере: «Повторить» доделает его.", RunTexts.title(end) to RunTexts.left(end))
+        assertEquals("", RunTexts.shownCause(end))
     }
 
     @Test
@@ -934,6 +1141,209 @@ class DeployOwnerRunTest {
         val later = owner()
         assertEquals(RunEnd.NOT_STARTED, ended(later).end.kind)
         assertFalse(runFile.exists() || stateFile.exists())
+    }
+
+    @Test
+    fun `a start the link cut is sent again by its id, and one that went through after all is followed as its own`() {
+        // 2.6.1 item 13 (b): the files go up over the phone's network; the link drops twice, and the box, asked by the id
+        // over a new session, has no such run — so nothing began there and the same start goes again, in the same tap
+        val owner = checked(Reports.report(more = Reports.ours("0a1b2c", 1)))
+        val ids = mutableListOf<String>()
+        server.start = { id, _ ->
+            ids += id
+            if (ids.size <= 2) throw SshError(SshFailure.CLOSED, "\"dd of=/tmp/tmp.X/core bs=65536\": the link stopped carrying data for 30 s")
+            StartOutcome.Started(id)
+        }
+        var follows = 0
+        server.attach = { _, onEvent ->
+            if (follows++ < 2) Attached.NotFound else RunResult("ok", "done", "", "").let { onEvent(RunEvent.Result(it)); Attached.Done(it) }
+        }
+        assertTrue(owner.run(3, RunRequest(Work.Restart, ours)))
+        assertTrue(said(owner).ok)
+        assertEquals("one run, its id kept, three tries", 1, ids.toSet().size)
+        assertEquals(3, ids.size)
+        assertTrue(log.all.toString(), log.all.any { it == "Работа не дошла до сервера: отправляю ещё раз (3 из 3)" })
+        // each try's reason is in «Логи», the link's own words
+        assertEquals(2, log.all.count { it.startsWith("ERR Запуск на сервере не прошёл: CLOSED: \"dd of=/tmp/tmp.X/core") })
+
+        // a try sent again finds the run an earlier one did start after all (its reply was what the link lost): its own
+        val again = checked(Reports.report(more = Reports.ours("0a1b2c", 1)))
+        ids.clear()
+        follows = 0
+        server.start = { id, _ ->
+            ids += id
+            if (ids.size == 1) throw SshError(SshFailure.CLOSED, "the link dropped") else StartOutcome.Busy(id)
+        }
+        server.attach = { _, onEvent ->
+            if (follows++ < 1) Attached.NotFound else RunResult("ok", "done", "", "").let { onEvent(RunEvent.Result(it)); Attached.Done(it) }
+        }
+        assertTrue(again.run(3, RunRequest(Work.Restart, ours)))
+        assertTrue(said(again).ok)
+    }
+
+    @Test
+    fun `a start the box itself refused is said as that and not sent again, and a link that never held says how many tries`() {
+        // 2.6.1 item 13 (a): a full /tmp ends the upload with dd's own words; another try would only meet it again
+        val owner = checked(Reports.report(more = Reports.ours("0a1b2c", 1)))
+        var tries = 0
+        server.start = { _, _ ->
+            tries++
+            throw SshError(SshFailure.OTHER, "writing /tmp/tmp.X/core failed: dd: error writing '/tmp/tmp.X/core': No space left on device")
+        }
+        server.attach = { _, _ -> Attached.NotFound }
+        assertTrue(owner.run(3, RunRequest(Work.Restart, ours)))
+        val end = ended(owner).end
+        assertEquals(RunEnd.NOT_STARTED, end.kind)
+        assertEquals(1, tries)
+        assertEquals("Работа на сервере не началась: в /tmp на сервере не хватило места. На сервере ничего не изменено. Освободите место и повторите", end.cause)
+        assertTrue(end.detail, end.detail.endsWith("No space left on device"))
+        // what its try left in the box's /tmp is removed over the session that found no run (the review's F2)
+        assertEquals(1, server.cleans.get())
+        // no room in either for the bytes: said before any byte went
+        server.start = { _, _ -> throw SshError(SshFailure.OTHER, "no room for the upload: /tmp has 12 MB free, /var/tmp 9 MB, 17 MB needed") }
+        val roomless = checked(Reports.report(more = Reports.ours("0a1b2c", 1)))
+        assertTrue(roomless.run(3, RunRequest(Work.Restart, ours)))
+        assertEquals("Работа на сервере не началась: на сервере не хватает места: в /tmp свободно 12 МБ, в /var/tmp — 9 МБ, а нужно 17 МБ. " +
+            "На сервере ничего не изменено. Освободите место и повторите", ended(roomless).end.cause)
+        // the link drops at every try: the link, and how many tries it had
+        tries = 0
+        server.start = { _, _ -> tries++; throw SshError(SshFailure.CLOSED, "the link dropped") }
+        val dropping = checked(Reports.report(more = Reports.ours("0a1b2c", 1)))
+        assertTrue(dropping.run(3, RunRequest(Work.Restart, ours)))
+        assertEquals(3, tries)
+        assertEquals("Работа на сервере не началась: связь оборвалась раньше — попыток: 3. На сервере ничего не изменено", ended(dropping).end.cause)
+        // an upload past its deadline: a link that slow would run out the same way at every try — not sent again (the review's F1)
+        tries = 0
+        server.start = { _, _ -> tries++; throw SshError(SshFailure.TIMEOUT, "\"dd of=/tmp/tmp.X/core bs=65536\" did not finish in 600 s") }
+        val slow = checked(Reports.report(more = Reports.ours("0a1b2c", 1)))
+        assertTrue(slow.run(3, RunRequest(Work.Restart, ours)))
+        assertEquals(1, tries)
+        assertEquals("Работа на сервере не началась: сервер не ответил вовремя. На сервере ничего не изменено. Сервер занят или связь с ним " +
+            "медленная: повторите позже", ended(slow).end.cause)
+    }
+
+    @Test
+    fun `a start the box answered whose log cannot be read here is left as lost, never as nothing changed`() {
+        // 2.6.1 item 13 (a): the run goes on at the box; «На сервере ничего не изменено» would be false
+        val owner = checked(Reports.report(more = Reports.ours("0a1b2c", 1)))
+        server.attach = { _, _ -> Attached.NotFound }
+        assertTrue(owner.run(3, RunRequest(Work.Restart, ours)))
+        val end = ended(owner).end
+        assertEquals(RunEnd.LOST, end.kind)
+        assertEquals("Работа на сервере запущена, но её ход отсюда не читается", end.cause)
+        assertTrue("its record kept: the run is followed again by its id", runFile.exists())
+    }
+
+    @Test
+    fun `how the core went to the box is in the run's log and its report`() {
+        // 2.6.1 item 13: the box fetched it, or it goes from here, with why the box could not
+        val owner = checked(Reports.report(more = Reports.ours("0a1b2c", 1, version = "2.5.9")))
+        server.way = com.csqtt.deploy.run.CoreWay.Fetched("https://github.com/SanityProtocol/csqtt/releases/download/v2.6.0/csqtt-linux-amd64")
+        assertTrue(owner.run(3, RunRequest(Work.Update, ours)))
+        said(owner)
+        assertTrue(log.all.contains("Ядро CSQTT сервер скачал сам: https://github.com/SanityProtocol/csqtt/releases/download/v2.6.0/csqtt-linux-amd64"))
+        server.way = com.csqtt.deploy.run.CoreWay.Uploaded("curl: (28) Connection timed out after 15001 milliseconds")
+        val later = checked(Reports.report(more = Reports.ours("0a1b2c", 1, version = "2.5.9")))
+        assertTrue(later.run(3, RunRequest(Work.Update, ours)))
+        said(later)
+        assertTrue(log.all.toString(), log.all.contains("Ядро CSQTT уходит на сервер отсюда (0,0 МБ); сервер сам его не скачал: curl: (28) Connection timed out after 15001 milliseconds"))
+    }
+
+    @Test
+    fun `an update's core is fetched by the box where the run's inspection reached its file, else it goes from here`() {
+        val url = "https://github.com/SanityProtocol/csqtt/releases/download/v2.6.0/csqtt-linux-amd64"
+        val old = Reports.ours("0a1b2c", 1, version = "2.5.9")
+        val owner = checked(Reports.report(more = old))
+        server.reports = ArrayDeque(listOf(Reports.report(more = old + "CSQTT_PRE|reach|host=github.com|url=$url|dns=1|https=ok"), Reports.report(more = Reports.ours("0a1b2c", 1))))
+        assertTrue(owner.run(3, RunRequest(Work.Update, ours)))
+        said(owner)
+        assertEquals(url, server.reaches.first().last())
+        assertEquals(url, server.started.single().second.coreUrl)
+        // a release not out yet (404): the client's upload
+        server.started.clear()
+        val later = checked(Reports.report(more = old))
+        server.reports = ArrayDeque(listOf(Reports.report(more = old + "CSQTT_PRE|reach|host=github.com|url=$url|dns=1|https=missing"), Reports.report(more = Reports.ours("0a1b2c", 1))))
+        assertTrue(later.run(3, RunRequest(Work.Update, ours)))
+        said(later)
+        assertNull(server.started.single().second.coreUrl)
+    }
+
+    @Test
+    fun `a server moves into Docker and back, and an undone move says it works as before`() {
+        val url = "https://github.com/SanityProtocol/csqtt/releases/download/v2.6.0/csqtt-rootfs-amd64.tar.gz"
+        fun box(docker: Boolean, reach: String = "host=github.com|url=$url") = Reports.report(more = Reports.ours("0a1b2c", 1).map { line ->
+            when {
+                !docker -> line
+                line.startsWith("CSQTT_INV|unit|") -> "CSQTT_INV|ctr|id=c0ffee|name=sanity-csqtt-0a1b2c|image=sanity-csqtt:2.6.0-0123abcd|state=running|pid=4242|restarts=0|exit=0|" +
+                    "policy=unless-stopped|net=host|labels=|flags=--listen 0.0.0.0:41111 --web-port 41222 --config-dir /var/lib/sanityprotocol/csqtt/0a1b2c --instance sqc-0a1b2c " +
+                    "--iface sqc1 --instance-slot 1 --host-tuning off|mounts=/var/lib/sanityprotocol/csqtt/0a1b2c:/var/lib/sanityprotocol/csqtt/0a1b2c|runtime=docker"
+                else -> line.replace("env,manifest.json", "env,manifest.json,docker")
+            }
+        } + "CSQTT_PRE|reach|$reach|dns=1|https=ok") {
+            if (it.startsWith("CSQTT_PRE|docker|")) "CSQTT_PRE|docker|bin=/usr/bin/docker|version=27.3.1|flavour=docker-ce|enabled=enabled|active=active|rootless=0" else it
+        }
+        fun offered(owner: DeployOwner) = InstanceViews.of((owner.states.value[3] as VpsState.Checked).box, 3, "203.0.113.5", emptyList()).single().more.map { it.action }
+        // the row's own question, agreed to
+        fun move(owner: DeployOwner, action: com.csqtt.deploy.plan.Action) = (owner.states.value[3] as VpsState.Checked).box.let { b ->
+            owner.run(3, Confirmations.of(b, InstanceViews.of(b, 3, "203.0.113.5", emptyList()).single(), action, 0, "203.0.113.5")!!.request)
+        }
+
+        val owner = checked(box(docker = false))
+        assertTrue(com.csqtt.deploy.plan.Action.INTO_DOCKER in offered(owner) && com.csqtt.deploy.plan.Action.OUT_OF_DOCKER !in offered(owner))
+        server.reports = ArrayDeque(listOf(box(docker = false), box(docker = true)))
+        assertTrue(move(owner, com.csqtt.deploy.plan.Action.INTO_DOCKER))
+        assertEquals("Перенесён в Docker", RunTexts.title(said(owner)))
+        assertEquals(url, server.reaches.first().first())
+        assertEquals("convert" to "docker", server.started.last().second.let { it.action to it.values["mode"] })
+        assertTrue(com.csqtt.deploy.plan.Action.OUT_OF_DOCKER in offered(owner) && com.csqtt.deploy.plan.Action.INTO_DOCKER !in offered(owner))
+
+        server.reports = ArrayDeque(listOf(box(docker = true), box(docker = false)))
+        assertTrue(move(owner, com.csqtt.deploy.plan.Action.OUT_OF_DOCKER))
+        assertEquals("Вынесен из Docker", RunTexts.title(said(owner)))
+        assertEquals("convert" to "systemd", server.started.last().second.let { it.action to it.values["mode"] })
+
+        // undone: the cause in Russian, and that the server works
+        server.reports = ArrayDeque(listOf(box(docker = false)))
+        server.result = { RunResult("failed-rolled-back", "roll back", "sqc-0a1b2c does not serve in its new mode: its container sanity-csqtt-0a1b2c is not running: exec format error", "") }
+        assertTrue(move(owner, com.csqtt.deploy.plan.Action.INTO_DOCKER))
+        val undone = ended(owner).end
+        assertEquals("convert", undone.action)
+        assertEquals("Сервер работает как прежде, его база не тронута.", RunTexts.left(undone))
+    }
+
+    @Test
+    fun `the owner's certificate files are put by a run of their own, and Let's Encrypt is asked for only once they are used no more`() {
+        val files = com.csqtt.deploy.run.CertFiles("/etc/ssl/private/full.pem", "/etc/ssl/private/key.pem")
+        val box = Reports.report(more = Reports.ours("0a1b2c", 1))
+        val owner = checked(box)
+        server.reports = ArrayDeque(listOf(box))
+        server.result = { RunResult("ok", "done", "own certificate: В файле нет промежуточного сертификата: укажите fullchain.pem", "") }
+        assertTrue(owner.run(3, RunRequest(Work.Certificate, ours, cert = CertSpec(files, "vpn.example.net"))))
+        val put = ended(owner).end
+        assertEquals("Сертификат поставлен", RunTexts.title(put))
+        assertEquals(listOf("В файле нет промежуточного сертификата: укажите fullchain.pem"), put.notes)
+        val plan = server.started.single().second
+        assertEquals(listOf("cert", "0a1b2c", files.chain, files.key, "vpn.example.net"),
+            listOf(plan.action) + listOf("id", "cert_from", "cert_key", "panel_host").map { plan.values[it] })
+        assertFalse("no path of theirs in the report", "/etc/ssl" in (listOf(put.detail, put.cause) + put.log + put.notes).joinToString("\n"))
+
+        server.result = { RunResult("ok", "done", "", "") }
+        assertTrue(owner.run(3, RunRequest(Work.Certificate, ours, cert = CertSpec(null))))
+        assertEquals("Файлы больше не используются", RunTexts.title(said(owner)))
+        assertEquals(listOf("cert", "cert", "le"), server.started.map { it.second.action })
+    }
+
+    @Test
+    fun `a server put back with its owner's certificate files is asked no Let's Encrypt one`() {
+        val owner = checked(Reports.report(more = Reports.ours("0a1b2c", 1)))
+        server.connection = {
+            Connection("203.0.113.5", 41111, 41222, null, "MainPass16chars00", "admin", "WebPass20characters0", "abcdef123456", "ab".repeat(32), panelHost = "vpn.example.net",
+                certFiles = com.csqtt.deploy.run.CertFiles("/etc/ssl/full.pem", "/etc/ssl/key.pem"))
+        }
+        // (the run whose certificate is asked for by the same line as a restore's: files used no more, then found again)
+        assertTrue(owner.run(3, RunRequest(Work.Certificate, ours, cert = CertSpec(null))))
+        said(owner)
+        assertEquals(listOf("cert"), server.started.map { it.second.action })
     }
 
     @Test
@@ -1142,7 +1552,9 @@ class DeployOwnerRunTest {
         val draft = (owner.states.value[3] as VpsState.Checked).box.draft!!
         assertTrue(owner.run(3, RunRequest(Work.Create, create = CreateSpec.of(draft).copy(docker = true)), formPasswords))
         ended(owner)
-        assertEquals(listOf("https://github.com/SanityProtocol/csqtt/releases/download/v2.6.0/csqtt-rootfs-amd64.tar.gz"), server.reaches.last())
+        // and the core's own file after it, which the box fetches first where it reaches it (2.6.1 item 13)
+        assertEquals(listOf("https://github.com/SanityProtocol/csqtt/releases/download/v2.6.0/csqtt-rootfs-amd64.tar.gz",
+            "https://github.com/SanityProtocol/csqtt/releases/download/v2.6.0/csqtt-linux-amd64"), server.reaches.last())
     }
 
     @Test
@@ -1742,5 +2154,264 @@ class DeployOwnerRunTest {
         assertEquals("the profile kept", "csqtt1", writes.swgWritten.single().iface)
         // one look at the node, never the 3-minute wait of a server made now
         assertEquals(1, server.panelCalls.count { it == "GET nodes/n1" })
+    }
+
+    // ---- card p3-swg-actions: «Перезапустить» and «Удалить» of a swgPanel server, through its panel ------------------------
+
+    /** The node behind [aMaster]'s panel: csqtt1 on the box ([pid]; null: gone) and in the panel ([listed], [devices]; null: an older panel). */
+    private inner class Node(var pid: Int? = 9, var listed: Boolean = true, var devices: Int? = 3) {
+        var online = true
+        /** What the node does when it syncs after the call; what the panel answers instead of taking it. */
+        var act: (String) -> Unit = { if (it == "restart") pid = 10 else pid = null }
+        var answer: (String) -> com.csqtt.deploy.run.SwgRelayed? = { null }
+        val asked = java.util.concurrent.CopyOnWriteArrayList<String>()
+
+        private fun json() = org.json.JSONObject().put("id", "n1").put("name", "Хельсинки").put("servers", org.json.JSONArray().apply {
+            if (listed) put(org.json.JSONObject().put("iface", "csqtt1").put("port", 56002).put("state", "running").apply { devices?.let { put("devices", it) } })
+        })
+
+        fun report(): String = Reports.report(more = listOf(master) + (pid?.let { listOf(
+            "CSQTT_INV|unit|id=swg-csqtt-csqtt1.service|load=loaded|active=active|sub=running|result=success|status=0|restarts=0|pid=$it|" +
+                "file_state=enabled|fragment=/etc/systemd/system/swg-csqtt-csqtt1.service|exec=/opt/swg-csqtt/csqtt1/csqtt|exec_ok=1|" +
+                "flags=--listen 0.0.0.0:56002 --iface csqtt1|pre=|pre_status=|env=",
+            "CSQTT_INV|proc|pid=$it|exe=/opt/swg-csqtt/csqtt1/csqtt|deleted=0|comm=csqtt|unit=swg-csqtt-csqtt1.service|ctr=|tun=csqtt1|sha=|" +
+                "flags=--listen 0.0.0.0:56002 --iface csqtt1") } ?: emptyList()))
+
+        private val master = aMaster()
+
+        init {
+            val rest = server.panel
+            server.panel = { method, path ->
+                val op = path.removePrefix("nodes/n1/csqtt/csqtt1/")
+                when {
+                    path == "nodes/n1" || path.startsWith("nodes?key=") -> panelOk(json())
+                    op == "restart" || op == "delete" -> {
+                        asked += op
+                        answer(op) ?: panelOk(org.json.JSONObject().put("iface", "csqtt1").put("online", online)).also {
+                            if (op == "delete") listed = false
+                            if (online) act(op)
+                        }
+                    }
+                    else -> rest(method, path)
+                }
+            }
+            // each look at the box is the box as it is then
+            server.inspect = { server.reports = ArrayDeque(listOf(report())) }
+        }
+    }
+
+    private fun refusal(status: Int, code: String, error: String = "x") = com.csqtt.deploy.run.SwgRelayed.Answer(status,
+        org.json.JSONObject().put("ok", false).put("panel", org.json.JSONObject().put("version", "1.8.14")).put("code", code).put("error", error).toString())
+
+    private fun acting(node: Node) = checked(node.report()).also { it.swgActLooks = 3; it.swgActLookMs = 1 }
+
+    /** The run's end, whether it stands as a result or was said once. */
+    private fun over(owner: DeployOwner): RunEnd {
+        await("its end") { !owner.busy.value && (owner.goodEnd.value != null || owner.states.value[3] is VpsState.Ended) }
+        return owner.goodEnd.value?.end ?: ended(owner).end
+    }
+
+    @Test
+    fun `a swgPanel server's restart is over when the box runs another process of it`() {
+        val node = Node()
+        val owner = acting(node)
+        assertTrue(owner.run(3, RunRequest(Work.SwgRestart, "csqtt1")))
+        val end = over(owner)
+        assertEquals("ok" to "Перезапущен", end.kind to RunTexts.title(end))
+        assertEquals(listOf("restart"), node.asked.toList())
+        assertEquals("no run of ours on the box", 0, server.started.size)
+        assertEquals("the rows have the panel's own look", 3, owner.swgNodes.value[3]!!.servers.single().devices)
+    }
+
+    @Test
+    fun `a restart the node did not do is never said to be done`() {
+        val still = Node().apply { act = {} }
+        val end = over(acting(still).also { assertTrue(it.run(3, RunRequest(Work.SwgRestart, "csqtt1"))) })
+        assertEquals(RunEnd.WAITS, end.kind)
+        assertTrue(end.toString(), RunTexts.title(end)!!.contains("ещё не выполнила") && end.notes.any { "через минуту" in it })
+    }
+
+    @Test
+    fun `a delete is over when the box has the server no more, and its profile goes when asked`() {
+        val node = Node()
+        val owner = acting(node)
+        assertTrue(owner.run(3, RunRequest(Work.SwgRemove, "csqtt1")))
+        val end = over(owner)
+        assertEquals("ok" to "Удалено", end.kind to RunTexts.title(end))
+        assertEquals(listOf("delete"), node.asked.toList())
+        assertEquals(emptyList<Any>(), owner.swgNodes.value[3]!!.servers)
+    }
+
+    @Test
+    fun `a delete with the node away is said as the panel's, and the row left on the box is leaving`() {
+        val node = Node().apply { online = false }
+        val owner = acting(node)
+        assertTrue(owner.run(3, RunRequest(Work.SwgRemove, "csqtt1")))
+        val end = over(owner)
+        assertEquals(RunEnd.WAITS, end.kind)
+        assertTrue(end.toString(), end.notes.any { "не на связи" in it })
+        val box = (owner.states.value[3] as VpsState.Ended).box!!
+        assertEquals(SwgRows.Acts(leaving = true), SwgRows.acts(owner.swgNodes.value[3], box.swg!!.servers.single()))
+    }
+
+    @Test
+    fun `a delete whose answer is lost is asked again, and gone already is done`() {
+        val node = Node()
+        node.answer = { op ->
+            if (node.asked.size > 1) refusal(404, "not_found", "no such server")
+            else { node.listed = false; node.act(op); com.csqtt.deploy.run.SwgRelayed.Failed("timed out") }
+        }
+        val owner = acting(node)
+        assertTrue(owner.run(3, RunRequest(Work.SwgRemove, "csqtt1")))
+        assertEquals("ok", over(owner).kind)
+        assertEquals(listOf("delete", "delete"), node.asked.toList())
+    }
+
+    @Test
+    fun `no answer at all is lost, never a failure said for sure`() {
+        for (work in listOf(Work.SwgRestart, Work.SwgRemove)) {
+            val node = Node().apply { answer = { com.csqtt.deploy.run.SwgRelayed.Failed("timed out") } }
+            val owner = acting(node)
+            assertTrue(owner.run(3, RunRequest(work, "csqtt1")))
+            val end = over(owner)
+            assertEquals(work.name, RunEnd.LOST, end.kind)
+            assertTrue(RunTexts.left(end)!!.startsWith("Сервер мог уже"))
+            owner.closeResult(3)
+        }
+    }
+
+    @Test
+    fun `an older panel and a refusal start nothing, and a missing call is no deleted server`() {
+        val node = Node()
+        for ((work, answer, said) in listOf(
+            Triple(Work.SwgRemove, refusal(404, "not_found", "no such route"), "Нужна swgPanel 1.8.14 или новее: обновите панель"),
+            Triple(Work.SwgRestart, refusal(409, "stopped"), "Сервер остановлен: запустите его в панели"),
+            Triple(Work.SwgRestart, refusal(404, "not_found", "no such server"), "В панели этого больше нет"),
+            Triple(Work.SwgRemove, refusal(409, "failover_read_only"), "Резервная нода: её серверами управляет панель"),
+        )) {
+            node.answer = { answer }
+            val owner = acting(node)
+            assertTrue(owner.run(3, RunRequest(work, "csqtt1")))
+            val end = over(owner)
+            assertEquals(RunEnd.NOT_STARTED to said, end.kind to end.cause)
+            owner.closeResult(3)
+        }
+    }
+
+    /** The process died in the middle: shown as lost, and a delete is never asked again by the app itself. */
+    @Test
+    fun `a delete left by a dead process is shown lost and asked by nobody`() {
+        val node = Node().apply { answer = { com.csqtt.deploy.run.SwgRelayed.Failed("timed out") } }
+        val before = acting(node)
+        assertTrue(before.run(3, RunRequest(Work.SwgRemove, "csqtt1")))
+        assertEquals(RunEnd.LOST, over(before).kind)
+        val asked = node.asked.size
+        // the panel would take it now: the next process still asks nothing by itself
+        node.answer = { null }
+        val later = owner()
+        await("shown") { later.states.value[3] is VpsState.Ended }
+        assertEquals(RunEnd.LOST, ended(later).end.kind)
+        Thread.sleep(200)
+        assertEquals(asked, node.asked.size)
+        // «Подключиться снова» finishes it
+        later.swgActLookMs = 1
+        later.followAgain(3)
+        assertEquals("ok", over(later).kind)
+    }
+
+    @Test
+    fun `the rows never pair with a panel to ask it`() {
+        val node = Node()
+        val owner = acting(node)
+        owner.swgLook(3)
+        Thread.sleep(200)
+        assertEquals("no access kept: nothing asked", emptyList<String>(), server.panelCalls.toList())
+        assertEquals(emptyMap<Int, SwgNodeView>(), owner.swgNodes.value)
+    }
+
+    /** Another run's new list of the box is not read against the panel's word from before it: a new server is not «нет в панели». */
+    @Test
+    fun `a panel's list from before a run is dropped with it`() {
+        val node = Node()
+        val owner = acting(node)
+        owner.swgNodes.value = mapOf(3 to SwgNodeView.of(org.json.JSONObject().put("id", "n1").put("name", "n").put("servers", org.json.JSONArray())))
+        val rest = server.panel
+        server.panel = { method, path -> if (path.endsWith("/device")) refusal(409, "server_full") else rest(method, path) }
+        assertTrue(owner.run(3, RunRequest(Work.SwgConnect, "csqtt1")))
+        assertFalse(over(owner).ok)
+        assertEquals(null, owner.swgNodes.value[3])
+        // and what a run read itself stays for the rows
+        server.panel = rest
+        owner.closeResult(3)
+        assertTrue(owner.run(3, RunRequest(Work.SwgRestart, "csqtt1")))
+        over(owner)
+        assertEquals("csqtt1", owner.swgNodes.value[3]!!.servers.single().iface)
+        // a run that did not start shows the box's new list all the same (the review's F3)
+        assertTrue(owner.run(3, RunRequest(Work.Connect, "", profile = 6)))
+        await("not started") { (owner.states.value[3] as? VpsState.Ended)?.end?.kind == RunEnd.NOT_STARTED }
+        assertEquals(null, owner.swgNodes.value[3])
+    }
+
+    /** The review's F1: once a call may have reached the panel, nothing short of its yes says «Не начато». */
+    @Test
+    fun `a delete that may have been taken is never not started`() {
+        // the first ask unanswered, the second refused
+        val node = Node()
+        node.answer = { if (node.asked.size > 1) refusal(401, "unauthorized") else com.csqtt.deploy.run.SwgRelayed.Failed("timed out") }
+        val owner = acting(node)
+        assertTrue(owner.run(3, RunRequest(Work.SwgRemove, "csqtt1")))
+        assertEquals(RunEnd.LOST, over(owner).kind)
+        // followed again with the panel away: still lost, and done once the panel is back
+        val rest = server.panel
+        server.panel = { _, _ -> com.csqtt.deploy.run.SwgRelayed.Failed("no panel") }
+        owner.followAgain(3)
+        assertEquals(RunEnd.LOST, over(owner).kind)
+        server.panel = rest
+        node.answer = { null }
+        owner.followAgain(3)
+        assertEquals("ok", over(owner).kind)
+    }
+
+    /** Item 21 of 2.6.1: «Подробнее» reads a panel's sign-in with no profile, no run and no question made of it. */
+    @Test
+    fun `a panel is read for the details sheet alone, and a read that fails says why`() = kotlinx.coroutines.runBlocking<Unit> {
+        val owner = checked(Reports.report(more = Reports.ours("0a1b2c", 1)))
+        val before = owner.states.value[3]
+        val read = owner.readPanel(3, ours, "0a1b2c") as PanelRead.Read
+        assertEquals(PanelAccess("https://203.0.113.5:41222/abcdef123456/", "admin", "WebPass20characters0"), read.access)
+        assertFalse(read.local)
+        assertEquals(listOf("0a1b2c"), server.readBacks.toList())
+        assertTrue("no profile, no run", writes.records.isEmpty() && server.started.isEmpty())
+        assertEquals("the list stands as it was", before, owner.states.value[3])
+        // a panel that listens on its server alone is told apart, as «Подробнее» says it
+        server.connection = { Connection("203.0.113.5", 41111, 41222, "127.0.0.1", "MainPass16chars00", "admin", "WebPass20characters0", "abcdef123456", null) }
+        assertTrue((owner.readPanel(3, ours, "0a1b2c") as PanelRead.Read).local)
+        assertTrue("nothing of a panel is said in «Логи»", log.all.none { "WebPass" in it || "abcdef123456" in it || "MainPass" in it })
+        // why it could not be read, in the app's words; the engine's go to «Логи»
+        server.connection = { throw ReadBackFailed("the read-back has no web_pass") }
+        assertEquals("У панели сервера нет постоянного пароля — сервер задаёт новый при каждом запуске. Задайте пароль панели (CSQTT_WEB_PASS) " +
+            "в /var/lib/sanityprotocol/csqtt/0a1b2c/env и перезапустите сервер", (owner.readPanel(3, ours, "0a1b2c") as PanelRead.Failed).reason)
+        assertTrue(log.all.any { it.startsWith("ERR Доступ к панели $ours: ") && "the read-back has no web_pass" in it })
+        server.refuse = { SshError(SshFailure.TIMEOUT, "Read timed out") }
+        val words = ServerTexts.ssh(SshFailure.TIMEOUT, "").let { it.help }
+        assertTrue((owner.readPanel(3, ours, "0a1b2c") as PanelRead.Failed).reason.endsWith(words))
+        assertEquals("every session it opened is closed", server.opens.get() - 1, server.closes.get())
+    }
+
+    /** The review's F4 and F5: a look refused at the sign-in is not repeated for its list, and a new list has its own. */
+    @Test
+    fun `a look at the panel is one for a list`() {
+        val node = Node()
+        val owner = acting(node)
+        // the access the app got from this panel before
+        writes.panels += SwgPanel.onVps(3, "swgat_test", "http://127.0.0.1:8088")
+        server.refuse = { SshError(SshFailure.AUTH, "denied") }
+        val before = server.opens.get()
+        repeat(3) { owner.swgLook(3); Thread.sleep(100) }
+        assertEquals("one sign-in for three visits", before + 1, server.opens.get())
+        server.refuse = { null }
+        owner.check(3)
+        owner.swgLook(3)
+        await("the look") { owner.swgNodes.value[3] != null }
     }
 }

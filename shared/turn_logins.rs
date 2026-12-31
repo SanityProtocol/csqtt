@@ -62,6 +62,10 @@ pub struct Logins {
     pub streams: u32,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub refused: String,
+    /// The owner closed the way through the network's DNS (card p3-dns-question): a client that keeps these logins asks no
+    /// name of this server, not even once they have ended.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub no_dns: bool,
 }
 
 /// Why a server that knows the password gives no logins.
@@ -180,11 +184,37 @@ fn request_aad(len: usize) -> [u8; 2] {
     (len as u16).to_be_bytes()
 }
 
+/// The length of a request in its short form ([`short_request`]): the nonce and the sealed body, no random bytes after.
+pub const SHORT_LEN: usize = NONCE_LEN + SEALED_BODY;
+/// What the short form and its answer are sealed with besides their key: neither opens as the direct form, nor the reverse.
+const SHORT_AAD: &[u8] = b"dns";
+
+/// Whether a datagram may be a request in its short form. The dataplane tries keys on one only when it comes from the
+/// server's own machine (card p3-dns-question): from anywhere else the port stays silent.
+pub fn may_be_short_request(packet: &[u8]) -> bool {
+    packet.len() == SHORT_LEN && !tunnel_like(packet)
+}
+
 /// A request of the ask `ask` for `streams` streams of `device`, made at `at` (unix s): a fresh random nonce, the sealed
 /// body, then random bytes to a length drawn from the band. The datagram opens with the nonce, so the nonce's first byte
 /// is never one the tunnel's own datagrams open with ([`tunnel_like`]): the server's dataplane hands a DTLS one to its
 /// handshakes before anything else, and tries no key on an RTP one. None only when the system gives no random bytes.
 pub fn request(keys: &Keys, ask: Ask, at: u64, streams: u16, device: Option<u128>) -> Option<Vec<u8>> {
+    let len = drawn(REQUEST_MIN, REQUEST_MAX)?;
+    let mut packet = sealed_request(keys, ask, at, streams, device, &request_aad(len))?;
+    let sealed_end = packet.len();
+    packet.resize(len, 0);
+    fill(&mut packet[sealed_end..])?;
+    Some(packet)
+}
+
+/// The same request in its short form: what a DNS name carries (card p3-dns-question, [`crate::dns_question`]).
+pub fn short_request(keys: &Keys, ask: Ask, at: u64, streams: u16, device: Option<u128>) -> Option<[u8; SHORT_LEN]> {
+    sealed_request(keys, ask, at, streams, device, SHORT_AAD)?.try_into().ok()
+}
+
+/// A nonce no tunnel datagram opens with, then the sealed body.
+fn sealed_request(keys: &Keys, ask: Ask, at: u64, streams: u16, device: Option<u128>, aad: &[u8]) -> Option<Vec<u8>> {
     let mut nonce = [0u8; NONCE_LEN];
     loop {
         fill(&mut nonce)?;
@@ -192,7 +222,6 @@ pub fn request(keys: &Keys, ask: Ask, at: u64, streams: u16, device: Option<u128
             break;
         }
     }
-    let len = drawn(REQUEST_MIN, REQUEST_MAX)?;
     let mut body = Vec::with_capacity(SEALED_BODY);
     body.extend_from_slice(&ask);
     body.extend_from_slice(&at.to_be_bytes());
@@ -200,14 +229,11 @@ pub fn request(keys: &Keys, ask: Ask, at: u64, streams: u16, device: Option<u128
     body.extend_from_slice(&device.unwrap_or(0).to_be_bytes());
     keys.request
         .0
-        .seal_in_place_append_tag(Nonce::assume_unique_for_key(nonce), Aad::from(request_aad(len)), &mut body)
+        .seal_in_place_append_tag(Nonce::assume_unique_for_key(nonce), Aad::from(aad), &mut body)
         .ok()?;
-    let mut packet = Vec::with_capacity(len);
+    let mut packet = Vec::with_capacity(SHORT_LEN);
     packet.extend_from_slice(&nonce);
     packet.extend_from_slice(&body);
-    let sealed_end = packet.len();
-    packet.resize(len, 0);
-    fill(&mut packet[sealed_end..])?;
     Some(packet)
 }
 
@@ -217,12 +243,24 @@ pub fn open_request(packet: &[u8], key: &RequestKey, now: u64) -> Option<Request
     if !may_be_request(packet) {
         return None;
     }
+    open_sealed(packet, key, now, &request_aad(packet.len()))
+}
+
+/// [`open_request`] of the short form.
+pub fn open_short_request(packet: &[u8], key: &RequestKey, now: u64) -> Option<Request> {
+    if !may_be_short_request(packet) {
+        return None;
+    }
+    open_sealed(packet, key, now, SHORT_AAD)
+}
+
+fn open_sealed(packet: &[u8], key: &RequestKey, now: u64, aad: &[u8]) -> Option<Request> {
     let nonce: [u8; NONCE_LEN] = packet[..NONCE_LEN].try_into().ok()?;
     let mut sealed = [0u8; SEALED_BODY];
     sealed.copy_from_slice(&packet[NONCE_LEN..NONCE_LEN + SEALED_BODY]);
     let body = key
         .0
-        .open_in_place(Nonce::assume_unique_for_key(nonce), Aad::from(request_aad(packet.len())), &mut sealed)
+        .open_in_place(Nonce::assume_unique_for_key(nonce), Aad::from(aad), &mut sealed)
         .ok()?;
     let ask: Ask = body[0..8].try_into().ok()?;
     let at = u64::from_be_bytes(body[8..16].try_into().ok()?);
@@ -281,6 +319,146 @@ pub fn seal_answer(keys: &Keys, ask: Ask, logins: &Logins) -> Vec<Vec<u8>> {
         parts.push(part);
     }
     parts
+}
+
+/// The longest a short answer is, sealed: 200 characters as text, one TXT record that every resolver tried has carried.
+pub const SHORT_ANSWER_MAX: usize = 150;
+/// The most relay addresses a short answer names (a login is on one host, or on two).
+const SHORT_RELAYS: usize = 2;
+const SHORT_KINDS: [&str; 3] = ["", KIND_TEAMS, KIND_DION];
+/// A short answer's first byte: 0 a login, else why there is none, by its place here (from 1).
+const SHORT_REFUSALS: [&str; 5] = [refusal::OFF, refusal::NO_ACCOUNT, refusal::BUSY, refusal::DENIED, refusal::DEVICES];
+/// How a relay's URL ends, by its place here.
+const SHORT_TRANSPORTS: [&str; 3] = ["", "?transport=udp", "?transport=tcp"];
+
+/// The answer to an ask that came in the short form: ONE login, all a start needs (the rest come through the tunnel at the
+/// first connect, as after a direct answer), or why there is none. None when the login does not fit.
+pub fn seal_short_answer(keys: &Keys, ask: Ask, logins: &Logins) -> Option<Vec<u8>> {
+    let mut sealed = pack(logins)?;
+    if NONCE_LEN + sealed.len() + TAG_LEN > SHORT_ANSWER_MAX {
+        return None;
+    }
+    let mut nonce = [0u8; NONCE_LEN];
+    fill(&mut nonce)?;
+    keys.answer
+        .seal_in_place_append_tag(Nonce::assume_unique_for_key(nonce), Aad::from(short_answer_aad(ask)), &mut sealed)
+        .ok()?;
+    let mut answer = nonce.to_vec();
+    answer.extend_from_slice(&sealed);
+    Some(answer)
+}
+
+/// The logins of a short answer to the ask `ask`; None for anything else.
+pub fn open_short_answer(packet: &[u8], keys: &Keys, ask: Ask) -> Option<Logins> {
+    if packet.len() <= NONCE_LEN + TAG_LEN || packet.len() > SHORT_ANSWER_MAX {
+        return None;
+    }
+    let nonce: [u8; NONCE_LEN] = packet[..NONCE_LEN].try_into().ok()?;
+    let mut sealed = packet[NONCE_LEN..].to_vec();
+    let plain = keys
+        .answer
+        .open_in_place(Nonce::assume_unique_for_key(nonce), Aad::from(short_answer_aad(ask)), &mut sealed)
+        .ok()?;
+    unpack(plain)
+}
+
+fn short_answer_aad(ask: Ask) -> [u8; 11] {
+    let mut aad = [0u8; 11];
+    aad[..8].copy_from_slice(&ask);
+    aad[8..].copy_from_slice(SHORT_AAD);
+    aad
+}
+
+/// `turn:<IPv4>:<port>` with a transport or none, as 7 bytes; None for any other relay (a name, IPv6, `turns:`).
+fn pack_relay(url: &str) -> Option<[u8; 7]> {
+    let (host, transport) = match url.trim().strip_prefix("turn:")?.split_once('?') {
+        Some((host, query)) => (host, SHORT_TRANSPORTS.iter().position(|known| known.strip_prefix('?') == Some(query))?),
+        None => (url.trim().strip_prefix("turn:")?, 0),
+    };
+    let address: std::net::SocketAddrV4 = host.parse().ok()?;
+    let mut packed = [0u8; 7];
+    packed[..4].copy_from_slice(&address.ip().octets());
+    packed[4..6].copy_from_slice(&address.port().to_be_bytes());
+    packed[6] = transport as u8;
+    Some(packed)
+}
+
+/// What a short answer carries of `logins`: the first login of its first group, with a relay of the group's other place
+/// when that is the same login on its other host (the server splits one login so).
+fn pack(logins: &Logins) -> Option<Vec<u8>> {
+    if !logins.refused.is_empty() {
+        let code = SHORT_REFUSALS.iter().position(|known| *known == logins.refused)?;
+        return Some(vec![code as u8 + 1]);
+    }
+    let group = logins.groups.first()?;
+    let login = group.first()?;
+    let places = group.iter().filter(|other| other.username == login.username && other.credential == login.credential);
+    // one relay of each place first, so both hosts are named; then the first place's next ones
+    let firsts = places.filter_map(|place| place.urls.iter().find_map(|url| pack_relay(url)));
+    let mut relays: Vec<[u8; 7]> = Vec::new();
+    for relay in firsts.chain(login.urls.iter().filter_map(|url| pack_relay(url))) {
+        if relays.len() < SHORT_RELAYS && !relays.contains(&relay) {
+            relays.push(relay);
+        }
+    }
+    if relays.is_empty() {
+        return None;
+    }
+    let mut packed = vec![0u8, SHORT_KINDS.iter().position(|kind| *kind == login.kind)? as u8];
+    packed.extend_from_slice(&u32::try_from(login.until).ok()?.to_be_bytes());
+    packed.extend_from_slice(&u16::try_from(logins.streams).unwrap_or(u16::MAX).to_be_bytes());
+    packed.push(relays.len() as u8);
+    packed.extend(relays.iter().flatten());
+    for text in [&login.username, &login.credential] {
+        packed.push(u8::try_from(text.len()).ok()?);
+        packed.extend_from_slice(text.as_bytes());
+    }
+    Some(packed)
+}
+
+fn unpack(plain: &[u8]) -> Option<Logins> {
+    fn cut<'a>(rest: &mut &'a [u8], len: usize) -> Option<&'a [u8]> {
+        let (head, tail) = rest.split_at_checked(len)?;
+        *rest = tail;
+        Some(head)
+    }
+    let mut rest = plain;
+    let code = cut(&mut rest, 1)?[0] as usize;
+    if code > 0 {
+        let refused = SHORT_REFUSALS.get(code - 1)?;
+        return rest.is_empty().then(|| Logins { version: VERSION, refused: (*refused).to_owned(), ..Default::default() });
+    }
+    let kind = *SHORT_KINDS.get(cut(&mut rest, 1)?[0] as usize)?;
+    let until = u64::from(u32::from_be_bytes(cut(&mut rest, 4)?.try_into().ok()?));
+    let streams = u32::from(u16::from_be_bytes(cut(&mut rest, 2)?.try_into().ok()?));
+    let count = cut(&mut rest, 1)?[0] as usize;
+    if count == 0 || count > SHORT_RELAYS {
+        return None;
+    }
+    let mut urls: Vec<String> = Vec::with_capacity(count);
+    for _ in 0..count {
+        let relay = cut(&mut rest, 7)?;
+        let ip = std::net::Ipv4Addr::new(relay[0], relay[1], relay[2], relay[3]);
+        let transport = SHORT_TRANSPORTS.get(relay[6] as usize)?;
+        urls.push(format!("turn:{ip}:{}{transport}", u16::from_be_bytes([relay[4], relay[5]])));
+    }
+    let mut text = || -> Option<String> {
+        let len = cut(&mut rest, 1)?[0] as usize;
+        String::from_utf8(cut(&mut rest, len)?.to_vec()).ok()
+    };
+    let (username, credential) = (text()?, text()?);
+    if !rest.is_empty() {
+        return None;
+    }
+    let of = |urls: Vec<String>| Login { username: username.clone(), credential: credential.clone(), urls, until, kind: kind.to_owned() };
+    let host = |url: &str| url.rsplit_once(':').map(|(host, _)| host.to_owned());
+    // two hosts are two places of the group, as the server gives them; two relays of one host are one
+    let group = if urls.len() == 2 && host(&urls[0]) != host(&urls[1]) {
+        urls.into_iter().map(|url| of(vec![url])).collect()
+    } else {
+        vec![of(urls)]
+    };
+    Some(Logins { version: VERSION, groups: vec![group], streams, ..Default::default() })
 }
 
 /// A client's collector of one answer: the datagrams of an answer to its ask, in any order; the logins once every part
@@ -354,7 +532,7 @@ mod tests {
             version: VERSION,
             groups: (0..groups).map(|g| vec![login(&format!("{g}a-1764889911:abcdefghijklmnopqrstuvwxyz0123456789"), 9), login(&format!("{g}b"), 9)]).collect(),
             streams: (groups * 10) as u32,
-            refused: String::new(),
+            ..Default::default()
         }
     }
 
@@ -365,6 +543,121 @@ mod tests {
         let fixed = (0..shortest).find(|&at| samples.iter().all(|sample| sample[at] == samples[0][at]));
         let lengths: std::collections::HashSet<usize> = samples.iter().map(Vec::len).collect();
         (fixed, lengths.len())
+    }
+
+    /// A login as a VK Teams guest's is (2026-12-26, a test server's, lengths and shape only): 27 and 28 characters.
+    fn guest(host: &str) -> Login {
+        Login {
+            username: "1798300000:1234567890123456".into(),
+            credential: "AbCdEfGhIjKlMnOpQrStUvWxYz0=".into(),
+            urls: vec![format!("turn:{host}:19302")],
+            until: 1_798_298_200,
+            kind: KIND_TEAMS.into(),
+        }
+    }
+
+    fn group_of(group: Vec<Login>) -> Logins {
+        Logins { version: VERSION, groups: vec![group], streams: 30, ..Default::default() }
+    }
+
+    #[test]
+    fn a_short_request_opens_only_as_itself_under_its_password_and_within_its_window() {
+        let keys = Keys::of("pass-1");
+        let packet = short_request(&keys, [9; 8], 1_000_000, 30, Some(0xabc)).unwrap();
+        assert!(may_be_short_request(&packet) && !may_be_request(&packet));
+        let opened = open_short_request(&packet, &keys.request, 1_000_100).unwrap();
+        assert_eq!(opened, Request { ask: [9; 8], at: 1_000_000, streams: 30, device: Some(0xabc) });
+        assert!(open_short_request(&packet, &RequestKey::of("pass-2"), 1_000_100).is_none(), "another password's key");
+        assert!(open_short_request(&packet, &keys.request, 1_000_000 + REQUEST_WINDOW_SECS + 1).is_none(), "past the window");
+        for at in 0..SHORT_LEN {
+            let mut forged = packet;
+            forged[at] ^= 1;
+            assert!(open_short_request(&forged, &keys.request, 1_000_100).is_none(), "byte {at} changed");
+        }
+        assert!(open_short_request(&packet[..SHORT_LEN - 1], &keys.request, 1_000_100).is_none(), "cut");
+        // neither form is the other's: the direct one cut to the short length, the short one filled to the direct length
+        let direct = request(&keys, [9; 8], 1_000_000, 30, Some(0xabc)).unwrap();
+        assert!(open_short_request(&direct[..SHORT_LEN], &keys.request, 1_000_100).is_none());
+        for len in REQUEST_MIN..=REQUEST_MAX {
+            let mut filled = packet.to_vec();
+            filled.resize(len, 0);
+            assert!(open_request(&filled, &keys.request, 1_000_100).is_none(), "filled to {len}");
+        }
+        // it reaches the dataplane as a datagram: never one of the tunnel's own
+        for _ in 0..2_000 {
+            assert!(may_be_short_request(&short_request(&keys, [9; 8], 1, 1, None).unwrap()));
+        }
+    }
+
+    #[test]
+    fn a_short_answer_brings_one_login_with_both_its_hosts() {
+        let keys = Keys::of("pass-1");
+        let logins = group_of(vec![guest("95.163.34.156"), guest("95.163.34.150")]);
+        let answer = seal_short_answer(&keys, [9; 8], &logins).unwrap();
+        assert_eq!(answer.len(), 108, "80 packed, the nonce and the tag");
+        assert_eq!(open_short_answer(&answer, &keys, [9; 8]).unwrap(), logins);
+        assert!(open_short_answer(&answer, &keys, [8; 8]).is_none(), "another ask's");
+        assert!(open_short_answer(&answer, &Keys::of("pass-2"), [9; 8]).is_none(), "another password's");
+        assert!(AnswerParts::to([9; 8]).take(&answer, &keys).is_none(), "not a direct answer");
+        for part in seal_answer(&keys, [9; 8], &logins) {
+            assert!(open_short_answer(&part, &keys, [9; 8]).is_none(), "a direct answer is not a short one");
+        }
+        assert_ne!(answer, seal_short_answer(&keys, [9; 8], &logins).unwrap(), "no two alike");
+        for len in 0..answer.len() {
+            assert!(open_short_answer(&answer[..len], &keys, [9; 8]).is_none(), "cut to {len}");
+        }
+    }
+
+    #[test]
+    fn a_short_answer_keeps_what_fits_and_is_none_when_nothing_does() {
+        let keys = Keys::of("p");
+        let through = |logins: &Logins| seal_short_answer(&keys, [1; 8], logins).and_then(|answer| open_short_answer(&answer, &keys, [1; 8]));
+        // two logins of two guests: the first alone
+        let mut other = guest("95.163.34.150");
+        other.username = "1798300000:6543210987654321".into();
+        assert_eq!(through(&group_of(vec![guest("95.163.34.156"), other])).unwrap(), group_of(vec![guest("95.163.34.156")]));
+        // one host's two relays are one place, each with its transport
+        let mut one = guest("95.163.34.156");
+        one.kind = String::new();
+        one.urls = vec!["turn:95.163.34.156:19302?transport=udp".into(), "turn:95.163.34.156:443?transport=tcp".into()];
+        assert_eq!(through(&group_of(vec![one.clone()])).unwrap(), group_of(vec![one.clone()]));
+        // what is no IPv4 `turn:` relay is left out, and a login with no other is not answered
+        let mut mixed = one.clone();
+        mixed.urls = vec!["turns:95.163.34.156:443".into(), "turn:relay.example:3478".into(), "turn:[2001:db8::1]:3478".into(), "turn:1.2.3.4:1?transport=sctp".into()];
+        assert!(through(&group_of(vec![mixed.clone()])).is_none());
+        mixed.urls.push("turn:1.2.3.4:3478".into());
+        assert_eq!(through(&group_of(vec![mixed])).unwrap().groups[0][0].urls, vec!["turn:1.2.3.4:3478".to_owned()]);
+        // the longest that fits is one text of 200 characters; one more does not go
+        let mut long = guest("95.163.34.156");
+        long.credential = "c".repeat(SHORT_ANSWER_MAX - NONCE_LEN - TAG_LEN - 9 - 7 - 2 - long.username.len());
+        assert_eq!(seal_short_answer(&keys, [1; 8], &group_of(vec![long.clone()])).unwrap().len(), SHORT_ANSWER_MAX);
+        assert_eq!(through(&group_of(vec![long.clone()])).unwrap(), group_of(vec![long.clone()]));
+        long.credential.push('c');
+        assert!(seal_short_answer(&keys, [1; 8], &group_of(vec![long])).is_none());
+        assert!(through(&group_of(Vec::new())).is_none(), "no login at all");
+        for refused in SHORT_REFUSALS {
+            let logins = Logins { version: VERSION, refused: refused.into(), ..Default::default() };
+            assert_eq!(through(&logins).unwrap(), logins);
+        }
+        assert!(through(&Logins { version: VERSION, refused: "later".into(), ..Default::default() }).is_none());
+    }
+
+    #[test]
+    fn a_packed_answer_cut_or_changed_never_panics() {
+        let packed = pack(&group_of(vec![guest("95.163.34.156"), guest("95.163.34.150")])).unwrap();
+        for len in 0..packed.len() {
+            assert!(unpack(&packed[..len]).is_none(), "cut to {len}");
+        }
+        for at in 0..packed.len() {
+            for value in 0..=255u8 {
+                let mut changed = packed.clone();
+                changed[at] = value;
+                let _ = unpack(&changed);
+            }
+        }
+        let mut longer = packed;
+        longer.push(0);
+        assert!(unpack(&longer).is_none());
     }
 
     #[test]

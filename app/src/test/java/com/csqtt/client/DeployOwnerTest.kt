@@ -86,7 +86,7 @@ class DeployOwnerTest {
         assertFalse(first.busy.value)
         assertEquals(
             Question(
-                "deploy:3", QuestionPlace.Server, "Проверка «Хельсинки» готова", "Нашёлся 1 сервер CSQTT. Что с ним сделать?", "Выбрать",
+                "deploy:3", QuestionPlace.Server, "Проверка «Хельсинки» готова", "Нашёлся 1 сервер CSQTT. Что с ним сделать?", "Перейти",
                 // the notice's rows: the VPS is its header (card p3-notices-look, the review's F2)
                 notice = "Проверка готова" to "Нашёлся 1 сервер CSQTT. Что с ним сделать?",
             ),
@@ -107,6 +107,17 @@ class DeployOwnerTest {
         assertEquals("the ports the check named are the ones kept", checked.box.draft, restored.box.draft)
         assertEquals(Reports.NOW, restored.atSeconds)
         assertEquals("Проверка «Хельсинки» готова", question()?.title)
+    }
+
+    @Test
+    fun `a list an older app kept with no proposal offers a new server once this one can make it`() {
+        // 2.6.1 item 11: 2.6.0 kept a VPS under a 10.0.0.0/8 route with no proposal; the update alone brings «Создать новый»
+        owner(check = answering(Reports.report(more = listOf("CSQTT_INV|route|dst=10.0.0.0/8|dev=eth1|table=main")))).check(3)
+        stateFile.writeText(stateFile.readText().lines().filterNot { it.startsWith("draft_") }.joinToString("\n"))
+        val restored = owner(check = Checker { _, _, _, _ -> error("no check was asked for") }).states.value[3] as VpsState.Checked
+        assertTrue(restored.box.canCreate)
+        assertEquals("172.16.77.0/24", restored.box.draft?.subnet)
+        assertEquals(Reports.NOW, restored.atSeconds)
     }
 
     @Test

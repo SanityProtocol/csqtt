@@ -29,7 +29,7 @@ internal object Reports {
     }
 
     /** An instance of ours, as the engine's own tests write one: its unit, its binary, its store. */
-    fun ours(id: String, slot: Int, state: String = "active", version: String = "2.6.0", clients: Int? = null): List<String> = listOf(
+    fun ours(id: String, slot: Int, state: String = "active", version: String = "2.6.0", clients: Int? = null, title: String = ""): List<String> = listOf(
         "CSQTT_INV|exe|sha=${id}0000000000000000000000000000000000000000000000000000000000|path=/opt/sanityprotocol/csqtt/$id/current/csqtt-server|" +
             "size=1|label=v$version|caption=1|startup=$version|swg=1|mrtt=0",
         "CSQTT_INV|bin|path=/opt/sanityprotocol/csqtt/$id/current/csqtt-server|sha=${id}0000000000000000000000000000000000000000000000000000000000",
@@ -39,7 +39,8 @@ internal object Reports {
             "flags=--listen 0.0.0.0:4${slot}111 --web-port 4${slot}222 --config-dir /var/lib/sanityprotocol/csqtt/$id --instance sqc-$id " +
             "--iface sqc$slot --instance-slot $slot|pre=|pre_status=|env=",
         "CSQTT_INV|store|dir=/var/lib/sanityprotocol/csqtt/$id|files=csqtt.db,env,manifest.json|lock=none|schema=table:client_groups|" +
-            "env_keys=CSQTT_WEB_PASS|public_ip=|domain=" + (clients?.let { "|clients=$it" } ?: ""),
+            "env_keys=CSQTT_WEB_PASS|public_ip=|domain=" + (clients?.let { "|clients=$it" } ?: "") +
+            (if (title.isEmpty()) "" else "|title=" + com.csqtt.deploy.inspect.ServerTitle.encode(title)),
     )
 
     fun box(report: String): ServerBox = checkNotNull(ServerBox.checked(report, CARRIED, NOW)) { "the report is not whole" }
@@ -125,6 +126,22 @@ class ServerCheckTest {
         }
         // one the engine learns to name later is told by its code, never by a sentence that is not ours
         assertEquals("Код B99", ServerTexts.issue(com.csqtt.deploy.plan.BoxIssue("B99", "something new", false)).second)
+    }
+
+    @Test
+    fun `who holds csqtt1 beside an old server is said by name, with what to do`() {
+        fun said(detail: String) = ServerTexts.issue(com.csqtt.deploy.plan.BoxIssue("B17", detail, false))
+        val swg = said("csqtt1 held by swgPanel (/opt/swg-csqtt/csqtt1/csqtt); the stock server may delete it at its next start")
+        assertTrue(swg.first, swg.first.contains("swgPanel") && swg.second.contains("сервер swgPanel"))
+        // the engine's own report of such a box, to the words
+        val python = Reports.box(Reports.fixture("v253main-systemd-noble+B17")).issues.single { it.code == "B17" }.let(ServerTexts::issue)
+        assertEquals("Интерфейс csqtt1 занят программой python3", python.first)
+        assertEquals("Интерфейс csqtt1 занят другой программой", said("").first)
+        val mrtt = said("csqtt1 held by python3 (/usr/bin/python3); the MRTT beta may delete it at its next start").second
+        assertTrue(mrtt, "может удалить" in mrtt && "удалите" !in mrtt)
+        for ((_, text) in listOf(swg, python, said(""))) {
+            assertTrue(text, text.contains("удалите его ниже") && !Regex("[0-9]\\.[0-9]").containsMatchIn(text))
+        }
     }
 
     @Test

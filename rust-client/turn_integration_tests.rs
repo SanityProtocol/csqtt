@@ -5705,6 +5705,55 @@ async fn test_50_streams_full_capacity_100mbit_profile() {
     shutdown_fifty_stream_rig(rig).await;
 }
 
+/// Card p3-share-path: a stream's uplink counters have one writer, the phone's reader; the guests' packets, whole and
+/// split, leave them alone.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn the_guests_packets_stay_out_of_the_streams_counters() {
+    let rig = start_fifty_stream_rig().await;
+    let counters = crate::diag::Diagnostics::new().register(Default::default());
+    for entry in rig.dispatcher.workers_snapshot().iter() {
+        rig.dispatcher.register(WorkerChannels { counters: Some(counters.clone()), ..entry.channels.clone() });
+    }
+    rig.dispatcher.share.set_tunnel("10.66.67.2");
+    rig.dispatcher.share.open(b"1.1.1.1", 8);
+    // the 1400-byte packet leaves as two pieces
+    for (shared, counted, left) in [(true, 0, 3), (false, 3, 6)] {
+        let (system, tun) = std::os::unix::net::UnixDatagram::pair().unwrap();
+        tun.set_nonblocking(true).unwrap();
+        let device = tokio::io::unix::AsyncFd::new(std::fs::File::from(std::os::fd::OwnedFd::from(tun))).unwrap();
+        let stop = CancellationToken::new();
+        let reader = tokio::spawn(rig.dispatcher.clone().read_tun(
+            Arc::new(device),
+            rig.pool.clone(),
+            Arc::new(Stats::default()),
+            stop.clone(),
+            shared,
+        ));
+        for length in [600u16, 1400] {
+            let mut packet = vec![0u8; usize::from(length)];
+            packet[0] = 0x45;
+            packet[2..4].copy_from_slice(&length.to_be_bytes());
+            (packet[8], packet[9]) = (64, 17);
+            packet[12..20].copy_from_slice(&[192, 0, 2, 1, 203, 0, 113, 7]);
+            packet[20..22].copy_from_slice(&40001u16.to_be_bytes());
+            packet[24..26].copy_from_slice(&(length - 20).to_be_bytes());
+            system.send(&packet).unwrap();
+        }
+        let sent = || rig.relay.meters.iter().map(|m| m.upstream_packets.load(Ordering::Relaxed)).sum::<u64>();
+        for _ in 0..500 {
+            if sent() >= left {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        stop.cancel();
+        reader.await.unwrap();
+        assert_eq!((sent(), counters.up.packets.get()), (left, counted), "the share tun: {shared}");
+    }
+    shutdown_fifty_stream_rig(rig).await;
+}
+
 /// P1 Bt part 2: at a 1280 MTU the kernel cuts a 1400-byte UDP datagram in two, and only the first piece carries the
 /// ports. The tail used to take a flow of its own (port-less, "small UDP", pinned) on another worker than its head; now a
 /// datagram leaves on one worker, as the core's own split keeps a packet's pieces together — so every stream carries
@@ -6320,6 +6369,32 @@ async fn devices_a_server_run_by_swg_panel_keeps_one_device_per_password() {
     }
 }
 
+/// Card p3-limits-server: a password whose `device_limit` in desired.json is 2 has two devices on at once under swg-panel, each
+/// on an address of its own and carrying; a third is refused, and a device's next run is on the address it had.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires ci/e2e-server.sh's --desired server and CSQTT_E2E_PEER"]
+async fn devices_a_server_run_by_swg_panel_takes_the_limit_of_desired_json() {
+    let peer: SocketAddr = std::env::var("CSQTT_E2E_PEER")
+        .expect("CSQTT_E2E_PEER is required")
+        .parse()
+        .expect("CSQTT_E2E_PEER must be an IP:port socket address");
+    let password = "e2e-two-devices-password-2026";
+    let a = E2eDevice::up(peer, password, Some(E2E_DEVICE_A), 511, "devices-two-a").await;
+    let b = E2eDevice::up(peer, password, Some(E2E_DEVICE_B), 512, "devices-two-b").await;
+    assert_ne!(a.address, b.address);
+    assert!(a.alive().await && b.alive().await, "one of the two carries nothing");
+    let refusal = E2eDevice::refused(peer, password, E2E_DEVICE_C, 513, "devices-two-c").await;
+    assert!(refusal.contains("лимит устройств"), "{refusal}");
+    let b_address = b.address;
+    b.stop().await;
+    let b2 = E2eDevice::up(peer, password, Some(E2E_DEVICE_B), 514, "devices-two-b2").await;
+    assert_eq!(b2.address, b_address);
+    assert!(a.alive().await && b2.alive().await, "the second device's next run cut the first");
+    for device in [a, b2] {
+        device.stop().await;
+    }
+}
+
 /// B6b: the standalone server's panel (ci/e2e-server.sh), where the owner sets a password's device limit.
 fn e2e_dev_web() -> String {
     std::env::var("CSQTT_E2E_DEV_WEB").expect("CSQTT_E2E_DEV_WEB is required (ci/e2e-server.sh up prints DEV_WEB)")
@@ -6544,11 +6619,14 @@ async fn a_message_the_owner_writes_reaches_a_connected_phone_at_once() {
 
 /// A relay whose way to the server can be cut both ways while it keeps answering its client's TURN requests (`data`) — the
 /// server down, or unreachable from VK's side, with VK's side well — or that stops answering anything (`all`): VK's side
-/// or the network gone. It counts the Allocate requests it sees, from its client and from any new one.
+/// or the network gone. It counts the signed Allocate requests it sees, from its client and from any new one; an unsigned one on a
+/// new connection is answered with its realm, as a relay does (card p3-silent-path).
 #[derive(Default)]
 struct RelayCut {
     data: AtomicBool,
     all: AtomicBool,
+    /// the client's way dead both ways, a new connection answered: a router that forgot it (card p3-silent-path)
+    old: AtomicBool,
     allocates: AtomicU64,
     /// the client's address and its channel, once bound: a case passes datagrams to the client through them
     client: std::sync::OnceLock<(SocketAddr, u16)>,
@@ -6578,6 +6656,17 @@ async fn relay_turn_channel_that_can_be_cut(relay: Arc<UdpSocket>, peer: SocketA
                 let (length, source) = received.unwrap();
                 let wire = &buffer[..length];
                 if cut.all.load(Ordering::Acquire) {
+                    continue;
+                }
+                if source != client
+                    && let Some((3, transaction, false)) = crate::turn_core::ping_wire::relay::request_of(wire)
+                {
+                    // an unsigned Allocate on a new connection: the relay names itself and allocates nothing
+                    let named = crate::turn_core::ping_wire::relay::challenge(3, transaction, b"okcdn.ru", b"n1");
+                    relay.send_to(&named, source).await.unwrap();
+                    continue;
+                }
+                if cut.old.load(Ordering::Acquire) {
                     continue;
                 }
                 if source == client
@@ -6919,7 +7008,44 @@ async fn a_silent_relay_is_no_server_gone() {
     tokio::time::sleep(Duration::from_secs(14)).await;
     assert!(crate::server_watch::roll_calls() >= 1, "no roll call ran: the case would hold nothing (review B's F8)");
     assert!(!crate::server_watch::waiting(), "a silent relay read as a gone server");
+    // card p3-silent-path: no new connection passes either: the stream keeps its allocation for the network's return
+    assert!(!run.session.is_finished(), "the network away: the stream gave its allocation up");
+    run.cut.all.store(false, Ordering::Release);
+    tokio::time::sleep(Duration::from_secs(8)).await;
+    assert_eq!(run.dispatcher.active_count(), 1);
+    assert_eq!(run.cut.allocates.load(Ordering::Acquire), 1, "back on the same allocation");
     run.end().await;
+}
+
+/// Card p3-silent-path: the streams' connections forgotten on the way while a new one passes — at the first roll call stream 1
+/// ends its session for a new allocation and stream 2 stays; once stream 1 has a session again, stream 2 is told to follow.
+/// The run does not wait for its server. (Stream 2 is stream 1's double: it hears nothing of its own.)
+#[tokio::test]
+#[ignore = "requires ci/e2e-server.sh up and CSQTT_E2E_PEER"]
+async fn a_forgotten_connection_is_replaced_at_the_first_roll_call() {
+    let Some(peer) = e2e_peer("CSQTT_E2E_PEER") else { return };
+    let mut run = a_gone_run(peer, 20_261_230, false).await;
+    assert!(run.tunconf_within(Duration::from_secs(12)).await.starts_with("TUNCONF:"));
+    run.until(Duration::from_secs(5), "the stream registers", || run.dispatcher.active_count() == 1).await;
+    let mut double = run.dispatcher.streams()[0].channels.clone();
+    (double.id, double.incarnation_id) = (2, u64::MAX);
+    run.dispatcher.register(double.clone());
+    run.cut.old.store(true, Ordering::Release);
+    let result = tokio::time::timeout(Duration::from_secs(16), &mut run.session)
+        .await
+        .expect("the stream kept its dead connection")
+        .expect("the session panicked");
+    let error = result.expect_err("a dead way ends the session for a new allocation");
+    assert!(crate::server_watch::is_renewal(&error), "{error:#}");
+    assert!(!crate::server_watch::waiting(), "a dead way read as a gone server");
+    let follows = crate::server_watch::renewed(u64::MAX);
+    tokio::pin!(follows);
+    assert!(tokio::time::timeout(Duration::from_secs(3), &mut follows).await.is_err(), "stream 2 went before stream 1 was back");
+    (double.id, double.incarnation_id) = (1, u64::MAX - 1);
+    run.dispatcher.register(double);
+    tokio::time::timeout(Duration::from_secs(3), follows).await.expect("stream 2 was left on its dead connection");
+    run.cancel.cancel();
+    run.relay_stop.cancel();
 }
 
 /// Card p3-server-gone (plan §2.1): a roll call to a live server is answered by its own questions — with the screen off no
@@ -6939,6 +7065,7 @@ async fn a_roll_call_to_a_live_server_is_answered_by_its_questions() {
         &run.dispatcher,
         &crate::worker::PauseGate::new(),
         &mut words,
+        true,
         &run.cancel,
     )
     .await;
@@ -6969,7 +7096,8 @@ async fn m1_a_lossy_way_to_a_live_server() {
     }
     let roll_calls = crate::server_watch::roll_calls();
     let allocates = run.cut.allocates.load(Ordering::Acquire);
-    println!("M1: {secs} s at rest, screen on, 1 stream: roll calls {roll_calls}, waits {waits}, allocations {allocates}");
+    let renewed = run.session.is_finished();
+    println!("M1: {secs} s at rest, screen on, 1 stream: roll calls {roll_calls}, waits {waits}, allocations {allocates}, renewed {renewed}");
     if std::env::var("CSQTT_E2E_SOAK_NO_WAIT").as_deref() == Ok("1") {
         assert_eq!(waits, 0, "a live server was taken for gone ({roll_calls} roll calls)");
     }

@@ -68,6 +68,26 @@ class WidgetViewsTest {
         }
     }
 
+    /** A proxy run that waits for the other VPN: its short word whole on the narrowest row, at the usual and a large font. */
+    @Test
+    fun theWaitForAnotherVpnFitsTheRow() {
+        InstrumentationRegistry.getInstrumentation().runOnMainSync {
+            for (scale in listOf(1.0f, 1.3f)) {
+                val ctx = context.createConfigurationContext(Configuration(context.resources.configuration).apply { fontScale = scale })
+                val width = widgetFullFromDp(scale)
+                for (wait in ProxyWait.entries) {
+                    val row = widgetViews(ctx, 1, ConnectionState.WaitingForNetwork, width, proxy = true, wait = wait).apply(ctx, FrameLayout(ctx))
+                    val px = (width * ctx.resources.displayMetrics.density).toInt()
+                    row.measure(View.MeasureSpec.makeMeasureSpec(px, View.MeasureSpec.EXACTLY), View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED))
+                    row.layout(0, 0, row.measuredWidth, row.measuredHeight)
+                    val word = row.findViewById<TextView>(R.id.widget_status)
+                    assertEquals(wait.short, word.text.toString())
+                    assertEquals("$wait at $scale is cut", 0, word.layout.getEllipsisCount(0))
+                }
+            }
+        }
+    }
+
     @Test
     fun theColoursFollowTheLaunchersMode() {
         val night = context.createConfigurationContext(Configuration(context.resources.configuration).apply {

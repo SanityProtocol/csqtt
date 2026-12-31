@@ -23,6 +23,8 @@ import com.csqtt.deploy.plan.Proposal
 import com.csqtt.deploy.plan.ProposalRefused
 import com.csqtt.deploy.plan.Proposer
 import com.csqtt.deploy.plan.Version
+import com.csqtt.deploy.run.DockerMode
+import com.csqtt.deploy.run.UpdateRun
 import com.csqtt.deploy.ssh.PrivilegeFailure
 import com.csqtt.deploy.ssh.SshFailure
 import com.csqtt.deploy.wire.LineCodec
@@ -191,7 +193,16 @@ internal object ServerTexts {
         "B14", "B24" -> "Проблема сервера" to "Служба ${issue.subject} без своего помощника оставит Docker выключенным после перезагрузки."
         "B15" -> "Проблема сервера" to "Сервер перешёл под swg-panel, а таймер сертификата прежней установки всё ещё работает."
         "S1" -> "Проблема сервера" to "От нашей установки осталась настройка, которая включает пересылку пакетов при каждой загрузке."
-        "B17" -> "Интерфейс csqtt1 занят другой программой" to "Сервер из приложения 2.5 удалит его при своём следующем запуске."
+        "B17" -> {
+            // an MRTT beta under csqtt's names: its card offers no removal
+            val goes = if (issue.detail.contains("; the MRTT beta ")) "" else " Если старым сервером больше никто не пользуется, удалите его ниже."
+            when (val holder = Regex("^csqtt1 held by (.+?) \\(").find(issue.detail)?.groupValues?.get(1)) {
+                "swgPanel" -> "Старый сервер csqtt может отключить сервер swgPanel" to
+                    "При запуске он может удалить интерфейс csqtt1, на котором работает сервер swgPanel.$goes"
+                else -> (if (holder == null) "Интерфейс csqtt1 занят другой программой" else "Интерфейс csqtt1 занят программой $holder") to
+                    "Старый сервер csqtt может удалить его при запуске.$goes"
+            }
+        }
         "B20" -> "Проблема сервера" to "От swg-panel остались службы сервера, а её агент (swg-noded) не работает."
         "B21" -> "Проблема сервера" to "Переезд прежней установки на MRTT не дошёл до конца."
         "B23" -> "Проблема сервера" to "Сервер из приложения всё ещё работает рядом с MRTT, в той же подсети."
@@ -372,7 +383,7 @@ internal class ServerBox private constructor(
             }
             return ServerBox(
                 report, preflight, PreflightRules.verdicts(preflight, nowEpochSeconds), inventory, classification,
-                Manager.entries(classification, carried, inventory), Manager.boxIssues(classification), carried, draft, noDraft,
+                Manager.entries(classification, carried, inventory, docker = DockerMode.refusal(preflight) == null), Manager.boxIssues(classification), carried, draft, noDraft,
                 nowEpochSeconds,
             )
         }
@@ -499,11 +510,28 @@ internal class InstanceView(
     /** The profile the check proved out of date against this server («профиль устарел»), if one. */
     val stale: ServerProfile? = null,
 ) {
+    /** The name its owner gave it; "" for none. With one the card is called by it, and [name] is «Подробнее»'s to show. */
+    val ownTitle: String get() = entry.installation.title
+
+    /** What a line or a log calls it. */
+    val label: String get() = entry.installation.label
+
+    /** «Переименовать»: a server of ours that is there. */
+    val renames: Boolean get() = entry.installation.let { it.owner == Owner.OURS && it.state != InstallState.LEFTOVER } &&
+        runCatching { com.csqtt.deploy.run.Maintenance.idOf(entry.installation) }.getOrNull() != null
+
     /**
      * The profile a read-back of this server is written into (D2): the one proved out of date, else the first that
      * connects to it, else the one that holds its panel's sign-in; null: a new profile is added.
      */
     val recordProfile: ServerProfile? get() = stale ?: profiles.firstOrNull() ?: panelHolder
+
+    /**
+     * The id «Подробнее» reads this server's panel by, over SSH (item 21 of 2.6.1): a server of ours, running or not, that
+     * has a panel; null for a stock one, whose settings the app does not read, and for what is left of one.
+     */
+    val panelReadId: String?
+        get() = entry.installation.takeIf { it.state != InstallState.LEFTOVER && it.claims.webPort != null }?.let { UpdateRun.idOf(it) }
 }
 
 /**
@@ -540,7 +568,7 @@ internal fun InstanceView.connectSlot(runsOn: Int?): ConnectSlot? = when {
  */
 internal data class TunnelLook(val label: String, val tone: Tone, val busy: Boolean, val on: Boolean) {
     companion object {
-        fun of(state: ConnectionState): TunnelLook {
+        fun of(state: ConnectionState, wait: ProxyWait? = null): TunnelLook {
             val visuals = connectionVisuals(state)
             val tone = when {
                 state is ConnectionState.Connected -> Tone.Ok
@@ -549,7 +577,7 @@ internal data class TunnelLook(val label: String, val tone: Tone, val busy: Bool
                 visuals.status == StatusTone.Accent -> Tone.Accent
                 else -> Tone.Muted
             }
-            return TunnelLook(visuals.label, tone, visuals.disc == Disc.Busy, state.powerIsOn || state is ConnectionState.Stopping)
+            return TunnelLook(wait?.short ?: visuals.label, tone, visuals.disc == Disc.Busy, state.powerIsOn || state is ConnectionState.Stopping)
         }
     }
 }
@@ -628,7 +656,7 @@ internal object InstanceViews {
         }
         return InstanceView(
             key = install.name,
-            title = title(install),
+            title = install.title.ifEmpty { title(install) },
             sub = sub(install, ServerTexts.ageNow(install.uptimeSeconds, box.checkedAt, nowSeconds)),
             name = install.name,
             state = state(install.state),
@@ -664,8 +692,10 @@ internal object InstanceViews {
 
     /** [age]: how long the installation runs by now ([ServerTexts.ageNow]); null where the inspection read no age. */
     private fun sub(install: Installation, age: Long?): String {
+        // a named server's first line is its name: what it is comes before how it runs
+        val named = install.title.isNotEmpty()
         if (install.state == InstallState.LEFTOVER) {
-            return if (Manager.hasDatabase(install)) "служба удалена · база клиентов сохранена"
+            return (if (named) title(install) + " · " else "") + if (Manager.hasDatabase(install)) "служба удалена · база клиентов сохранена"
             else "файлы в ${install.stores.firstOrNull()?.dir ?: install.name} · службы нет"
         }
         val runs = when (install.runtime) {
@@ -685,7 +715,7 @@ internal object InstanceViews {
         }
         val swg = "на swgPanel".takeIf { install.owner == Owner.SWG_BARE || install.owner == Owner.SWG_DOCKER }
         return listOfNotNull(
-            swg, runs, how, install.claims.udpPort?.let { "UDP $it" }, install.claims.webPort?.let { "панель $it" },
+            title(install).substringBefore(" · ").takeIf { named }, swg, runs, how, install.claims.udpPort?.let { "UDP $it" }, install.claims.webPort?.let { "панель $it" },
         ).joinToString(" · ")
     }
 
@@ -751,6 +781,9 @@ internal object InstanceViews {
             Action.UPDATE_FROM_21 -> "Обновить до ${carried.major}.${carried.minor}" to null
             Action.RESTART -> "Перезапустить" to null
             Action.START -> "Запустить" to null
+            Action.CERTIFICATE -> "Сертификат панели" to "свои файлы на сервере"
+            Action.INTO_DOCKER -> "Перенести в Docker" to "пользователи и ссылки сохранятся"
+            Action.OUT_OF_DOCKER -> "Вынести из Docker" to "пользователи и ссылки сохранятся"
             Action.REPAIR, Action.REBUILD_MANIFEST -> "Починить" to null
             Action.JOURNAL -> "Журнал" to "на сервере ничего не меняется"
             // only a server of ours comes back by «Восстановить»: what is left of another install is removed, no more

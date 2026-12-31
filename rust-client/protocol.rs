@@ -32,8 +32,29 @@ pub const CLIENT_CAPS_SERVER_LOGINS: &str = "h1,t1,c1,r1,i1";
 /// reads (`CSQTT_EVENTS=1`, set by main), the one whose messages are stored and shown; a CLI run says nothing of it
 pub static READS_NOTICES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// The app's word that it keeps to what the server's owner fixed — a forced routing rule, the client settings, the streams
+/// limit (card p3-controls-app). An environment of its own and not `CSQTT_EVENTS`: csq-socks reads the events too and
+/// follows none of it yet.
+pub const OWNER_CONTROLS_ENV: &str = "CSQTT_OWNER_CONTROLS";
+pub static OWNER_CONTROLS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// `o1` promises a device id as well: the server does not count the word without one, so it is not said without one.
+fn owner_word(follows: bool, device_id: Option<&str>) -> &'static str {
+    if follows && device_id.is_some() { ",o1" } else { "" }
+}
+
+/// Card p3-networks: the program that runs this core can take traffic to the networks behind this device, and its owner allowed it:
+/// `w1`, for which the server sends `NETWORKS:` (the event of that name). Set by the environment, never by an app on a phone.
+pub const CARRIES_NETWORKS_ENV: &str = "CSQTT_NETWORKS";
+pub static CARRIES_NETWORKS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// As `o1`, not said without a device id: of a password's devices the server gives the networks to one.
+fn networks_word(carries: bool, device_id: Option<&str>) -> &'static str {
+    if carries && device_id.is_some() { ",w1" } else { "" }
+}
+
 fn client_caps() -> &'static str {
-    caps_for(crate::server_logins::active(), READS_NOTICES.load(std::sync::atomic::Ordering::Relaxed))
+    caps_for(crate::server_logins::reads_push(), READS_NOTICES.load(std::sync::atomic::Ordering::Relaxed))
 }
 
 fn caps_for(server_logins: bool, notices: bool) -> &'static str {
@@ -99,8 +120,10 @@ pub fn config_request(
     // `caps=h1`: this client reads HASHES: (S8); `dev=`: its device id (B6). A stock 2.5 server reads fields 0-5 only,
     // so it never sees either.
     format!(
-        "GETCONF:{local_port}|{password}|{generation_id}|{salt}|{worker_id}|{desired_count}|caps={}{device}",
-        client_caps()
+        "GETCONF:{local_port}|{password}|{generation_id}|{salt}|{worker_id}|{desired_count}|caps={}{}{}{device}",
+        client_caps(),
+        owner_word(OWNER_CONTROLS.load(std::sync::atomic::Ordering::Relaxed), device_id),
+        networks_word(CARRIES_NETWORKS.load(std::sync::atomic::Ordering::Relaxed), device_id)
     )
 }
 
@@ -116,6 +139,9 @@ pub fn parse_config_response(response: &[u8]) -> Result<ConfigResponse> {
             "deactivated" => bail!("FATAL_AUTH: аккаунт деактивирован"),
             // B6: the password's devices are at its limit, and none of them has been silent long enough to free a slot
             "device_limit" => bail!("FATAL_AUTH: достигнут лимит устройств для этого пароля"),
+            // card p3-controls-server: every place of the key is held by a device bound to it, or the owner unbound this one less than
+            // ten minutes ago; only a client that says `o1` gets it
+            "device_bound" => bail!("FATAL_AUTH: у этого ключа нет места для этого устройства: его освобождает владелец сервера, а отвязанное устройство принимается снова через 10 минут"),
             "protocol_mismatch" => bail!(
                 "FATAL_PROTOCOL: клиент и сервер используют разные версии протокола; выполните деплой из этой версии приложения"
             ),
@@ -153,6 +179,7 @@ pub fn is_control_response(response: &[u8]) -> bool {
         b"HASHES:".as_slice(),
         b"TURNLOGINS:".as_slice(),
         b"NOTICE:".as_slice(),
+        b"NETWORKS:".as_slice(),
         b"TUNWORKERS:".as_slice(),
         b"WORKERS:".as_slice(),
         STREAM_REPAIR_PREFIX,
@@ -259,6 +286,17 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn o1_is_said_by_a_run_whose_app_follows_the_owner_and_only_with_a_device_id() {
+        // card p3-controls-app; config_request's own switch stays off here: the tests of a process share it
+        assert_eq!(owner_word(true, Some("3491150b7870d83656cfb30a122e662e")), ",o1");
+        assert_eq!(owner_word(true, None), "");
+        assert_eq!(owner_word(false, Some("3491150b7870d83656cfb30a122e662e")), "");
+        // card p3-networks: the same way
+        assert_eq!(networks_word(true, Some("3491150b7870d83656cfb30a122e662e")), ",w1");
+        assert_eq!((networks_word(true, None), networks_word(false, Some("3491150b7870d83656cfb30a122e662e"))), ("", ""));
+    }
 
     #[test]
     fn request_matches_go_contract() {
@@ -455,6 +493,12 @@ mod tests {
             error,
             "FATAL_AUTH: достигнут лимит устройств для этого пароля"
         );
+    }
+
+    #[test]
+    fn a_key_bound_to_other_devices_stops_the_run_with_its_own_text() {
+        let error = parse_config_response(b"DENIED:device_bound").unwrap_err().to_string();
+        assert_eq!(error, "FATAL_AUTH: у этого ключа нет места для этого устройства: его освобождает владелец сервера, а отвязанное устройство принимается снова через 10 минут");
     }
 
     #[test]

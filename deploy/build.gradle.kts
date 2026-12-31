@@ -30,6 +30,10 @@ tasks.test {
     // BundleTest holds the shipped file list equal to the directory itself, and checks every file's bytes
     systemProperty("csqtt.bundle.dir", bundleDir.asFile.absolutePath)
     inputs.dir(bundleDir)
+    // OneLinerTest runs the one-line install's functions; an input, so a kept test result never answers for a changed script
+    val oneLiner = rootProject.layout.projectDirectory.file("bootstrap.sh")
+    systemProperty("csqtt.bootstrap", oneLiner.asFile.absolutePath)
+    inputs.file(oneLiner)
     // a failed assertion's message in the log: CI keeps no HTML report
     testLogging {
         events("failed")

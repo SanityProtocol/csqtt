@@ -74,6 +74,15 @@ data class Installation(
      */
     val clients: Int? get() = if (owner == Owner.OURS) stores.firstNotNullOfOrNull { it.clients } else null
 
+    /** The name its owner gave it ([ServerTitle]), a server of ours alone; "" for none. */
+    val title: String get() = if (owner == Owner.OURS) stores.firstOrNull { it.title.isNotEmpty() }?.title.orEmpty() else ""
+
+    /** What a sentence calls it: «Дом», else its unit's name. */
+    val label: String get() = if (title.isEmpty()) name else "«$title»"
+
+    /** [label] in a list of several, where two may be called the same: «Дом» (sanity-csqtt-3f2a1c.service). */
+    val listed: String get() = if (title.isEmpty()) name else "$label ($name)"
+
     /** What the list calls it: its unit or container, else its config dir. */
     val name: String
         get() = units.firstOrNull()?.id ?: containers.firstOrNull()?.name ?: stores.firstOrNull()?.dir ?: procs.firstOrNull()?.exe ?: "?"
@@ -383,10 +392,11 @@ object Classifier {
         // only (a claim, or a family server's listener): Docker's proxy per address family and dnsmasq beside resolved are no
         // conflict of ours; each holder once, and only where their addresses overlap (B5 review F8)
         val serverPids = installs.flatMap { it.procs }.map { it.pid }.toSet()
+        // port 53 is no server's own: it listens there on one address, beside whatever else does (card p3-dns-question)
         // claims of what can start (a unit or a container), and what runs (F12: a leftover store runs nothing)
         val live = installs.filter { it.units.isNotEmpty() || it.containers.isNotEmpty() || it.procs.isNotEmpty() }
         val familyPorts = live.mapNotNull { it.claims.udpPort }.toSet() +
-            inv.listens.filter { it.proto == "udp" && it.pid in serverPids }.mapNotNull { it.port }
+            inv.listens.filter { it.proto == "udp" && it.pid in serverPids && it.port != 53 }.mapNotNull { it.port }
         inv.listens.filter { it.proto == "udp" && it.pid != null && it.port in familyPorts }.groupBy { it.port }.forEach { (port, all) ->
             val holders = all.distinctBy { it.pid }
             val clash = holders.indices.any { i -> (i + 1 until holders.size).any { j -> overlap(holders[i].addr, holders[j].addr) } }
@@ -431,13 +441,17 @@ object Classifier {
             inv.procs.none { it.comm in setOf("csqtt", "csqtt25", "csqtt-server", "csqtt-swg") }) {
             problems += BoxProblem("S1", "our sysctl drop-in is left with no instance of ours: it turns forwarding on at every boot", dropIn)
         }
-        // B17: csqtt1 held by a program that is not the stock server, on a box with a stock install, whose every start deletes
-        // csqtt1 (a box with no stock install has nobody to take it away)
+        // B17: csqtt1 held by a program that is not the stock server, on a box with a stock install, whose start deletes csqtt1
+        // in most versions (2.1.5 and 2.0's Docker server do not; a box with no stock install has nobody to take it away)
         // (F12: a stock install that can start: a store left by the uninstall deletes nothing)
         val stock = installs.filter { it.owner in setOf(Owner.APP_STANDARD, Owner.MRTT_BETA) && (it.units.isNotEmpty() || it.containers.isNotEmpty()) }
         if (stock.isNotEmpty()) {
+            val swg = installs.filter { it.owner == Owner.SWG_BARE || it.owner == Owner.SWG_DOCKER }.flatMap { it.procs }
             inv.procs.filter { "csqtt1" in it.tuns && stock.none { install -> it in install.procs } }.forEach { holder ->
-                problems += BoxProblem("B17", "csqtt1 held by ${holder.comm} (${holder.exe}); the stock server deletes it at its next start")
+                // (the app reads the holder's name out of the detail, and whether the old server is one it removes: ServerTexts.issue)
+                val name = if (holder in swg) "swgPanel" else holder.comm
+                val old = if (stock.any { it.owner == Owner.APP_STANDARD }) "stock server" else "MRTT beta"
+                problems += BoxProblem("B17", "csqtt1 held by $name (${holder.exe}); the $old may delete it at its next start")
             }
         }
         // B20: a swg unit file with no swg-noded running

@@ -41,6 +41,7 @@ import com.csqtt.client.VkHashCheck
 import com.csqtt.client.VkHashValidationCodec
 import com.csqtt.client.VkHashValidationStatus
 import com.csqtt.client.LinkKind
+import com.csqtt.client.LinkMaker
 import com.csqtt.client.LinkTabs
 import com.csqtt.client.VkIdentity
 import com.csqtt.client.ui.components.Btn
@@ -61,6 +62,7 @@ import com.csqtt.client.ui.legacy.utils.stripVkUrlStatic
 import com.csqtt.client.ui.profiles.copiedText
 import com.csqtt.client.ui.shell.LocalNav
 import com.csqtt.client.ui.shell.LocalOwners
+import com.csqtt.client.ui.shell.Routes
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 
@@ -113,6 +115,13 @@ internal fun HashesSheet(arg: String, close: () -> Unit) {
     // the check asks VK with the phone's account (plan VK-ACCOUNT-ENTRY §3.8): with none, the button leads to the sign-in
     val token by store.vkAccessToken.collectAsStateWithLifecycle(initialValue = null)
     val nav = LocalNav.current
+    // «Создать ссылку» (card p3-create-links): a Dion room needs the phone's signed-in Dion account
+    val making by LinkMaker.state.collectAsStateWithLifecycle()
+    val dionAccounts by store.dionAccounts.collectAsStateWithLifecycle(initialValue = emptyList())
+    val dionSelected by store.dionSelected.collectAsStateWithLifecycle(initialValue = "")
+    // and a VK call its selected VK account
+    val vkAccounts by store.vkAccounts.collectAsStateWithLifecycle(initialValue = null)
+    val vkSelected by store.vkSelectedAccount.collectAsStateWithLifecycle(initialValue = null)
 
     // each tab's fields as typed: the stored links of its kind once the store has answered, then the user's edits. The
     // user's own links only: the server's never enter the saved state
@@ -121,9 +130,19 @@ internal fun HashesSheet(arg: String, close: () -> Unit) {
     val vkFields = rememberSaveable(saver = saver) { mutableStateListOf() }
     val dionFields = rememberSaveable(saver = saver) { mutableStateListOf() }
     val tabs = mapOf(LinkKind.Teams to teamsFields, LinkKind.Vk to vkFields, LinkKind.Dion to dionFields)
+    // the stored links this sheet has shown, or stored itself: one that is in the store and not here was made since («+»), goes
+    // into a field, and is never written over by a save of older fields
+    val seen = rememberSaveable(saver = saver) { mutableStateListOf() }
     LaunchedEffect(stored) {
-        val raw = stored ?: return@LaunchedEffect
-        if (teamsFields.isEmpty()) LinkTabs.split(storedHashes(raw)).forEach { (kind, list) -> tabs.getValue(kind).addAll(list) }
+        val links = storedHashes(stored ?: return@LaunchedEffect)
+        if (teamsFields.isEmpty()) {
+            LinkTabs.split(links).forEach { (kind, list) -> tabs.getValue(kind).addAll(list) }
+            seen.addAll(links)
+            // what failed in a sheet closed since is not said in this one
+            LinkMaker.forget()
+        } else {
+            LinkMaker.take(links, seen, tabs, LinkMaker.state.value)
+        }
     }
     val all = LinkTabs.join(tabs)
 
@@ -158,11 +177,12 @@ internal fun HashesSheet(arg: String, close: () -> Unit) {
         if (teamsFields.isNotEmpty()) {
             // not those a check is running for: it has dropped their old verdicts, and its own are not to follow them
             val gone = forgotten.toSet() - rechecking.toSet()
-            val next = hashesToStore(LinkTabs.join(tabs))
-            // the tabs give the links back by kind: a list that holds the same of each kind stays as it is stored
-            val kept = stored?.let { LinkTabs.sameByKind(storedHashes(it), storedHashes(next)) } == true
+            val next = storedHashes(hashesToStore(LinkTabs.join(tabs)))
+            val shown = seen.toSet()
+            seen.addAll(next.filter { it !in shown })
             drafts.write(TunnelManager.scope) {
-                if (!kept) store.saveVkHashesOnly(next)
+                // the tabs give the links back by kind: a list that holds the same of each kind stays as it is stored
+                store.saveCallLinks(next, shown)
                 store.forgetVkHashCheckResults(gone)
             }
         }
@@ -184,6 +204,8 @@ internal fun HashesSheet(arg: String, close: () -> Unit) {
         if (next != previous) {
             stay()
             if (previous in checked && previous !in forgotten) forgotten.add(previous)
+            // what «+» could not do is over with the field's next edit
+            LinkMaker.forget()
             fields[index] = next
         }
     }
@@ -230,9 +252,11 @@ internal fun HashesSheet(arg: String, close: () -> Unit) {
                 }
             }
         }
-        // the own ones under their heading on every sheet — an own server's too — and, for VK, how to make one
+        // the own ones under their heading on every sheet — an own server's too — and, for VK, what «+» does, what it risks for the
+        // account (the operator, 2026-12-30: a line always in sight), and how to make one by hand
         Section(stringResource(R.string.hashes_own))
         if (tab == LinkKind.Vk) {
+            Text(stringResource(R.string.hashes_own_make), style = Type.sub, color = colors.muted, modifier = Modifier.padding(start = 4.dp))
             Text(stringResource(R.string.hashes_own_hint), style = Type.sub, color = colors.muted, modifier = Modifier.padding(start = 4.dp))
         }
         val fields = tabs.getValue(tab)
@@ -240,6 +264,32 @@ internal fun HashesSheet(arg: String, close: () -> Unit) {
         // a link twice is said where it stands again, over the three tabs in their order
         val firstOf = all.map(String::trim)
         val offset = LinkKind.entries.takeWhile { it != tab }.sumOf { tabs.getValue(it).size }
+        val busy = making as? LinkMaker.State.Making
+        val failed = (making as? LinkMaker.State.Failed)?.takeIf { it.profile == profile && it.kind == tab }
+        // «+»: a link for this field. With no account to make a Dion room or a VK call with, the way to one
+        val make = { index: Int ->
+            stay()
+            when (tab) {
+                LinkKind.Teams -> LinkMaker.start(context, profile, tab, index)
+                LinkKind.Vk -> if (!vkSelected.isNullOrEmpty() && failed?.why != LinkMaker.Why.Account) {
+                    LinkMaker.start(context, profile, tab, index)
+                } else {
+                    save()
+                    // the account VK did not take is dealt with there: the next «+» makes a link
+                    LinkMaker.forget()
+                    if (vkAccounts.isNullOrEmpty()) openVkSignIn(nav, profile) else nav.open(Routes.vkAccounts(profile))
+                }
+                LinkKind.Dion -> {
+                    val account = dionAccounts.firstOrNull { it.key == dionSelected }
+                    if (account?.signedIn(System.currentTimeMillis() / 1000) == true) {
+                        LinkMaker.start(context, profile, tab, index)
+                    } else {
+                        save()
+                        if (account == null && dionAccounts.isNotEmpty()) nav.open(Routes.dionAccounts(profile)) else openDionSignInForPhone(nav, profile)
+                    }
+                }
+            }
+        }
         for (index in 0 until rows) {
             val value = fields[index]
             val first = firstOf.indexOfFirst { it.isNotBlank() && it == value.trim() }
@@ -250,6 +300,7 @@ internal fun HashesSheet(arg: String, close: () -> Unit) {
                 notDionRoom(value) -> stringResource(R.string.hashes_not_dion)
                 value.isNotBlank() && value.length < MIN_LENGTH -> stringResource(R.string.hashes_short)
                 value.isNotBlank() && first != offset + index -> stringResource(R.string.hashes_duplicate)
+                value.isEmpty() && failed?.field == index -> stringResource(failed.why.text(tab))
                 else -> null
             }
             HashField(
@@ -266,6 +317,9 @@ internal fun HashesSheet(arg: String, close: () -> Unit) {
                 // a link to a call is cut down to its hash as it is typed or pasted
                 onChange = { raw -> edit(fields, index, raw) },
                 paste = { copiedText(context).takeIf { it.isNotBlank() }?.let { edit(fields, index, it) } },
+                making = busy?.let { it.profile == profile && it.kind == tab && it.field == index } == true,
+                // one at a time; on the VK tab once the phone's accounts are read
+                make = if (busy == null && (tab != LinkKind.Vk || (vkAccounts != null && vkSelected != null))) ({ make(index) }) else null,
             )
         }
         // a kind past what the core takes (a link typed into another kind's tab): the first ones run
@@ -319,6 +373,30 @@ internal fun HashesSheet(arg: String, close: () -> Unit) {
                 kind = BtnKind.Primary, modifier = Modifier.widthIn(min = 140.dp),
             )
         }
+    }
+}
+
+/** Why «+» made no link, under its field. */
+private fun LinkMaker.Why.text(tab: LinkKind): Int = when (tab) {
+    LinkKind.Dion -> when (this) {
+        LinkMaker.Why.NoAnswer -> R.string.hashes_make_dion_no_answer
+        LinkMaker.Why.SignIn -> R.string.hashes_make_dion_sign_in
+        LinkMaker.Why.Changed -> R.string.hashes_make_changed
+        LinkMaker.Why.Wait, LinkMaker.Why.Refused, LinkMaker.Why.Account, LinkMaker.Why.Confirm -> R.string.hashes_make_dion_refused
+    }
+    LinkKind.Vk -> when (this) {
+        LinkMaker.Why.NoAnswer -> R.string.hashes_make_vk_no_answer
+        LinkMaker.Why.Wait -> R.string.hashes_make_vk_wait
+        LinkMaker.Why.Changed -> R.string.hashes_make_changed
+        LinkMaker.Why.Account, LinkMaker.Why.SignIn -> R.string.hashes_make_vk_account
+        LinkMaker.Why.Confirm -> R.string.hashes_make_vk_confirm
+        LinkMaker.Why.Refused -> R.string.hashes_make_vk_refused
+    }
+    LinkKind.Teams -> when (this) {
+        LinkMaker.Why.NoAnswer -> R.string.hashes_make_teams_no_answer
+        LinkMaker.Why.Wait -> R.string.hashes_make_teams_wait
+        LinkMaker.Why.Changed -> R.string.hashes_make_changed
+        LinkMaker.Why.Refused, LinkMaker.Why.SignIn, LinkMaker.Why.Account, LinkMaker.Why.Confirm -> R.string.hashes_make_teams_refused
     }
 }
 
@@ -404,11 +482,15 @@ private fun HashField(
     dion: Boolean = false,
     /** Card p3-phone-2 (D6): a link of another kind — where «Сохранить» puts it. */
     hint: String? = null,
+    /** Card p3-create-links: a link is being made for this field. */
+    making: Boolean = false,
+    /** «+»: makes a link for this field; null where there is none to press. */
+    make: (() -> Unit)? = null,
 ) {
     val colors = Csq.colors
     Field(
         stringResource(R.string.hashes_field, number), value, onChange,
-        placeholder = stringResource(R.string.hashes_placeholder), mono = true, error = error, hint = hint,
+        placeholder = stringResource(if (making) R.string.hashes_making else R.string.hashes_placeholder), mono = true, error = error, hint = hint,
         // what the last check said, in a word beside the label: the colour never says it alone
         labelEnd = {
             if (value.length >= MIN_LENGTH && error == null) {
@@ -424,7 +506,12 @@ private fun HashField(
         },
         trailing = {
             if (value.isEmpty()) {
-                IconBtn(Icons.clipboard, stringResource(R.string.hashes_paste, number), paste, small = true, tint = colors.muted)
+                if (!making) {
+                    Row {
+                        make?.let { IconBtn(Icons.plus, stringResource(R.string.hashes_make, number), it, small = true, tint = colors.muted) }
+                        IconBtn(Icons.clipboard, stringResource(R.string.hashes_paste, number), paste, small = true, tint = colors.muted)
+                    }
+                }
             } else {
                 IconBtn(Icons.close, stringResource(R.string.hashes_clear, number), { onChange("") }, small = true, tint = colors.muted)
             }

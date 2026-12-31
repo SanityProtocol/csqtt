@@ -8,6 +8,7 @@ import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -29,6 +30,7 @@ import com.csqtt.client.AppUpdates
 import com.csqtt.client.BuildConfig
 import com.csqtt.client.CsqttConstants
 import com.csqtt.client.R
+import com.csqtt.client.ShareManager
 import com.csqtt.client.TunnelManager
 import com.csqtt.client.WifiRules
 import com.csqtt.client.WifiUnknown
@@ -48,6 +50,7 @@ import com.csqtt.client.ui.design.pluralText
 import com.csqtt.client.ui.shell.LocalNav
 import com.csqtt.client.ui.shell.LocalOwners
 import com.csqtt.client.ui.shell.LocalStore
+import com.csqtt.client.ui.share.ShareAsk
 import com.csqtt.client.ui.shell.Routes
 import com.csqtt.client.ui.tunnel.InfoTopic
 import kotlinx.coroutines.launch
@@ -69,6 +72,7 @@ internal fun SettingsScreen(close: () -> Unit) {
     // null until the store has answered: nothing is drawn from a default (§4.2 rule 3)
     val theme by store.themeMode.collectAsStateWithLifecycle(initialValue = null)
     val wifi by store.wifiRules.collectAsStateWithLifecycle(initialValue = null)
+    val afterRestart by store.connectAfterRestart.collectAsStateWithLifecycle(initialValue = null)
     val interval by store.updateCheckIntervalHours.collectAsStateWithLifecycle(initialValue = null)
     val latest by store.updateLatestVersion.collectAsStateWithLifecycle(initialValue = "")
     // null until the store has answered: no «Ещё не проверяли» drawn from a default (§4.2 rule 3; the review's F8)
@@ -96,10 +100,28 @@ internal fun SettingsScreen(close: () -> Unit) {
             }
         }
 
+        Section(stringResource(R.string.proxy_section))
+        Card(gap = 0.dp) { ProxyRows() }
+
+        if (ShareManager.supported) {
+            Section(stringResource(R.string.share_section))
+            Card(gap = 0.dp) { ShareRow() }
+        }
+
         Section(stringResource(R.string.settings_background))
         Card(flush = true) {
             wifi?.let { rules ->
                 WifiRow(rules, onOpen = { nav.open(Routes.wifiRules()) }, onInfo = { nav.open(Routes.info(InfoTopic.WIFI)) })
+            }
+            afterRestart?.let { on ->
+                HorizontalDivider(color = Csq.colors.lineSoft)
+                SwitchRow(
+                    stringResource(R.string.settings_after_restart),
+                    checked = on,
+                    onChange = { asked -> TunnelManager.scope.launch { store.saveConnectAfterRestart(asked) } },
+                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
+                    sub = stringResource(R.string.settings_after_restart_sub),
+                )
             }
         }
 
@@ -149,6 +171,33 @@ internal fun SettingsScreen(close: () -> Unit) {
             NavCell(Icons.users, stringResource(R.string.about_row), divided = true) { nav.open(Routes.about()) }
             NavCell(Icons.gauge, stringResource(R.string.monitor_row), divided = true) { nav.open(Routes.monitor()) }
         }
+    }
+}
+
+/** «Раздать VPN»: whether it is offered; on a phone that was set up, switching it off says what stays behind. */
+@Composable
+private fun ShareRow() {
+    val store = LocalStore.current
+    val nav = LocalNav.current
+    val offered by store.shareEnabled.collectAsStateWithLifecycle(initialValue = null)
+    val setUp by store.shareKeyKept.collectAsStateWithLifecycle(initialValue = false)
+    val proxy by store.proxyMode.collectAsStateWithLifecycle(initialValue = null)
+    if (proxy == null) return
+    offered?.let { stored ->
+        // «Только прокси» leaves no VPN to share: the stored choice comes back with the VPN
+        val on = stored && proxy == false
+        SwitchRow(
+            stringResource(R.string.share_title),
+            checked = on,
+            onChange = { asked ->
+                // on the app's scope: what it takes back from the phone is taken back whatever becomes of the screen
+                TunnelManager.scope.launch { ShareManager.enable(asked) }
+                if (!asked && setUp && ShareManager.usbDebugging) nav.open(Routes.shareAsk(ShareAsk.OFF))
+            },
+            sub = stringResource(if (proxy == true) R.string.proxy_share_off else if (on) R.string.share_row_on else R.string.share_row_off),
+            enabled = proxy == false, dim = proxy == true,
+            onInfo = { nav.open(Routes.info(InfoTopic.SHARE)) },
+        )
     }
 }
 

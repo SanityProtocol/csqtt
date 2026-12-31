@@ -1,5 +1,10 @@
 package com.csqtt.client.ui.home
 
+import com.csqtt.client.ProxyMode
+import com.csqtt.client.ProxyNote
+import com.csqtt.client.ui.settings.copyProxy
+import com.csqtt.client.ui.shell.STOP_WAIT_MS
+import kotlinx.coroutines.withTimeoutOrNull
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
@@ -20,6 +25,7 @@ import com.csqtt.client.heldNow
 import com.csqtt.client.serverCallsOffered
 import com.csqtt.client.Held
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Modifier
 import androidx.compose.ui.node.Ref
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
@@ -33,6 +39,7 @@ import com.csqtt.client.ConnectionStartCache
 import com.csqtt.client.Provider
 import com.csqtt.client.VkAccess
 import com.csqtt.client.VkIdentity
+import kotlinx.coroutines.flow.emptyFlow
 import kotlinx.coroutines.flow.first
 import com.csqtt.client.VkAccounts
 import com.csqtt.client.VkRefusal
@@ -58,17 +65,20 @@ import com.csqtt.client.StoredSecretState
 import com.csqtt.client.Tap
 import com.csqtt.client.TunnelAuthSnapshot
 import com.csqtt.client.connectionStore
+import com.csqtt.client.ShareManager
 import com.csqtt.client.TunnelManager
 import com.csqtt.client.WifiOfferNotice
 import com.csqtt.client.answerWifiOffer
 import com.csqtt.client.TunnelStart
 import com.csqtt.client.connectionVisuals
 import com.csqtt.client.homeNotices
+import com.csqtt.client.startsOnDionNow
 import com.csqtt.client.startBlocker
 import com.csqtt.client.startStage
 import com.csqtt.client.ui.components.IconBtn
 import com.csqtt.client.ui.design.Icons
 import com.csqtt.client.ui.legacy.utils.parseCsqttLink
+import com.csqtt.client.ui.share.HomeShareIcon
 import com.csqtt.client.ui.shell.LocalNav
 import com.csqtt.client.ui.server.openServerQuestion
 import com.csqtt.client.ui.shell.LocalOwners
@@ -100,7 +110,18 @@ internal class HomeView(
      * memory ([HomeMotion.wanted]).
      */
     val moves: Boolean,
+    /** The store has said whether a tap connects ([HomeStart.loaded]): before that nothing is said of it. */
+    val loaded: Boolean,
+    /** Card p3-share-screens: room is kept for the icon of «Раздать VPN»; [shareIcon] once it is known to be offered. */
+    val shareRoom: Boolean = false,
+    val shareIcon: (@Composable (Modifier) -> Unit)? = null,
+    /** «Только прокси»: the run's mode, or with no run the one a tap starts ([TunnelManager.proxyShown]). */
+    val proxy: Boolean = false,
+    val proxyNote: ProxyNote? = null,
 )
+
+/** Whether «Раздать VPN» is offered, as «Главная» last read it: its room is not kept and given back each time the tab opens. */
+private var lastShareOffered: Boolean? = null
 
 internal class HomeActions(
     val tap: () -> Unit,
@@ -141,6 +162,11 @@ internal class HomeActions(
     val openMessages: () -> Unit = {},
     /** S9: «Прочитано» — the message leaves «Главная»; the next unread one takes its place. */
     val readMessage: (ProfileMessage) -> Unit = {},
+    /** «Только прокси»: its guide; «Скопировать всё»; «Взять порт N» and «Создать пароль», which store and start. */
+    val proxyGuide: () -> Unit = {},
+    val copyProxy: () -> Unit = {},
+    val takePort: (Int) -> Unit = {},
+    val newProxyPassword: () -> Unit = {},
 )
 
 /**
@@ -186,6 +212,9 @@ internal fun HomeTab(
     val connectionLink by connection.csqttLink.collectAsStateWithLifecycle(initialValue = "")
     val connectionLinkCalls = remember(connectionLink) { com.csqtt.client.ui.legacy.utils.parseCsqttLink(connectionLink)?.calls }
     val connectionProfile by connection.selectedProfileIndex.collectAsStateWithLifecycle(initialValue = -1)
+    // csqtt 2.6.1 item 16: the provider a start of the connection opens with; read only while no run says its own
+    val startsOnDion by remember(connection, onDion == null) { if (onDion == null) connection.startsOnDionNow() else emptyFlow() }
+        .collectAsStateWithLifecycle(initialValue = false)
     val vkRefused by connection.vkAccountRefused.collectAsStateWithLifecycle(initialValue = ConnectionStartCache.refused.orEmpty())
     val notifications = rememberNotificationsEnabled()
     val owners = LocalOwners.current
@@ -203,11 +232,29 @@ internal fun HomeTab(
     var settled by remember { mutableStateOf(false) }
     if (start.loaded && !settled) SideEffect { settled = true }
     val motion = remember(context) { HomeMotion.wanted(context) }
+    val shareOffered by store.shareEnabled.collectAsStateWithLifecycle(initialValue = lastShareOffered)
+    SideEffect { lastShareOffered = shareOffered }
+
+    val proxy by TunnelManager.proxyShown.collectAsStateWithLifecycle()
+    val front by TunnelManager.front.collectAsStateWithLifecycle()
+    val proxyClient by TunnelManager.proxyClient.collectAsStateWithLifecycle()
+    val proxyNews by TunnelManager.proxyNews.collectAsStateWithLifecycle()
+    val proxyWaits by TunnelManager.waitSaid.collectAsStateWithLifecycle()
+    fun changeProxyAndStart(port: Int?) {
+        TunnelManager.scope.launch(Dispatchers.Main) {
+            ProxyMode.change(store, port)
+            // a start is refused during the short wait after a stop
+            withTimeoutOrNull(STOP_WAIT_MS) { TunnelManager.cooldownActive.first { !it } } ?: return@launch
+            if (!TunnelManager.currentConnectionState().powerIsOn) start.tap()
+        }
+    }
 
     val view = HomeView(
         state = state,
         visuals = connectionVisuals(state, cooldown, configurationValid = start.blocker == null),
-        stage = startStage(state, progress, tunconf, onDion),
+        // the run says its provider once it has its parameters; until then the connection's profile does, so a start's first
+        // line is already right (csqtt 2.6.1 item 16)
+        stage = startStage(state, progress, tunconf, onDion ?: startsOnDion),
         notices = homeNotices(
             state, notifications, wifi, start.linkMissing, subscription, vkAccounts, start.accountSelected, vkRefused, questions,
             pausedFor, fix,
@@ -230,6 +277,8 @@ internal fun HomeTab(
                 connectionLinkCalls,
                 com.csqtt.client.ui.tunnel.ServerAccounts.states[connectionProfile]?.status?.offersServerCalls == true,
             ),
+            proxy = proxy,
+            proxyWaits = proxyWaits,
         ),
         actions = HomeActions(
             tap = start.tap,
@@ -331,8 +380,18 @@ internal fun HomeTab(
                     ServerMessageNotice.cancel(context.applicationContext)
                 }
             },
+            proxyGuide = { nav.open(Routes.proxyGuide()) },
+            copyProxy = { copyProxy(context.applicationContext, store, owners.messages) },
+            takePort = { port -> changeProxyAndStart(port) },
+            newProxyPassword = { changeProxyAndStart(null) },
         ),
         moves = settled && motion,
+        loaded = start.loaded,
+        // a run of «Только прокси» has no VPN to share; a VPN run keeps its icon until the reconnect ends its sharing
+        shareRoom = ShareManager.supported && shareOffered != false && !proxy,
+        shareIcon = if (ShareManager.supported && shareOffered == true && !proxy) { modifier -> HomeShareIcon(start, modifier) } else null,
+        proxy = proxy,
+        proxyNote = ProxyMode.note(state, front, proxyClient, proxyNews),
     )
     when (layout) {
         HomeLayout.One -> HomeOne(view)

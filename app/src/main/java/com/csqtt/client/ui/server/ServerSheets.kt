@@ -1,5 +1,6 @@
 package com.csqtt.client.ui.server
 
+import com.csqtt.client.ui.settings.modeText
 import android.content.Intent
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -18,9 +19,11 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -37,7 +40,9 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.csqtt.client.DeployOwner
 import com.csqtt.client.InstanceViews
 import com.csqtt.client.PanelAccess
+import com.csqtt.client.PanelRead
 import com.csqtt.client.R
+import com.csqtt.client.SwgRows
 import com.csqtt.client.TunnelManager
 import com.csqtt.client.VpsAccess
 import com.csqtt.client.VpsDeletePreview
@@ -55,6 +60,7 @@ import com.csqtt.client.ui.components.FactKind
 import com.csqtt.client.ui.components.Facts
 import com.csqtt.client.ui.components.Field
 import com.csqtt.client.ui.components.IconBtn
+import com.csqtt.client.ui.components.Loader
 import com.csqtt.client.ui.components.SecretField
 import com.csqtt.client.ui.components.Sheet
 import com.csqtt.client.ui.components.TextBtn
@@ -71,6 +77,7 @@ import com.csqtt.client.ui.shell.Routes
 import com.csqtt.client.ui.shell.SecretDrafts
 import com.csqtt.client.ui.tunnel.Hairline
 import com.csqtt.client.vpsLine
+import com.csqtt.deploy.inspect.ServerTitle
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -180,6 +187,79 @@ internal fun VpsRenameDialog(arg: String, close: () -> Unit) {
 }
 
 /**
+ * «Переименовать» of a server (card p3-server-title): the name is the server's own, kept on it, so another phone sees it too;
+ * left empty, the server is called as one that never had a name. The dialog stays until it is written: a server that did not
+ * answer leaves what was typed.
+ */
+@Composable
+internal fun ServerRenameDialog(arg: String, close: () -> Unit) {
+    val owners = LocalOwners.current
+    val store = LocalStore.current
+    val (vps, kind, key) = arg.split('|', limit = 3).let { Triple(it[0], it.getOrNull(1), it.getOrNull(2).orEmpty()) }
+    val onPanel = kind == "swg"
+    val entry = rememberVps(vps, close) ?: return
+    val states by owners.deploy.states.collectAsStateWithLifecycle()
+    val nodes by owners.deploy.swgNodes.collectAsStateWithLifecycle()
+    val phone by store.serverProfiles.collectAsStateWithLifecycle(initialValue = null)
+    val swg by store.swgServerProfiles.collectAsStateWithLifecycle(initialValue = null)
+    val own = phone ?: return
+    val onSwg = swg ?: return
+    val box = when (val state = states[entry.index]) {
+        is VpsState.Checked -> state.box
+        is VpsState.Ended -> state.box
+        else -> null
+    }
+    val view = if (onPanel || box == null) null else InstanceViews.of(box, entry.index, entry.host, own).firstOrNull { it.key == key }
+    val listed = if (onPanel) nodes[entry.index]?.servers?.firstOrNull { it.iface == key } else null
+    if (view == null && listed == null) {
+        LaunchedEffect(Unit) { close() }
+        return
+    }
+    val was = view?.ownTitle ?: listed?.title.orEmpty()
+    val profiles = view?.profiles?.map { it.index }
+        ?: SwgRows.profiles(entry.index, key, onSwg.map { it.first }, onSwg.associate { it.first.index to it.second }).map { it.index }
+    val follow by produceState(emptyList<String>(), profiles, was) { value = store.titleFollowerNames(entry.index, profiles, was) }
+    var typed by rememberSaveable { mutableStateOf<String?>(null) }
+    var busy by remember { mutableStateOf(false) }
+    var failure by remember { mutableStateOf<String?>(null) }
+    val scope = rememberCoroutineScope()
+    DialogFrame(
+        title = stringResource(R.string.server_title_rename_title),
+        subtitle = view?.name ?: key,
+        onDismiss = close,
+        actions = {
+            TextBtn(stringResource(R.string.action_cancel), close)
+            Btn(
+                stringResource(R.string.action_save),
+                {
+                    val title = ServerTitle.clean(typed ?: was)
+                    if (title == was) close() else {
+                        busy = true
+                        failure = null
+                        scope.launch {
+                            failure = owners.deploy.rename(entry.index, key, onPanel, title, profiles)
+                            busy = false
+                            if (failure == null) close()
+                        }
+                    }
+                },
+                kind = BtnKind.Primary, busy = busy, enabled = !busy,
+            )
+        },
+    ) {
+        val hint = when (follow.size) {
+            0 -> stringResource(R.string.server_title_rename_hint)
+            1 -> stringResource(R.string.server_title_rename_follow, follow.single())
+            else -> stringResource(R.string.server_title_rename_follow_many, follow.joinToString(", ") { "«$it»" })
+        }
+        Field(
+            stringResource(R.string.server_title_field), typed ?: was, { typed = ServerTitle.typed(it); failure = null },
+            placeholder = stringResource(R.string.server_title_placeholder), error = failure, hint = hint, enabled = !busy,
+        )
+    }
+}
+
+/**
  * «Удалить VPS из приложения» (F-VpsDelete, F-VpsDeleteChecked; the operator, 2026-12-01): the phone forgets how it
  * signs in to the VPS, and nothing changes on it. The profiles that connect to its servers stay and connect as before;
  * «Удалить и профили» is for a server that is gone, and turns their lines from kept to gone. The message after it has
@@ -244,7 +324,7 @@ private fun deleteVps(
         val goes = if (withProfiles) preview.keep + preview.shadows else emptyList()
         // the tunnel may run on a profile that would go with the VPS: it is not deleted from under its run
         if (TunnelManager.connectionState.value.powerIsOn && TunnelManager.runTargetProfile() in goes) {
-            messages.show(context.getString(R.string.profile_delete_running))
+            messages.show(context.modeText(R.string.profile_delete_running, R.string.proxy_profile_delete_running))
             return@launch
         }
         // a run on it goes on at the server whatever the phone forgets: its result needs the record
@@ -425,9 +505,11 @@ internal fun SshKeysSheet(target: String, close: () -> Unit) {
 }
 
 /**
- * «Подробнее» (F-InstanceDetails): what the inspection read of one installation, and — for a server a profile of this
- * phone connects to — how its panel is opened: the link, the login and the password as that profile holds them (the
- * operator, 2026-12-01: «Показать доступ»). Nothing here changes the server.
+ * «Подробнее» (F-InstanceDetails): what the inspection read of one installation, and how its panel is opened: the link,
+ * the login and the password (the operator, 2026-12-01: «Показать доступ») — as a profile of this phone holds them, else,
+ * for a server of ours, read over SSH while the sheet is open, with no profile made and nothing kept (item 21 of 2.6.1;
+ * the operator, 2026-12-22: «open panel of any server they want without having to connect to it first»). Nothing here
+ * changes the server.
  */
 @Composable
 internal fun InstanceDetailsSheet(arg: String, close: () -> Unit) {
@@ -453,26 +535,60 @@ internal fun InstanceDetailsSheet(arg: String, close: () -> Unit) {
         InstanceViews.of(box, entry.index, entry.host, phone).firstOrNull { it.key == arg.substringAfter('|') }
     }
     // the list it was opened from is gone (a new check, the VPS deleted): so is what it showed
-    if (view == null) {
+    if (entry == null || view == null) {
         LaunchedEffect(Unit) { close() }
         return
     }
     val holder = view.panelHolder?.index
-    val panel by produceState<PanelAccess?>(null, holder) { value = holder?.let { store.panelAccess(it) } }
+    val readId = view.panelReadId
+    val name = view.label
+    val local = view.entry.installation.claims.panelLocal
+    var attempt by remember { mutableIntStateOf(0) }
+    val panel by produceState<PanelRead?>(null, holder, readId, attempt) {
+        val held = holder?.let { store.panelAccess(it) }
+        if (held != null || readId == null) {
+            value = held?.let { PanelRead.Read(it, local) }
+        } else {
+            value = PanelRead.Reading
+            value = deploy.readPanel(entry.index, name, readId)
+        }
+    }
     Sheet(onDismiss = close, title = view.title, subtitle = view.name, messages = messages) {
         ValueBox {
             instanceDetails(view.entry.installation, box?.checkedAt ?: 0L, ::clockText).forEachIndexed { at, (label, value) -> DetailRow(label, value, divided = at > 0) }
         }
-        panel?.let { access -> ValueBox { PanelAccessRows(access, local = view.entry.installation.claims.panelLocal) } }
+        when (val read = panel) {
+            null -> {}
+            is PanelRead.Read -> ValueBox { PanelAccessRows(read.access, local = read.local) }
+            else -> ValueBox { PanelReadRows((read as? PanelRead.Failed)?.reason) { attempt++ } }
+        }
         EndRow { Btn(stringResource(R.string.action_close), close, modifier = Modifier.widthIn(min = 140.dp)) }
     }
 }
 
+/** The panel's block while it is read from the server, and where it could not be ([failure]): why, and «Повторить». */
+@Composable
+private fun PanelReadRows(failure: String?, retry: () -> Unit) {
+    Column(Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        Text(stringResource(R.string.server_panel_title), style = Type.cardTitle, color = Csq.colors.text)
+        if (failure == null) {
+            Row(horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically) {
+                Loader(18.dp, Csq.colors.accentText)
+                Text(stringResource(R.string.server_panel_reading), style = Type.sub, color = Csq.colors.muted)
+            }
+        } else {
+            Text(failure, style = Type.sub, color = Csq.colors.danger)
+            Btn(stringResource(R.string.server_retry), retry, small = true)
+        }
+    }
+}
+
 /**
- * How a server's panel is opened, as a profile holds it: the link — whole —, «Открыть» and «Копировать», the login and
- * the password behind «Показать». In «Подробнее», and under a result that wrote the profile. [local] (card p3-phone-2, D11;
- * the operator, 2026-12-15 point 6): the panel listens on the server alone (`--web-bind 127.0.0.1`, «Панель только для своего
- * прокси»), so no outside link opens it — said, with the address on the server to copy for the user's proxy or SSH tunnel.
+ * How a server's panel is opened, as a profile holds it or its server gave it: the link — whole —, «Открыть» and
+ * «Копировать», the login and the password behind «Показать». In «Подробнее», and under a result that wrote the profile.
+ * [local] (card p3-phone-2, D11; the operator, 2026-12-15 point 6): the panel listens on the server alone (`--web-bind
+ * 127.0.0.1`, «Панель только для своего прокси»), so no outside link opens it — said, with the address on the server to
+ * copy for the user's proxy or SSH tunnel.
  */
 @OptIn(ExperimentalLayoutApi::class)
 @Composable

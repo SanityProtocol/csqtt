@@ -36,6 +36,8 @@ pub const VK: Page = Page { origin: "https://vk.ru", referer: "https://vk.ru/" }
 /// VK's site on a phone: VK sends a mobile browser from vk.ru to m.vk.ru, and every VK request of real Chrome Android 134
 /// came from it (24 of 24 in the measurement's capture, none from vk.ru).
 pub const VK_MOBILE: Page = Page { origin: "https://m.vk.ru", referer: "https://m.vk.ru/" };
+/// VK's Calls site, which makes the account's planned call (card p3-vk-link; measured 2026-12-28 and 12-29).
+pub const VK_CALLS: Page = Page { origin: "https://calls.vk.ru", referer: "https://calls.vk.ru/" };
 /// DION's web client (card p3-dion): a guest's and the server account's requests to api.dion.vc.
 pub const DION: Page = Page { origin: "https://dion.vc", referer: "https://dion.vc/" };
 /// VK ID, the captcha's page.
@@ -147,6 +149,33 @@ struct Allowed {
 /// (services/network/public/cpp/cors/preflight_result.cc).
 const PREFLIGHT_DEFAULT_AGE: Duration = Duration::from_secs(5);
 const PREFLIGHT_MAX_AGE: Duration = Duration::from_secs(2 * 60 * 60);
+
+/// Whether [Web::send] failed before any of the request left: no connection to the host, or one cut in its TLS handshake. Any
+/// other failure may be of a request VK has read. Not for a request that is answered by a redirect: the failure would be of the
+/// second host alone.
+pub fn nothing_sent(error: &anyhow::Error) -> bool {
+    error.downcast_ref::<primp::Error>().is_some_and(primp::Error::is_connect)
+}
+
+/// The first pause of [until_sent], each next one twice as long, and the time past which it begins no further try: with a
+/// request's own 15 s the last ends within the 30 s the app gives its core.
+const UNSENT_PAUSE: Duration = Duration::from_millis(500);
+const UNSENT_FOR: Duration = Duration::from_secs(10);
+
+/// A request VK is to read once at most (`calls.start`): asked again only while [nothing_sent], as a network that cuts
+/// connections for some seconds needs. What the last try gave, and how many there were.
+pub async fn until_sent<T, F: Future<Output = Result<T>>>(mut ask: impl FnMut() -> F) -> (Result<T>, u32) {
+    let began = tokio::time::Instant::now();
+    let (mut pause, mut tries) = (UNSENT_PAUSE, 1);
+    loop {
+        match ask().await {
+            Err(error) if nothing_sent(&error) && began.elapsed() + pause <= UNSENT_FOR => tokio::time::sleep(pause).await,
+            said => return (said, tries),
+        }
+        pause *= 2;
+        tries += 1;
+    }
+}
 
 /// A browser's client for a page's requests to VK.
 pub struct Web {
@@ -723,7 +752,7 @@ pub fn pick_version(versions: &[(Impersonate, u32)], mut roll: u32) -> Impersona
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[test]
@@ -740,6 +769,50 @@ mod tests {
         assert_eq!(site(VK.origin, &url("https://vk.ru:8443/x")), "same-site");
         assert_eq!(site(VK.origin, &url("https://vk.com/x")), "cross-site");
         assert_eq!(site(VK.origin, &url("http://vk.ru/x")), "cross-site");
+    }
+
+    /// A failure with no connection, as the client gives it: nothing listens on the port.
+    pub(crate) async fn no_connection() -> anyhow::Error {
+        // held and not listened on: nobody else can take the port meanwhile
+        let held = tokio::net::TcpSocket::new_v4().unwrap();
+        held.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let port = held.local_addr().unwrap().port();
+        let web = Web::new(primp::Client::builder().impersonate(Impersonate::ChromeV148).no_proxy(), "ru-RU").unwrap();
+        web.send(&Request::post(&format!("http://127.0.0.1:{port}/x"), VK, Body::Form("a=1".into()))).await.unwrap_err()
+    }
+
+    #[tokio::test]
+    async fn a_request_is_tried_again_only_while_nothing_was_sent_and_not_past_ten_seconds() {
+        // the failures first: a paused clock runs ahead while a real connection is made
+        let mut failures = Vec::new();
+        for _ in 0..12 {
+            // as the server's client says it, in words of its own
+            failures.push(no_connection().await.context("VK не ответил"));
+        }
+        let failures = Mutex::new(failures);
+        tokio::time::pause();
+        // (what each try takes, the tries begun)
+        for (takes, want) in [(0, 5), (3, 3), (8, 2), (15, 1)] {
+            let began = tokio::time::Instant::now();
+            let starts = Mutex::new(Vec::new());
+            let (said, tries) = until_sent(|| async {
+                starts.lock().unwrap().push(began.elapsed());
+                tokio::time::sleep(Duration::from_secs(takes)).await;
+                Err::<(), _>(failures.lock().unwrap().pop().unwrap())
+            })
+            .await;
+            assert!(nothing_sent(&said.unwrap_err()));
+            let starts = starts.into_inner().unwrap();
+            assert_eq!((tries as usize, starts.len()), (want, want), "a try of {takes} s: {starts:?}");
+            assert!(starts.iter().all(|at| *at <= UNSENT_FOR + Duration::from_millis(50)), "{starts:?}");
+        }
+        let mut asked = 0;
+        let (said, tries) = until_sent(|| {
+            asked += 1;
+            async { Err::<(), _>(anyhow::anyhow!("ответ потерян")) }
+        })
+        .await;
+        assert_eq!((said.is_err(), tries, asked), (true, 1, 1), "an answer lost is not asked again");
     }
 
     #[test]

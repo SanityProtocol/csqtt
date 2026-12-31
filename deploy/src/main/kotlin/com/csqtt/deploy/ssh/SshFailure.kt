@@ -69,6 +69,13 @@ object SshFailures {
         return SshFailure.OTHER
     }
 
+    /** Whether a sign-in ended because its time ran out or the link went: sshj reports both as a refused one. */
+    fun cutShort(error: Throwable): Boolean = generateSequence(error) { it.cause }.take(8)
+        .any { it is java.util.concurrent.TimeoutException || it is SSHException && it !is UserAuthException && it.disconnectReason in LINK_GONE }
+
+    // (a server that hangs up after too many passwords gives a reason of its own)
+    private val LINK_GONE = setOf(DisconnectReason.UNKNOWN, DisconnectReason.CONNECTION_LOST)
+
     private fun direct(error: Throwable): SshFailure? {
         val message = error.message.orEmpty().lowercase()
         return when {

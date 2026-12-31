@@ -174,6 +174,15 @@ class ClassifierBoxesTest {
             "listen|proto=udp|addr=0.0.0.0|port=46000|comm=my-server|pid=40",
         )
         assertEquals(listOf(BoxProblem("B9", "UDP 46000: csqtt(20), my-server(40)")), clash.problems.filter { it.code == "B9" })
+        // the server's port 53 for «С сервера» through DNS, beside a program that has the IPv6 one
+        val dns = classify(
+            proc(20, "/usr/local/bin/csqtt", unit = "csqtt.service", tun = "csqtt1"), unit("csqtt.service", "/usr/local/bin/csqtt", pid = 20),
+            store("/etc/csqtt"),
+            "listen|proto=udp|addr=0.0.0.0|port=46000|comm=csqtt|pid=20",
+            "listen|proto=udp|addr=203.0.113.7|port=53|comm=csqtt|pid=20",
+            "listen|proto=udp|addr=::|port=53|comm=dnsmasq|pid=600",
+        )
+        assertTrue(dns.problems.none { it.code == "B9" })
     }
 
     @Test
@@ -207,6 +216,31 @@ class ClassifierBoxesTest {
         val c = classify(store("/etc/csqtt"),
             proc(70, "/usr/local/bin/csqtt-swg", unit = "swg-csqtt-a.service", tun = "csqtt1", flags = "--desired /x --config-dir /opt/swg-csqtt/a"))
         assertTrue(c.problems.none { it.code == "B17" })
+    }
+
+    @Test
+    fun whoHoldsCsqtt1BesideAStoppedStockServerIsNamed() {
+        val stopped = arrayOf(unit("csqtt.service", "/usr/local/bin/csqtt", active = "inactive", sub = "dead"), store("/etc/csqtt"))
+        fun held(vararg by: String) = classify(*stopped, *by).problems.single { it.code == "B17" }.detail.substringBefore(';')
+        // swg-panel's own server: its binary is a csqtt too, so its program's name would say nothing
+        assertEquals("csqtt1 held by swgPanel (/opt/swg-csqtt/csqtt1/csqtt)", held(
+            unit("swg-csqtt-csqtt1.service", "/opt/swg-csqtt/csqtt1/csqtt", pid = 70, flags = "--desired /x --config-dir /opt/swg-csqtt/csqtt1"),
+            proc(70, "/opt/swg-csqtt/csqtt1/csqtt", unit = "swg-csqtt-csqtt1.service", tun = "csqtt1", flags = "--desired /x --config-dir /opt/swg-csqtt/csqtt1"),
+        ))
+        assertEquals("csqtt1 held by python3 (/usr/bin/python3)", held(proc(71, "/usr/bin/python3", tun = "csqtt1")))
+    }
+
+    @Test
+    fun anOldServerWithNoRemovalIsToldFromOneThatHasIt() {
+        // the app says «удалите его ниже» only where the old server's card offers it
+        fun old(schema: String): Pair<Boolean, Boolean> {
+            val lines = arrayOf(unit("csqtt.service", "/usr/local/bin/csqtt", active = "inactive", sub = "dead"), store("/etc/csqtt", schema = schema),
+                proc(71, "/usr/bin/python3", tun = "csqtt1"))
+            val removal = entries(*lines).any { entry -> entry.offers.any { it.action == com.csqtt.deploy.plan.Action.REMOVE } }
+            return removal to ("; the stock server may" in classify(*lines).problems.single { it.code == "B17" }.detail)
+        }
+        assertEquals(true to true, old("table:client_groups,table:passwords"))
+        assertEquals(false to false, old("devices_json"))
     }
 
     @Test

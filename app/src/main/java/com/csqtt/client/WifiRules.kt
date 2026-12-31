@@ -63,10 +63,14 @@ internal fun wifiDecision(rules: WifiRules, onWifi: Boolean, name: String?): Wif
 }
 
 /** M-51's action from the rule's decision: the service's reconcile and its guards decide through this one function. */
-internal fun wifiPauseAction(rules: WifiRules, onWifi: Boolean, name: String?, desiredRunning: Boolean, paused: Boolean) =
+internal fun wifiPauseAction(
+    rules: WifiRules, onWifi: Boolean, name: String?, desiredRunning: Boolean, paused: Boolean,
+    /** «Раздать VPN» is on: its guests need the VPN on any Wi-Fi. */
+    sharing: Boolean = false,
+) =
     wifiAutoPauseAction(
         enabled = rules.enabled,
-        wifiConnected = wifiDecision(rules, onWifi, name) == WifiDecision.PAUSE,
+        wifiConnected = !sharing && wifiDecision(rules, onWifi, name) == WifiDecision.PAUSE,
         desiredRunning = desiredRunning,
         paused = paused,
     )

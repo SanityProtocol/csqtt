@@ -20,6 +20,9 @@ internal object RunCauses {
     const val IN_REPORT = "в отчёте"
     const val IN_LOGS = "в «Логах»"
 
+    /** The certificate's sheet could not read the server or have its files checked. */
+    const val CERT_UNREAD = "Сервер не ответил на вопрос о сертификате — подробности $IN_LOGS"
+
     /** A cause in words: [fact], what happened; [advice], what to do ("" when the card's own lines and buttons say it). */
     data class Said(val fact: String, val advice: String = "") {
         val text: String get() = if (advice.isEmpty()) fact else "$fact. $advice"
@@ -42,6 +45,16 @@ internal object RunCauses {
         Said("У панели сервера нет постоянного пароля — сервер задаёт новый при каждом запуске",
             "Задайте пароль панели (CSQTT_WEB_PASS) в /var/lib/sanityprotocol/csqtt/$instance/env и перезапустите сервер")
     } else Said("Настройки подключения с сервера прочитать не удалось")
+
+    /**
+     * Why a start that threw did not begin (2.6.1 item 13), as a fact to follow «Работа на сервере не началась:»: the link's
+     * kinds as the link, the box's own error — the engine's upload words ([detail]) — as that, with what to do.
+     */
+    fun startFailed(kind: com.csqtt.deploy.ssh.SshFailure, detail: String): Said = when {
+        kind == com.csqtt.deploy.ssh.SshFailure.TIMEOUT -> Said("сервер не ответил вовремя", "Сервер занят или связь с ним медленная: повторите позже")
+        kind.retryable -> Said("связь оборвалась раньше")
+        else -> match(UPLOAD, detail) ?: Said("сервер не принял файлы работы", "Подробности $IN_REPORT")
+    }
 
     /** A start run.sh refused (StartOutcome.Refused): what the card says of it. */
     fun startRefused(reason: String): String =
@@ -90,10 +103,10 @@ internal object RunCauses {
             said(it[1])?.fact?.let { why -> "$why; базу вернуть не удалось" }
         },
         row("""(.+?); cannot switch back to (\S+)""") { said(it[1])?.fact?.let { why -> "$why; вернуться к прежней сборке ${it[2]} не удалось" } },
-        row("""(.+?); the rollback did not serve either: (.+) \([^()]*, current -> [^()]*\)""") {
+        row("""(.+?); the rollback did not serve either: (.+?)( \([^()]*, current -> [^()]*\))?""") {
             val why = said(it[1])?.fact
             val back = inner(it[2])
-            if (why == null || back == null) null else "$why; после отката прежняя сборка тоже не работает: $back"
+            if (why == null || back == null) null else "$why; после отката ${if (it[3].isEmpty()) "сервер" else "прежняя сборка"} тоже не работает: $back"
         },
         // ── the plan re-checked against the box (run_recheck) ──
         row("""cancelled""") { "Отменено" },
@@ -116,6 +129,8 @@ internal object RunCauses {
         row("""swgPanel's bootstrap\.sh came empty""", "Повторите") { "swgPanel скачалась пустой" },
         row("""bad plan: (\S+) on (\S+)""", UPDATE) { "Приложение попросило неизвестную установку swgPanel" },
         row("""swgPanel's installer stopped \(status (\d+)\)""", "Повторите: установщик доделает начатое, или удалите установленное") { "Установщик swgPanel остановился с кодом ${it[1]}" },
+        row("""swgPanel's installer was stopped as asked""", "Повторите: установщик доделает начатое") { "Установщик swgPanel остановлен" },
+        row("""swgPanel's uninstaller was stopped as asked""", "Повторите удаление") { "Удаление swgPanel остановлено" },
         row("""swgPanel's installer ended with no verdict \(status (\d+)\)""", "Посмотрите «Журнал» и повторите") { "Установщик swgPanel закончил, ничего не установив" },
         // installed-not-working: the `why` swgPanel's installers write in their result file (lib/common.sh; the review's O12)
         row("""the panel is installed but did not start""", WAIT_A_MINUTE) { "Панель установлена, но не запустилась" },
@@ -183,6 +198,7 @@ internal object RunCauses {
         // ── a create, a restore, an update: the instance and its core ──
         row("""bad instance id ?(.*)""", UPDATE) { "Сервер не принял номер установки" + it[1].takeIf { id -> id.isNotEmpty() }?.let { id -> " $id" }.orEmpty() },
         row("""the plan's address is no address""", UPDATE) { "Адрес в плане не похож на адрес" },
+        row("""the plan's title is not encoded""", UPDATE) { "Сервер не принял своё название" },
         row("""sqc-(\S+) is not what run \S+ left: it was finished or made again since \(run \S+\)""", "$AGAIN; чтобы работать с ней — «Подключиться»") {
             "Установка sqc-${it[1]} уже не та, что оставила прерванная работа: её завершили или создали заново"
         },
@@ -202,6 +218,12 @@ internal object RunCauses {
         row("""cannot make (\S+)""", DISK) { "Не удалось создать папку ${it[1]}" },
         row("""cannot install the core""", DISK) { "Не удалось установить ядро CSQTT" },
         row("""cannot install the new release in (\S+)""", DISK) { "Не удалось установить новую сборку в ${it[1]}" },
+        // ── a server made from a copy (card p3-backup) ──
+        row("""the copy is not on the box any more""", "Откройте «Создать новый» и выберите его ещё раз") { "Файл копии на сервере не сохранился" },
+        // (why, in the server's own words where it says it in the owner's: rust-server/backup.rs)
+        row("""the copy is not taken: (.*)""", DETAILS) {
+            "Сервер не принял копию" + if (russian(it[1])) ": ${low(it[1].removeSuffix(" Ничего не изменилось.").removeSuffix("."))}" else ""
+        },
         row("""cannot write the main password""", DISK) { "Не удалось записать основной пароль" },
         row("""cannot write our renewal timer""", DISK) { "Не удалось записать таймер продления сертификата" },
         row("""cannot write (\S+)""", DISK) { "Не удалось записать ${it[1]}" },
@@ -217,6 +239,27 @@ internal object RunCauses {
         row("""port (\d+) is held now""", "Освободите его или удалите сохранённую базу") { "Порт ${it[1]} теперь занят" },
         row("""interface (\S+) exists now""", AGAIN) { "Интерфейс ${it[1]} на сервере теперь уже есть" },
         row("""bad role (\S+)""", UPDATE) { "Приложение назвало незнакомую серверу роль ${it[1]}" },
+        // ── «Перенести в Docker», «Вынести из Docker» (action_convert) ──
+        row("""bad mode (.*)""", UPDATE) { "Приложение попросило неизвестный перенос" },
+        row("""sqc-(\S+) is in that mode already""", AGAIN) { "Сервер sqc-${it[1]} уже перенесён" },
+        row("""an update of sqc-(\S+) was left unfinished""", "Нажмите «Починить», потом повторите") { "Обновление sqc-${it[1]} осталось незаконченным" },
+        row("""sqc-(\S+) does not serve now: (.+)""") { inner(it[2])?.let { why -> "Сервер sqc-${it[1]} не работает: $why" } },
+        row("""sqc-(\S+) does not serve in its new mode: (.+)""") { inner(it[2])?.let { why -> "На новом месте сервер sqc-${it[1]} не заработал: $why" } },
+        row("""its env sets (.+) in a form Docker and systemd read differently""") {
+            "Значение ${it[1]} в настройках сервера Docker и systemd прочли бы по-разному: перенести такой сервер нельзя"
+        },
+        row("""Docker would not make (\S+)""", AGAIN) { "Docker не создал контейнер ${it[1]}" },
+        row("""sqc-(\S+) would not stop""", AGAIN) { "Сервер sqc-${it[1]} не остановился" },
+        row("""the move was cut off""") { "Перенос прервался" },
+        // ── the owner's own certificate (2.6.1 item 39): the server's own words, already the app's ──
+        row("""own certificate, (cert|key|host): (.+)""") { it[2] },
+        row("""own certificate: the panel listens on 127\.0\.0\.1 only""") { "Панель открыта только на 127.0.0.1 — сертификат ей не нужен" },
+        row("""own certificate: this server's version cannot use the owner's files""", "Обновите сервер") { "Эта версия сервера не берёт сертификат из файлов" },
+        row("""own certificate: ?(.*)""", RETRY) { it[1].ifEmpty { "Сервер не взял сертификат" } },
+        row("""it is the owner's own""") { "Панель берёт сертификат из файлов на сервере" },
+        row("""the core cannot check the certificate""", UPDATE) { "Сервер не смог проверить сертификат" },
+        row("""the server's own certificate could not be made""", DISK) { "Сервер не смог сделать себе новый сертификат" },
+        row("""the certificate's timer would not start""", RETRY) { "Таймер, который следит за файлами сертификата, не запустился" },
         // ── the certificate's run: why the panel keeps its own (le_keep, the note says it), and its failures ──
         row("""the panel listens on 127\.0\.0\.1 only""") { "Панель открыта только на 127.0.0.1 — сертификат ей не нужен" },
         row("""no public IPv4 address or domain name to certify""") { "Нет публичного адреса IPv4 или доменного имени, на которое его выдать" },
@@ -265,6 +308,19 @@ internal object RunCauses {
         row("""the line did not reach (\S+)""", DISK) { "Строка ключа не попала в ${it[1]}" },
         row("""cannot remove (\S+)""") { "Не удалось удалить ${it[1]}" },
         row("""could not rewrite (\S+) \(is the disk full\?\); it is unchanged""", DISK) { "Не удалось переписать ${it[1]}; файл не изменён" },
+    )
+
+    /** Uploads' own errors on the box (deploy ssh/Remote.kt), as a start's [startFailed] says them. */
+    private val UPLOAD = listOf(
+        row("""no room for the upload: /tmp has (\d+) MB free, /var/tmp (\d+) MB, (\d+) MB needed""", "Освободите место и повторите") {
+            "на сервере не хватает места: в /tmp свободно ${it[1]} МБ, в /var/tmp — ${it[2]} МБ, а нужно ${it[3]} МБ"
+        },
+        row("""writing (/tmp|/var/tmp)/\S+ failed: .*(?:No space left on device|Disk quota exceeded).*""", "Освободите место и повторите") {
+            "в ${it[1]} на сервере не хватило места"
+        },
+        row("""writing \S+ failed: .*""", DETAILS) { "файл не записался на сервере" },
+        row("""\S+ arrived damaged: .*""", RETRY) { "файл пришёл на сервер повреждённым" },
+        row("""mktemp -d failed in /tmp and /var/tmp""", DISK) { "на сервере не создать временную папку ни в /tmp, ни в /var/tmp" },
     )
 
     /**

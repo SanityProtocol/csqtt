@@ -1,5 +1,6 @@
 package com.csqtt.client.ui.profiles
 
+import com.csqtt.client.ui.settings.modeText
 import android.content.Context
 import com.csqtt.client.Messages
 import com.csqtt.client.Removed
@@ -113,7 +114,7 @@ internal fun ProfileDeleteDialog(profile: Int?, close: () -> Unit) {
                     TunnelManager.scope.launch(Dispatchers.Main) {
                         // the tunnel may have started on it while the question stood
                         if (TunnelManager.connectionState.value.powerIsOn && TunnelManager.runTargetProfile() == entry.index) {
-                            messages.show(context.getString(R.string.profile_delete_running))
+                            messages.show(context.modeText(R.string.profile_delete_running, R.string.proxy_profile_delete_running))
                         } else {
                             // what went is kept while the message stands: «Вернуть» writes the profile back whole
                             val removed = store.deleteProfile(entry.index)

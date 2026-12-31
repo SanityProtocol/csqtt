@@ -207,6 +207,17 @@ class RecordFromReadBackTest {
         assertNull(prefs[key("server_panel_cert", p)])
     }
 
+    /** Item 43: a panel on its server's 127.0.0.1 alone is known as such until a read-back finds it open again. */
+    @Test
+    fun `a panel open only on its server is told from one that does not answer`() {
+        fun read(local: Boolean) = ServerRecord("203.0.113.5", 41111, 41222, "203.0.113.5", "MainPass16chars00", "admin", "w", "p", null, panelLocal = local)
+        val prefs = phone()
+        val p = write(prefs, 4, into = null, with = read(local = true))!!.profile
+        assertEquals(true, SettingsStore.serverPanelOf(prefs, p) { "w" }!!.localOnly)
+        write(prefs, 4, into = p, with = read(local = false), fresh = false)
+        assertEquals(false, SettingsStore.serverPanelOf(prefs, p) { "w" }!!.localOnly)
+    }
+
     @Test
     fun `a password the tunnel cannot carry is not the connection's, and a server with no secret path has none`() {
         val prefs = phone()

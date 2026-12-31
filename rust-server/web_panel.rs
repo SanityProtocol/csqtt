@@ -5,12 +5,13 @@ use crate::{
         self, ClientGroup, PasswordEntry, RoutingRule, is_expired, now, random_password,
         random_token,
     },
+    owner_controls::{ClientSet, device_from_hex, device_hex},
     protocol, read_unpoison,
 };
 use axum::{
     Json, Router,
     body::Body,
-    extract::{ConnectInfo, DefaultBodyLimit, Extension, Path, Query, State},
+    extract::{ConnectInfo, DefaultBodyLimit, Extension, FromRequest, Path, Query, State},
     http::{HeaderMap, Request, StatusCode, header},
     middleware::{self, Next},
     response::{Html, IntoResponse, Redirect, Response},
@@ -29,6 +30,9 @@ use std::{
     time::{Duration, Instant},
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+#[path = "backup.rs"]
+pub(crate) mod backup;
 
 #[derive(Clone)]
 struct WebState {
@@ -59,7 +63,8 @@ struct CreateClientRequest {
     local_port: Option<u16>,
     #[serde(default)]
     group_id: Option<String>,
-    /// B6b: devices connected at once; none: the default (create) or the stored value kept (update)
+    /// B6b: devices connected at once, the key's own number: 1–100, or 0 for none of its own (its group's or the server's
+    /// then); absent: none (create) or the stored one kept (update)
     #[serde(default)]
     device_limit: Option<u32>,
 }
@@ -72,10 +77,12 @@ fn validate_workers(workers: Option<u32>) -> Result<Option<u32>, &'static str> {
     }
 }
 
+/// A key's or a group's own connections number, as `validate_workers`: 0 is «none of its own».
 fn validate_device_limit(limit: Option<u32>) -> Result<Option<u32>, &'static str> {
     match limit {
-        Some(n) if !model::DEVICE_LIMIT_RANGE.contains(&n) => Err("device_limit must be between 1 and 100"),
-        _ => Ok(limit),
+        None | Some(0) => Ok(None),
+        Some(n) if model::DEVICE_LIMIT_RANGE.contains(&n) => Ok(Some(n)),
+        _ => Err("device_limit must be 0 (default) or between 1 and 100"),
     }
 }
 
@@ -112,9 +119,24 @@ struct SettingsRequest {
     /// «Только DTLS» (card p3-server-panel-fixes)
     #[serde(default)]
     dtls_only: Option<bool>,
+    /// «Запасной путь через DNS» (card p3-dns-question)
+    #[serde(default)]
+    net_dns: Option<bool>,
     /// «Название подключения» (card p3-link-titles): the template, `{client}` = «Имя клиента»
     #[serde(default)]
     link_title: Option<String>,
+    /// «Подключений одновременно» of the server (card p3-limits-server), 1–100: the keys with no number of their own or
+    /// their group's
+    #[serde(default)]
+    device_limit: Option<u32>,
+    /// Card p3-controls-server: «only apps that follow the restrictions», «bind to device» (off forgets the bindings), and the
+    /// client settings the owner fixed — the whole set, each key only when it is fixed
+    #[serde(default)]
+    strict_apps: Option<bool>,
+    #[serde(default)]
+    bind_devices: Option<bool>,
+    #[serde(default)]
+    client_set: Option<ClientSet>,
 }
 
 /// The preview of «Название подключения» (card p3-link-titles): a template not stored
@@ -288,6 +310,18 @@ pub(crate) fn deploy_dns_profile_or_yandex(existing_dns: &str) -> String {
 }
 
 const WEB_BODY_LIMIT_BYTES: usize = 16 * 1024;
+/// A routing rule (card p3-panel-rule-size): three lists of [model::ROUTING_LIST_MAX] of the longest names, 2.3 MB, and room.
+const RULE_BODY_LIMIT_BYTES: usize = 4 * 1024 * 1024;
+const RULE_TOO_BIG: &str = "Правило слишком большое: все его списки вместе занимают больше 4 МБ. Сократите списки.";
+/// The panel's own copy of its store: what is exported is loaded again, so the export keeps to it too, and the import takes
+/// it with what the page wraps around it.
+const EXPORT_LIMIT_BYTES: usize = 8 * 1024 * 1024;
+const IMPORT_BODY_LIMIT_BYTES: usize = EXPORT_LIMIT_BYTES + 64 * 1024;
+const IMPORT_TOO_BIG: &str = "Файл слишком большой: панель загружает копии не больше 8 МБ.";
+const EXPORT_TOO_BIG: &str =
+    "Копия больше 8 МБ, загрузить её обратно панель не сможет. Сократите списки в правилах маршрутизации.";
+/// How long a large body may take on its way.
+const BIG_BODY_TIMEOUT: Duration = Duration::from_secs(120);
 const MAX_LOGIN_FIELD_BYTES: usize = 256;
 const MAX_CLIENT_NAME_BYTES: usize = 128;
 const MAX_PROXY_PROFILE_NAME_BYTES: usize = 64;
@@ -361,9 +395,15 @@ struct ClientInfo {
     sub_uuid: String,
     #[serde(default)]
     workers: Option<u32>,
-    /// B6b: a password's device limit; none for the owner's main password, which has no limit
+    /// B6b: the password's device limit in force; none for the owner's main password, which has no limit
     #[serde(default)]
     device_limit: Option<u32>,
+    /// Card p3-limits-server: its own number; none: `device_limit` is its group's or the server's
+    #[serde(default)]
+    device_limit_own: Option<u32>,
+    /// Card p3-controls-server: the devices that hold its places, only while «bind to device» is on
+    #[serde(skip_serializing_if = "Option::is_none")]
+    bound_devices: Option<Vec<BoundInfo>>,
     /// The owner's main password. The panel opens the owner's sheet for it: the server neither renames it, nor ends
     /// its term, nor deletes it, nor switches it off (the last two answer 404).
     is_owner: bool,
@@ -581,10 +621,44 @@ fn make_entry_link(
     make_client_link(host, port, password, own, token_mode, owner, db.vk_calls(), &crate::teams_links::link_calls(db), &link_title(db, Some(entry), host))
 }
 
+/// Card p3-controls-server: a device that holds a place of its key, as the panels name it back to unbind it.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+struct BoundInfo {
+    device: String,
+    bound_at: i64,
+    #[serde(default)]
+    last_at: i64,
+}
+
+fn bound_info(db: &model::Database, entry: &PasswordEntry) -> Option<Vec<BoundInfo>> {
+    db.bind_devices.then(|| {
+        let bound = entry.bound.iter();
+        bound.map(|b| BoundInfo { device: device_hex(b.device), bound_at: b.bound_at, last_at: b.last_at }).collect()
+    })
+}
+
+/// Card p3-controls-server: the body of «unbind»: none — the old call, which only ends the key's sessions; one exact binding — that
+/// device is unbound, cut and refused for a while. `Ok(Some(done))`: false when the key has no such binding (any more).
+async fn unbind_asked(state: &WebState, password: &str, body: &[u8]) -> Result<Option<bool>, &'static str> {
+    // a body that names neither (`{}`, say) was answered as none before the card, and still is
+    let value = serde_json::from_slice::<serde_json::Value>(body).unwrap_or_default();
+    if value.get("device").is_none() && value.get("bound_at").is_none() {
+        return Ok(None);
+    }
+    let asked = serde_json::from_value::<BoundInfo>(value).map_err(|_| "device and bound_at are required")?;
+    let device = device_from_hex(&asked.device).ok_or("device must be 32 hex digits")?;
+    Ok(Some(crate::protocol::unbind_device(&state.app, password, device, asked.bound_at).await))
+}
+
 /// Whether this server's links carry keys our app alone reads (card p3-swg-server §4): the way of calls, the server's VK
 /// Teams links and Dion room, the provider. MCRF Android 2.1.1 refuses a link with any key it does not know
 /// (CsqttLinkQuery.kt: `v host peer password hashes token workers name`), so a client on another app needs a link without them.
+///
+/// Card p3-controls-server: under «only apps that follow the restrictions» no other app is let in, so no link is offered for one.
 fn links_carry_app_keys(db: &model::Database) -> bool {
+    if db.strict_apps {
+        return false;
+    }
     db.vk_calls() != model::VK_CALLS_OWN || crate::teams_links::link_calls(db) != crate::teams_links::LinkCalls::default()
 }
 
@@ -708,6 +782,16 @@ fn authorized(app: &App, headers: &HeaderMap) -> bool {
     }
 
     false
+}
+
+/// Whether a request comes from who signed in to the panel or has its password; the main password, which [authorized] takes too, is
+/// not that (card p3-backup).
+fn signed_in_to_panel(app: &App, headers: &HeaderMap) -> bool {
+    let session = |token: &str| app.web_sessions.get(&hash_token(token)).is_some_and(|expiry| *expiry > now());
+    let header = |name: &str| headers.get(name).and_then(|value| value.to_str().ok()).map(str::trim);
+    let bearer = header("authorization").and_then(|value| value.strip_prefix("Bearer ").or_else(|| value.strip_prefix("bearer ")));
+    cookie_tokens(headers).iter().any(|token| session(token))
+        || [header("x-api-key"), bearer].into_iter().flatten().map(str::trim).any(|key| !key.is_empty() && (secret_eq(key, &app.web_pass) || session(key)))
 }
 
 async fn auth_middleware(
@@ -962,6 +1046,10 @@ fn login_source(peer: std::net::IpAddr, forwarded_for: Option<&str>, trust_xff: 
     peer.to_string()
 }
 
+fn trust_xff() -> bool {
+    std::env::var("CSQTT_TRUST_XFF").is_ok_and(|value| value == "1" || value.eq_ignore_ascii_case("true"))
+}
+
 async fn login(
     State(state): State<WebState>,
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
@@ -971,8 +1059,7 @@ async fn login(
     if let Err(message) = validate_login_request(&request) {
         return (StatusCode::BAD_REQUEST, message).into_response();
     }
-    let trust_xff = std::env::var("CSQTT_TRUST_XFF")
-        .is_ok_and(|value| value == "1" || value.eq_ignore_ascii_case("true"));
+    let trust_xff = trust_xff();
     let source = login_source(addr.ip(), headers.get("x-forwarded-for").and_then(|v| v.to_str().ok()), trust_xff);
     if trust_xff
         && let Some(forwarded) = headers
@@ -1435,15 +1522,23 @@ async fn settings_get(State(state): State<WebState>) -> impl IntoResponse {
         "dns_secondary": secondary,
         "auto_restart_interval_hours": db.auto_restart_interval_hours(),
         "vk_hashes": vk_hashes,
+        // card p3-vk-link: the server's own alone, without a client's shown in their place
+        "own_vk_hashes": &db.vk_hashes,
+        // and what VK last said of each that was checked since the start: whether its call is there, and when
+        "vk_links_checked": crate::teams_links::vk_links(&db.vk_hashes).into_iter()
+            .filter_map(|link| Some((link, state.app.vk.vk_checked_at(link)?))).collect::<std::collections::BTreeMap<_, _>>(),
         "vk_calls": db.vk_calls(),
         // card p3-link-titles: «Название подключения», the template in force (`{client}` = «Имя клиента»)
         "link_title": db.link_title_template(),
+        "device_limit": db.server_device_limit(),
         // card p3-teams-links: the server's own VK Teams links, read only — each with when it was last joined (made or
         // checked) since the server started, null before its first check
         "teams_links": crate::teams_links::stored(&db.teams_links).iter().map(|link| serde_json::json!({
             "url": link,
             "checked": state.app.vk.teams_checked_at(link),
         })).collect::<Vec<_>>(),
+        // card p3-keeper-again: a lacking one is asked for again within minutes, whatever `vk_account.guests` says
+        "teams_soon": state.app.vk.teams_soon.load(std::sync::atomic::Ordering::Relaxed),
         "vk_account": state.app.vk.status(),
         // card p3-dion: the main provider, who made the last login, the Dion account (never a token) and its room
         "prov": db.prov(),
@@ -1456,7 +1551,35 @@ async fn settings_get(State(state): State<WebState>) -> impl IntoResponse {
         "peer_port": state.app.listen.port(),
         "restart_required": db.main_password != state.app.startup_main_password,
         "ice_lock": ice_lock_view(&db, &state.app, now()),
+        // card p3-controls-server
+        "strict_apps": switch_view(&db, db.strict_apps, |entry| entry.no_word_at, now()),
+        "bind_devices": switch_view(&db, db.bind_devices, |entry| entry.no_id_at, now()),
+        "client_set": &db.client_set,
+        // card p3-dns-question: the switch, and what the server's own check found last (null: not looked yet, or off)
+        "net_dns": {
+            "on": !db.net_dns_off,
+            "found": crate::dns_listener::found().map(|found| serde_json::json!({ "works": found.works(), "words": found.words() })),
+        },
+        "cert_notice": crate::panel_cert::notice(&state.app.config_dir),
     }))
+}
+
+/// Card p3-controls-server: one of the owner's two switches for the panel, as «Защита от сканеров»: the keys it would cut, each
+/// with when a client it turns away last came in the last 7 days, most recent first, and since when the server notes them. The
+/// owner's main password is exempt, and is not among them.
+fn switch_view(db: &model::Database, on: bool, seen: impl Fn(&PasswordEntry) -> Option<i64>, now: i64) -> serde_json::Value {
+    let mut keys: Vec<(i64, &str)> = db
+        .passwords
+        .iter()
+        .filter(|(password, _)| **password != db.main_password)
+        .filter_map(|(_, entry)| Some((seen(entry).filter(|at| now.saturating_sub(*at) < ICE_LIST_SECS)?, entry.name.as_str())))
+        .collect();
+    keys.sort_by_key(|(at, name)| (std::cmp::Reverse(*at), *name));
+    serde_json::json!({
+        "on": on,
+        "keys": keys.iter().map(|(at, name)| serde_json::json!({ "name": name, "at": at })).collect::<Vec<_>>(),
+        "since": db.words_since,
+    })
 }
 
 /// Card p3-ice-in-channel (plan §3b.2): how far back the lock's list looks.
@@ -1535,6 +1658,40 @@ async fn vk_account_delete(State(state): State<WebState>) -> Response {
     }
     log_event(&state.app, "INFO", "VK", "Аккаунт VK сервера убран");
     Json(status).into_response()
+}
+
+/// Card p3-links-server: the owner's press makes one VK Teams link, a new Dion room or a VK link; 422 says why not. In a task of its own: a
+/// page closed meanwhile never leaves a link that is made and not kept.
+async fn call_link_make(State(state): State<WebState>, Json(wanted): Json<crate::teams_links::Wanted>) -> Response {
+    let made = tokio::spawn(async move { crate::teams_links::made(&state.app, &wanted).await }).await;
+    match made {
+        Ok(Ok(url)) => Json(serde_json::json!({ "url": url })).into_response(),
+        Ok(Err(why)) => (StatusCode::UNPROCESSABLE_ENTITY, why).into_response(),
+        Err(error) => (StatusCode::INTERNAL_SERVER_ERROR, format!("{error}")).into_response(),
+    }
+}
+
+/// Card p3-vk-link: «Проверить» at the owner's VK links; the settings carry what VK said of each, 422 why not all were asked. In a task
+/// of its own as [call_link_make]: a page closed meanwhile never cuts off a mint of the account's token.
+async fn call_links_check(State(state): State<WebState>) -> Response {
+    match tokio::spawn(async move { crate::teams_links::vk_checked(&state.app).await }).await {
+        Ok(Ok(())) => StatusCode::NO_CONTENT.into_response(),
+        Ok(Err(why)) => (StatusCode::UNPROCESSABLE_ENTITY, why).into_response(),
+        Err(error) => (StatusCode::INTERNAL_SERVER_ERROR, format!("{error}")).into_response(),
+    }
+}
+
+/// «Убрать» at one of the server's VK Teams links.
+#[derive(Deserialize)]
+struct CallLinkRemoved {
+    url: String,
+}
+
+async fn call_link_remove(State(state): State<WebState>, Json(removed): Json<CallLinkRemoved>) -> Response {
+    match crate::teams_links::removed(&state.app, &removed.url).await {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(why) => (StatusCode::INTERNAL_SERVER_ERROR, why).into_response(),
+    }
 }
 
 /// «Аккаунт Dion сервера» (card p3-dion, D29): its state — never a token.
@@ -1624,6 +1781,13 @@ async fn link_title_preview(
     Json(serde_json::json!({ "title": title })).into_response()
 }
 
+/// `POST /api/settings/net-dns-look` (card p3-dns-question): the owner looks at «Запасной путь через DNS» — the server checks
+/// it now; what it finds is in the settings some seconds later.
+async fn net_dns_look() -> StatusCode {
+    crate::dns_listener::look();
+    StatusCode::NO_CONTENT
+}
+
 async fn settings_post(
     State(state): State<WebState>,
     Json(request): Json<SettingsRequest>,
@@ -1703,6 +1867,14 @@ async fn settings_post(
     {
         return (StatusCode::BAD_REQUEST, message).into_response();
     }
+    if let Some(limit) = request.device_limit
+        && !model::DEVICE_LIMIT_RANGE.contains(&limit)
+    {
+        return (StatusCode::BAD_REQUEST, "device_limit must be between 1 and 100").into_response();
+    }
+    if request.client_set.as_ref().is_some_and(|set| !set.streams_ok()) {
+        return (StatusCode::BAD_REQUEST, "client_set.streams must be 0 or between 3 and 100").into_response();
+    }
     let requested_auto_restart_interval = request.auto_restart_interval_hours;
     let (revision, retired_main_password, applied_dns) = {
         let mut db = state.app.db.write().await;
@@ -1732,6 +1904,9 @@ async fn settings_post(
         if let Some(hashes) = requested_vk_hashes {
             db.vk_hashes = hashes;
         }
+        if request.device_limit.is_some() {
+            db.device_limit = request.device_limit;
+        }
         if let Some(calls) = requested_vk_calls {
             db.vk_calls = calls;
         }
@@ -1744,8 +1919,20 @@ async fn settings_post(
         if let Some(on) = request.dtls_only {
             db.dtls_only_off = !on;
         }
+        if let Some(on) = request.net_dns {
+            db.net_dns_off = !on;
+        }
         if let Some(template) = request.link_title {
             db.set_link_title(template);
+        }
+        if let Some(on) = request.strict_apps {
+            db.strict_apps = on;
+        }
+        if let Some(on) = request.bind_devices {
+            db.set_bind_devices(on);
+        }
+        if let Some(set) = request.client_set {
+            db.client_set = set;
         }
         (
             state.app.db_persistence.submit(db.clone()),
@@ -1779,10 +1966,27 @@ async fn settings_post(
         state.app.dtls_only.store(!state.app.db.read().await.dtls_only_off, Ordering::Relaxed);
         log_event(&state.app, "INFO", "ICE", if on { "WRAP выключен: только DTLS" } else { "WRAP включён" });
     }
+    // card p3-controls-server: from the change of the store on no such client is let in; those that are in go now
+    if let Some(on) = request.strict_apps {
+        if on {
+            crate::protocol::drop_unfollowing_sessions(&state.app).await;
+        }
+        log_event(&state.app, "INFO", "SESSION", if on { "Только новые приложения: включено" } else { "Только новые приложения: выключено" });
+    }
+    if let Some(on) = request.bind_devices {
+        log_event(&state.app, "INFO", "SESSION", if on { "Привязка к устройству включена" } else { "Привязка к устройству выключена" });
+    }
     // the way or the provider changed: the keeper looks at once — the server's VK Teams links (only under «По ссылкам»,
     // D21) and its Dion room (card p3-dion)
     if request.vk_calls.is_some() || request.prov.is_some() {
         state.app.vk.teams_wake.notify_one();
+    }
+    // card p3-dns-question: port 53 is taken or let go now, and looked at
+    if request.vk_calls.is_some() || request.net_dns.is_some() {
+        crate::dns_listener::look();
+    }
+    if let Some(on) = request.net_dns {
+        log_event(&state.app, "INFO", "DNS", if on { "Запасной путь через DNS включён" } else { "Запасной путь через DNS выключен" });
     }
     let main_password_changed = retired_main_password.is_some();
     if let Some(password) = retired_main_password
@@ -1980,7 +2184,9 @@ fn entry_client_info(
         link_plain: make_entry_link_plain(host, peer_port, password, entry, db),
         sub_uuid: entry.sub_uuid.clone(),
         workers: entry.workers,
-        device_limit: Some(entry.device_limit()),
+        device_limit: Some(db.device_limit_of(entry, crate::swgpanel::run_by_swg())),
+        device_limit_own: entry.device_limit,
+        bound_devices: bound_info(db, entry),
         is_owner: false,
     }
 }
@@ -2020,6 +2226,8 @@ fn owner_client_info(
         sub_uuid: db.main_sub_uuid.clone(),
         workers: db.main_workers,
         device_limit: None,
+        device_limit_own: None,
+        bound_devices: None,
         is_owner: true,
     }
 }
@@ -2203,7 +2411,8 @@ async fn clients_create(
         if request.vk_token && owner_hashes(&db, &group_id).trim().is_empty() {
             return (StatusCode::BAD_REQUEST, OWNER_HASHES_FIRST).into_response();
         }
-        db.passwords.retain(|_, entry| !is_expired(entry));
+        let restored = db.restored.clone();
+        db.passwords.retain(|_, entry| !model::is_overdue(entry, restored.as_ref()));
 
         let client_name = if request.name.trim().is_empty() {
             model::generate_unique_client_name(model::existing_client_names_in_scope(
@@ -2275,9 +2484,7 @@ async fn clients_create(
                 sub_uuid: sub_uuid.clone(),
                 workers: validated_workers,
                 device_limit,
-                old_app_at: None,
-                clock_off_at: None,
-                wrap_at: None,
+                ..Default::default()
             },
         );
         // the entry just stored, through the one maker of a client's link (its hashes, group and title)
@@ -2406,7 +2613,7 @@ async fn client_update(
             }
             entry.workers = validated_workers;
             // B6b: lowering the limit cuts nobody; it holds for the next device that connects
-            if device_limit.is_some() {
+            if request.device_limit.is_some() {
                 entry.device_limit = device_limit;
             }
             state.app.db_persistence.submit(db.clone())
@@ -2444,7 +2651,12 @@ async fn client_toggle(State(state): State<WebState>, Path(password): Path<Strin
     StatusCode::OK.into_response()
 }
 
-async fn client_unbind(State(state): State<WebState>, Path(password): Path<String>) -> Response {
+async fn client_unbind(State(state): State<WebState>, Path(password): Path<String>, body: axum::body::Bytes) -> Response {
+    match unbind_asked(&state, &password, &body).await {
+        Err(message) => return (StatusCode::BAD_REQUEST, message).into_response(),
+        Ok(Some(done)) => return Json(serde_json::json!({ "ok": true, "unbound": done })).into_response(),
+        Ok(None) => {}
+    }
     crate::protocol::drop_password_sessions(&state.app, &password);
     crate::protocol::forget_idle_password_epoch(&state.app, &password);
     StatusCode::OK.into_response()
@@ -2528,23 +2740,13 @@ async fn client_reset_traffic(
         if secret_eq(&password, &db.main_password) {
             db.main_up_bytes = 0;
             db.main_down_bytes = 0;
-            for s in state.app.sessions.iter() {
-                if s.value().password == password {
-                    s.value().up_bytes.store(0, Ordering::Relaxed);
-                    s.value().down_bytes.store(0, Ordering::Relaxed);
-                }
-            }
+            crate::protocol::zero_unsaved_traffic(&state.app, &password);
             let revision = state.app.db_persistence.submit(db.clone());
             Some(revision)
         } else if let Some(entry) = db.passwords.get_mut(&password) {
             entry.up_bytes = 0;
             entry.down_bytes = 0;
-            for s in state.app.sessions.iter() {
-                if s.value().password == password {
-                    s.value().up_bytes.store(0, Ordering::Relaxed);
-                    s.value().down_bytes.store(0, Ordering::Relaxed);
-                }
-            }
+            crate::protocol::zero_unsaved_traffic(&state.app, &password);
             let revision = state.app.db_persistence.submit(db.clone());
             Some(revision)
         } else {
@@ -2899,11 +3101,19 @@ async fn api_settings_master_password(
 struct ServerExportData {
     version: u32,
     exported_at: i64,
+    // card p3-controls-panel: the panel saves «Клиенты» or «Настройки» alone too; what such a file leaves out is empty here, and
+    // an import takes nothing from an empty field
+    #[serde(default)]
     main_password: String,
+    #[serde(default)]
     dns: String,
+    #[serde(default)]
     dns_provider: String,
+    #[serde(default)]
     auto_restart_interval_hours: Option<u8>,
+    #[serde(default)]
     vk_access_token: String,
+    #[serde(default)]
     vk_hashes: String,
     /// «Звонки VK» (card p3-vk-account-entry): `own`, `hashes` or `server`; none in a file written before it, which keeps
     /// the server's own (the review's F6). The server's VK account is never in the file (D2: the export carries no
@@ -2917,8 +3127,25 @@ struct ServerExportData {
     /// «Название подключения» (card p3-link-titles): the template; none in an older file, which keeps the server's own
     #[serde(default)]
     link_title: Option<String>,
+    /// Card p3-limits-server: the server's connections number; a file without it keeps the server's own
+    #[serde(default)]
+    device_limit: Option<u32>,
+    /// Card p3-controls-panel: the owner's two switches and the client settings, with the settings; a file without them keeps the
+    /// server's own. The bindings themselves are not in it: a device takes its place on each server anew
+    #[serde(default)]
+    strict_apps: Option<bool>,
+    #[serde(default)]
+    bind_devices: Option<bool>,
+    /// «Запасной путь через DNS» (card p3-dns-question); a file without it keeps the server's own
+    #[serde(default)]
+    net_dns: Option<bool>,
+    #[serde(default)]
+    client_set: Option<ClientSet>,
+    #[serde(default)]
     groups: std::collections::BTreeMap<String, ClientGroup>,
+    #[serde(default)]
     routing_rules: std::collections::BTreeMap<String, RoutingRule>,
+    #[serde(default)]
     clients: Vec<ExportClientEntry>,
 }
 
@@ -2957,8 +3184,8 @@ struct ExportClientEntry {
     device_limit: Option<u32>,
 }
 
-async fn api_export_get(State(state): State<WebState>) -> impl IntoResponse {
-    let db = state.app.db.read().await;
+/// The store as an export carries it: `/api/export`, and what «Добавить к имеющимся» takes from a copy.
+fn export_of(db: &model::Database, exported_at: i64) -> ServerExportData {
     let clients: Vec<ExportClientEntry> = db
         .passwords
         .iter()
@@ -2983,9 +3210,9 @@ async fn api_export_get(State(state): State<WebState>) -> impl IntoResponse {
             device_limit: entry.device_limit,
         })
         .collect();
-    let export = ServerExportData {
-        version: 1,
-        exported_at: now(),
+    ServerExportData {
+        version: EXPORT_VERSION,
+        exported_at,
         main_password: db.main_password.clone(),
         dns: db.dns.clone(),
         dns_provider: db.dns_provider.clone(),
@@ -2995,11 +3222,24 @@ async fn api_export_get(State(state): State<WebState>) -> impl IntoResponse {
         vk_calls: db.vk_calls().to_owned(),
         prov: db.prov().to_owned(),
         link_title: Some(db.link_title_template().to_owned()),
+        device_limit: Some(db.server_device_limit()),
+        strict_apps: Some(db.strict_apps),
+        bind_devices: Some(db.bind_devices),
+        net_dns: Some(!db.net_dns_off),
+        client_set: Some(db.client_set.clone()),
         groups: db.groups.clone(),
         routing_rules: db.routing_rules.clone(),
         clients,
-    };
-    Json(export)
+    }
+}
+
+async fn api_export_get(State(state): State<WebState>) -> Response {
+    let export = export_of(&*state.app.db.read().await, now());
+    match serde_json::to_vec(&export) {
+        Ok(file) if file.len() > EXPORT_LIMIT_BYTES => (StatusCode::CONFLICT, EXPORT_TOO_BIG).into_response(),
+        Ok(file) => ([(header::CONTENT_TYPE, "application/json")], file).into_response(),
+        Err(error) => (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()).into_response(),
+    }
 }
 
 /// «Звонки VK» of an imported file as the store keeps it («Свой звонок» is the empty default); none for a file that
@@ -3010,6 +3250,85 @@ fn imported_vk_calls(value: &str, account_works: bool) -> Option<String> {
         model::VK_CALLS_HASHES => Some(model::VK_CALLS_HASHES.to_owned()),
         model::VK_CALLS_SERVER if account_works => Some(model::VK_CALLS_SERVER.to_owned()),
         _ => None,
+    }
+}
+
+/// The version an export says. 2 since card p3-limits-server: a key's `device_limit` in it is the key's own number.
+const EXPORT_VERSION: u32 = 2;
+
+/// A key's own connections number as an imported file has it. A version 1 file is of a server whose dialogs wrote a 3 into
+/// every key, and is read as such a store is (`read_stored_default_limits_once`): a 3 is no own number.
+fn imported_device_limit(limit: Option<u32>, version: u32) -> Option<u32> {
+    model::device_limit_in_range(limit).filter(|limit| version >= EXPORT_VERSION || *limit != model::DEFAULT_DEVICE_LIMIT)
+}
+
+/// A client of an export as the store keeps it, everything the file says of it.
+fn imported_entry(c: ExportClientEntry, version: u32) -> PasswordEntry {
+    PasswordEntry {
+        ip: c.ip,
+        expires_at: c.expires_at,
+        down_bytes: c.down_bytes,
+        up_bytes: c.up_bytes,
+        vk_hash: c.vk_hash,
+        ports: c.ports,
+        is_deactivated: c.is_deactivated,
+        name: c.name,
+        vk_hashes: c.vk_hashes,
+        vk_token_enabled: c.vk_token_enabled,
+        dtls_port: c.dtls_port,
+        wg_port: 0,
+        local_port: c.local_port,
+        group_id: c.group_id,
+        routing_rule_id: c.routing_rule_id,
+        sub_uuid: c.sub_uuid,
+        workers: c.workers.filter(|&w| (3..=100).contains(&w)),
+        device_limit: imported_device_limit(c.device_limit, version),
+        ..Default::default()
+    }
+}
+
+/// The settings of an export over the store's; what the file leaves out stays.
+fn import_settings(db: &mut model::Database, export: &ServerExportData, vk_works: bool) {
+    if !export.main_password.is_empty() && !db.passwords.contains_key(&export.main_password) {
+        db.main_password = export.main_password.clone();
+    }
+    if !export.dns.is_empty() {
+        db.dns = export.dns.clone();
+        db.dns_provider = export.dns_provider.clone();
+    }
+    if let Some(hours) = export.auto_restart_interval_hours {
+        db.set_auto_restart_interval_hours(hours);
+    }
+    if !export.vk_hashes.is_empty() {
+        db.vk_hashes = export.vk_hashes.clone();
+    }
+    if let Some(stored) = imported_vk_calls(&export.vk_calls, vk_works) {
+        db.vk_calls = stored;
+    }
+    match export.prov.as_str() {
+        model::PROV_VK => db.prov = String::new(),
+        model::PROV_DION => db.prov = model::PROV_DION.to_owned(),
+        _ => {}
+    }
+    if let Some(template) = &export.link_title
+        && link_title_template_ok(template).is_ok()
+    {
+        db.set_link_title(template.clone());
+    }
+    if let Some(limit) = model::device_limit_in_range(export.device_limit) {
+        db.device_limit = Some(limit);
+    }
+    if let Some(on) = export.strict_apps {
+        db.strict_apps = on;
+    }
+    if let Some(on) = export.bind_devices {
+        db.set_bind_devices(on);
+    }
+    if let Some(on) = export.net_dns {
+        db.net_dns_off = !on;
+    }
+    if let Some(set) = &export.client_set {
+        db.client_set = set.clone().cleaned();
     }
 }
 
@@ -3025,12 +3344,36 @@ struct ServerImportPayload {
     direct_config: Option<ServerExportData>,
 }
 
+/// The body of a route with a limit of its own, read after the login check: a refusal the owner can read, in place of axum's.
+async fn read_big_json<T: serde::de::DeserializeOwned>(request: Request<Body>, too_big: &'static str) -> Result<Json<T>, Response> {
+    match tokio::time::timeout(BIG_BODY_TIMEOUT, Json::<T>::from_request(request, &())).await {
+        Ok(Ok(json)) => Ok(json),
+        Ok(Err(refused)) if refused.status() == StatusCode::PAYLOAD_TOO_LARGE => {
+            Err((StatusCode::PAYLOAD_TOO_LARGE, too_big).into_response())
+        }
+        Ok(Err(refused)) => Err(refused.into_response()),
+        Err(_) => Err((StatusCode::REQUEST_TIMEOUT, "Данные не пришли за 2 минуты. Попробуйте ещё раз.").into_response()),
+    }
+}
+
+/// One file at a time: read and taken apart, one of 8 MB costs several times its size. The next waits, unread; refused at
+/// once, its browser would still be sending it and would show a broken connection.
+static IMPORTING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+async fn api_import_route(state: State<WebState>, request: Request<Body>) -> Response {
+    let _one = IMPORTING.lock().await;
+    match read_big_json(request, IMPORT_TOO_BIG).await {
+        Ok(payload) => api_import_post(state, payload).await,
+        Err(refused) => refused,
+    }
+}
+
 async fn api_import_post(
     State(state): State<WebState>,
     Json(payload): Json<ServerImportPayload>,
 ) -> Response {
     let export_opt = payload.config.or(payload.direct_config);
-    let Some(export) = export_opt else {
+    let Some(mut export) = export_opt else {
         return (StatusCode::BAD_REQUEST, "invalid or empty config").into_response();
     };
     let do_clients = payload.import_clients.unwrap_or(true);
@@ -3043,95 +3386,40 @@ async fn api_import_post(
         let mut db = state.app.db.write().await;
         if do_clients {
             let held = crate::protocol::held_addresses(&state.app);
-            for c in export.clients {
+            for c in std::mem::take(&mut export.clients) {
                 if !db.passwords.contains_key(&c.password) {
-                    let sub_uuid = if c.sub_uuid.trim().is_empty() {
-                        model::random_uuid_v4()
-                    } else {
-                        c.sub_uuid
-                    };
-                    let ip = model::import_ip(&db, &c.ip, &held);
-                    let client_name = if c.name.trim().is_empty()
-                        || model::is_client_name_taken(
-                            model::existing_client_names_in_scope(&db, &c.group_id, None),
-                            &c.name,
-                        ) {
-                        model::generate_unique_client_name(model::existing_client_names_in_scope(
-                            &db,
-                            &c.group_id,
-                            None,
-                        ))
-                    } else {
-                        c.name
-                    };
-                    db.passwords.insert(
-                        c.password.clone(),
-                        PasswordEntry {
-                            ip,
-                            expires_at: c.expires_at,
-                            down_bytes: c.down_bytes,
-                            up_bytes: c.up_bytes,
-                            vk_hash: c.vk_hash,
-                            ports: c.ports,
-                            is_deactivated: c.is_deactivated,
-                            name: client_name,
-                            vk_hashes: c.vk_hashes,
-                            vk_token_enabled: c.vk_token_enabled,
-                            dtls_port: c.dtls_port,
-                            wg_port: 0,
-                            local_port: c.local_port,
-                            group_id: c.group_id,
-                            routing_rule_id: c.routing_rule_id,
-                            sub_uuid,
-                            workers: c.workers.filter(|&w| (3..=100).contains(&w)),
-                            device_limit: c.device_limit.filter(|limit| model::DEVICE_LIMIT_RANGE.contains(limit)),
-                            old_app_at: None,
-                            clock_off_at: None,
-                            wrap_at: None,
-                        },
-                    );
+                    let password = c.password.clone();
+                    let mut entry = imported_entry(c, export.version);
+                    if entry.sub_uuid.trim().is_empty() {
+                        entry.sub_uuid = model::random_uuid_v4();
+                    }
+                    entry.ip = model::import_ip(&db, &entry.ip, &held);
+                    let group = entry.group_id.clone();
+                    if entry.name.trim().is_empty()
+                        || model::is_client_name_taken(model::existing_client_names_in_scope(&db, &group, None), &entry.name)
+                    {
+                        entry.name = model::generate_unique_client_name(model::existing_client_names_in_scope(&db, &group, None));
+                    }
+                    db.passwords.insert(password, entry);
                     added_clients += 1;
                 }
             }
-            for (gid, mut g) in export.groups {
+            for (gid, mut g) in std::mem::take(&mut export.groups) {
                 g.vk_token = None; // a 2.5 export carries group tokens; the server keeps none (M-169)
                 db.groups.entry(gid).or_insert(g);
             }
-            for (rid, r) in export.routing_rules {
+            for (rid, r) in std::mem::take(&mut export.routing_rules) {
                 db.routing_rules.entry(rid).or_insert(r);
             }
         }
         if do_settings {
-            if !export.main_password.is_empty() && !db.passwords.contains_key(&export.main_password)
-            {
-                db.main_password = export.main_password;
-            }
-            if !export.dns.is_empty() {
-                applied_dns = (db.dns != export.dns).then(|| export.dns.clone());
-                db.dns = export.dns;
-                db.dns_provider = export.dns_provider;
-            }
-            if let Some(hours) = export.auto_restart_interval_hours {
-                db.set_auto_restart_interval_hours(hours);
-                applied_interval = Some(hours);
-            }
-            if !export.vk_hashes.is_empty() {
-                db.vk_hashes = export.vk_hashes;
-            }
-            if let Some(stored) = imported_vk_calls(&export.vk_calls, state.app.vk.works()) {
-                db.vk_calls = stored;
+            applied_dns = (!export.dns.is_empty() && db.dns != export.dns).then(|| export.dns.clone());
+            applied_interval = export.auto_restart_interval_hours;
+            let vk_works = state.app.vk.works();
+            import_settings(&mut db, &export, vk_works);
+            if imported_vk_calls(&export.vk_calls, vk_works).is_some() {
                 // the keeper of the server's VK Teams links looks at once (card p3-teams-links; the review's F7)
                 state.app.vk.teams_wake.notify_one();
-            }
-            match export.prov.as_str() {
-                model::PROV_VK => db.prov = String::new(),
-                model::PROV_DION => db.prov = model::PROV_DION.to_owned(),
-                _ => {}
-            }
-            if let Some(template) = export.link_title
-                && link_title_template_ok(&template).is_ok()
-            {
-                db.set_link_title(template);
             }
         }
         state.app.db_persistence.submit(db.clone())
@@ -3140,12 +3428,17 @@ async fn api_import_post(
     if let Err(response) = wait_for_persistence(&state, revision).await {
         return response;
     }
+    crate::dns_listener::look();
     if let Some(dns) = applied_dns {
         *state.app.dns.write().await = dns;
         let _ = crate::protocol::broadcast_tunnel_configuration(&state.app).await;
     }
     if let Some(hours) = applied_interval {
         state.app.auto_restart_interval_tx.send_replace(hours);
+    }
+    // as the switch in «Настройки»: the apps it turns away go now
+    if do_settings && export.strict_apps == Some(true) {
+        crate::protocol::drop_unfollowing_sessions(&state.app).await;
     }
     let _ = refresh_credentials_report(&state).await;
 
@@ -3170,6 +3463,8 @@ struct GroupInfo {
     active_sessions: usize,
     /// The streams limit of the group's keys that set none of their own; none: no limit
     workers: Option<u32>,
+    /// The connections number of the group's keys that set none of their own; none: the server's
+    device_limit: Option<u32>,
 }
 
 fn group_info(group: &ClientGroup, member_count: usize, (up, down): (i64, i64), active_sessions: usize) -> GroupInfo {
@@ -3184,6 +3479,7 @@ fn group_info(group: &ClientGroup, member_count: usize, (up, down): (i64, i64), 
         down,
         active_sessions,
         workers: group.workers,
+        device_limit: group.device_limit,
     }
 }
 
@@ -3229,6 +3525,7 @@ async fn groups_create(
         admin_uuid: String::new(),
         sub_uuid: model::random_uuid_v4(),
         workers: None,
+        device_limit: None,
         vk_token: None,
         vk_hashes: None,
     };
@@ -3249,6 +3546,8 @@ struct UpdateGroupRequest {
     routing_rule_id: Option<String>,
     /// 0: no limit; 3–100: the streams limit of the group's keys that set none of their own
     workers: Option<u32>,
+    /// 0: the server's; 1–100: the connections number of the group's keys that set none of their own
+    device_limit: Option<u32>,
 }
 
 /// What a request changes in a group. All of it is checked before any of it is taken: a refused value leaves the group
@@ -3268,6 +3567,10 @@ fn apply_group_update(group: &mut ClientGroup, request: UpdateGroupRequest) -> R
         Some(workers) => Some(validate_workers(Some(workers))?),
         None => None,
     };
+    let device_limit = match request.device_limit {
+        Some(limit) => Some(validate_device_limit(Some(limit))?),
+        None => None,
+    };
     if let Some(name) = name {
         group.name = name;
     }
@@ -3276,6 +3579,9 @@ fn apply_group_update(group: &mut ClientGroup, request: UpdateGroupRequest) -> R
     }
     if let Some(workers) = workers {
         group.workers = workers;
+    }
+    if let Some(device_limit) = device_limit {
+        group.device_limit = device_limit;
     }
     Ok(())
 }
@@ -3453,8 +3759,7 @@ async fn notices_saved(state: &WebState, revision: u64) -> Response {
     if let Err(response) = wait_for_persistence(state, revision).await {
         return response;
     }
-    let app = state.app.clone();
-    tokio::spawn(async move { protocol::push_notices(&app).await });
+    protocol::push_notices(&state.app);
     StatusCode::OK.into_response()
 }
 
@@ -4122,10 +4427,12 @@ async fn api_clients_batch_reset_traffic(
             if pwd == &db.main_password {
                 db.main_down_bytes = 0;
                 db.main_up_bytes = 0;
+                crate::protocol::zero_unsaved_traffic(&state.app, pwd);
                 updated += 1;
             } else if let Some(entry) = db.passwords.get_mut(pwd) {
                 entry.down_bytes = 0;
                 entry.up_bytes = 0;
+                crate::protocol::zero_unsaved_traffic(&state.app, pwd);
                 updated += 1;
             }
         }
@@ -4137,14 +4444,6 @@ async fn api_clients_batch_reset_traffic(
     };
     if let Some(rev) = revision {
         let _ = wait_for_persistence(&state, rev).await;
-    }
-    for pwd in &req.passwords {
-        for s in state.app.sessions.iter() {
-            if &s.password == pwd {
-                s.down_bytes.store(0, Ordering::Relaxed);
-                s.up_bytes.store(0, Ordering::Relaxed);
-            }
-        }
     }
     (
         StatusCode::OK,
@@ -4274,7 +4573,7 @@ async fn group_admin_data_get(
         if p_entry.group_id == group.id {
             let link = make_entry_link(&host, peer_port, _pass, p_entry, &db);
             let link_plain = make_entry_link_plain(&host, peer_port, _pass, p_entry, &db);
-            clients.push(serde_json::json!({
+            let mut client = serde_json::json!({
                 "password": _pass,
                 "name": p_entry.name,
                 "expires": p_entry.expires_at,
@@ -4291,9 +4590,16 @@ async fn group_admin_data_get(
                 "vk_token": p_entry.vk_token_enabled,
                 "sub_uuid": p_entry.sub_uuid,
                 "workers": p_entry.workers.unwrap_or(0),
+                // card p3-limits-server: the number in force; the group's owner sees it and cannot change it
+                "device_limit": db.device_limit_of(p_entry, crate::swgpanel::run_by_swg()),
                 "link": link,
                 "link_plain": link_plain,
-            }));
+            });
+            // card p3-controls-server: only while «bind to device» is on
+            if let Some(bound) = bound_info(&db, p_entry) {
+                client["bound_devices"] = serde_json::json!(bound);
+            }
+            clients.push(client);
         }
     }
     (
@@ -4415,7 +4721,7 @@ async fn group_admin_client_create(
     }
     let now_ts = model::now();
     let expires_at = if payload.days > 0 {
-        now_ts.saturating_add(payload.days.saturating_mul(86400))
+        now_ts.saturating_add(payload.days.min(3650) * 86400)
     } else {
         0
     };
@@ -4439,10 +4745,7 @@ async fn group_admin_client_create(
         routing_rule_id: String::new(),
         sub_uuid: sub_uuid.clone(),
         workers: validated_workers,
-        device_limit: None,
-        old_app_at: None,
-        clock_off_at: None,
-        wrap_at: None,
+        ..Default::default()
     };
     db.passwords.insert(pass.clone(), entry);
     let snapshot = db.clone();
@@ -4531,12 +4834,7 @@ async fn group_admin_client_reset_traffic(
     }
     entry.up_bytes = 0;
     entry.down_bytes = 0;
-    for s in state.app.sessions.iter() {
-        if s.value().password == password {
-            s.value().up_bytes.store(0, Ordering::Relaxed);
-            s.value().down_bytes.store(0, Ordering::Relaxed);
-        }
-    }
+    crate::protocol::zero_unsaved_traffic(&state.app, &password);
     let snapshot = db.clone();
     drop(db);
     state.app.db_persistence.submit(snapshot);
@@ -4584,6 +4882,7 @@ async fn group_admin_client_extend(
 async fn group_admin_client_unbind(
     State(state): State<WebState>,
     Path((admin_uuid, password)): Path<(String, String)>,
+    body: axum::body::Bytes,
 ) -> Response {
     let db = state.app.db.read().await;
     let Some(group) = db
@@ -4601,6 +4900,11 @@ async fn group_admin_client_unbind(
         return (StatusCode::FORBIDDEN, "forbidden").into_response();
     }
     drop(db);
+    match unbind_asked(&state, &password, &body).await {
+        Err(message) => return (StatusCode::BAD_REQUEST, message).into_response(),
+        Ok(Some(done)) => return (StatusCode::OK, Json(serde_json::json!({ "ok": true, "unbound": done }))).into_response(),
+        Ok(None) => {}
+    }
     crate::protocol::drop_password_sessions(&state.app, &password);
     crate::protocol::forget_idle_password_epoch(&state.app, &password);
     let _ = refresh_credentials_report(&state).await;
@@ -4671,7 +4975,7 @@ async fn group_admin_client_update(
     }
     if let Some(days) = payload.days {
         if days > 0 {
-            entry.expires_at = model::now().saturating_add(days.saturating_mul(86400));
+            entry.expires_at = model::now().saturating_add(days.min(3650) * 86400);
         } else {
             entry.expires_at = 0;
         }
@@ -4747,6 +5051,7 @@ struct RoutingRuleInfo {
     ip_is_whitelist: bool,
     ip_mode: String,
     ips: Vec<String>,
+    forced: bool,
     assigned_groups: Vec<String>,
     target_group_ids: Vec<String>,
     assigned_clients: Vec<String>,
@@ -4798,6 +5103,7 @@ async fn routing_rules_get(State(state): State<WebState>) -> Response {
                 "blacklist".to_string()
             },
             ips: rule.ips.clone(),
+            forced: rule.forced,
             assigned_groups: assigned_groups.clone(),
             target_group_ids: assigned_groups,
             assigned_clients: assigned_clients.clone(),
@@ -4845,6 +5151,9 @@ struct CreateRoutingRuleRequest {
     ip_is_whitelist: bool,
     #[serde(default)]
     ips: Vec<String>,
+    /// Card p3-controls-server: in force whatever the user chose; absent: off (create) or the stored mark kept (update)
+    #[serde(default)]
+    forced: Option<bool>,
     #[serde(default)]
     assigned_groups: Vec<String>,
     #[serde(default)]
@@ -4853,6 +5162,20 @@ struct CreateRoutingRuleRequest {
     assigned_clients: Vec<String>,
     #[serde(default)]
     target_client_passwords: Option<Vec<String>>,
+}
+
+async fn routing_rules_create_route(state: State<WebState>, request: Request<Body>) -> Response {
+    match read_big_json(request, RULE_TOO_BIG).await {
+        Ok(rule) => routing_rules_create(state, rule).await,
+        Err(refused) => refused,
+    }
+}
+
+async fn routing_rules_update_route(state: State<WebState>, id: Path<String>, request: Request<Body>) -> Response {
+    match read_big_json(request, RULE_TOO_BIG).await {
+        Ok(rule) => routing_rules_update(state, id, rule).await,
+        Err(refused) => refused,
+    }
 }
 
 async fn routing_rules_create(
@@ -4906,6 +5229,7 @@ async fn routing_rules_create(
         domains_is_whitelist,
         ip_is_whitelist,
         ips: request.ips,
+        forced: request.forced.unwrap_or(false),
     };
     if let Err(message) = rule.check_for_save() {
         return (StatusCode::BAD_REQUEST, message).into_response();
@@ -4985,15 +5309,17 @@ async fn routing_rules_update(
         domains_is_whitelist,
         ip_is_whitelist,
         ips: request.ips,
+        forced: false,
     };
-    if let Err(message) = candidate.check_for_save() {
-        return (StatusCode::BAD_REQUEST, message).into_response();
-    }
     let revision = {
         let mut db = state.app.db.write().await;
         let Some(rule) = db.routing_rules.get_mut(&id) else {
             return StatusCode::NOT_FOUND.into_response();
         };
+        candidate.forced = request.forced.unwrap_or(rule.forced);
+        if let Err(message) = candidate.check_for_save() {
+            return (StatusCode::BAD_REQUEST, message).into_response();
+        }
         *rule = candidate;
 
         for group in db.groups.values_mut() {
@@ -6098,8 +6424,11 @@ fn web_router(app: &Arc<App>) -> Router {
         .route("/api/memory/trim", post(memory_trim))
         .route("/api/settings", get(settings_get).post(settings_post))
         .route("/api/settings/link-title-preview", post(link_title_preview))
+        .route("/api/settings/net-dns-look", post(net_dns_look))
         .route("/api/vk-account", get(vk_account_get).post(vk_account_post).delete(vk_account_delete))
         .route("/api/dion-account", get(dion_account_get).post(dion_account_post).delete(dion_account_delete))
+        .route("/api/call-links", post(call_link_make).delete(call_link_remove))
+        .route("/api/call-links/check", post(call_links_check))
         .route("/api/clients", get(clients_get).post(clients_create))
         .route(
             "/api/clients/{password}",
@@ -6134,11 +6463,11 @@ fn web_router(app: &Arc<App>) -> Router {
         )
         .route(
             "/api/routing-rules",
-            get(routing_rules_get).post(routing_rules_create),
+            get(routing_rules_get).post(routing_rules_create_route).layer(DefaultBodyLimit::max(RULE_BODY_LIMIT_BYTES)),
         )
         .route(
             "/api/routing-rules/{id}",
-            put(routing_rules_update).delete(routing_rules_delete),
+            put(routing_rules_update_route).delete(routing_rules_delete).layer(DefaultBodyLimit::max(RULE_BODY_LIMIT_BYTES)),
         )
         .route("/api/template-domains", get(template_domains_get))
         .route("/api/logs", get(logs_get))
@@ -6181,7 +6510,11 @@ fn web_router(app: &Arc<App>) -> Router {
         .route("/api/groups/{id}/clients", get(group_clients_get))
         .route("/api/diagnostics/dpi", get(api_diagnostics_dpi))
         .route("/api/export", get(api_export_get))
-        .route("/api/import", post(api_import_post))
+        .route("/api/import", post(api_import_route).layer(DefaultBodyLimit::max(IMPORT_BODY_LIMIT_BYTES)))
+        .route("/api/backup", get(backup::backup_get).post(backup::backup_post))
+        .route("/api/restore/check", post(backup::restore_check).layer(DefaultBodyLimit::max(backup::BODY_LIMIT_BYTES)))
+        .route("/api/restore/apply", post(backup::restore_apply).layer(DefaultBodyLimit::max(backup::BODY_LIMIT_BYTES)))
+        .route("/api/restore/add", post(backup::restore_add).layer(DefaultBodyLimit::max(backup::BODY_LIMIT_BYTES)))
         .route("/api/reboot", post(reboot))
         .route_layer(middleware::from_fn_with_state(
             state.clone(),
@@ -6389,7 +6722,7 @@ macro_rules! icon_sprite {
             "<!-- The icons are Lucide's, https://lucide.dev. Their licence:\n\n",
             include_str!("../app/src/main/assets/licenses/Lucide-LICENSE.txt"),
             "-->",
-            r##"<svg width="0" height="0" style="position: absolute" aria-hidden="true"><symbol id="i-activity" viewBox="0 0 24 24"><path d="M22 12h-4l-3 9L9 3l-3 9H2"></path></symbol><symbol id="i-users" viewBox="0 0 24 24"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"></path><circle cx="9" cy="7" r="4"></circle><path d="M22 21v-2a4 4 0 0 0-3-3.87"></path><path d="M16 3.13a4 4 0 0 1 0 7.75"></path></symbol><symbol id="i-user" viewBox="0 0 24 24"><path d="M19 21v-2a4 4 0 0 0-4-4H9a4 4 0 0 0-4 4v2"></path><circle cx="12" cy="7" r="4"></circle></symbol><symbol id="i-terminal" viewBox="0 0 24 24"><path d="m4 17 6-6-6-6"></path><path d="M12 19h8"></path></symbol><symbol id="i-settings" viewBox="0 0 24 24"><path d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z"></path><circle cx="12" cy="12" r="3"></circle></symbol><symbol id="i-search" viewBox="0 0 24 24"><circle cx="11" cy="11" r="8"></circle><path d="m21 21-4.3-4.3"></path></symbol><symbol id="i-x" viewBox="0 0 24 24"><path d="M18 6 6 18"></path><path d="m6 6 12 12"></path></symbol><symbol id="i-plus" viewBox="0 0 24 24"><path d="M5 12h14"></path><path d="M12 5v14"></path></symbol><symbol id="i-link" viewBox="0 0 24 24"><path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"></path><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"></path></symbol><symbol id="i-list" viewBox="0 0 24 24"><path d="M3 6h18"></path><path d="M7 12h10"></path><path d="M10 18h4"></path></symbol><symbol id="i-qr" viewBox="0 0 24 24"><rect width="5" height="5" x="3" y="3" rx="1"></rect><rect width="5" height="5" x="16" y="3" rx="1"></rect><rect width="5" height="5" x="3" y="16" rx="1"></rect><path d="M21 16h-3a2 2 0 0 0-2 2v3"></path><path d="M21 21v.01"></path><path d="M12 7v3a2 2 0 0 1-2 2H7"></path><path d="M3 12h.01"></path><path d="M12 3h.01"></path><path d="M12 16v.01"></path><path d="M16 12h1"></path><path d="M21 12v.01"></path><path d="M12 21v-1"></path></symbol><symbol id="i-copy" viewBox="0 0 24 24"><rect width="14" height="14" x="8" y="8" rx="2"></rect><path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2"></path></symbol><symbol id="i-pencil" viewBox="0 0 24 24"><path d="M21.174 6.812a1 1 0 0 0-3.986-3.987L3.842 16.174a2 2 0 0 0-.5.83l-1.321 4.352a.5.5 0 0 0 .623.622l4.353-1.32a2 2 0 0 0 .83-.497z"></path></symbol><symbol id="i-trash" viewBox="0 0 24 24"><path d="M3 6h18"></path><path d="M19 6v14c0 1-1 2-2 2H7c-1 0-2-1-2-2V6"></path><path d="M8 6V4c0-1 1-2 2-2h4c1 0 2 1 2 2v2"></path></symbol><symbol id="i-check" viewBox="0 0 24 24"><path d="M20 6 9 17l-5-5"></path></symbol><symbol id="i-alert" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"></circle><path d="M12 8v4"></path><path d="M12 16h.01"></path></symbol><symbol id="i-refresh" viewBox="0 0 24 24"><path d="M3 12a9 9 0 0 1 9-9 9.75 9.75 0 0 1 6.74 2.74L21 8"></path><path d="M21 3v5h-5"></path><path d="M21 12a9 9 0 0 1-9 9 9.75 9.75 0 0 1-6.74-2.74L3 16"></path><path d="M8 16H3v5"></path></symbol><symbol id="i-power" viewBox="0 0 24 24"><path d="M12 2v10"></path><path d="M18.4 6.6a9 9 0 1 1-12.77.04"></path></symbol><symbol id="i-help" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"></circle><path d="M9.09 9a3 3 0 0 1 5.83 1c0 2-3 3-3 3"></path><path d="M12 17h.01"></path></symbol><symbol id="i-external" viewBox="0 0 24 24"><path d="M15 3h6v6"></path><path d="M10 14 21 3"></path><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"></path></symbol><symbol id="i-download" viewBox="0 0 24 24"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path><path d="m7 10 5 5 5-5"></path><path d="M12 15V3"></path></symbol><symbol id="i-chevron-right" viewBox="0 0 24 24"><path d="m9 18 6-6-6-6"></path></symbol><symbol id="i-info" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"></circle><path d="M12 16v-4"></path><path d="M12 8h.01"></path></symbol><symbol id="i-server" viewBox="0 0 24 24"><rect width="20" height="8" x="2" y="2" rx="2"></rect><rect width="20" height="8" x="2" y="14" rx="2"></rect><path d="M6 6h.01"></path><path d="M6 18h.01"></path></symbol><symbol id="i-cpu" viewBox="0 0 24 24"><rect width="16" height="16" x="4" y="4" rx="2"></rect><rect width="6" height="6" x="9" y="9"></rect><path d="M15 2v2"></path><path d="M15 20v2"></path><path d="M2 15h2"></path><path d="M2 9h2"></path><path d="M20 15h2"></path><path d="M20 9h2"></path><path d="M9 2v2"></path><path d="M9 20v2"></path></symbol><symbol id="i-drive" viewBox="0 0 24 24"><path d="M22 12H2"></path><path d="M5.45 5.11 2 12v6a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-6l-3.45-6.89A2 2 0 0 0 16.76 4H7.24a2 2 0 0 0-1.79 1.11z"></path><path d="M6 16h.01"></path><path d="M10 16h.01"></path></symbol><symbol id="i-updown" viewBox="0 0 24 24"><path d="m21 16-4 4-4-4"></path><path d="M17 20V4"></path><path d="m3 8 4-4 4 4"></path><path d="M7 4v16"></path></symbol><symbol id="i-clock" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"></circle><path d="M12 6v6l4 2"></path></symbol><symbol id="i-eye" viewBox="0 0 24 24"><path d="M2 12s3-7 10-7 10 7 10 7-3 7-10 7-10-7-10-7Z"></path><circle cx="12" cy="12" r="3"></circle></symbol><symbol id="i-eye-off" viewBox="0 0 24 24"><path d="M9.88 9.88a3 3 0 1 0 4.24 4.24"></path><path d="M10.73 5.08A10.43 10.43 0 0 1 12 5c7 0 10 7 10 7a13.16 13.16 0 0 1-1.67 2.68"></path><path d="M6.61 6.61A13.526 13.526 0 0 0 2 12s3 7 10 7a9.74 9.74 0 0 0 5.39-1.61"></path><path d="m2 2 20 20"></path></symbol><symbol id="i-play" viewBox="0 0 24 24"><path d="m6 3 14 9-14 9V3Z"></path></symbol><symbol id="i-stop" viewBox="0 0 24 24"><rect width="18" height="18" x="3" y="3" rx="2"></rect></symbol><symbol id="i-moon" viewBox="0 0 24 24"><path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"></path></symbol><symbol id="i-code" viewBox="0 0 24 24"><path d="m16 18 6-6-6-6"></path><path d="m8 6-6 6 6 6"></path></symbol><symbol id="i-send" viewBox="0 0 24 24"><path d="m22 2-7 20-4-9-9-4Z"></path><path d="M22 2 11 13"></path></symbol><symbol id="i-message" viewBox="0 0 24 24"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"></path></symbol><symbol id="i-shield" viewBox="0 0 24 24"><path d="M20 13c0 5-3.5 7.5-7.66 8.95a1 1 0 0 1-.67-.01C7.5 20.5 4 18 4 13V6a1 1 0 0 1 1-1c2 0 4.5-1.2 6.24-2.72a1.17 1.17 0 0 1 1.52 0C14.51 3.81 17 5 19 5a1 1 0 0 1 1 1z"></path><path d="m9 12 2 2 4-4"></path></symbol></svg>"##
+            r##"<svg width="0" height="0" style="position: absolute" aria-hidden="true"><symbol id="i-activity" viewBox="0 0 24 24"><path d="M22 12h-4l-3 9L9 3l-3 9H2"></path></symbol><symbol id="i-users" viewBox="0 0 24 24"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"></path><circle cx="9" cy="7" r="4"></circle><path d="M22 21v-2a4 4 0 0 0-3-3.87"></path><path d="M16 3.13a4 4 0 0 1 0 7.75"></path></symbol><symbol id="i-phone" viewBox="0 0 24 24"><rect x="6" y="2" width="12" height="20" rx="2.5"></rect><path d="M11 18h2"></path></symbol><symbol id="i-user" viewBox="0 0 24 24"><path d="M19 21v-2a4 4 0 0 0-4-4H9a4 4 0 0 0-4 4v2"></path><circle cx="12" cy="7" r="4"></circle></symbol><symbol id="i-terminal" viewBox="0 0 24 24"><path d="m4 17 6-6-6-6"></path><path d="M12 19h8"></path></symbol><symbol id="i-settings" viewBox="0 0 24 24"><path d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z"></path><circle cx="12" cy="12" r="3"></circle></symbol><symbol id="i-search" viewBox="0 0 24 24"><circle cx="11" cy="11" r="8"></circle><path d="m21 21-4.3-4.3"></path></symbol><symbol id="i-x" viewBox="0 0 24 24"><path d="M18 6 6 18"></path><path d="m6 6 12 12"></path></symbol><symbol id="i-plus" viewBox="0 0 24 24"><path d="M5 12h14"></path><path d="M12 5v14"></path></symbol><symbol id="i-link" viewBox="0 0 24 24"><path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"></path><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"></path></symbol><symbol id="i-list" viewBox="0 0 24 24"><path d="M3 6h18"></path><path d="M7 12h10"></path><path d="M10 18h4"></path></symbol><symbol id="i-qr" viewBox="0 0 24 24"><rect width="5" height="5" x="3" y="3" rx="1"></rect><rect width="5" height="5" x="16" y="3" rx="1"></rect><rect width="5" height="5" x="3" y="16" rx="1"></rect><path d="M21 16h-3a2 2 0 0 0-2 2v3"></path><path d="M21 21v.01"></path><path d="M12 7v3a2 2 0 0 1-2 2H7"></path><path d="M3 12h.01"></path><path d="M12 3h.01"></path><path d="M12 16v.01"></path><path d="M16 12h1"></path><path d="M21 12v.01"></path><path d="M12 21v-1"></path></symbol><symbol id="i-copy" viewBox="0 0 24 24"><rect width="14" height="14" x="8" y="8" rx="2"></rect><path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2"></path></symbol><symbol id="i-pencil" viewBox="0 0 24 24"><path d="M21.174 6.812a1 1 0 0 0-3.986-3.987L3.842 16.174a2 2 0 0 0-.5.83l-1.321 4.352a.5.5 0 0 0 .623.622l4.353-1.32a2 2 0 0 0 .83-.497z"></path></symbol><symbol id="i-trash" viewBox="0 0 24 24"><path d="M3 6h18"></path><path d="M19 6v14c0 1-1 2-2 2H7c-1 0-2-1-2-2V6"></path><path d="M8 6V4c0-1 1-2 2-2h4c1 0 2 1 2 2v2"></path></symbol><symbol id="i-check" viewBox="0 0 24 24"><path d="M20 6 9 17l-5-5"></path></symbol><symbol id="i-alert" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"></circle><path d="M12 8v4"></path><path d="M12 16h.01"></path></symbol><symbol id="i-refresh" viewBox="0 0 24 24"><path d="M3 12a9 9 0 0 1 9-9 9.75 9.75 0 0 1 6.74 2.74L21 8"></path><path d="M21 3v5h-5"></path><path d="M21 12a9 9 0 0 1-9 9 9.75 9.75 0 0 1-6.74-2.74L3 16"></path><path d="M8 16H3v5"></path></symbol><symbol id="i-power" viewBox="0 0 24 24"><path d="M12 2v10"></path><path d="M18.4 6.6a9 9 0 1 1-12.77.04"></path></symbol><symbol id="i-help" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"></circle><path d="M9.09 9a3 3 0 0 1 5.83 1c0 2-3 3-3 3"></path><path d="M12 17h.01"></path></symbol><symbol id="i-external" viewBox="0 0 24 24"><path d="M15 3h6v6"></path><path d="M10 14 21 3"></path><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"></path></symbol><symbol id="i-download" viewBox="0 0 24 24"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path><path d="m7 10 5 5 5-5"></path><path d="M12 15V3"></path></symbol><symbol id="i-upload" viewBox="0 0 24 24"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path><path d="m17 8-5-5-5 5"></path><path d="M12 3v12"></path></symbol><symbol id="i-file" viewBox="0 0 24 24"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"></path><path d="M14 2v6h6"></path></symbol><symbol id="i-undo" viewBox="0 0 24 24"><path d="M9 14 4 9l5-5"></path><path d="M4 9h10.5a5.5 5.5 0 0 1 0 11H11"></path></symbol><symbol id="i-chevron-right" viewBox="0 0 24 24"><path d="m9 18 6-6-6-6"></path></symbol><symbol id="i-info" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"></circle><path d="M12 16v-4"></path><path d="M12 8h.01"></path></symbol><symbol id="i-server" viewBox="0 0 24 24"><rect width="20" height="8" x="2" y="2" rx="2"></rect><rect width="20" height="8" x="2" y="14" rx="2"></rect><path d="M6 6h.01"></path><path d="M6 18h.01"></path></symbol><symbol id="i-cpu" viewBox="0 0 24 24"><rect width="16" height="16" x="4" y="4" rx="2"></rect><rect width="6" height="6" x="9" y="9"></rect><path d="M15 2v2"></path><path d="M15 20v2"></path><path d="M2 15h2"></path><path d="M2 9h2"></path><path d="M20 15h2"></path><path d="M20 9h2"></path><path d="M9 2v2"></path><path d="M9 20v2"></path></symbol><symbol id="i-drive" viewBox="0 0 24 24"><path d="M22 12H2"></path><path d="M5.45 5.11 2 12v6a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-6l-3.45-6.89A2 2 0 0 0 16.76 4H7.24a2 2 0 0 0-1.79 1.11z"></path><path d="M6 16h.01"></path><path d="M10 16h.01"></path></symbol><symbol id="i-updown" viewBox="0 0 24 24"><path d="m21 16-4 4-4-4"></path><path d="M17 20V4"></path><path d="m3 8 4-4 4 4"></path><path d="M7 4v16"></path></symbol><symbol id="i-clock" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"></circle><path d="M12 6v6l4 2"></path></symbol><symbol id="i-eye" viewBox="0 0 24 24"><path d="M2 12s3-7 10-7 10 7 10 7-3 7-10 7-10-7-10-7Z"></path><circle cx="12" cy="12" r="3"></circle></symbol><symbol id="i-eye-off" viewBox="0 0 24 24"><path d="M9.88 9.88a3 3 0 1 0 4.24 4.24"></path><path d="M10.73 5.08A10.43 10.43 0 0 1 12 5c7 0 10 7 10 7a13.16 13.16 0 0 1-1.67 2.68"></path><path d="M6.61 6.61A13.526 13.526 0 0 0 2 12s3 7 10 7a9.74 9.74 0 0 0 5.39-1.61"></path><path d="m2 2 20 20"></path></symbol><symbol id="i-play" viewBox="0 0 24 24"><path d="m6 3 14 9-14 9V3Z"></path></symbol><symbol id="i-stop" viewBox="0 0 24 24"><rect width="18" height="18" x="3" y="3" rx="2"></rect></symbol><symbol id="i-moon" viewBox="0 0 24 24"><path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"></path></symbol><symbol id="i-code" viewBox="0 0 24 24"><path d="m16 18 6-6-6-6"></path><path d="m8 6-6 6 6 6"></path></symbol><symbol id="i-send" viewBox="0 0 24 24"><path d="m22 2-7 20-4-9-9-4Z"></path><path d="M22 2 11 13"></path></symbol><symbol id="i-message" viewBox="0 0 24 24"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"></path></symbol><symbol id="i-shield" viewBox="0 0 24 24"><path d="M20 13c0 5-3.5 7.5-7.66 8.95a1 1 0 0 1-.67-.01C7.5 20.5 4 18 4 13V6a1 1 0 0 1 1-1c2 0 4.5-1.2 6.24-2.72a1.17 1.17 0 0 1 1.52 0C14.51 3.81 17 5 19 5a1 1 0 0 1 1 1z"></path><path d="m9 12 2 2 4-4"></path></symbol></svg>"##
         )
     };
 }
@@ -7222,7 +7555,13 @@ const GROUP_ADMIN_HTML: &str = concat!(
             <input type="number" id="editDays" min="0" max="365">
             <span class="hint" id="editDaysHint">0 — бессрочно · до 365</span>
         </div>
+        <div id="editBound" class="bound" style="display: none;">
+            <span class="sec" id="editBoundTitle"></span>
+            <div class="cells" id="editBoundList"></div>
+            <span class="hint">Переустановленное приложение считается новым устройством.</span>
+        </div>
         <div class="facts">
+            <div><svg class="ic" aria-hidden="true"><use href="#i-info"></use></svg><span>Подключений одновременно: до <span id="editDeviceLimit">3</span></span></div>
             <div><svg class="ic" aria-hidden="true"><use href="#i-info"></use></svg><span>IP <span id="editIp">—</span> · трафик <span id="editTraffic">↑ 0 B / ↓ 0 B</span></span></div>
         </div>
         <div class="btns">
@@ -7294,7 +7633,7 @@ const GROUP_ADMIN_HTML: &str = concat!(
                 <div class="input-group">
                     <label for="hubWorkersInput">Потоки</label>
                     <input type="number" id="hubWorkersInput" class="workers-input" min="3" max="100" step="1" inputmode="numeric" placeholder="как у группы" oninput="workersValue(this.id)">
-                    <span class="hint">клиент может взять меньше · 3–100</span>
+                    <span class="hint">предел на каждое подключение, 3–100</span>
                 </div>
                 <div class="btns">
                     <button class="btn btn-tonal btn-sm" onclick="applyHubWorkersDirect()">Установить</button>
@@ -7550,12 +7889,15 @@ const GROUP_ADMIN_HTML: &str = concat!(
             document.getElementById('editPass').value = c.password;
             let remainingDays = 0;
             if (c.expires) {
-                remainingDays = Math.max(0, Math.ceil((c.expires * 1000 - Date.now()) / 86400000));
+                // 0 is «бессрочно»: whose term is over is not given that by a save
+                remainingDays = Math.max(1, Math.ceil((c.expires * 1000 - Date.now()) / 86400000));
             }
             document.getElementById('editDays').value = c.expires ? remainingDays : 0;
             document.getElementById('editDaysHint').textContent = (c.expires ? termText(c) + ' · ' : '') + '0 — бессрочно · до 365';
             document.getElementById('editIp').textContent = c.ip || '—';
             document.getElementById('editTraffic').textContent = `↑ ${size(c.up)} / ↓ ${size(c.down)}`;
+            document.getElementById('editDeviceLimit').textContent = c.device_limit;
+            renderBound();
             const toggleBtn = document.getElementById('editToggleBtn');
             toggleBtn.textContent = c.is_deactivated ? 'Включить' : 'Выключить';
             document.getElementById('editClientModal').showModal();
@@ -7604,30 +7946,69 @@ const GROUP_ADMIN_HTML: &str = concat!(
             } catch (e) { showToast('Ошибка сети', true); }
         }
 
-        async function executeUnbind() {
-            if (!activeClient) return;
-            if (!confirm('Отвязать устройство?')) return;
+        // «Привязка к устройству», as in the panel: the server sends the devices only while its switch is on
+        function renderBound() {
+            const bound = activeClient.bound_devices;
+            document.getElementById('editBound').style.display = bound ? '' : 'none';
+            if (!bound) return;
+            const day = (seconds) => new Date(seconds * 1000).toLocaleDateString('ru-RU', { day: 'numeric', month: 'long' });
+            document.getElementById('editBoundTitle').textContent = `Привязанные устройства · ${bound.length} из ${activeClient.device_limit}`;
+            document.getElementById('editBoundList').innerHTML = bound.length ? bound.map((b, i) => `
+                <div class="cell">${ic('phone')}
+                    <span class="grow"><span class="t">Устройство ${esc(b.device.slice(0, 8))}</span><span class="s">привязано ${day(b.bound_at)} · подключалось ${day(b.last_at)}</span></span>
+                    <button type="button" class="btn btn-sm" onclick="askUnbind(${i})">Отвязать</button>
+                </div>`).join('') : '<div class="cell dense"><span class="grow s">Пока ни одного. Место займёт первое устройство, которое подключится.</span></div>';
+        }
+
+        function askUnbind(index) {
+            const client = activeClient, bound = client.bound_devices[index];
+            document.getElementById('batchConfirmTitle').textContent = 'Отвязать устройство?';
+            document.getElementById('batchConfirmMessage').textContent = `Устройство ${bound.device.slice(0, 8)} отключится и 10 минут не сможет подключиться с этим ключом. За это время подключите новое устройство или выключите VPN на старом: иначе старое снова займёт место.`;
+            const btn = document.getElementById('batchConfirmSubmitBtn');
+            btn.textContent = 'Отвязать';
+            btn.className = 'btn btn-danger';
+            btn.onclick = () => { document.getElementById('batchConfirmDlg').close(); unbindDevice(client, bound); };
+            document.getElementById('batchConfirmDlg').showModal();
+        }
+
+        async function unbindDevice(client, bound) {
             try {
-                const r = await fetch('/' + encodeURIComponent(adminUuid) + '/api' + '/clients/' + encodeURIComponent(activeClient.password) + '/unbind', { method: 'POST' });
-                if (r.ok) {
-                    showToast('Устройство отвязано');
-                    document.getElementById('editClientModal').close();
-                    await loadData();
-                }
+                const r = await fetch('/' + encodeURIComponent(adminUuid) + '/api' + '/clients/' + encodeURIComponent(client.password) + '/unbind', {
+                    method: 'POST',
+                    headers: { 'content-type': 'application/json' },
+                    body: JSON.stringify({ device: bound.device, bound_at: bound.bound_at })
+                });
+                // the old call, which unbinds nothing, answers ok too: only this word says it was done
+                const done = r.ok ? (await r.json()).unbound : undefined;
+                if (done === undefined) { showToast('Не удалось отвязать', true); return; }
+                showToast(done ? 'Устройство отвязано' : 'Это устройство уже отвязано');
+                client.bound_devices = client.bound_devices.filter(b => b !== bound);
+                if (activeClient === client) renderBound(); // what is typed in the dialog stays
+                await loadData();
             } catch (e) { showToast('Ошибка сети', true); }
         }
 
         async function executeDeleteClient() {
             if (!activeClient) return;
             if (!confirm('Удалить клиента? Это действие необратимо.')) return;
+            const client = activeClient;
+            // another client's card may be open when the answer comes
+            const close = () => { if (activeClient === client) document.getElementById('editClientModal').close(); };
             try {
-                const r = await fetch('/' + encodeURIComponent(adminUuid) + '/api' + '/clients/' + encodeURIComponent(activeClient.password), { method: 'DELETE' });
-                if (r.ok) {
+                const r = await fetch('/' + encodeURIComponent(adminUuid) + '/api' + '/clients/' + encodeURIComponent(client.password), {
+                    method: 'DELETE',
+                    signal: typeof AbortSignal !== 'undefined' && AbortSignal.timeout ? AbortSignal.timeout(8000) : undefined
+                });
+                if (r.ok || r.status === 404) {
                     showToast('Клиент удалён');
-                    document.getElementById('editClientModal').close();
+                    close();
                     await loadData();
-                }
-            } catch (e) { showToast('Ошибка сети', true); }
+                } else showToast('Не удалось удалить', true);
+            } catch (e) {
+                // the VPN this page is open through may have been this client's: its answer never comes
+                showToast('Сервер не ответил. Обновите страницу и проверьте, остался ли клиент.', true);
+                close();
+            }
         }
 
         async function saveClientChanges() {
@@ -8189,12 +8570,11 @@ const PANEL_HTML: &str = concat!(
                     <svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><polyline points="16 18 22 12 16 6"></polyline><polyline points="8 6 2 12 8 18"></polyline></svg>
                     <span>API</span>
                 </button>
-                <button class="ib sm" onclick="openImportExportDlg()" title="Импорт / Экспорт конфигурации" aria-label="Импорт и экспорт"><svg class="ic" aria-hidden="true"><use href="#i-updown"></use></svg></button>
                 <button class="ib sm" onclick="toggleTheme()" title="Сменить тему" aria-label="Сменить тему">
                     <svg id="themeIcon" class="ic" viewBox="0 0 24 24" aria-hidden="true"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"></path></svg>
                 </button>
                 <div class="version-badge">
-                    <svg class="version-logo" viewBox="152 0 362 64" role="img" aria-label="v2.6.0 by amurcanov" fill="none" stroke="url(#versionLogoGradient)" stroke-width="6" stroke-linecap="round" stroke-linejoin="round">
+                    <svg class="version-logo" viewBox="152 0 362 64" role="img" aria-label="v2.6.1 by amurcanov" fill="none" stroke="url(#versionLogoGradient)" stroke-width="6" stroke-linecap="round" stroke-linejoin="round">
                         "##,
     brand_by_art!(),
     r##"
@@ -8238,6 +8618,8 @@ const PANEL_HTML: &str = concat!(
                         </select>
                     </div>
                 </div>
+                <!-- card p3-own-cert: only while the owner's new certificate is not taken -->
+                <div class="note" id="certNotice" hidden><svg class="ic" aria-hidden="true"><use href="#i-alert"></use></svg><span class="grow"><span class="t b">Новый сертификат не принят</span><span class="s" id="certNoticeWhy"></span></span></div>
                 <section class="dashboard">
                     <div class="card stat-card">
                         <div class="stat-header"><svg class="ic" aria-hidden="true"><use href="#i-server"></use></svg><span class="stat-label">Сервер</span></div>
@@ -8426,6 +8808,91 @@ const PANEL_HTML: &str = concat!(
                             <button id="saveDnsBtn" class="btn btn-tonal btn-wide" onclick="saveDnsSettings()" disabled>Применить</button>
                         </div>
                     </div>
+                    <div class="card setting-card switch-card" id="deviceAccessCard">
+                        <h3>Доступ устройств</h3>
+                        <div class="input-group">
+                            <label for="server_device_limit">Подключений одновременно</label>
+                            <div class="row-save">
+                                <input type="number" id="server_device_limit" min="1" max="100" step="1" inputmode="numeric" required oninput="serverDeviceLimitChanged()">
+                                <button id="saveDeviceLimitBtn" class="btn btn-tonal" onclick="saveServerDeviceLimit()" disabled>Сохранить</button>
+                            </div>
+                            <span class="hint">устройств на один ключ, <span class="nb">1–100</span> · для ключей, у которых нет своего числа или числа группы</span>
+                        </div>
+                        <div class="hr"></div>
+                        <div class="toggle-row">
+                            <label for="strictAppsToggle">Только новые приложения</label>
+                            <label class="switch">
+                                <input type="checkbox" id="strictAppsToggle" disabled onchange="toggleOwnerSwitch('strict')">
+                                <span class="slider"></span>
+                            </label>
+                        </div>
+                        <span class="s">Сервер примет только приложения, которые соблюдают лимиты, обязательные правила и настройки клиентов. Старые приложения не подключатся.</span>
+                        <div class="cells">
+                            <div class="cell dense"><svg class="ic" aria-hidden="true"><use id="strictAppsIcon" href="#i-check"></use></svg><span class="grow"><span class="t" id="strictAppsLine"></span></span><button class="ib sm" type="button" title="Подробнее" aria-label="Подробнее" onclick="openOwnerSwitchDlg('strict')"><svg class="ic" aria-hidden="true"><use href="#i-help"></use></svg></button></div>
+                        </div>
+                        <div class="hr"></div>
+                        <div class="toggle-row">
+                            <label for="bindDevicesToggle">Привязка к устройству</label>
+                            <label class="switch">
+                                <input type="checkbox" id="bindDevicesToggle" disabled onchange="toggleOwnerSwitch('bind')">
+                                <span class="slider"></span>
+                            </label>
+                        </div>
+                        <span class="s">Ключ работает только на тех устройствах, где его включили первыми. Мест столько, сколько подключений одновременно; чтобы перейти на другое устройство, старое нужно отвязать.</span>
+                        <div class="cells">
+                            <div class="cell dense"><svg class="ic" aria-hidden="true"><use id="bindDevicesIcon" href="#i-check"></use></svg><span class="grow"><span class="t" id="bindDevicesLine"></span></span><button class="ib sm" type="button" title="Подробнее" aria-label="Подробнее" onclick="openOwnerSwitchDlg('bind')"><svg class="ic" aria-hidden="true"><use href="#i-help"></use></svg></button></div>
+                        </div>
+                        <span class="hint" id="ownerSwitchSince" hidden></span>
+                    </div>
+                    <div class="card setting-card" id="clientSetCard">
+                        <h3>Настройки клиентов</h3>
+                        <span class="s">Что задано здесь, пользователь изменить не может. Действует со следующего подключения.</span>
+                        <div class="input-group">
+                            <label for="setCalls">Звонки</label>
+                            <select id="setCalls" onchange="clientSetChanged()">
+                                <option value="">Выбирает пользователь</option>
+                                <option value="server" id="setCallsServer">Как на сервере</option>
+                            </select>
+                        </div>
+                        <div class="input-group">
+                            <label for="setProv">Провайдер</label>
+                            <select id="setProv" onchange="clientSetChanged()">
+                                <option value="">Выбирает пользователь</option>
+                                <option value="server" id="setProvServer">Как на сервере</option>
+                            </select>
+                        </div>
+                        <div class="input-group">
+                            <label for="setStreams">Потоки</label>
+                            <div class="row-save">
+                                <select id="setStreams" onchange="clientSetChanged()">
+                                    <option value="">Выбирает пользователь</option>
+                                    <option value="0">Динамически</option>
+                                    <option value="count">Точное число</option>
+                                </select>
+                                <input type="number" id="setStreamsCount" min="3" max="100" step="1" inputmode="numeric" required aria-label="Число потоков" oninput="clientSetChanged()" style="display: none;">
+                            </div>
+                            <span class="hint" id="setStreamsHint" style="display: none;">на каждое подключение, 3–100 · не больше ограничения ключа</span>
+                        </div>
+                        <div class="input-group">
+                            <label for="setDns">DNS</label>
+                            <select id="setDns" onchange="clientSetChanged()">
+                                <option value="">Выбирает пользователь</option>
+                                <option value="server" id="setDnsServer">Как на сервере</option>
+                            </select>
+                        </div>
+                        <div class="input-group">
+                            <label for="setLan">Локальная сеть напрямую</label>
+                            <select id="setLan" onchange="clientSetChanged()">
+                                <option value="">Выбирает пользователь</option>
+                                <option value="on">Включена</option>
+                                <option value="off">Выключена</option>
+                            </select>
+                        </div>
+                        <span class="hint" id="clientSetOldApps">Старые приложения этого не соблюдают. Чтобы сервер их не пускал, включите «Только новые приложения».</span>
+                        <div class="dlg-actions">
+                            <button id="saveClientSetBtn" class="btn btn-tonal btn-wide" onclick="saveClientSet()" disabled>Сохранить</button>
+                        </div>
+                    </div>
                     <div class="card setting-card">
                         <h3>Автоперезапуск сервера</h3>
                         <div class="input-group">
@@ -8443,7 +8910,17 @@ const PANEL_HTML: &str = concat!(
                             <button id="saveAutoRestartIntervalBtn" class="btn btn-tonal btn-wide" onclick="saveAutoRestartInterval()" disabled>Сохранить</button>
                         </div>
                     </div>
-                    <div class="card setting-card ice-card" id="iceLockCard">
+                    <div class="card setting-card" id="backupCard">
+                        <h3>Резервная копия</h3>
+                        <span class="s">Файл, из которого этот сервер можно собрать заново: клиенты, группы, правила и настройки.</span>
+                        <div class="note calm" id="backupRestored" hidden></div>
+                        <div class="btns">
+                            <button class="btn btn-tonal grow" onclick="openBackupDlg()"><svg class="ic" aria-hidden="true"><use href="#i-download"></use></svg>Сохранить копию</button>
+                            <button class="btn grow" onclick="openRestoreDlg()"><svg class="ic" aria-hidden="true"><use href="#i-upload"></use></svg>Восстановить из копии</button>
+                        </div>
+                        <button class="btn btn-ghost btn-sm" style="align-self: flex-start" onclick="document.getElementById('restoreHelpDlg').showModal()"><svg class="ic" aria-hidden="true"><use href="#i-help"></use></svg>Как восстановить</button>
+                    </div>
+                    <div class="card setting-card switch-card" id="iceLockCard">
                         <h3>Защита от сканеров</h3>
                         <div class="toggle-row">
                             <label for="iceLockToggle">Проверка по DTLS</label>
@@ -8554,7 +9031,7 @@ const PANEL_HTML: &str = concat!(
         <div class="cells scroll" id="iceLockConfirmKeys"></div>
         <div class="dlg-actions">
             <button class="btn btn-ghost" onclick="document.getElementById('iceLockConfirmDlg').close()">Отмена</button>
-            <button class="btn btn-primary" id="iceLockConfirmBtn" onclick="confirmIceLock()">Включить</button>
+            <button class="btn btn-primary" id="iceLockConfirmBtn">Включить</button>
         </div>
     </dialog>
 
@@ -8641,12 +9118,12 @@ const PANEL_HTML: &str = concat!(
         <div class="grid2">
             <div class="input-group">
                 <label for="new_workers">Потоки</label>
-                <input type="number" id="new_workers" class="workers-input" min="3" max="100" step="1" inputmode="numeric" placeholder="без ограничения" oninput="workersValue(this.id)">
-                <span class="hint">клиент может взять меньше</span>
+                <input type="number" id="new_workers" class="workers-input" min="3" max="100" step="1" inputmode="numeric" placeholder="без ограничения" oninput="limitValue(this.id)">
+                <span class="hint">предел на каждое подключение</span>
             </div>
             <div class="input-group">
                 <label for="new_device_limit">Подключений одновременно</label>
-                <input type="number" id="new_device_limit" min="1" max="100" value="3">
+                <input type="number" id="new_device_limit" min="1" max="100" step="1" inputmode="numeric" placeholder="как у сервера: 3" oninput="limitValue(this.id)">
                 <span class="hint">устройств на этот ключ, <span class="nb">1–100</span></span>
             </div>
         </div>
@@ -8669,7 +9146,7 @@ const PANEL_HTML: &str = concat!(
         </div>
         <div class="input-group" id="edit_group_group">
             <label for="edit_group">Группа</label>
-            <select id="edit_group" onchange="nameNoLimit('edit_workers', Boolean(this.value))">
+            <select id="edit_group" onchange="nameEmptyLimits('edit', this.value)">
                 <option value="">Без группы</option>
             </select>
         </div>
@@ -8689,14 +9166,19 @@ const PANEL_HTML: &str = concat!(
         <div class="grid2" id="edit_limits">
             <div class="input-group">
                 <label for="edit_workers">Потоки</label>
-                <input type="number" id="edit_workers" class="workers-input" min="3" max="100" step="1" inputmode="numeric" placeholder="без ограничения" oninput="workersValue(this.id)">
-                <span class="hint">клиент может взять меньше</span>
+                <input type="number" id="edit_workers" class="workers-input" min="3" max="100" step="1" inputmode="numeric" placeholder="без ограничения" oninput="limitValue(this.id)">
+                <span class="hint">предел на каждое подключение</span>
             </div>
             <div class="input-group" id="edit_device_limit_group">
                 <label for="edit_device_limit">Подключений одновременно</label>
-                <input type="number" id="edit_device_limit" min="1" max="100" value="3">
+                <input type="number" id="edit_device_limit" min="1" max="100" step="1" inputmode="numeric" placeholder="как у сервера: 3" oninput="limitValue(this.id)">
                 <span class="hint">устройств на этот ключ, <span class="nb">1–100</span></span>
             </div>
+        </div>
+        <div id="edit_bound" class="bound" style="display: none;">
+            <span class="sec" id="edit_bound_title"></span>
+            <div class="cells" id="edit_bound_list"></div>
+            <span class="hint">Переустановленное приложение считается новым устройством.</span>
         </div>
         <div class="facts">
             <div id="edit_owner_devices" style="display: none;"><svg class="ic" aria-hidden="true"><use href="#i-info"></use></svg><span>Подключений одновременно: без ограничения</span></div>
@@ -8809,11 +9291,19 @@ const PANEL_HTML: &str = concat!(
             <button id="groupAdminDeleteBtn" class="ib danger" style="display: none;" onclick="deleteGroupAdminLink()" title="Удалить ссылку админа" aria-label="Удалить ссылку админа"><svg class="ic" aria-hidden="true"><use href="#i-trash"></use></svg></button>
         </div>
         <span class="sec">Для всех ключей группы</span>
-        <div class="input-group">
-            <label for="group_workers">Потоки</label>
-            <input type="number" id="group_workers" class="workers-input" min="3" max="100" step="1" inputmode="numeric" placeholder="без ограничения" oninput="workersValue(this.id)">
-            <span class="hint">клиент может взять меньше · ключ со своим значением сохраняет его</span>
+        <div class="grid2">
+            <div class="input-group">
+                <label for="group_workers">Потоки</label>
+                <input type="number" id="group_workers" class="workers-input" min="3" max="100" step="1" inputmode="numeric" placeholder="без ограничения" oninput="limitValue(this.id)">
+                <span class="hint">предел на каждое подключение</span>
+            </div>
+            <div class="input-group">
+                <label for="group_device_limit">Подключений одновременно</label>
+                <input type="number" id="group_device_limit" min="1" max="100" step="1" inputmode="numeric" placeholder="как у сервера: 3" oninput="limitValue(this.id)">
+                <span class="hint">устройств на каждый ключ, <span class="nb">1–100</span></span>
+            </div>
         </div>
+        <span class="hint">Ключ со своим значением сохраняет его.</span>
         <span class="sec" id="groupMembersTitle">Участники</span>
         <div class="search">
             <svg class="ic" aria-hidden="true"><use href="#i-search"></use></svg>
@@ -8833,7 +9323,7 @@ const PANEL_HTML: &str = concat!(
             <h2>Маршруты для клиентов</h2>
             <button class="close-btn" onclick="document.getElementById('routingRulesDlg').close()" aria-label="Закрыть"><svg class="ic" aria-hidden="true"><use href="#i-x"></use></svg></button>
         </div>
-        <p>Правило приходит на телефон с сервера и действует вместо его своих списков, пока в приложении выбрано «Правила сервера».</p>
+        <p>Правило приходит на телефон с сервера и действует вместо его своих списков, пока в приложении выбрано «Правила сервера». Обязательное действует всегда.</p>
         <div id="routingRulesList" class="cells"></div>
         <div class="dlg-actions">
             <button class="btn btn-primary" onclick="openEditRoutingRuleDlg(null)"><svg class="ic" aria-hidden="true"><use href="#i-plus"></use></svg>Создать правило</button>
@@ -8898,6 +9388,13 @@ const PANEL_HTML: &str = concat!(
             <label for="ruleIps">Список адресов</label>
             <textarea id="ruleIps" rows="3" placeholder="1.2.3.4/32&#10;1.2.3.4&#10;1.2.3.4-1.2.3.255"></textarea>
         </div>
+        <div class="toggle-row" id="ruleForcedRow">
+            <span class="grow"><label for="ruleForced" class="t">Обязательное правило</label><span class="s">Действует, что бы пользователь ни выбрал: он может только добавить своё в эти списки. Старые приложения берут правило как обычное.</span></span>
+            <label class="switch">
+                <input type="checkbox" id="ruleForced">
+                <span class="slider"></span>
+            </label>
+        </div>
         <div class="sec">
             <span>Применить к</span>
             <span class="btns">
@@ -8960,6 +9457,19 @@ const PANEL_HTML: &str = concat!(
                     <span class="hint">Чьи серверы несут трафик: VK или Dion. Когда основной не пускает, берётся запасной.</span>
                     <span class="hint" id="provNow" style="display: none;"></span>
                 </div>
+                <div class="input-group" id="netDnsGroup" style="display: none;">
+                    <div class="toggle-row">
+                        <label for="netDnsToggle">Запасной путь через DNS</label>
+                        <label class="switch">
+                            <input type="checkbox" id="netDnsToggle" disabled onchange="saveNetDns()">
+                            <span class="slider"></span>
+                        </label>
+                    </div>
+                    <span class="s">Если сеть не пускает приложение к серверу, оно попросит звонок через DNS этой сети. Адрес сервера при этом виден тем, кто ведёт этот DNS.</span>
+                    <div class="cells" style="margin-top: 8px;">
+                        <div class="cell dense"><svg class="ic" aria-hidden="true"><use id="netDnsIcon" href="#i-check"></use></svg><span class="grow"><span class="t" id="netDnsLine"></span></span></div>
+                    </div>
+                </div>
             </div>
             <div class="card">
                 <h3>Название подключения</h3>
@@ -9004,7 +9514,7 @@ const PANEL_HTML: &str = concat!(
                 <span class="s" id="dionAccountNote"></span>
             </div>
             <div class="card">
-                <h3>Ссылки VK Teams и комната Dion — создаются сервером</h3>
+                <h3>Ссылки VK Teams и комната Dion</h3>
                 <div id="teamsLinksBody"><span class="s">Идут на телефоны, только пока «Звонки» — «По ссылкам».</span></div>
             </div>
             <div class="card">
@@ -9012,7 +9522,7 @@ const PANEL_HTML: &str = concat!(
                     <h3>Аккаунт VK сервера</h3>
                     <span class="btns"><button class="ib sm" type="button" aria-label="Как получить аккаунт VK" title="Как получить аккаунт VK" onclick="document.getElementById('vkAccountInfoDlg').showModal()"><svg class="ic" aria-hidden="true"><use href="#i-help"></use></svg></button></span>
                 </div>
-                <span class="s" id="vkAccountState">Нет. Сервер входит в звонки гостем — аккаунт не нужен.</span>
+                <span class="s" id="vkAccountState">Нет. Сервер входит в звонки гостем. Аккаунт нужен, чтобы создавать и проверять ссылки VK, и как запасной, если VK не пустит гостя.</span>
                 <!-- card p3-vk-url (the operator, 2026-12-16: «paste the entire URL», as csq-socks; layout B): the VK sign-in csq-socks
                      uses, clickable, opened apart from the panel (target=_blank, rel=noopener noreferrer — beside the panel's own
                      Referrer-Policy: no-referrer); the whole address it ends on goes as «cookies» and the server takes the token out
@@ -9029,7 +9539,7 @@ const PANEL_HTML: &str = concat!(
                     <button class="btn btn-tonal btn-sm" id="vkAccountSaveBtn" onclick="saveVkAccount()">Сохранить</button>
                     <button class="btn btn-sm" id="vkAccountRemoveBtn" style="display: none;" onclick="removeVkAccount()">Убрать</button>
                 </div>
-                <span class="s" id="vkAccountNote">Запасной путь для «С сервера»: сервер войдёт через этот аккаунт, если VK закроет вход гостям. Хранится на сервере зашифрованным, в экспорт не попадает.</span>
+                <span class="s" id="vkAccountNote">Запасной путь для «С сервера»: сервер войдёт через этот аккаунт, если VK закроет вход гостям. Им же сервер создаёт и проверяет ссылки VK. Хранится на сервере зашифрованным, в резервную копию попадает только с паролем.</span>
             </div>
             <div class="card">
                 <h3>Ссылки VK</h3>
@@ -9040,7 +9550,16 @@ const PANEL_HTML: &str = concat!(
                 </div>
                 <div class="input-group">
                     <label for="hubVkHashesInput">Ссылки VK сервера (через запятую)</label>
-                    <input id="hubVkHashesInput" placeholder="hash1,hash2,...,hash6" onchange="autoSaveHubVkHashes()" onblur="autoSaveHubVkHashes()">
+                    <input id="hubVkHashesInput" placeholder="hash1,hash2,...,hash6" oninput="renderVkLinkMake()" onchange="autoSaveHubVkHashes()" onblur="autoSaveHubVkHashes()">
+                </div>
+                <!-- card p3-vk-link: the server's VK account makes one and checks them; renderVkLinkMake. The buttons are never drawn
+                     anew: the field saves itself as one is pressed, and the press would be lost -->
+                <div id="vkLinkMake" style="display: flex; flex-direction: column; gap: 8px;">
+                    <div class="btns">
+                        <button class="btn btn-tonal btn-sm" type="button" id="vkLinkBtn" disabled onclick="makeCallLink('vk')"><svg class="ic" aria-hidden="true"><use href="#i-plus"></use></svg><span>Ссылка VK</span></button>
+                        <button class="btn btn-sm" type="button" id="vkCheckBtn" disabled onclick="checkVkLinks()">Проверить</button>
+                    </div>
+                    <div id="vkLinkSaid" style="display: flex; flex-direction: column; gap: 8px;"></div>
                 </div>
                 <div class="btns">
                     <button class="btn btn-tonal btn-sm" onclick="applyHubVkHashesDirect()">Записать выбранным</button>
@@ -9051,12 +9570,24 @@ const PANEL_HTML: &str = concat!(
                 <h3>Потоки для выбранных</h3>
                 <div class="input-group">
                     <label for="hubWorkersInput">Потоки</label>
-                    <input type="number" id="hubWorkersInput" class="workers-input" min="3" max="100" step="1" inputmode="numeric" placeholder="без своего ограничения" oninput="workersValue(this.id)">
-                    <span class="hint">клиент может взять меньше · 3–100</span>
+                    <input type="number" id="hubWorkersInput" class="workers-input" min="3" max="100" step="1" inputmode="numeric" placeholder="без своего ограничения" oninput="limitValue(this.id)">
+                    <span class="hint">предел на каждое подключение, 3–100</span>
                 </div>
                 <div class="btns">
                     <button class="btn btn-tonal btn-sm" onclick="applyHubWorkersDirect()">Установить</button>
                     <button class="btn btn-sm" onclick="promptBatchAction('clear-workers')">Сбросить</button>
+                </div>
+            </div>
+            <div class="card">
+                <h3>Подключения для выбранных</h3>
+                <div class="input-group">
+                    <label for="hubDeviceLimitInput">Подключений одновременно</label>
+                    <input type="number" id="hubDeviceLimitInput" min="1" max="100" step="1" inputmode="numeric" placeholder="без своего числа" oninput="limitValue(this.id)">
+                    <span class="hint">устройств на каждый ключ · 1–100</span>
+                </div>
+                <div class="btns">
+                    <button class="btn btn-tonal btn-sm" onclick="applyHubDeviceLimitDirect()">Установить</button>
+                    <button class="btn btn-sm" onclick="promptBatchAction('clear-devices')">Сбросить</button>
                 </div>
             </div>
         </div>
@@ -9111,38 +9642,44 @@ const PANEL_HTML: &str = concat!(
         </div>
     </dialog>
 
-    <dialog id="importExportDlg">
-        <div class="dlg-header">
-            <div>
-                <h2>Импорт и экспорт</h2>
-                <span class="s">Резервная копия, перенос клиентов и настроек</span>
+    <!-- card p3-backup: «Резервная копия» — the file is made, the file is looked at and put back, and how to -->
+    <dialog id="backupDlg" onclose="document.getElementById('backupPass').value = ''">
+        <div class="dlg-header"><h2>Сохранить копию</h2><button class="close-btn" onclick="document.getElementById('backupDlg').close()" aria-label="Закрыть"><svg class="ic" aria-hidden="true"><use href="#i-x"></use></svg></button></div>
+        <p id="backupOf" hidden></p>
+        <div class="kv"><span>В копии</span><span id="backupIn"></span><span>Не войдёт</span><span id="backupOut"></span></div>
+        <div class="cells">
+            <label class="cell pick"><input type="radio" name="backupLock" value="on" checked onchange="renderBackupDlg()"><span class="grow"><span class="t">С паролем</span><span class="s">Без пароля копию не откроет никто, и вы тоже. Забытый пароль восстановить нельзя.</span></span></label>
+            <label class="cell pick"><input type="radio" name="backupLock" value="off" onchange="renderBackupDlg()"><span class="grow"><span class="t">Без пароля</span><span class="s">Кто получит файл, получит доступ всех клиентов из него.</span></span></label>
+        </div>
+        <!-- a form of its own, with a name of its own: a browser's password manager takes the nearest text field of the page for
+             the login otherwise, and keeps the file's password under it -->
+        <form class="input-group" id="backupPassGroup" onsubmit="event.preventDefault()">
+            <input type="text" name="username" autocomplete="username" value="Файл копии csqttPanel" readonly hidden>
+            <label for="backupPass">Пароль копии</label>
+            <div class="field-row">
+                <input id="backupPass" type="password" autocomplete="new-password" spellcheck="false" maxlength="128" oninput="renderBackupDlg()" onkeydown="if (event.key === 'Enter' &amp;&amp; !document.getElementById('backupSaveBtn').disabled) saveBackup()">
+                <button class="ib sm" type="button" onclick="togglePasswordReveal('backupPass', this)" title="Показать пароль" aria-label="Показать пароль"><svg class="ic" aria-hidden="true"><use href="#i-eye"></use></svg></button>
             </div>
-            <button class="close-btn" onclick="document.getElementById('importExportDlg').close()" aria-label="Закрыть"><svg class="ic" aria-hidden="true"><use href="#i-x"></use></svg></button>
+            <span class="hint">Не меньше 8 символов. Запишите его отдельно от файла.</span>
+        </form>
+        <div class="note calm" id="backupIp" hidden><svg class="ic" aria-hidden="true"><use href="#i-alert"></use></svg><span class="s"></span></div>
+        <span class="s err" id="backupError" role="alert" hidden></span>
+        <div class="dlg-actions">
+            <button class="btn btn-ghost" onclick="document.getElementById('backupDlg').close()">Отмена</button>
+            <button class="btn btn-primary btn-wide" id="backupSaveBtn" onclick="saveBackup()"><svg class="ic" aria-hidden="true"><use href="#i-download"></use></svg><span>Скачать</span></button>
         </div>
-        <div class="seg">
-            <button id="btnTabExport" class="btn btn-primary" onclick="switchImportExportTab('export')">Экспорт</button>
-            <button id="btnTabImport" class="btn btn-ghost" onclick="switchImportExportTab('import')">Импорт</button>
-        </div>
-        <div class="btns">
-            <label class="btns grow"><input type="checkbox" id="ieOptClients" checked><span class="t">Клиенты</span></label>
-            <label class="btns grow"><input type="checkbox" id="ieOptSettings" checked><span class="t">Настройки</span></label>
-        </div>
-        <div id="iePaneExport" style="display: flex; flex-direction: column; gap: 12px;">
-            <div class="btns">
-                <button class="btn grow" onclick="executeExportDownload()"><svg class="ic" aria-hidden="true"><use href="#i-download"></use></svg>Скачать</button>
-                <button class="btn grow" onclick="executeExportCopy()"><svg class="ic" aria-hidden="true"><use href="#i-copy"></use></svg>Копировать</button>
-            </div>
-        </div>
-        <div id="iePaneImport" style="display: none; flex-direction: column; gap: 12px;">
-            <div class="btns">
-                <label class="btn grow">
-                    <svg class="ic" aria-hidden="true"><use href="#i-plus"></use></svg><span>Загрузить файл</span>
-                    <input type="file" id="ieFileInput" accept=".json" style="display: none;" onchange="handleImportFile(event)">
-                </label>
-                <button class="btn grow" onclick="executeImportFromClipboard()"><svg class="ic" aria-hidden="true"><use href="#i-copy"></use></svg>Вставить из буфера</button>
-            </div>
-            <div id="ieImportStatus" style="font-size: 13px; font-weight: 600; display: none; text-align: center;"></div>
-        </div>
+    </dialog>
+    <dialog id="restoreDlg" onclose="forgetRestore()">
+        <div class="dlg-header"><h2 id="restoreTitle" tabindex="-1">Восстановить из копии</h2><button class="close-btn" onclick="document.getElementById('restoreDlg').close()" aria-label="Закрыть"><svg class="ic" aria-hidden="true"><use href="#i-x"></use></svg></button></div>
+        <div id="restoreBody" class="restore-body"></div>
+        <input type="file" id="restoreFile" accept=".json,application/json" hidden onchange="takeRestoreFile(this)">
+    </dialog>
+    <dialog id="restoreHelpDlg">
+        <div class="dlg-header"><h2>Как восстановить</h2><button class="close-btn" onclick="document.getElementById('restoreHelpDlg').close()" aria-label="Закрыть"><svg class="ic" aria-hidden="true"><use href="#i-x"></use></svg></button></div>
+        <p>Проверьте копию заранее: выберите файл и посмотрите список. До кнопки «Восстановить» ничего не меняется.</p>
+        <div><span class="t b">Я что-то сломал</span><ol class="steps"><li>«Восстановить из копии», последняя хорошая копия.</li><li>Посмотрите список и нажмите «Восстановить».</li><li>Передумали: «Вернуть как было».</li></ol></div>
+        <div><span class="t b">Сервера больше нет, у нового тот же адрес</span><ol class="steps"><li>Создайте сервер в приложении CSQTT с теми же портами и, если был, с тем же доменом. Какие они были, покажет список изменений.</li><li>Войдите в панель, «Восстановить из копии».</li></ol><span class="s">Прежние ссылки заработают. Если копия без пароля, приложение может попросить клиентов проверить сертификат подписки.</span></div>
+        <div><span class="t b">У нового сервера другой адрес</span><ol class="steps"><li>Есть домен: сначала направьте его на новый сервер.</li><li>Создайте сервер и восстановите копию, как выше.</li><li>Домена не было: раздайте клиентам новые ссылки.</li></ol></div>
     </dialog>
 
     <!-- API Documentation Modal -->
@@ -9251,7 +9788,7 @@ const PANEL_HTML: &str = concat!(
                 </div>
                 <div class="api-card-body">
                     <p style="font-size: 12px; color: var(--text-muted); margin-bottom: 6px;">
-                        Возвращает массив клиентов: расход трафика, статус активности, срок, <code>ip</code>, <code>sub_uuid</code> и <code>link</code>. У главного пароля владельца <code>is_owner</code> равно <code>true</code>.
+                        Возвращает массив клиентов: расход трафика, статус активности, срок, <code>ip</code>, <code>sub_uuid</code> и <code>link</code>. У главного пароля владельца <code>is_owner</code> равно <code>true</code>. <code>device_limit</code> — действующее число подключений одновременно, <code>device_limit_own</code> — своё число ключа (<code>null</code> — от группы или сервера; при сохранении <code>device_limit</code>: <code>0</code> убирает своё).
                     </p>
                     <p style="font-size: 11px; color: var(--primary);">
                         Фильтры (Query): <code>?group_id={id|root}</code>, <code>?active=true|false</code>, <code>?search=текст</code>.
@@ -9322,7 +9859,7 @@ const PANEL_HTML: &str = concat!(
                 </div>
                 <div class="api-card-body">
                     <p style="font-size: 12px; color: var(--text-muted);">
-                        Сбрасывает эпоху пароля и активные сессии клиента, позволяя подключиться заново.
+                        Сбрасывает эпоху пароля и активные сессии клиента, позволяя подключиться заново. С телом <code>{ "device": "…", "bound_at": … }</code> (из <code>bound_devices</code> ключа, пока включена привязка к устройству) отвязывает одно устройство: оно отключается и 10 минут не принимается. Ответ: <code>{ "ok": true, "unbound": true }</code>.
                     </p>
                 </div>
             </div>
@@ -9468,7 +10005,7 @@ const PANEL_HTML: &str = concat!(
                 </div>
                 <div class="api-card-body">
                     <p style="font-size: 12px; color: var(--text-muted);">
-                        Возвращает все группы: <code>id</code>, <code>name</code>, привязанное правило <code>routing_rule_id</code>, потоки для ключей группы <code>workers</code> (<code>null</code> — без ограничения), постоянный <code>sub_uuid</code> групповой подписки, статус админ-панели и <code>admin_uuid</code>.
+                        Возвращает все группы: <code>id</code>, <code>name</code>, привязанное правило <code>routing_rule_id</code>, потоки для ключей группы <code>workers</code> (<code>null</code> — без ограничения), подключения <code>device_limit</code> (<code>null</code> — как у сервера), постоянный <code>sub_uuid</code> групповой подписки, статус админ-панели и <code>admin_uuid</code>.
                     </p>
                 </div>
             </div>
@@ -9492,7 +10029,7 @@ const PANEL_HTML: &str = concat!(
                 </div>
                 <div class="api-card-body">
                     <pre class="api-code-block"><code>{ "name": "Новое Имя Группы", "routing_rule_id": "rule_id_here", "workers": 10 }</code></pre>
-                    <p style="font-size: 12px; color: var(--text-muted); margin-top: 6px;">Все поля необязательны. <code>workers</code>: <code>0</code> — без ограничения, <code>3</code>–<code>100</code> — потоки для ключей группы, у которых нет своего значения.</p>
+                    <p style="font-size: 12px; color: var(--text-muted); margin-top: 6px;">Все поля необязательны. <code>workers</code>: <code>0</code> — без ограничения, <code>3</code>–<code>100</code> — потоки для ключей группы, у которых нет своего значения. <code>device_limit</code>: <code>0</code> — как у сервера, <code>1</code>–<code>100</code> — сколько подключений одновременно у ключей группы, у которых нет своего значения.</p>
                 </div>
             </div>
 
@@ -9656,7 +10193,7 @@ const PANEL_HTML: &str = concat!(
                 </div>
                 <div class="api-card-body">
                     <p style="font-size: 12px; color: var(--text-muted); margin-bottom: 8px;">
-                        <code>GET</code> возвращает список правил. <code>POST</code> создаёт правило. Режим каждого списка: <code>"blacklist"</code> — всё через VPN, кроме перечисленного; <code>"whitelist"</code> — через VPN только перечисленное. Пустые строки и повторы отбрасываются; недопустимое имя пакета или список длиннее 4096 записей — ошибка 400 с названием записи:
+                        <code>GET</code> возвращает список правил. <code>POST</code> создаёт правило. Режим каждого списка: <code>"blacklist"</code> — всё через VPN, кроме перечисленного; <code>"whitelist"</code> — через VPN только перечисленное. Пустые строки и повторы отбрасываются; недопустимое имя пакета или список длиннее 4096 записей — ошибка 400 с названием записи. Запрос с правилом — не больше 4 МБ:
                     </p>
                     <pre class="api-code-block"><code>{
   "name": "Обход блокировок",
@@ -9667,6 +10204,7 @@ const PANEL_HTML: &str = concat!(
   "template_domains": true,          // готовый список RU доменов (только для "blacklist")
   "ip_mode": "blacklist",            // адреса (или "ip_is_whitelist")
   "ips": ["1.2.3.4/32", "1.2.3.4-1.2.3.255"],
+  "forced": false,                   // задано сервером: в приложениях, которые соблюдают ограничения, действует, что бы ни выбрал пользователь; пустым быть не может
   "assigned_groups": ["group_id"],   // или "target_group_ids"
   "assigned_clients": ["password"]   // или "target_client_passwords"
 }</code></pre>
@@ -9682,7 +10220,7 @@ const PANEL_HTML: &str = concat!(
                 </div>
                 <div class="api-card-body">
                     <p style="font-size: 12px; color: var(--text-muted);">
-                        <code>PUT</code> заменяет правило целиком (те же поля, что у <code>POST</code>; группы и клиенты, не названные в запросе, от правила отвязываются), <code>DELETE</code> удаляет правило.
+                        <code>PUT</code> заменяет правило целиком (те же поля, что у <code>POST</code>; группы и клиенты, не названные в запросе, от правила отвязываются; <code>forced</code>, не названное в запросе, остаётся прежним), <code>DELETE</code> удаляет правило.
                     </p>
                 </div>
             </div>
@@ -9800,7 +10338,7 @@ const PANEL_HTML: &str = concat!(
                 </div>
                 <div class="api-card-body">
                     <p style="font-size: 12px; color: var(--text-muted);">
-                        Получение и сохранение настроек: главный пароль, DNS, интервал автоперезапуска, ссылки VK сервера (<code>vk_hashes</code>), звонки (<code>vk_calls</code>: own, hashes, server), провайдер (<code>prov</code>: vk, dion), защита от сканеров (<code>ice_lock</code> — проверка по DTLS, <code>dtls_only</code> — только DTLS), название подключения (<code>link_title</code>: шаблон с <code>{client}</code>, <code>{group}</code>, <code>{server}</code>; <code>{client}</code> — имя клиента, по умолчанию; пустой — без названия). GET также отдаёт ссылки VK Teams и комнату Dion сервера. <code>POST /api/settings/link-title-preview</code> с <code>{"link_title": …}</code> возвращает пример названия, не сохраняя шаблон.
+                        Получение и сохранение настроек: главный пароль, DNS, интервал автоперезапуска, ссылки VK сервера (<code>vk_hashes</code>), звонки (<code>vk_calls</code>: own, hashes, server), провайдер (<code>prov</code>: vk, dion), защита от сканеров (<code>ice_lock</code> — проверка по DTLS, <code>dtls_only</code> — только DTLS), запасной путь через DNS (<code>net_dns</code>), подключений одновременно у ключей без своего значения (<code>device_limit</code>: 1–100), только новые приложения, которые соблюдают ограничения (<code>strict_apps</code>), привязка к устройству (<code>bind_devices</code>), настройки клиентов, заданные сервером (<code>client_set</code>: <code>{ "calls": true, "prov": true, "streams": 0, "dns": true, "lan": false }</code>, только заданные), название подключения (<code>link_title</code>: шаблон с <code>{client}</code>, <code>{group}</code>, <code>{server}</code>; <code>{client}</code> — имя клиента, по умолчанию; пустой — без названия). GET также отдаёт ссылки VK Teams и комнату Dion сервера. <code>POST /api/settings/link-title-preview</code> с <code>{"link_title": …}</code> возвращает пример названия, не сохраняя шаблон. <code>POST /api/settings/net-dns-look</code> проверяет запасной путь через DNS; что нашлось, через несколько секунд отдаёт GET.
                     </p>
                 </div>
             </div>
@@ -9843,11 +10381,11 @@ const PANEL_HTML: &str = concat!(
                     <span class="api-method get">GET</span>
                     <span class="api-method post" style="margin-left: -4px;">POST</span>
                     <span class="api-path">/api/export и /api/import</span>
-                    <span class="api-desc">Резервная копия и неразрушающее слияние</span>
+                    <span class="api-desc">Выгрузка и неразрушающее слияние</span>
                 </div>
                 <div class="api-card-body">
                     <p style="font-size: 12px; color: var(--text-muted);">
-                        <code>GET /api/export</code> выгружает полный JSON базы. <code>POST /api/import</code> производит умное слияние: клиенты и настройки добавляются к существующим без перезаписи и потери трафика.
+                        <code>GET /api/export</code> выгружает JSON базы. <code>POST /api/import</code> производит умное слияние: клиенты и настройки добавляются к существующим без перезаписи и потери трафика. Копия — не больше 8 МБ в обе стороны. Полная копия, из которой сервер восстанавливается целиком: <code>POST /api/backup</code> с <code>{"password": "…"}</code>, она же в «Настройках». Входы VK и Dion и сертификат панели войдут в неё, только если в <code>X-API-Key</code> пароль от панели, а не главный; с <code>{}</code> файл без пароля и без них.
                     </p>
                 </div>
             </div>
@@ -9997,33 +10535,41 @@ const PANEL_HTML: &str = concat!(
         // «Потоки» (card p3-server-panel-fixes; the operator, 2026-12-13: «Those must be numeric field, not dropdown. 0 or
         // empty means unlimited»): empty or 0 is 0 — no limit, or the group's for a key in one — as the server reads it;
         // 1, 2, over 100, a fraction or no number is refused at the field, its hint red, and nothing is sent (null)
-        function workersValue(id) {
+        // «Подключений одновременно» (card p3-controls-panel) goes the same way, from 1: empty is the group's or the server's
+        function limitValue(id) {
             const input = document.getElementById(id);
             if (!input) return 0;
             const text = input.value.trim();
             const n = text === '' ? 0 : Number(text);
-            const ok = !input.validity.badInput && Number.isInteger(n) && (n === 0 || (n >= 3 && n <= 100));
+            const min = Number(input.min);
+            // a required field has no «empty»: the server's connections number, a fixed count of streams
+            const ok = !input.validity.badInput && Number.isInteger(n) && (n === 0 ? !input.required : n >= min && n <= 100);
             input.classList.toggle('bad', !ok);
-            const hint = input.parentElement.querySelector('.hint');
+            const hint = input.closest('.input-group').querySelector('.hint');
             if (hint) {
                 hint.dataset.said ??= hint.innerHTML;
                 // what an empty field means here: no limit, or the group's (its placeholder says which; the review's B-F1)
-                hint.innerHTML = ok ? hint.dataset.said : `3–100, пусто — ${esc(input.placeholder)}`;
+                hint.innerHTML = ok ? hint.dataset.said : `${min}–100` + (input.required ? '' : `, пусто — ${esc(input.placeholder)}`);
                 hint.classList.toggle('bad', !ok);
             }
             return ok ? n : null;
         }
         // a stored 0 shows as the empty field
-        function setWorkers(id, value) {
+        function setLimit(id, value) {
             const input = document.getElementById(id);
             if (!input) return;
             input.value = value ? String(value) : '';
-            workersValue(id);
+            limitValue(id);
         }
         // a key of a group with no limit of its own takes the group's: the empty field says which it is
-        function nameNoLimit(inputId, inGroup) {
-            document.getElementById(inputId).placeholder = inGroup ? 'как у группы' : 'без ограничения';
-            workersValue(inputId); // a red hint says the new meaning at once (the verify's V2)
+        function nameEmptyLimits(dialog, groupId) {
+            const group = groupId ? (window.groupsData || []).find(g => g.id === groupId) : null;
+            document.getElementById(dialog + '_workers').placeholder = groupId ? 'как у группы' : 'без ограничения';
+            document.getElementById(dialog + '_device_limit').placeholder = group && group.device_limit
+                ? `как у группы: ${group.device_limit}` : `как у сервера: ${savedDeviceLimit}`;
+            // a red hint says the new meaning at once (the verify's V2)
+            limitValue(dialog + '_workers');
+            limitValue(dialog + '_device_limit');
         }
         function togglePasswordReveal(id, btn) {
             const input = document.getElementById(id);
@@ -10053,6 +10599,11 @@ const PANEL_HTML: &str = concat!(
         }));
 
         let apiNetworkToastShown = false;
+        // a rule and a copy of the store have limits of their own (card p3-panel-rule-size); a body over its limit is not sent:
+        // the server would answer in the middle of it, and the browser would show a broken connection
+        const RULE_BODY_LIMIT = 4194304;
+        const longSignal = (ms = 120000) => typeof AbortSignal !== 'undefined' && AbortSignal.timeout ? AbortSignal.timeout(ms) : undefined;
+
         async function api(u, o = {}) {
             try {
                 let url = (basePath || '') + u;
@@ -10253,6 +10804,15 @@ const PANEL_HTML: &str = concat!(
             }
         }
 
+        // card p3-own-cert: why the certificate from the owner's own files was not taken; the one before it serves on
+        function renderCertNotice(said) {
+            document.getElementById('certNotice').hidden = !said;
+            if (!said) return;
+            const day = said.until && new Date(said.until * 1000).toLocaleDateString('ru-RU', { day: 'numeric', month: 'long', year: 'numeric' }).replace(/\s*г\.$/, '');
+            const old = !day ? 'Панель работает на прежнем.' : said.until * 1000 > Date.now() ? `Панель работает на прежнем, до ${day}.` : `Прежний кончился ${day}.`;
+            document.getElementById('certNoticeWhy').textContent = said.words + '. ' + old;
+        }
+
         async function loadSettings() {
             let r = await api("/api/settings"); if(!r.ok) return; let x = await r.json();
             savedMainPassword = x.main_password || '';
@@ -10264,7 +10824,9 @@ const PANEL_HTML: &str = concat!(
             sharedVkHashes = x.vk_hashes || '';
             savedVkCalls = ['hashes', 'server'].includes(x.vk_calls) ? x.vk_calls : 'own';
             renderCalls(x);
+            renderCertNotice(x.cert_notice);
             renderIceLock(x.ice_lock);
+            renderOwnerControls(x);
             renderLinkTitle(x);
             const vkCallsSelect = document.getElementById('vkCallsSelect');
             if (vkCallsSelect) vkCallsSelect.value = savedVkCalls;
@@ -10884,7 +11446,9 @@ const PANEL_HTML: &str = concat!(
             if (gClear) gClear.style.display = 'none';
             refreshCurrentGroupDlgView();
             const openedGroup = (window.groupsData || []).find(g => g.id === groupId);
-            setWorkers('group_workers', openedGroup && openedGroup.workers);
+            setLimit('group_workers', openedGroup && openedGroup.workers);
+            document.getElementById('group_device_limit').placeholder = `как у сервера: ${savedDeviceLimit}`;
+            setLimit('group_device_limit', openedGroup && openedGroup.device_limit);
             const inputEl = document.getElementById('groupDlgTitleInput');
             if (inputEl) {
                 inputEl.onkeydown = (e) => {
@@ -10898,9 +11462,9 @@ const PANEL_HTML: &str = concat!(
         async function saveGroupSettings() {
             const groupId = window.currentViewingGroupId;
             if (!groupId) return;
-            const workers = workersValue('group_workers');
-            if (workers === null) return;
-            const body = { workers };
+            const workers = limitValue('group_workers'), device_limit = limitValue('group_device_limit');
+            if (workers === null || device_limit === null) return;
+            const body = { workers, device_limit };
             // a name being typed in the title is saved with the rest, not dropped
             if (isGroupInlineEditing) {
                 body.name = document.getElementById('groupDlgTitleInput').value.trim();
@@ -10922,6 +11486,7 @@ const PANEL_HTML: &str = concat!(
                     const group = (window.groupsData || []).find(g => g.id === groupId);
                     if (group) {
                         group.workers = body.workers || null;
+                        group.device_limit = body.device_limit || null;
                         if (body.name) group.name = body.name;
                     }
                     showToast("Изменения сохранены");
@@ -11068,14 +11633,23 @@ const PANEL_HTML: &str = concat!(
         }
 
         async function openRoutingRulesDlg() {
-            await loadRoutingRules();
             document.getElementById('routingRulesDlg').showModal();
+            await loadRoutingRules();
         }
 
         async function loadRoutingRules() {
-            let r = await api("/api/routing-rules");
-            if (!r.ok) { showToast("Не удалось загрузить правила", "error"); return; }
-            window.routingRulesData = await r.json() || [];
+            // no old row can be opened, and saved back, while the new list is on its way
+            document.getElementById('routingRulesList').innerHTML = `<div class="empty-state">Загружаем правила…</div>`;
+            let rules = null;
+            try {
+                const r = await api("/api/routing-rules", { signal: longSignal() });
+                if (r.ok) rules = await r.json() || [];
+            } catch (e) {}
+            if (!rules) {
+                document.getElementById('routingRulesList').innerHTML = `<div class="empty-state">Не удалось загрузить правила. Закройте окно и откройте его снова.</div>`;
+                return;
+            }
+            window.routingRulesData = rules;
             renderRoutingRulesList();
         }
 
@@ -11103,7 +11677,7 @@ const PANEL_HTML: &str = concat!(
                         <span class="t b">${esc(rule.name || 'Без имени')}</span>
                         <span class="s">Приложения: ${listText(rule.mode, (rule.packages || []).length)} · Домены: ${domains} · Адреса: ${listText(rule.ip_mode, (rule.ips || []).length)}</span>
                     </span>
-                    <span class="tags">${chips}</span>
+                    <span class="tags">${rule.forced ? '<span class="chip sm acc">обязательное</span>' : ''}${chips}</span>
                     ${ic('chevron-right')}
                 </button>
                 `;
@@ -11186,7 +11760,9 @@ const PANEL_HTML: &str = concat!(
         window.addEventListener('mouseup', () => { isDragSelecting = false; dragStartItem = null; });
         window.addEventListener('touchend', () => { isDragSelecting = false; dragStartItem = null; });
 
+        let ruleEditor = 0;
         function openEditRoutingRuleDlg(ruleId) {
+            ruleEditor += 1;
             const rule = ruleId ? (window.routingRulesData || []).find(r => r.id === ruleId) : null;
             document.getElementById('ruleId').value = rule ? rule.id : '';
             document.getElementById('editRoutingRuleTitle').textContent = rule ? 'Редактирование правила' : 'Создание правила';
@@ -11203,6 +11779,7 @@ const PANEL_HTML: &str = concat!(
             document.getElementById('ruleTemplateDomains').checked = rule ? Boolean(rule.template_domains) : false;
             document.getElementById('ruleIpMode').value = rule ? (rule.ip_mode || (rule.ip_is_whitelist ? 'whitelist' : 'blacklist')) : 'blacklist';
             document.getElementById('ruleIps').value = rule && rule.ips ? rule.ips.join('\n') : '';
+            document.getElementById('ruleForced').checked = Boolean(rule && rule.forced);
             document.getElementById('ruleDeleteBtn').style.display = rule ? 'inline-block' : 'none';
 
             const targetsCont = document.getElementById('ruleTargetsContainer');
@@ -11332,6 +11909,8 @@ const PANEL_HTML: &str = concat!(
 
             const btn = document.getElementById('ruleSaveBtn');
             btn.disabled = true;
+            btn.textContent = 'Сохраняем…';
+            const editor = ruleEditor;
             try {
                 const payload = {
                     name,
@@ -11345,31 +11924,35 @@ const PANEL_HTML: &str = concat!(
                     ip_mode,
                     ip_is_whitelist: ip_mode === 'whitelist',
                     ips,
+                    forced: document.getElementById('ruleForced').checked,
                     assigned_groups: target_group_ids,
                     assigned_clients: target_client_passwords
                 };
+                const body = JSON.stringify(payload);
+                if (new Blob([body]).size > RULE_BODY_LIMIT) {
+                    showToast("Правило слишком большое: все его списки вместе занимают больше 4 МБ. Сократите списки.", "error");
+                    return;
+                }
                 let r;
                 if (id) {
-                    r = await api("/api/routing-rules/" + encodeURIComponent(id), {
-                        method: "PUT",
-                        body: JSON.stringify(payload)
-                    });
+                    r = await api("/api/routing-rules/" + encodeURIComponent(id), { method: "PUT", body, signal: longSignal() });
                 } else {
-                    r = await api("/api/routing-rules", {
-                        method: "POST",
-                        body: JSON.stringify(payload)
-                    });
+                    r = await api("/api/routing-rules", { method: "POST", body, signal: longSignal() });
                 }
                 if (r.ok) {
                     showToast("Правило сохранено");
-                    document.getElementById('editRoutingRuleDlg').close();
-                    await loadRoutingRules();
+                    // another rule may have been opened while this one was on its way
+                    if (editor === ruleEditor) document.getElementById('editRoutingRuleDlg').close();
+                    loadRoutingRules();
                     loadClients();
                 } else {
                     showToast(await r.text(), "error");
                 }
+            } catch (e) {
+                showToast("Сервер не ответил. Закройте список правил, откройте его снова и проверьте, сохранилось ли правило.", "error");
             } finally {
                 btn.disabled = false;
+                btn.textContent = 'Сохранить';
             }
         }
 
@@ -11423,163 +12006,269 @@ const PANEL_HTML: &str = concat!(
             });
         }
 
-        function openImportExportDlg() {
-            switchImportExportTab('export');
-            const st = document.getElementById('ieImportStatus');
-            if (st) { st.style.display = 'none'; st.textContent = ''; }
-            document.getElementById('importExportDlg').showModal();
+        // card p3-backup: «Резервная копия». The file and both passwords live in these variables only and are dropped with the window
+        const BACKUP_FILE_LIMIT = 11534336;
+        const copyDay = new Intl.DateTimeFormat('ru-RU', { day: 'numeric', month: 'long' });
+        const copyTime = at => new Date(at * 1000).toLocaleTimeString('ru-RU', { hour: '2-digit', minute: '2-digit' });
+        const copyDate = (at, year) => copyDay.format(new Date(at * 1000)) + (year ? ' ' + new Date(at * 1000).getFullYear() : '') + ', ' + copyTime(at);
+        const clientsCount = n => n + ' ' + plural(n, 'клиент', 'клиента', 'клиентов');
+        const groupsCount = n => n + ' ' + plural(n, 'группа', 'группы', 'групп');
+        let backupInfo = null, backupOf = null;
+        let restore = {};
+        async function loadBackup() {
+            const r = await api('/api/backup', { signal: longSignal() });
+            if (!r.ok) return false;
+            backupInfo = await r.json();
+            const note = document.getElementById('backupRestored'), last = backupInfo.restored;
+            const undo = last && backupInfo.kept.some(copy => copy.name === 'before-restore');
+            note.hidden = !undo;
+            if (undo) note.innerHTML = ic('undo') + '<span class="grow"><span class="t b">Восстановлено из копии от ' + copyDate(last.from) + '</span>'
+                + '<span class="s">Что было до этого, лежит на сервере до следующего восстановления, вместе с паролями клиентов.</span></span>'
+                + '<button class="btn btn-sm" onclick="undoRestore()">Вернуть как было</button>';
+            return true;
         }
 
-        function switchImportExportTab(tab) {
-            const btnExp = document.getElementById('btnTabExport');
-            const btnImp = document.getElementById('btnTabImport');
-            const paneExp = document.getElementById('iePaneExport');
-            const paneImp = document.getElementById('iePaneImport');
-            if (tab === 'export') {
-                btnExp.className = 'btn btn-primary';
-                btnImp.className = 'btn btn-ghost';
-                btnImp.style.border = '1px solid var(--border)';
-                paneExp.style.display = 'flex';
-                paneImp.style.display = 'none';
-            } else {
-                btnImp.className = 'btn btn-primary';
-                btnExp.className = 'btn btn-ghost';
-                btnExp.style.border = '1px solid var(--border)';
-                paneExp.style.display = 'none';
-                paneImp.style.display = 'flex';
-            }
+        async function openBackupDlg(kept) {
+            if (!await loadBackup().catch(() => false)) { showToast('Сервер не ответил', 'error'); return; }
+            backupOf = kept ? backupInfo.kept.find(copy => copy.name === kept) : backupInfo.now;
+            if (!backupOf) return;
+            document.getElementById('restoreDlg').close();
+            const of = document.getElementById('backupOf');
+            of.hidden = !kept;
+            of.textContent = kept ? 'Копия с этого сервера от ' + copyDate(backupOf.at, true) + '.' : '';
+            document.getElementById('backupPass').value = '';
+            document.querySelector('input[name=backupLock][value=on]').checked = true;
+            document.getElementById('backupError').hidden = true;
+            renderBackupDlg();
+            document.getElementById('backupDlg').showModal();
         }
 
-        async function fetchExportData() {
-            const r = await api('/api/export');
-            if (!r.ok) throw new Error('Ошибка экспорта: ' + r.statusText);
-            const data = await r.json();
-            const incClients = document.getElementById('ieOptClients').checked;
-            const incSettings = document.getElementById('ieOptSettings').checked;
-            const filtered = {
-                version: data.version,
-                exported_at: data.exported_at
-            };
-            if (incClients) {
-                filtered.clients = data.clients;
-                filtered.groups = data.groups;
-                filtered.routing_rules = data.routing_rules;
-            }
-            if (incSettings) {
-                filtered.main_password = data.main_password;
-                filtered.dns = data.dns;
-                filtered.dns_provider = data.dns_provider;
-                filtered.auto_restart_interval_hours = data.auto_restart_interval_hours;
-                filtered.vk_access_token = data.vk_access_token;
-                filtered.vk_hashes = data.vk_hashes;
-                filtered.vk_calls = data.vk_calls;
-                filtered.prov = data.prov;
-                filtered.link_title = data.link_title;
-            }
-            return filtered;
+        function renderBackupDlg() {
+            const locked = document.querySelector('input[name=backupLock]:checked').value === 'on', b = backupOf;
+            document.querySelectorAll('input[name=backupLock]').forEach(one => one.closest('.cell').classList.toggle('on', one.checked));
+            const secrets = [b.vk && b.dion ? 'входы VK и Dion' : b.vk ? 'вход VK' : b.dion ? 'вход Dion' : '', b.cert ? 'сертификат панели' : ''].filter(Boolean);
+            const inside = [clientsCount(b.clients), b.groups ? groupsCount(b.groups) : '', b.rules ? b.rules + ' ' + plural(b.rules, 'правило', 'правила', 'правил') : '',
+                b.notices ? 'сообщения' : '', 'настройки сервера'].filter(Boolean);
+            document.getElementById('backupIn').textContent = inside.concat(locked ? secrets : []).join(', ');
+            document.getElementById('backupOut').textContent = (locked ? [] : secrets).concat(b.cert_issued ? ['сертификат панели (новый сервер получит свой)'] : [], ['логи', 'вход в эту панель']).join(', ');
+            document.getElementById('backupPassGroup').hidden = !locked;
+            const ip = document.getElementById('backupIp');
+            ip.hidden = !b.host_is_ip;
+            ip.querySelector('.s').textContent = 'Ссылки клиентов ведут на IP-адрес ' + b.host + '. При переезде на другой адрес всем понадобятся новые. Если ссылки ведут на домен, не понадобятся.';
+            document.getElementById('backupSaveBtn').disabled = locked && [...document.getElementById('backupPass').value].length < 8;
         }
 
-        async function executeExportDownload() {
+        async function saveBackup() {
+            const button = document.getElementById('backupSaveBtn'), error = document.getElementById('backupError');
+            const locked = document.querySelector('input[name=backupLock]:checked').value === 'on';
+            const body = { kept: backupOf.name || null, password: locked ? document.getElementById('backupPass').value : null };
+            error.hidden = true;
+            button.disabled = true;
+            button.lastElementChild.textContent = 'Готовим…';
             try {
-                const data = await fetchExportData();
-                const jsonStr = JSON.stringify(data, null, 2);
-                const hostIp = window.location.hostname || 'server';
-                const safeIp = hostIp.replace(/[^a-zA-Z0-9]/g, '-').replace(/-+/g, '-').replace(/^-|-$/g, '');
-                const filename = (safeIp || 'server') + '-config.json';
-                const blob = new Blob([jsonStr], { type: 'application/json' });
-                const url = URL.createObjectURL(blob);
-                const a = document.createElement('a');
+                const r = await api('/api/backup', { method: 'POST', body: JSON.stringify(body), signal: longSignal() });
+                if (!r.ok) throw new Error(await r.text());
+                const url = URL.createObjectURL(await r.blob()), a = document.createElement('a'), at = new Date(body.kept ? backupOf.at * 1000 : Date.now());
                 a.href = url;
-                a.download = filename;
+                a.download = 'csqttPanel-backup-' + [at.getFullYear(), at.getMonth() + 1, at.getDate()].map(n => String(n).padStart(2, '0')).join('-') + '.json';
                 document.body.appendChild(a);
                 a.click();
-                document.body.removeChild(a);
-                URL.revokeObjectURL(url);
+                a.remove();
+                setTimeout(() => URL.revokeObjectURL(url), 60000);
+                document.getElementById('backupDlg').close();
+                showToast('Храните копию не на этом сервере');
             } catch (e) {
-                alert(e.message || 'Ошибка скачивания конфигурации');
+                error.textContent = ['TimeoutError', 'AbortError', 'TypeError'].includes(e.name) ? 'Сервер не ответил. Попробуйте ещё раз.' : e.message;
+                error.hidden = false;
             }
+            button.lastElementChild.textContent = 'Скачать';
+            renderBackupDlg();
         }
 
-        async function executeExportCopy() {
-            try {
-                const data = await fetchExportData();
-                const jsonStr = JSON.stringify(data, null, 2);
-                await navigator.clipboard.writeText(jsonStr);
-                alert('Конфигурация скопирована в буфер обмена ✓');
-            } catch (e) {
-                alert(e.message || 'Ошибка копирования');
-            }
+        function forgetRestore() {
+            restore = {};
+            document.getElementById('restoreBody').innerHTML = '';
         }
 
-        function handleImportFile(event) {
-            const file = event.target.files && event.target.files[0];
+        function showRestore(title, html) {
+            document.getElementById('restoreTitle').textContent = title;
+            document.getElementById('restoreBody').innerHTML = html;
+            document.getElementById('restoreDlg').scrollTop = 0;
+            document.getElementById('restoreTitle').focus();
+        }
+        const restoreNote = (kind, title, text) => '<div class="note ' + kind + '">' + ic('alert') + '<span class="grow"><span class="t b">' + esc(title) + '</span>'
+            + (text ? '<span class="s">' + esc(text) + '</span>' : '') + '</span></div>';
+        // a refusal's first sentence is its title
+        function restoreRefusal(text) {
+            const end = text.indexOf('. ');
+            return end < 0 ? restoreNote('bad', text) : restoreNote('bad', text.slice(0, end), text.slice(end + 2));
+        }
+
+        async function openRestoreDlg() {
+            forgetRestore();
+            const loaded = await loadBackup().catch(() => false);
+            pickRestore(loaded ? '' : restoreRefusal('Копии на этом сервере не показаны. Сервер не ответил, обновите страницу.'));
+            document.getElementById('restoreDlg').showModal();
+        }
+
+        function pickRestore(refusal) {
+            const midnight = new Date().setHours(0, 0, 0, 0) / 1000;
+            const day = at => at >= midnight ? 'Сегодня' : at >= midnight - 86400 ? 'Вчера' : copyDay.format(new Date(at * 1000));
+            const kept = (backupInfo ? backupInfo.kept : []).map(copy => {
+                const before = copy.name === 'before-restore';
+                return '<div class="cell">' + ic(before ? 'undo' : 'clock') + '<span class="grow"><span class="t">' + (before ? 'До восстановления' : day(copy.at)) + '</span><span class="s">' + (before ? copyDate(copy.at) : copyTime(copy.at)) + ', ' + clientsCount(copy.clients) + '</span></span>'
+                    + '<span class="copy-btns"><button class="ib sm" title="Скачать" aria-label="Скачать" onclick="openBackupDlg(\'' + copy.name + '\')">' + ic('download') + '</button>'
+                    + '<button class="btn btn-sm" onclick="checkRestore({ kept: \'' + copy.name + '\' })">Восстановить</button></span></div>';
+            }).join('');
+            showRestore('Восстановить из копии', (refusal || '<p>Сначала покажем, что изменится. До кнопки «Восстановить» сервер работает как работал.</p>')
+                + '<button class="btn btn-tonal" onclick="document.getElementById(\'restoreFile\').click()">' + ic('file') + (refusal ? 'Выбрать другой файл' : 'Выбрать файл') + '</button>'
+                + (kept ? '<span class="sec">Копии на этом сервере</span><div class="cells">' + kept + '</div>' : ''));
+        }
+
+        function takeRestoreFile(input) {
+            const file = input.files[0];
+            input.value = '';
             if (!file) return;
-            const reader = new FileReader();
-            reader.onload = async function(e) {
-                await processImportJson(e.target.result);
-            };
-            reader.readAsText(file);
-            event.target.value = '';
+            if (file.size > BACKUP_FILE_LIMIT) { restore = {}; pickRestore(restoreRefusal('Файл больше 8 МБ: это не копия этой панели. Ничего не изменилось.')); return; }
+            checkRestore({ file });
         }
 
-        async function executeImportFromClipboard() {
-            const statusEl = document.getElementById('ieImportStatus');
-            statusEl.style.display = 'block';
-            statusEl.style.color = 'var(--text-muted)';
-            statusEl.textContent = 'Чтение буфера...';
+        // one line of what is asked, then the file as it is
+        function restoreRequest(more) {
+            const head = JSON.stringify({ password: restore.password || null, kept: restore.kept || null, ...more });
+            return { method: 'POST', body: new Blob([head, '\n', restore.file || '']), signal: longSignal() };
+        }
+
+        async function checkRestore(from) {
+            restore = { ...from };
+            const asked = restore;
+            showRestore('Восстановить из копии', '<p>Проверяем копию…</p>');
             try {
-                const text = await navigator.clipboard.readText();
-                if (!text || !text.trim()) {
-                    statusEl.style.color = 'var(--danger)';
-                    statusEl.textContent = 'Буфер обмена пуст';
-                    return;
-                }
-                await processImportJson(text.trim());
+                const r = await api('/api/restore/check', restoreRequest());
+                const said = r.ok ? await r.json() : await r.text();
+                if (restore !== asked) return;
+                if (r.ok && said.locked) lockedRestore('');
+                else if (r.ok) { restore.said = said; listRestore(''); }
+                else if (restore.password) lockedRestore(said);
+                else pickRestore(restoreRefusal(said));
             } catch (e) {
-                statusEl.style.color = 'var(--danger)';
-                statusEl.textContent = 'Ошибка чтения буфера: ' + (e.message || e);
+                if (restore === asked) pickRestore(restoreRefusal('Файл не проверен. Сервер не ответил, попробуйте ещё раз. Ничего не изменилось.'));
             }
         }
 
-        async function processImportJson(text) {
-            const statusEl = document.getElementById('ieImportStatus');
-            statusEl.style.display = 'block';
-            let parsed;
+        function lockedRestore(refusal) {
+            showRestore('Восстановить из копии', (refusal ? restoreRefusal(refusal) : '<p>Копия с паролем. Введите тот, что задали, когда её сохраняли.</p>')
+                + '<form class="restore-body" onsubmit="event.preventDefault(); checkRestore({ file: restore.file, password: this.elements.p.value })">'
+                + '<input type="text" name="username" autocomplete="username" value="Файл копии csqttPanel" readonly hidden>'
+                + '<div class="input-group"><label for="restorePass">Пароль копии</label><div class="field-row"><input id="restorePass" name="p" type="password" autocomplete="current-password" spellcheck="false" required>'
+                + '<button class="ib sm" type="button" onclick="togglePasswordReveal(\'restorePass\', this)" title="Показать пароль" aria-label="Показать пароль">' + ic('eye') + '</button></div></div>'
+                + '<div class="dlg-actions"><button class="btn btn-ghost" type="button" onclick="pickRestore(\'\')">Назад</button><button class="btn btn-primary btn-wide">Открыть</button></div></form>');
+            document.getElementById('restorePass').focus();
+        }
+
+        // ten names, the rest behind «и ещё N»
+        function restoreNames(names, between) {
+            const shown = names.slice(0, 10).map(esc).join(between);
+            return names.length <= 10 ? shown : shown + '<span hidden>' + between + names.slice(10).map(esc).join(between) + '</span> '
+                + '<button class="more" type="button" onclick="this.previousElementSibling.hidden = false; this.remove()">и ещё ' + (names.length - 10) + '</button>';
+        }
+
+        function listRestore(notice) {
+            const said = restore.said, c = said.changes;
+            const part = (kind, title, names, between) => names.length ? '<div class="chg ' + kind + '"><div class="chg-h">' + title + '</div><div class="chg-n">' + restoreNames(names, between) + '</div></div>' : '';
+            const parts = part('gone', 'Пропадут доступы: ' + c.gone.length, c.gone, ', ') + part('come', 'Вернутся: ' + c.back.length, c.back, ', ')
+                + part('', 'Изменятся: ' + c.changed.length, c.changed, '. ') + part('', 'Настройки', c.settings, '. ');
+            const add = '<button class="btn btn-ghost" type="button" onclick="addRestore()">Добавить к имеющимся</button>';
+            const cancel = '<button class="btn btn-ghost" type="button" onclick="document.getElementById(\'restoreDlg\').close()">Отмена</button>';
+            let html = notice + '<p>Копия от ' + copyDate(said.made_at, true) + (said.made_by ? ', сделана в версии ' + esc(said.made_by) : '') + (said.clients ? ': ' + clientsCount(said.clients) : '')
+                + (said.groups ? ', ' + groupsCount(said.groups) : '') + '.</p>';
+            if (!said.restore) {
+                html += '<p>В этой копии нет клиентов, только настройки. Её можно добавить к имеющимся.</p><div class="dlg-actions">' + cancel + add + '</div>';
+            } else if (said.nothing) {
+                html += '<p>Всё уже так, как в копии.</p><div class="dlg-actions">' + cancel + '</div>';
+            } else {
+                html += c.notes.map(note => restoreNote('', note.title, note.text)).join('') + '<div class="chgs">' + parts + '</div>'
+                    + '<span class="s">' + (c.same ? 'Без изменений: ' + c.same + '. ' : '') + 'Счётчики трафика станут такими, как в копии.</span>'
+                    + (said.missing.length ? '<span class="s">Копия старая. В ней нет: ' + esc(said.missing.join(', ')) + '. Это останется как сейчас.</span>' : '')
+                    + '<div class="hr"></div><span class="s">Сервер перезапустится: все отключатся и подключатся сами. Вход в панель останется прежним. Что есть сейчас, сохранится: можно будет вернуть как было.</span>'
+                    + '<form class="restore-body" onsubmit="event.preventDefault(); applyRestore(this)"><div class="input-group"><label for="restorePanelPass">Пароль от этой панели</label>'
+                    + '<input id="restorePanelPass" name="p" type="password" autocomplete="current-password" required><span class="s err" id="restoreError" role="alert" hidden></span></div>'
+                    + '<div class="dlg-actions split">' + (restore.kept ? '' : add) + '<span>' + cancel
+                    + '<button class="btn ' + (c.gone.length ? 'btn-danger' : 'btn-primary') + ' btn-wide" id="restoreGo">Восстановить</button></span></div></form>';
+            }
+            showRestore('Что изменится', html);
+        }
+
+        async function applyRestore(form) {
+            const asked = restore, error = document.getElementById('restoreError'), go = document.getElementById('restoreGo');
+            const refuse = text => { error.textContent = text; error.hidden = false; go.disabled = false; go.textContent = 'Восстановить'; };
+            error.hidden = true;
+            go.disabled = true;
+            go.textContent = 'Восстанавливаем…';
             try {
-                parsed = JSON.parse(text);
+                const r = await api('/api/restore/apply', restoreRequest({ seen: restore.said.seen, panel_password: form.elements.p.value }));
+                const json = (r.headers.get('content-type') || '').includes('json'), said = json ? await r.json() : await r.text();
+                if (restore !== asked) return;
+                if (r.ok) restoreDone(said);
+                else if (json) { restore.said = said; listRestore(restoreNote('', 'Пока вы смотрели, на сервере что-то изменилось', 'Вот новый список.')); }
+                else refuse(said);
             } catch (e) {
-                statusEl.style.color = 'var(--danger)';
-                statusEl.textContent = 'Ошибка: невалидный JSON';
+                if (restore === asked) refuse('Сервер не ответил. Обновите страницу и посмотрите, что в карточке «Резервная копия».');
+            }
+        }
+
+        function restoreDone(said) {
+            if (!said.restarts) {
+                showRestore('Восстановлено', restoreNote('', 'Перезапустите сервер, чтобы закончить', 'Сам он перезапуститься не смог. Клиенты уже из копии, а часть настроек пока прежняя.')
+                    + '<div class="dlg-actions"><button class="btn btn-primary btn-wide" onclick="document.getElementById(\'restoreDlg\').close()">Понятно</button></div>');
                 return;
             }
-            const incClients = document.getElementById('ieOptClients').checked;
-            const incSettings = document.getElementById('ieOptSettings').checked;
-            statusEl.style.color = 'var(--text-muted)';
-            statusEl.textContent = 'Импортирование...';
+            apiNetworkToastShown = true;
+            if (said.cert) {
+                // the browser refuses the other certificate until the owner opens the page anew: asking from here would never end
+                showRestore('Восстановлено', '<p>Сервер перезапускается. Сертификат панели теперь тот, что в копии: через минуту обновите страницу, браузер спросит о нём ещё раз. Потом снова войдите в панель.</p>');
+                return;
+            }
+            showRestore('Восстановлено', '<p>Сервер перезапускается. Страница обновится сама, останется снова войти в панель. Если не обновилась, обновите её через минуту.</p>');
+            const again = () => api('/api/settings').then(() => location.reload(), () => { apiNetworkToastShown = true; setTimeout(again, 2000); });
+            setTimeout(again, 5000);
+        }
+
+        function undoRestore() {
+            forgetRestore();
+            document.getElementById('restoreDlg').showModal();
+            checkRestore({ kept: 'before-restore' });
+        }
+
+        function addRestore() {
+            const only = !restore.said.restore;
+            showRestore('Добавить к имеющимся', '<p>Клиенты, группы и правила, которых здесь нет, добавятся. Те, что уже есть, не изменятся.</p>'
+                + '<form class="restore-body" onsubmit="event.preventDefault(); sendAdd(this)"><div class="cells">'
+                + '<label class="cell pick"><input type="checkbox" name="clients"' + (only ? ' disabled' : ' checked') + '><span class="grow"><span class="t">Клиенты, группы и правила</span></span></label>'
+                + '<label class="cell pick"><input type="checkbox" name="settings"' + (only ? ' checked' : '') + '><span class="grow"><span class="t">Настройки</span><span class="s">Главный пароль, DNS, звонки, автоперезапуск, название и число подключений, ограничения клиентов станут как в копии. Остальное не изменится.</span></span></label></div>'
+                + '<span class="s err" id="restoreError" role="alert" hidden></span>'
+                + '<div class="dlg-actions"><button class="btn btn-ghost" type="button" onclick="listRestore(\'\')">Назад</button><button class="btn btn-primary btn-wide" id="restoreGo">Добавить</button></div></form>');
+        }
+
+        async function sendAdd(form) {
+            const asked = restore, error = document.getElementById('restoreError'), go = document.getElementById('restoreGo');
+            const refuse = text => { error.textContent = text; error.hidden = false; go.disabled = false; go.textContent = 'Добавить'; };
+            const more = { clients: form.elements.clients.checked, settings: form.elements.settings.checked };
+            if (!more.clients && !more.settings) return refuse('Отметьте, что добавить.');
+            error.hidden = true;
+            go.disabled = true;
+            go.textContent = 'Добавляем…';
             try {
-                const r = await api('/api/import', {
-                    method: 'POST',
-                    body: JSON.stringify({
-                        import_clients: incClients,
-                        import_settings: incSettings,
-                        config: parsed
-                    })
-                });
-                if (!r.ok) {
-                    const err = await r.text();
-                    throw new Error(err || r.statusText);
-                }
-                const res = await r.json();
-                statusEl.style.color = 'var(--ok)';
-                statusEl.textContent = 'Успешно! Добавлено новых клиентов: ' + (res.added_clients || 0) + ' ✓';
-                if (typeof loadClients === 'function') loadClients();
-                if (typeof loadSettings === 'function') loadSettings();
-                setTimeout(() => {
-                    document.getElementById('importExportDlg').close();
-                }, 1500);
+                const r = await api('/api/restore/add', restoreRequest(more));
+                const said = r.ok ? await r.json() : await r.text();
+                if (restore !== asked) return;
+                if (!r.ok) return refuse(said);
+                document.getElementById('restoreDlg').close();
+                showToast(more.clients ? 'Добавлено клиентов: ' + said.added_clients : 'Настройки взяты из копии');
+                loadClients();
+                loadSettings();
             } catch (e) {
-                statusEl.style.color = 'var(--danger)';
-                statusEl.textContent = 'Ошибка: ' + (e.message || 'Не удалось импортировать');
+                if (restore === asked) refuse('Сервер не ответил. Обновите страницу и проверьте, добавились ли клиенты.');
             }
         }
 
@@ -11656,9 +12345,9 @@ const PANEL_HTML: &str = concat!(
             const scopeClients = (window.clientsData || []).filter(c => (c.group_id || '') === targetGid);
             document.getElementById('cname').value = generateUniqueClientName(scopeClients.map(c => c.name));
             document.getElementById('days').value = '30';
-            setWorkers('new_workers', 0);
-            nameNoLimit('new_workers', Boolean(groupId));
-            document.getElementById('new_device_limit').value = '3';
+            setLimit('new_workers', 0);
+            setLimit('new_device_limit', 0);
+            nameEmptyLimits('new', groupId);
             const groupNotice = document.getElementById('newDlgGroupNotice');
             const groupNameSpan = document.getElementById('newDlgGroupName');
             const groupIdInput = document.getElementById('newDlgGroupId');
@@ -11685,9 +12374,8 @@ const PANEL_HTML: &str = concat!(
                     const scopeClients = (window.clientsData || []).filter(c => (c.group_id || '') === targetGid);
                     name = generateUniqueClientName(scopeClients.map(c => c.name));
                 }
-                const workersVal = workersValue('new_workers');
-                if (workersVal === null) return;
-                const deviceLimit = parseInt(document.getElementById('new_device_limit').value, 10);
+                const workersVal = limitValue('new_workers'), deviceLimit = limitValue('new_device_limit');
+                if (workersVal === null || deviceLimit === null) return;
                 let r = await api("/api/clients", {
                     method: "POST",
                     body: JSON.stringify({
@@ -11696,7 +12384,7 @@ const PANEL_HTML: &str = concat!(
                         days: +document.getElementById('days').value,
                         hash: "",
                         workers: workersVal,
-                        ...(Number.isInteger(deviceLimit) ? { device_limit: deviceLimit } : {})
+                        device_limit: deviceLimit
                     })
                 });
 
@@ -11737,15 +12425,17 @@ const PANEL_HTML: &str = concat!(
 
             let remainingDays = 0;
             if (c.expires) {
-                remainingDays = Math.max(0, Math.ceil((c.expires * 1000 - Date.now()) / 86400000));
+                // 0 is «бессрочно»: whose term is over is not given that by a save
+                remainingDays = Math.max(1, Math.ceil((c.expires * 1000 - Date.now()) / 86400000));
             }
             document.getElementById('edit_days').value = c.expires ? remainingDays : 0;
             document.getElementById('edit_days_hint').textContent = (c.expires ? termText(c) + ' · ' : '') + '0 — бессрочно · до 365';
 
-            setWorkers('edit_workers', c.workers);
-            nameNoLimit('edit_workers', Boolean(c.group_id));
-            // the owner's main key has no device limit: the list sends it none
-            document.getElementById('edit_device_limit').value = c.device_limit || 3;
+            setLimit('edit_workers', c.workers);
+            // the key's own number, not the one in force: saved back, that would become its own
+            setLimit('edit_device_limit', c.device_limit_own);
+            nameEmptyLimits('edit', c.group_id);
+            renderBound();
 
             document.getElementById('edit_ip_info').textContent = c.ip || '—';
             document.getElementById('edit_traffic_info').textContent = `↑ ${size(c.up)} / ↓ ${size(c.down)}`;
@@ -11777,24 +12467,59 @@ const PANEL_HTML: &str = concat!(
             }
         }
 
-        async function executeUnbind() {
-            if (!activeClient) return;
-            let r = await api("/api/clients/" + encodeURIComponent(activeClient.password) + "/unbind", {method: "POST"});
-            if (r.ok) {
-                showToast("Привязка сброшена");
-                document.getElementById('editDlg').close();
-                loadClients();
-            }
+        // «Привязка к устройству»: the devices that hold this key's places; the server sends them only while the switch is on
+        function renderBound() {
+            const bound = activeClient.bound_devices;
+            document.getElementById('edit_bound').style.display = bound ? '' : 'none';
+            if (!bound) return;
+            document.getElementById('edit_bound_title').textContent = `Привязанные устройства · ${bound.length} из ${activeClient.device_limit}`;
+            document.getElementById('edit_bound_list').innerHTML = bound.length ? bound.map((b, i) => `
+                <div class="cell">${ic('phone')}
+                    <span class="grow"><span class="t">Устройство ${esc(b.device.slice(0, 8))}</span><span class="s">привязано ${dayMonth(b.bound_at)} · подключалось ${iceDaysAgo(b.last_at)}</span></span>
+                    <button type="button" class="btn btn-sm" onclick="askUnbind(${i})">Отвязать</button>
+                </div>`).join('') : '<div class="cell dense"><span class="grow s">Пока ни одного. Место займёт первое устройство, которое подключится.</span></div>';
         }
 
-        async function executeDelete() {
+        function askUnbind(index) {
+            const client = activeClient, bound = client.bound_devices[index];
+            showConfirm('Отвязать устройство?',
+                `Устройство ${bound.device.slice(0, 8)} отключится и 10 минут не сможет подключиться с этим ключом. За это время подключите новое устройство или выключите VPN на старом: иначе старое снова займёт место.`,
+                'Отвязать', 'btn-danger', () => unbindDevice(client, bound));
+        }
+
+        async function unbindDevice(client, bound) {
+            const r = await api("/api/clients/" + encodeURIComponent(client.password) + "/unbind", {
+                method: "POST", body: JSON.stringify({ device: bound.device, bound_at: bound.bound_at })
+            });
+            // the old call, which unbinds nothing, answers 200 too: only this word says it was done
+            const done = r.ok ? (await r.json().catch(() => ({}))).unbound : undefined;
+            if (done === undefined) { showToast('Не удалось отвязать', 'error'); return; }
+            showToast(done ? 'Устройство отвязано' : 'Это устройство уже отвязано');
+            client.bound_devices = client.bound_devices.filter(b => b !== bound);
+            if (activeClient === client) renderBound(); // what is typed in the dialog stays
+            loadClients();
+        }
+
+        function executeDelete() {
             if (!activeClient) return;
-            let r = await api("/api/clients/" + encodeURIComponent(activeClient.password), {method: "DELETE"});
-            if (r.ok) {
-                showToast("Доступ удален");
-                document.getElementById('editDlg').close();
-                loadClients();
+            const client = activeClient;
+            showConfirm(`Удалить клиента «${client.name || 'Клиент'}»?`,
+                'Его ключ и ссылка перестанут работать, вернуть их нельзя. Если вы сами подключены через этот ключ, ваш VPN отключится.',
+                'Удалить', 'btn-danger', () => deleteClient(client));
+        }
+
+        async function deleteClient(client) {
+            try {
+                const r = await api("/api/clients/" + encodeURIComponent(client.password), {method: "DELETE"});
+                if (!r.ok && r.status !== 404) { showToast('Не удалось удалить', 'error'); return; }
+                showToast('Клиент удалён');
+            } catch (e) {
+                // the VPN this page is open through may have been this client's: its answer never comes
+                showToast('Сервер не ответил. Обновите страницу и проверьте, остался ли клиент.', 'error');
             }
+            // another client's card may be open by now
+            if (activeClient === client) document.getElementById('editDlg').close();
+            loadClients().catch(() => {});
         }
 
         async function saveClientChanges() {
@@ -11803,11 +12528,11 @@ const PANEL_HTML: &str = concat!(
             btn.textContent = 'Сохранение...'; btn.disabled = true;
 
             try {
-                const workers = workersValue('edit_workers');
-                if (workers === null) return;
+                const workers = limitValue('edit_workers');
+                // the owner's main key has no device limit
+                const deviceLimit = activeClient.is_owner ? 0 : limitValue('edit_device_limit');
+                if (workers === null || deviceLimit === null) return;
                 const targetGid = document.getElementById('edit_group') ? document.getElementById('edit_group').value : "";
-                const deviceLimit = activeClient.device_limit == null
-                    ? NaN : parseInt(document.getElementById('edit_device_limit').value, 10);
                 let name = document.getElementById('edit_name').value.trim();
                 if (!name) {
                     const scopeClients = (window.clientsData || []).filter(c => (c.group_id || '') === targetGid && c.password !== activeClient.password);
@@ -11824,7 +12549,7 @@ const PANEL_HTML: &str = concat!(
                         peer_port: activeClient.peer_port || window.serverDefaultPeerPort || 46000,
                         local_port: activeClient.local_port || 0,
                         workers,
-                        ...(Number.isInteger(deviceLimit) ? { device_limit: deviceLimit } : {})
+                        device_limit: deviceLimit
                     })
                 });
 
@@ -11865,7 +12590,9 @@ const PANEL_HTML: &str = concat!(
 
             const hashesInput = document.getElementById('hubVkHashesInput');
             if (hashesInput) hashesInput.value = sharedVkHashes || '';
-            setWorkers('hubWorkersInput', 0);
+            renderVkLinkMake();
+            setLimit('hubWorkersInput', 0);
+            setLimit('hubDeviceLimitInput', 0);
             const selectAll = document.getElementById('hubSelectAll');
             if (selectAll) selectAll.checked = false;
             renderHubClientsList();
@@ -11873,6 +12600,7 @@ const PANEL_HTML: &str = concat!(
             // an edit not saved is dropped as the other fields' are; the example is read again — names may have changed
             renderLinkTitle(null);
             document.getElementById('linksAndTokensDlg').showModal();
+            refreshTeamsLinks().catch(() => {}).then(lookNetDns);
         }
 
         // «Название подключения» (card p3-link-titles, S11): the template — `{client}` is «Имя клиента», any other the owner's
@@ -11956,12 +12684,14 @@ const PANEL_HTML: &str = concat!(
             if (r.ok) {
                 savedVkCalls = value;
                 showToast({ hashes: 'Звонки: по ссылкам', server: 'Звонки: с сервера' }[value] || 'Звонки: свой звонок');
+                nameServerValues();
                 if (lastCalls) renderProv(lastCalls);
                 await loadClients();
                 // the server makes its VK Teams links at once under «По ссылкам» (two guests, a few seconds): the card
                 // reads them again by itself, nothing else of the page
                 refreshTeamsLinks();
                 if (value === 'hashes') setTimeout(refreshTeamsLinks, 10000);
+                if (value === 'server') lookNetDns();
             } else {
                 if (select) select.value = savedVkCalls;
                 const why = r.status === 409 ? await r.text() : '';
@@ -11969,38 +12699,167 @@ const PANEL_HTML: &str = concat!(
             }
         }
 
-        // «Ссылки VK Teams — создаются сервером» (card p3-teams-links, plan CALL-PROVIDERS §13 S4, D26): read only — the
-        // server makes and checks them while «Звонки» is «По ссылкам» (D20, D21); each with «Копировать» and when it was
-        // last joined; none: why
-        function renderTeamsLinks(links, vkAccount, dionRoom) {
+        // «Ссылки VK Teams и комната Dion» (card p3-teams-links, plan CALL-PROVIDERS §13 S4, D26; card p3-links-server): the
+        // server makes and checks them while «Звонки» is «По ссылкам» (D20, D21); each with «Копировать» and when it was last
+        // joined; none: why. The owner makes one more VK Teams link or a new room by a press, and takes a VK Teams link out
+        const MOST_TEAMS_LINKS = 6; // teams_links.rs MOST
+        let linkMaking = ''; // the kind being made: the buttons wait
+        let linkWhy = '';    // why the last press made nothing: until the links change or an account is given
+        const checkedAgo = (at) => {
+            if (!at) return 'ещё не проверена';
+            const minutes = Math.max(0, Math.round((Date.now() / 1000 - at) / 60));
+            return minutes < 1 ? 'проверена только что' : minutes < 60 ? `проверена ${minutes} мин назад` : `проверена ${Math.round(minutes / 60)} ч назад`;
+        };
+        function renderTeamsLinks() {
             const body = document.getElementById('teamsLinksBody');
-            if (!body) return;
-            // card p3-dion: the server's Dion room goes to phones beside its Teams links, under «По ссылкам» alone
-            const list = (Array.isArray(links) ? links : []).concat(dionRoom && dionRoom.url ? [dionRoom] : []);
+            if (!body || !lastCalls) return;
+            const { teams_links: links, teams_soon: soon, vk_account: vkAccount, dion_room: dionRoom, dion_account: dionAccount } = lastCalls;
             if (savedVkCalls !== 'hashes') {
                 body.innerHTML = '<span class="s">Идут на телефоны, только пока «Звонки» — «По ссылкам».</span>';
                 return;
             }
-            if (!list.length) {
-                const closed = vkAccount && vkAccount.guests === 'closed';
-                body.innerHTML = closed
-                    ? '<span class="s" style="color: var(--warn);">Пока нет: VK не пускает гостей. Сервер попробует снова через час.</span>'
-                    : '<span class="s">Пока нет: сервер создаёт их.</span>';
-                return;
-            }
-            const now = Date.now() / 1000;
-            const ago = (at) => {
-                if (!at) return 'ещё не проверена';
-                const minutes = Math.max(0, Math.round((now - at) / 60));
-                return minutes < 1 ? 'проверена только что' : minutes < 60 ? `проверена ${minutes} мин назад` : `проверена ${Math.round(minutes / 60)} ч назад`;
-            };
-            body.innerHTML = '<span class="s">В них телефоны входят гостем, без аккаунта. Сервер проверяет их раз в час и заменяет ту, '
-                + 'в которую больше не войти; новые приходят на телефоны при подключении и в подписке.</span>'
-                + list.map((link, i) => `<div style="display: flex; align-items: center; gap: 8px; margin-top: 8px;">`
-                    + `<span class="mono" style="flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;">${esc(link.url)}</span>`
-                    + `<button class="btn btn-sm" onclick="copyTeamsLink(${i})">Копировать</button></div>`
-                    + `<span class="s">${ago(link.checked)}</span>`).join('');
+            const teams = Array.isArray(links) ? links : [];
+            // card p3-dion: the server's Dion room goes to phones beside its Teams links, under «По ссылкам» alone
+            const room = dionRoom && dionRoom.url ? dionRoom : null;
+            const list = room ? teams.concat(room) : teams;
+            const row = (link, i) => `<div style="display: flex; align-items: center; gap: 8px; margin-top: 8px;">`
+                + `<span class="mono" style="flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;">${esc(link.url)}</span>`
+                + `<button class="ib sm" type="button" onclick="copyTeamsLink(${i})" title="Копировать" aria-label="Копировать"><svg class="ic" aria-hidden="true"><use href="#i-copy"></use></svg></button>`
+                + (link === room ? '' : `<button class="btn btn-sm" type="button" onclick="removeTeamsLink(${i})">Убрать</button>`)
+                + `</div><span class="s">${checkedAgo(link.checked)}</span>`;
+            const none = vkAccount && vkAccount.guests === 'closed' && !soon
+                ? '<span class="s" style="color: var(--warn);">Пока нет: VK не пускает гостей. Сервер попробует снова через час.</span>'
+                : '<span class="s">Пока нет: сервер создаёт их.</span>';
+            const full = teams.length >= MOST_TEAMS_LINKS;
+            const plus = '<svg class="ic" aria-hidden="true"><use href="#i-plus"></use></svg>';
+            const button = (kind, look, text, off) => `<button class="btn ${look} btn-sm" type="button" onclick="makeCallLink('${kind}')"${off || linkMaking ? ' disabled' : ''}>`
+                + (linkMaking === kind ? 'Создаём…' : text) + '</button>';
+            const note = (text, color) => `<span class="s" style="display: block; margin-top: 8px;${color ? ` color: var(--${color});` : ''}">${esc(text)}</span>`;
+            body.innerHTML = (list.length
+                ? '<span class="s">В них телефоны входят гостем, без аккаунта. Сервер держит две ссылки VK Teams и заменяет неработающие.</span>'
+                    + list.map(row).join('')
+                : none)
+                + '<div class="btns" style="margin-top: 8px;">'
+                + button('teams', 'btn-tonal', plus + 'Ссылка VK Teams', full)
+                + button('dion', '', room ? 'Новая комната Dion' : plus + 'Комната Dion', !dionWorksNow)
+                + '</div>'
+                + (linkWhy ? note(linkWhy, 'danger') : '')
+                + (full ? note('Больше шести ссылок VK Teams телефон не берёт. Чтобы создать новую, уберите одну.') : '')
+                + (dionWorksNow ? '' : note(dionAccount && dionAccount.state === 'broken'
+                    ? 'Вход в Dion закончился: для новой комнаты задайте аккаунт Dion сервера заново.'
+                    : 'Для комнаты Dion нужен аккаунт Dion сервера.'));
             teamsLinksShown = list.map((link) => link.url);
+        }
+        // «Ссылки VK» (card p3-vk-link): one more VK link, made by the server's VK account and put into the field above it, and what VK
+        // says of those in the field, asked with the same account
+        const linksOf = (text) => String(text || '').split(',').map((s) => s.trim()).filter(Boolean);
+        let vkLinkWhy = '';  // as linkWhy, for this card
+        function renderVkLinkMake() {
+            const make = document.getElementById('vkLinkBtn');
+            const check = document.getElementById('vkCheckBtn');
+            const box = document.getElementById('vkLinkSaid');
+            const input = document.getElementById('hubVkHashesInput');
+            if (!make || !check || !box || !input || !lastCalls) return;
+            const works = !!lastCalls.vk_account && lastCalls.vk_account.state === 'ok';
+            const typed = linksOf(input.value).length;
+            const full = typed >= 6; // teams_links.rs MOST
+            const making = linkMaking === 'vk';
+            const checking = linkMaking === 'vk-check';
+            const links = linksOf(lastCalls.own_vk_hashes);
+            const said = lastCalls.vk_links_checked || {};
+            // what is typed while the link is made would be saved over it
+            input.disabled = making || checking;
+            make.disabled = !works || full || !!linkMaking;
+            make.querySelector('svg').style.display = making ? 'none' : '';
+            make.querySelector('span').textContent = making ? 'Создаём…' : 'Ссылка VK';
+            // a client's links, shown for want of the server's, are not saved as the server's by a check
+            const clients = !links.length && input.value.trim() === sharedVkHashes;
+            check.disabled = !works || !typed || clients || !!linkMaking;
+            check.textContent = checking ? 'Проверяем…' : 'Проверить';
+            const note = (text, danger) => `<span class="s"${danger ? ' style="color: var(--danger);"' : ''}>${esc(text)}</span>`;
+            // each link by its beginning, as the field shows it, once VK has said something of one of them
+            box.innerHTML = (links.some((link) => said[link]) ? links.map((link) => `<div style="display: flex; align-items: baseline; gap: 8px;">`
+                    + `<span class="mono" style="flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;">${esc(link)}</span>`
+                    + (said[link] ? `<span class="s"${said[link][0] ? '' : ' style="color: var(--danger);"'}>${said[link][0] ? 'работает' : 'не работает'}, ${checkedAgo(said[link][1])}</span>`
+                        : '<span class="s">ещё не проверена</span>') + '</div>').join('') : '')
+                + (vkLinkWhy ? note(vkLinkWhy, true) : '')
+                + (!works ? note('Чтобы создать или проверить ссылку VK, задайте «Аккаунт VK сервера» выше.')
+                    : full ? note('Больше шести ссылок VK телефон не берёт. Чтобы создать новую, уберите одну.')
+                    : note('Звонок создаст аккаунт VK сервера. VK может ограничить аккаунт: лучше отдельный, не личный.'));
+        }
+        // the VK links as the server holds them now, into their field: never over what is typed there and not saved
+        function takeVkLinks(text) {
+            const input = document.getElementById('hubVkHashesInput');
+            if (!text || text === sharedVkHashes) return;
+            if (input && input.value.trim() === sharedVkHashes) input.value = text;
+            sharedVkHashes = text;
+            vkLinkWhy = '';
+            renderHubClientsList();
+        }
+        // one press, one link; nothing here is sent again by itself. The server goes on when the page stops waiting
+        async function makeCallLink(kind) {
+            if (linkMaking) return;
+            const room = lastCalls && lastCalls.dion_room;
+            const vk = kind === 'vk';
+            const why = (text) => { if (vk) vkLinkWhy = text; else linkWhy = text; };
+            linkMaking = kind;
+            why('');
+            renderTeamsLinks();
+            renderVkLinkMake();
+            try {
+                // the field as typed is saved first: the new link goes after what it holds
+                if (vk && !(await autoSaveHubVkHashes(true))) {
+                    linkMaking = '';
+                    why('Ссылка не создана: в поле выше — не ссылки VK. Исправьте его и попробуйте ещё раз.');
+                    renderTeamsLinks();
+                    renderVkLinkMake();
+                    return;
+                }
+                const wanted = kind === 'dion' ? { kind, instead_of: (room && room.url) || '' } : { kind };
+                const r = await api('/api/call-links', { method: 'POST', body: JSON.stringify(wanted), signal: longSignal(60000) });
+                const said = r.ok ? '' : (await r.text()) || 'Ссылка не создана.';
+                why(said);
+                // the reason stays over this read, whatever else it brings: linkMaking is still set
+                await refreshTeamsLinks().catch(() => {});
+                why(said);
+            } catch (e) {
+                why('Сервер не ответил. Если ссылка создана, она появится здесь.');
+                for (const later of [0, 10000, 40000]) setTimeout(refreshTeamsLinks, later);
+            }
+            linkMaking = '';
+            renderTeamsLinks();
+            renderVkLinkMake();
+        }
+        // «Проверить»: the field as typed is saved first, so what is seen is what is asked about
+        async function checkVkLinks() {
+            if (linkMaking) return;
+            linkMaking = 'vk-check';
+            vkLinkWhy = '';
+            renderTeamsLinks();
+            renderVkLinkMake();
+            let said = '';
+            try {
+                if (await autoSaveHubVkHashes()) {
+                    const r = await api('/api/call-links/check', { method: 'POST', signal: longSignal(180000) });
+                    said = r.ok ? '' : (await r.text()) || 'Ссылки не проверены.';
+                    await refreshTeamsLinks().catch(() => {});
+                } else said = 'Не проверено: в поле выше — не ссылки VK. Исправьте его и попробуйте ещё раз.';
+            } catch (e) {
+                said = 'Сервер не ответил. Попробуйте ещё раз.';
+            }
+            linkMaking = '';
+            vkLinkWhy = said;
+            renderTeamsLinks();
+            renderVkLinkMake();
+        }
+        async function removeTeamsLink(i) {
+            const url = teamsLinksShown[i];
+            if (!url) return;
+            const r = await api('/api/call-links', { method: 'DELETE', body: JSON.stringify({ url }) });
+            showToast(r.ok ? 'Ссылка убрана' : (await r.text()) || 'Не удалось убрать ссылку', r.ok ? undefined : 'error');
+            await refreshTeamsLinks();
+            // below two the server makes another at once: two guests, a few seconds
+            if (r.ok) for (const later of [5000, 20000]) setTimeout(refreshTeamsLinks, later);
         }
         let teamsLinksShown = [];
         function copyTeamsLink(i) {
@@ -12011,7 +12870,9 @@ const PANEL_HTML: &str = concat!(
         async function refreshTeamsLinks() {
             const r = await api('/api/settings');
             if (!r.ok) return;
-            renderCalls(await r.json());
+            const x = await r.json();
+            takeVkLinks(x.own_vk_hashes || '');
+            renderCalls(x);
         }
 
         // card p3-dion: the cards of «Звонки» drawn from one /api/settings answer — the Dion account first (whether it
@@ -12019,13 +12880,57 @@ const PANEL_HTML: &str = concat!(
         let lastCalls = null;
         let savedProv = 'vk';
         let dionWorksNow = false;
+        const linksIn = (x) => (x.teams_links || []).concat(x.dion_room || []).map((link) => link.url).join();
         function renderCalls(x) {
+            if (lastCalls && !linkMaking && linksIn(x) !== linksIn(lastCalls)) linkWhy = '';
             lastCalls = x;
             savedProv = x.prov === 'dion' ? 'dion' : 'vk';
             renderDionAccount(x.dion_account, x.dion_room);
             renderVkAccount(x.vk_account);
             renderProv(x);
-            renderTeamsLinks(x.teams_links, x.vk_account, x.dion_room);
+            renderNetDns(x);
+            renderTeamsLinks();
+        }
+
+        // «Запасной путь через DNS» (card p3-dns-question): shown while «Звонки» is «С сервера»; what the server's own check found
+        // is under it. It looks when this dialog opens or the way changes, never by itself: its question carries its address
+        let netDnsTurn = 0;
+        async function lookNetDns() {
+            const turn = ++netDnsTurn;
+            // the port may have to be taken first: a minute after the server's start, or after another program let it go
+            for (let n = 0; n < 36; n++) {
+                if (savedVkCalls !== 'server') return;
+                const now = lastCalls?.net_dns;
+                if (now && !now.on) return;
+                if (n === 0 || !now?.found) await api('/api/settings/net-dns-look', { method: 'POST' }).catch(() => {});
+                else if (n > 3) return;
+                await new Promise((later) => setTimeout(later, 5000));
+                if (turn !== netDnsTurn || !document.getElementById('linksAndTokensDlg').open) return;
+                await refreshTeamsLinks().catch(() => {});
+            }
+        }
+        function renderNetDns(x) {
+            const group = document.getElementById('netDnsGroup');
+            if (!group || !x.net_dns) return;
+            group.style.display = savedVkCalls === 'server' ? '' : 'none';
+            const { on, found } = x.net_dns, toggle = document.getElementById('netDnsToggle');
+            toggle.checked = on;
+            toggle.disabled = false;
+            const words = !on ? 'Выключен. Приложения узнают об этом при подключении.' : found ? found.words : 'Проверяется…';
+            iceLine('netDnsIcon', 'netDnsLine', on && found && found.works ? 'check' : on && found ? 'alert' : 'info', words);
+        }
+        async function saveNetDns() {
+            const toggle = document.getElementById('netDnsToggle'), on = toggle.checked;
+            const r = await api('/api/settings', { method: 'POST', body: JSON.stringify({ net_dns: on }) }).catch(() => null);
+            if (!r || !r.ok) {
+                toggle.checked = !on;
+                showToast('Не удалось сохранить «Запасной путь через DNS»', 'error');
+                refreshTeamsLinks().catch(() => {});
+                return;
+            }
+            showToast(on ? 'Запасной путь через DNS включён' : 'Запасной путь через DNS выключен');
+            await refreshTeamsLinks().catch(() => {});
+            lookNetDns();
         }
 
         // «Провайдер» (card p3-dion, D35–D37): VK or Dion, the other the reserve — under every way (card p3-dion-account,
@@ -12077,6 +12982,7 @@ const PANEL_HTML: &str = concat!(
             const r = await api('/api/settings', { method: 'POST', body: JSON.stringify({ prov: value }) });
             if (r.ok) {
                 savedProv = value;
+                nameServerValues();
                 showToast(value === 'dion' ? 'Провайдер: Dion' : 'Провайдер: VK');
                 await loadClients();
                 refreshTeamsLinks();
@@ -12126,10 +13032,10 @@ const PANEL_HTML: &str = concat!(
             if (remove) remove.style.display = state === 'none' ? 'none' : '';
             const note = document.getElementById('dionAccountNote');
             if (note) note.textContent = state === 'ok'
-                ? 'Комната на сервере Dion — одна, постоянная: в неё входят гости сервера. Сервер проверяет её раз в час. Хранится на сервере зашифрованным, в экспорт не попадает.'
+                ? 'Комната на сервере Dion — одна, постоянная: в неё входят гости сервера. Сервер проверяет её раз в час. Хранится на сервере зашифрованным, в резервную копию попадает только с паролем.'
                 // card p3-swg-server (the operator, 2026-12-16: the two account cards one shape): how to get a sign-in is the
                 // (?)'s; the card says what it is for, where it is kept, and the one-sign-in rule
-                : 'Нужен, чтобы сервер создал свою комнату Dion и раздавал звонки Dion. Хранится на сервере зашифрованным, в экспорт не попадает. Один вход — один сервер.';
+                : 'Нужен, чтобы сервер создал свою комнату Dion и раздавал звонки Dion. Хранится на сервере зашифрованным, в резервную копию попадает только с паролем. Один вход — один сервер.';
         }
 
         async function saveDionAccount() {
@@ -12142,6 +13048,7 @@ const PANEL_HTML: &str = concat!(
             if (button) button.disabled = false;
             if (r.ok) {
                 if (input) input.value = '';
+                linkWhy = '';
                 showToast('Аккаунт Dion сервера задан');
                 await refreshTeamsLinks();
                 // the server makes its room at once (a few seconds): the cards read it again by themselves
@@ -12166,6 +13073,9 @@ const PANEL_HTML: &str = concat!(
         // Teams guests, the account is the reserve when VK closes guest entry): its state, the paste of a token or cookie,
         // «Убрать»; «С сервера» is offered while guests or the account give logins
         function renderVkAccount(st) {
+            // card p3-vk-link: the account given or removed, or not taken by VK, switches the button of «Ссылки VK»
+            if (lastCalls) lastCalls.vk_account = st;
+            renderVkLinkMake();
             const state = (st && st.state) || 'none';
             const guests = (st && st.guests) || 'ok';
             const issued = (st && st.issued) || 0;
@@ -12178,13 +13088,13 @@ const PANEL_HTML: &str = concat!(
                     line.textContent = 'id ' + (st.user_id || '—') + ' · используется: VK не пускает гостей · выдано ' + issued + ' ' + loginsWord(issued) + vkCaptchaText(st.captcha);
                     line.style.color = 'var(--warn)';
                 } else if (state === 'ok') {
-                    line.textContent = 'id ' + (st.user_id || '—') + ' · запасной, не используется · выдано ' + issued + ' ' + loginsWord(issued) + vkCaptchaText(st.captcha);
+                    line.textContent = 'id ' + (st.user_id || '—') + ' · запасной · выдано ' + issued + ' ' + loginsWord(issued) + vkCaptchaText(st.captcha);
                     line.style.color = st.captcha ? 'var(--warn)' : '';
                 } else if (state === 'broken') {
                     line.textContent = vkRefusedText(st.refused);
                     line.style.color = 'var(--danger)';
                 } else {
-                    line.textContent = 'Нет. Сервер входит в звонки гостем — аккаунт не нужен.';
+                    line.textContent = 'Нет. Сервер входит в звонки гостем. Аккаунт нужен, чтобы создавать и проверять ссылки VK, и как запасной, если VK не пустит гостя.';
                     line.style.color = '';
                 }
             }
@@ -12196,10 +13106,10 @@ const PANEL_HTML: &str = concat!(
             if (remove) remove.style.display = state === 'none' ? 'none' : '';
             const note = document.getElementById('vkAccountNote');
             if (note) note.textContent = state !== 'ok'
-                ? 'Запасной путь для «С сервера»: сервер войдёт через этот аккаунт, если VK закроет вход гостям. Хранится на сервере зашифрованным, в экспорт не попадает.'
+                ? 'Запасной путь для «С сервера»: сервер войдёт через этот аккаунт, если VK закроет вход гостям. Им же сервер создаёт и проверяет ссылки VK. Хранится на сервере зашифрованным, в резервную копию попадает только с паролем.'
                 : used
-                    ? 'Сервер вернётся к гостям сам, как только VK снова их пустит. Хранится на сервере зашифрованным, в экспорт не попадает.'
-                    : 'Для «С сервера»: сервер войдёт через этот аккаунт, только если VK закроет вход гостям. Хранится на сервере зашифрованным, в экспорт не попадает.';
+                    ? 'Сервер вернётся к гостям сам, как только VK снова их пустит. Им же сервер создаёт и проверяет ссылки VK. Хранится на сервере зашифрованным, в резервную копию попадает только с паролем.'
+                    : 'Для «С сервера»: сервер войдёт через этот аккаунт, только если VK закроет вход гостям. Им же сервер создаёт и проверяет ссылки VK. Хранится на сервере зашифрованным, в резервную копию попадает только с паролем.';
             // card p3-dion: either provider is the other's reserve, so a working Dion account offers it too
             const offered = guests === 'ok' || state === 'ok' || dionWorksNow;
             const option = document.getElementById('vkCallsServerOption');
@@ -12247,6 +13157,7 @@ const PANEL_HTML: &str = concat!(
             if (button) button.disabled = false;
             if (r.ok) {
                 if (input) input.value = '';
+                vkLinkWhy = '';
                 renderVkAccount(await r.json());
                 showToast('Аккаунт VK сервера задан');
             } else {
@@ -12266,17 +13177,20 @@ const PANEL_HTML: &str = concat!(
             }
         }
 
-        async function autoSaveHubVkHashes() {
+        // `own`: a client's links shown for want of the server's are saved as the server's too («Ссылка VK» puts its link after them)
+        async function autoSaveHubVkHashes(own = false) {
             const input = document.getElementById('hubVkHashesInput');
             const raw = input ? input.value.trim() : '';
-            if (raw === sharedVkHashes) return true;
+            if (raw === (own && lastCalls ? lastCalls.own_vk_hashes || '' : sharedVkHashes)) return true;
             const r = await api('/api/settings', {
                 method: 'POST',
                 body: JSON.stringify({ vk_hashes: raw })
             });
             if (r.ok) {
                 sharedVkHashes = raw;
+                if (lastCalls) lastCalls.own_vk_hashes = raw;
                 renderHubClientsList();
+                renderVkLinkMake();
                 return true;
             }
             return false;
@@ -12300,8 +13214,13 @@ const PANEL_HTML: &str = concat!(
         }
 
         async function applyHubWorkersDirect() {
-            if (workersValue('hubWorkersInput') === null) return;
+            if (limitValue('hubWorkersInput') === null) return;
             promptBatchAction('workers');
+        }
+
+        async function applyHubDeviceLimitDirect() {
+            if (limitValue('hubDeviceLimitInput') === null) return;
+            promptBatchAction('devices');
         }
 
         function renderHubClientsList(preservedChecked = null) {
@@ -12420,6 +13339,9 @@ const PANEL_HTML: &str = concat!(
                 if (c.workers && c.workers >= 3) {
                     chips += `<span class="chip sm">потоки ${c.workers}</span>`;
                 }
+                if (c.device_limit_own) {
+                    chips += `<span class="chip sm">подключений ${c.device_limit_own}</span>`;
+                }
                 const isChecked = hubSelectedPasswords.has(c.password);
 
                 return `
@@ -12537,7 +13459,7 @@ const PANEL_HTML: &str = concat!(
                 submitBtn.textContent = "Очистить ссылки";
                 submitBtn.className = "btn btn-danger";
             } else if (action === 'workers') {
-                const w = workersValue('hubWorkersInput');
+                const w = limitValue('hubWorkersInput');
                 if (w === null) return;
                 titleEl.textContent = "Установить число потоков";
                 msgEl.textContent = w === 0
@@ -12550,6 +13472,15 @@ const PANEL_HTML: &str = concat!(
                 msgEl.textContent = `Убрать собственное ограничение потоков у выбранных клиентов (${count} шт.)? У ключей в группе действует ограничение группы.`;
                 submitBtn.textContent = "Сбросить число потоков";
                 submitBtn.className = "btn btn-danger";
+            } else if (action === 'devices' || action === 'clear-devices') {
+                const n = action === 'devices' ? limitValue('hubDeviceLimitInput') : 0;
+                if (n === null) return;
+                titleEl.textContent = n ? "Установить число подключений" : "Сбросить число подключений";
+                msgEl.textContent = n
+                    ? `Установить подключений одновременно: ${n} для выбранных клиентов (${count} шт.)?`
+                    : `Убрать собственное число подключений у выбранных клиентов (${count} шт.)? Будет действовать число группы или сервера.`;
+                submitBtn.textContent = n ? "Установить" : "Сбросить";
+                submitBtn.className = n ? "btn btn-primary" : "btn btn-danger";
             }
             currentBatchAction = action;
             submitBtn.onclick = executeBatchAction;
@@ -12569,6 +13500,7 @@ const PANEL_HTML: &str = concat!(
             let hashesVal = null;
             let tokenVal = null;
             let workersVal = null;
+            let devicesVal = null;
 
             if (action === 'token') {
                 tokenVal = true;
@@ -12582,10 +13514,15 @@ const PANEL_HTML: &str = concat!(
             } else if (action === 'clear-hashes') {
                 hashesVal = '';
             } else if (action === 'workers') {
-                workersVal = workersValue('hubWorkersInput') ?? 0;
+                workersVal = limitValue('hubWorkersInput') ?? 0;
             } else if (action === 'clear-workers') {
                 workersVal = 0;
-                setWorkers('hubWorkersInput', 0);
+                setLimit('hubWorkersInput', 0);
+            } else if (action === 'devices') {
+                devicesVal = limitValue('hubDeviceLimitInput') ?? 0;
+            } else if (action === 'clear-devices') {
+                devicesVal = 0;
+                setLimit('hubDeviceLimitInput', 0);
             }
 
             try {
@@ -12603,7 +13540,8 @@ const PANEL_HTML: &str = concat!(
                         vk_token: (tokenVal !== null) ? tokenVal : Boolean(c.vk_token),
                         peer_port: c.peer_port || window.serverDefaultPeerPort || 46000,
                         local_port: c.local_port || 0,
-                        workers: (workersVal !== null) ? workersVal : (c.workers || 0)
+                        workers: (workersVal !== null) ? workersVal : (c.workers || 0),
+                        ...(devicesVal !== null ? { device_limit: devicesVal } : {})
                     };
                     const r = await api("/api/clients/" + encodeURIComponent(c.password), {
                         method: "POST",
@@ -12683,7 +13621,7 @@ const PANEL_HTML: &str = concat!(
         function openLicenceDlg() {
             const part = (title, text) => `<span class="sec">${title}</span><pre>${esc(reflowLicence(text))}</pre>`;
             const text = (id) => document.getElementById(id).textContent;
-            // NOTICE's title line («CSQTT, SanityProtocol's fork») in the panel's words (the operator, 2026-12-15)
+            // NOTICE's title line («CSQTT, SanityProtocol's build») in the panel's words (the operator, 2026-12-15)
             const notice = 'сборка SanityProtocol\n\n' + text('licenceNotice').replace(/^[^\n]*\n/, '');
             document.getElementById('licenceBody').innerHTML = part('CSQTT', notice) + part('PolyForm Noncommercial 1.0.0', text('licenceLicense'));
             const dlg = document.getElementById('licenceDlg');
@@ -12845,10 +13783,10 @@ const PANEL_HTML: &str = concat!(
                 + `<span class="grow"><span class="t">${esc(row.name)}</span><span class="s">${full ? row.fix : row.reason}</span></span>`
                 + `<span class="chip sm">${iceDaysAgo(row.at)}</span></div>`;
         }
-        function iceSinceText() {
-            if (!iceLock.since || Date.now() / 1000 - iceLock.since >= 7 * 86400) return '';
-            const day = new Date(iceLock.since * 1000).toLocaleDateString('ru-RU', { day: 'numeric', month: 'long' });
-            return `Счёт идёт с ${day}, меньше 7 дней.`;
+        const iceSinceText = () => sinceText(iceLock.since);
+        function sinceText(at) {
+            if (!at || Date.now() / 1000 - at >= 7 * 86400) return '';
+            return `Счёт идёт с ${dayMonth(at)}, меньше 7 дней.`;
         }
         function iceLine(iconId, lineId, icon, text) {
             document.getElementById(iconId)?.setAttribute('href', `#i-${icon}`);
@@ -12932,6 +13870,7 @@ const PANEL_HTML: &str = concat!(
                     : `${count} ${came} за последние 7 дней по WRAP. Без WRAP ${they}, пока в профиле не выберут DTLS-SRTP или не обновят приложение.`)
                     + ' Уже подключённые останутся до переподключения.';
                 document.getElementById('iceLockConfirmBtn').textContent = dtls ? 'Включить' : 'Выключить WRAP';
+                document.getElementById('iceLockConfirmBtn').onclick = confirmIceLock;
                 document.getElementById('iceLockConfirmKeys').innerHTML = rows.map((row) => iceRowCell(row, false)).join('');
                 iceConfirmWhich = which;
                 document.getElementById('iceLockConfirmDlg').showModal();
@@ -12956,6 +13895,162 @@ const PANEL_HTML: &str = concat!(
             }
             showToast(dtls ? (on ? 'Проверка по DTLS включена' : 'Проверка по DTLS выключена') : (on ? 'WRAP выключен' : 'WRAP включён'));
             await loadSettings();
+        }
+
+        // «Доступ устройств» and «Настройки клиентов» (card p3-controls-panel; swg-panel docs/OWNER-CONTROLS-PLAN.md §2, §4–§6)
+        const dayMonth = (seconds) => new Date(seconds * 1000).toLocaleDateString('ru-RU', { day: 'numeric', month: 'long' });
+        let savedDeviceLimit = 3;
+        let savedClientSet = {};
+        let ownerSwitches = {};
+        const OWNER_SWITCHES = {
+            strict: {
+                field: 'strict_apps', id: 'strictApps', on: 'Старые приложения больше не подключатся', off: 'Подключаются любые приложения',
+                ask: 'Пускать только новые приложения?',
+                then: 'Те, что подключены старым приложением, отключатся сразу.',
+                note: 'Приложение само сообщает серверу, что соблюдает ограничения; проверить это сервер не может.'
+            },
+            bind: {
+                field: 'bind_devices', id: 'bindDevices', on: 'Привязка к устройству включена', off: 'Привязка к устройству выключена',
+                ask: 'Включить привязку к устройству?',
+                then: 'Старое приложение не сообщает, что это за устройство, и привязать его нельзя.',
+                note: 'Отвязать устройство можно в окне ключа.'
+            }
+        };
+        function renderOwnerControls(x) {
+            const limit = document.getElementById('server_device_limit');
+            // a switch reads the settings again: what is typed and not saved yet stays
+            const typed = limit.value !== '' && limit.value !== String(savedDeviceLimit);
+            savedDeviceLimit = x.device_limit || 3;
+            if (!typed) limit.value = String(savedDeviceLimit);
+            serverDeviceLimitChanged();
+            ownerSwitches = { strict: x.strict_apps, bind: x.bind_devices };
+            for (const which of ['strict', 'bind']) renderOwnerSwitch(which);
+            const since = document.getElementById('ownerSwitchSince');
+            since.textContent = sinceText(ownerSwitches.strict.since);
+            since.hidden = !since.textContent;
+            const edited = !sameClientSet(typedClientSet(), savedClientSet);
+            savedClientSet = x.client_set || {};
+            if (!edited) showClientSet();
+            nameServerValues();
+            clientSetChanged();
+        }
+        function renderOwnerSwitch(which) {
+            const { on, keys } = ownerSwitches[which], id = OWNER_SWITCHES[which].id, n = keys.length;
+            const toggle = document.getElementById(id + 'Toggle');
+            toggle.checked = on;
+            toggle.disabled = false; // until the settings are read it could not name who would be cut off
+            // the last 7 days: a key whose app was updated since is still among them
+            iceLine(id + 'Icon', id + 'Line', n ? 'alert' : 'check', !n ? 'Старых приложений нет'
+                : on ? `${n} ${plural(n, 'ключ приходил', 'ключа приходили', 'ключей приходили')} старым приложением`
+                : `${n} ${plural(n, 'ключ подключался', 'ключа подключались', 'ключей подключались')} старым приложением`);
+        }
+        const ownerSwitchRows = (which) => ownerSwitches[which].keys.map((key) => ({
+            name: key.name || 'Клиент', at: key.at, icon: 'user', reason: 'Старое приложение', fix: 'Старое приложение. Нужно обновить.'
+        }));
+        function openOwnerSwitchDlg(which) {
+            const { on, since } = ownerSwitches[which], rows = ownerSwitchRows(which), said = sinceText(since);
+            document.getElementById('iceLockDlgTitle').textContent = on ? 'Кто приходил старым приложением' : 'Кто не сможет подключиться';
+            document.getElementById('iceLockDlgBody').innerHTML = '<div class="cells">' + (rows.length
+                ? '<div class="cell-title">Ключи за последние 7 дней</div>' + rows.map((row) => iceRowCell(row, true)).join('')
+                : `<div class="cell dense">${ic('check')}<span class="grow"><span class="t">Старых приложений нет</span><span class="s">За последние 7 дней все ключи подключались новым приложением.</span></span></div>`)
+                + `</div><span class="hint">${OWNER_SWITCHES[which].note}${said ? ' ' + said : ''}</span>`;
+            document.getElementById('iceLockDlg').showModal();
+        }
+        function toggleOwnerSwitch(which) {
+            const own = OWNER_SWITCHES[which], toggle = document.getElementById(own.id + 'Toggle');
+            const on = toggle.checked, rows = ownerSwitchRows(which), n = rows.length;
+            if (on && n) {
+                // the switch stays off until the owner says so in the question
+                toggle.checked = false;
+                document.getElementById('iceLockConfirmTitle').textContent = own.ask;
+                document.getElementById('iceLockConfirmText').textContent =
+                    `${n} ${plural(n, 'ключ подключался', 'ключа подключались', 'ключей подключались')} за последние 7 дней старым приложением: ${n === 1 ? 'он не подключится' : 'они не подключатся'}, пока приложение не обновят. ${own.then}`;
+                const btn = document.getElementById('iceLockConfirmBtn');
+                btn.textContent = 'Включить';
+                btn.onclick = () => { document.getElementById('iceLockConfirmDlg').close(); saveOwnerSwitch(which, true); };
+                document.getElementById('iceLockConfirmKeys').innerHTML = rows.map((row) => iceRowCell(row, false)).join('');
+                document.getElementById('iceLockConfirmDlg').showModal();
+                return;
+            }
+            if (!on && which === 'bind') {
+                toggle.checked = true;
+                showConfirm('Выключить привязку?', 'Сервер забудет все привязки: ключи заработают на любых устройствах. Если включить её снова, места займут те, кто подключится первым.',
+                    'Выключить', 'btn-danger', () => saveOwnerSwitch(which, false));
+                return;
+            }
+            saveOwnerSwitch(which, on);
+        }
+        async function saveOwnerSwitch(which, on) {
+            const own = OWNER_SWITCHES[which], toggle = document.getElementById(own.id + 'Toggle');
+            toggle.disabled = true;
+            const r = await api('/api/settings', { method: 'POST', body: JSON.stringify({ [own.field]: on }) });
+            toggle.disabled = false;
+            if (!r.ok) {
+                renderOwnerSwitch(which);
+                showToast('Не удалось сохранить', 'error');
+                return;
+            }
+            showToast(on ? own.on : own.off);
+            await loadSettings();
+        }
+        function serverDeviceLimitChanged() {
+            const n = limitValue('server_device_limit');
+            document.getElementById('saveDeviceLimitBtn').disabled = n === null || n === savedDeviceLimit;
+        }
+        async function saveServerDeviceLimit() {
+            const n = limitValue('server_device_limit');
+            if (n === null) return;
+            const r = await api('/api/settings', { method: 'POST', body: JSON.stringify({ device_limit: n }) });
+            if (!r.ok) { showToast('Не удалось сохранить', 'error'); return; }
+            savedDeviceLimit = n;
+            serverDeviceLimitChanged();
+            showToast(`Подключений одновременно: ${n}`);
+            loadClients();
+        }
+        // field by field: the server gives them in an order of its own
+        const sameClientSet = (a, b) => ['calls', 'prov', 'streams', 'dns', 'lan'].every((field) => a[field] === b[field]);
+        // what is set, as the server takes it: a key only for what the owner fixed
+        function typedClientSet() {
+            const value = (id) => document.getElementById(id).value, set = {};
+            if (value('setCalls')) set.calls = true;
+            if (value('setProv')) set.prov = true;
+            if (value('setStreams')) set.streams = value('setStreams') === 'count' ? Number(value('setStreamsCount')) : 0;
+            if (value('setDns')) set.dns = true;
+            if (value('setLan')) set.lan = value('setLan') === 'on';
+            return set;
+        }
+        function showClientSet() {
+            const set = savedClientSet, put = (id, value) => { document.getElementById(id).value = value; };
+            put('setCalls', set.calls ? 'server' : '');
+            put('setProv', set.prov ? 'server' : '');
+            put('setStreams', set.streams === undefined ? '' : set.streams === 0 ? '0' : 'count');
+            put('setStreamsCount', set.streams || '');
+            put('setDns', set.dns ? 'server' : '');
+            put('setLan', set.lan === undefined ? '' : set.lan ? 'on' : 'off');
+        }
+        // each «as on the server» names what the server has now
+        function nameServerValues() {
+            const name = (id, value) => { document.getElementById(id).textContent = `Как на сервере: ${value}`; };
+            name('setCallsServer', { hashes: '«По ссылкам»', server: '«С сервера»' }[savedVkCalls] || '«Свой звонок»');
+            name('setProvServer', savedProv === 'dion' ? 'Dion' : 'VK');
+            const dns = document.querySelector(`#dns_provider option[value="${savedDnsProvider}"]`);
+            name('setDnsServer', savedDnsProvider === 'custom' || !dns ? savedManualDns : dns.textContent);
+        }
+        function clientSetChanged() {
+            const count = document.getElementById('setStreams').value === 'count';
+            document.getElementById('setStreamsCount').style.display = count ? '' : 'none';
+            document.getElementById('setStreamsHint').style.display = count ? '' : 'none';
+            const ok = !count || limitValue('setStreamsCount') !== null;
+            document.getElementById('saveClientSetBtn').disabled = !ok || sameClientSet(typedClientSet(), savedClientSet);
+            document.getElementById('clientSetOldApps').style.display = ownerSwitches.strict?.on ? 'none' : '';
+        }
+        async function saveClientSet() {
+            const set = typedClientSet();
+            const r = await api('/api/settings', { method: 'POST', body: JSON.stringify({ client_set: set }) });
+            if (!r.ok) { showToast('Не удалось сохранить', 'error'); return; }
+            savedClientSet = set;
+            clientSetChanged();
+            showToast('Настройки клиентов сохранены');
         }
 
         async function toggleLoggingActive() {
@@ -13050,6 +14145,7 @@ const PANEL_HTML: &str = concat!(
             savedManualDns = provider === 'custom'
                 ? [payload.dns_primary, payload.dns_secondary].filter(Boolean).join(',')
                 : savedManualDns;
+            nameServerValues();
             setRestartRequired(result.restart_required);
             await animateSavedButton(button, 'Применить');
         }
@@ -13406,6 +14502,9 @@ const PANEL_HTML: &str = concat!(
             }
             if (tabId === 'logs') {
                 loadLogs();
+            }
+            if (tabId === 'settings') {
+                loadBackup().catch(() => {});
             }
         }
 
@@ -13846,7 +14945,7 @@ pub(crate) mod tests {
         assert_eq!(super::validate_device_limit(None), Ok(None));
         assert_eq!(super::validate_device_limit(Some(1)), Ok(Some(1)));
         assert_eq!(super::validate_device_limit(Some(100)), Ok(Some(100)));
-        assert!(super::validate_device_limit(Some(0)).is_err());
+        assert_eq!(super::validate_device_limit(Some(0)), Ok(None), "none of its own");
         assert!(super::validate_device_limit(Some(101)).is_err());
     }
 
@@ -14053,9 +15152,10 @@ pub(crate) mod tests {
         assert!(!PANEL_HTML.contains("Как взять: откройте dion.vc"), "the steps only in the (?)");
         // each card says where it is kept, in every state: VK in its markup and its script's three notes, Dion with and
         // without an account
-        assert_eq!(PANEL_HTML.matches("Хранится на сервере зашифрованным, в экспорт не попадает.").count(), 6);
+        assert_eq!(PANEL_HTML.matches("Хранится на сервере зашифрованным, в резервную копию попадает только с паролем.").count(), 6);
         for state in ["'Сервер вернётся к гостям сам, как только VK снова их пустит.", "'Для «С сервера»: сервер войдёт через этот аккаунт, только если VK закроет вход гостям."] {
-            assert!(PANEL_HTML.contains(&format!("{state} Хранится на сервере зашифрованным, в экспорт не попадает.'")), "{state}");
+            let state = format!("{state} Им же сервер создаёт и проверяет ссылки VK.");
+            assert!(PANEL_HTML.contains(&format!("{state} Хранится на сервере зашифрованным, в резервную копию попадает только с паролем.'")), "{state}");
         }
         // what the dialog promises, the server takes: both names of Dion's access cookie, and a whole Cookie header for VK
         let (access, refresh) = crate::dion_server::tests::tokens(3600, 7200);
@@ -14524,9 +15624,93 @@ pub(crate) mod tests {
         let parsed: super::ServerExportData = serde_json::from_str(older).unwrap();
         assert_eq!(parsed.vk_calls, "");
         assert_eq!(parsed.prov, "", "an older file names no provider: the server keeps its own");
-        assert!(PANEL_HTML.contains("filtered.vk_calls = data.vk_calls;"), "the download keeps it with the settings");
-        assert!(PANEL_HTML.contains("filtered.prov = data.prov;"));
-        assert!(PANEL_HTML.contains("filtered.link_title = data.link_title;"), "the title setting goes with the settings too");
+        assert_eq!((parsed.strict_apps, parsed.bind_devices, parsed.net_dns, parsed.client_set), (None, None, None, None));
+    }
+
+    /// Card p3-controls-panel: the files «Импорт и экспорт» wrote until 2.6.1 — both boxes, «Клиенты» alone, «Настройки» alone —
+    /// on another server: each brings its half and touches nothing of the other.
+    #[tokio::test]
+    async fn each_file_the_panel_wrote_is_taken_back() {
+        use axum::extract::State;
+        use axum::{Json, response::IntoResponse};
+        let set = |names: &[&str]| -> BTreeSet<String> { names.iter().map(|name| (*name).to_owned()).collect() };
+        let clients = set(&["clients", "groups", "routing_rules"]);
+        let settings = set(&[
+            "main_password", "dns", "dns_provider", "auto_restart_interval_hours", "vk_access_token", "vk_hashes", "vk_calls", "prov",
+            "link_title", "device_limit", "strict_apps", "bind_devices", "net_dns", "client_set",
+        ]);
+
+        let app = router_app("");
+        {
+            let mut db = app.db.write().await;
+            db.main_password = "the-exported-main-1".to_owned();
+            db.dns = "9.9.9.9, 1.1.1.1".to_owned();
+            (db.strict_apps, db.device_limit, db.net_dns_off) = (true, Some(7), true);
+            db.set_bind_devices(true);
+            db.client_set = crate::owner_controls::ClientSet { calls: true, streams: Some(0), lan: Some(false), ..Default::default() };
+            db.passwords.insert("an-exported-key-1".to_owned(), crate::model::PasswordEntry { name: "Маша".into(), group_id: "g9".into(), ..Default::default() });
+            db.groups.insert("g9".to_owned(), crate::model::ClientGroup { id: "g9".into(), name: "Друзья".into(), device_limit: Some(2), ..Default::default() });
+            let forced = crate::model::RoutingRule { id: "r9".into(), ips: vec!["1.2.3.4".into()], forced: true, ..Default::default() };
+            db.routing_rules.insert("r9".to_owned(), forced);
+        }
+        let response = super::api_export_get(State(super::WebState { app: app.clone() })).await.into_response();
+        let mut whole: serde_json::Value =
+            serde_json::from_slice(&axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap()).unwrap();
+        // no field of the export is forgotten here (vk_access_token is always empty)
+        let all: BTreeSet<String> = whole.as_object().unwrap().keys().cloned().collect();
+        let named: BTreeSet<String> = clients.iter().chain(&settings).cloned().chain(["version".to_owned(), "exported_at".to_owned()]).collect();
+        assert_eq!(all, named);
+
+        for (with_clients, with_settings) in [(true, true), (true, false), (false, true)] {
+            let mut file = whole.clone();
+            file.as_object_mut().unwrap().retain(|key, _| {
+                key == "version" || key == "exported_at" || (with_clients && clients.contains(key)) || (with_settings && settings.contains(key))
+            });
+            let other = router_app("");
+            let before = other.db.read().await.clone();
+            // both boxes are ticked at the import, as they stand when the window opens
+            let body = serde_json::json!({ "import_clients": true, "import_settings": true, "config": file });
+            let request = Json(serde_json::from_value(body).unwrap());
+            let response = super::api_import_post(State(super::WebState { app: other.clone() }), request).await;
+            assert_eq!(response.status(), axum::http::StatusCode::OK, "{with_clients} {with_settings}");
+            let db = other.db.read().await.clone();
+            assert_eq!(db.passwords.contains_key("an-exported-key-1"), with_clients);
+            assert_eq!(db.groups.get("g9").and_then(|group| group.device_limit), with_clients.then_some(2));
+            assert_eq!(db.routing_rules.get("r9").is_some_and(|rule| rule.forced), with_clients);
+            let from = if with_settings { app.db.read().await.clone() } else { before };
+            assert_eq!((&db.main_password, &db.dns, &db.dns_provider), (&from.main_password, &from.dns, &from.dns_provider));
+            assert_eq!((db.strict_apps, db.bind_devices, &db.client_set), (from.strict_apps, from.bind_devices, &from.client_set));
+            assert_eq!(db.net_dns_off, from.net_dns_off);
+            assert_eq!(db.server_device_limit(), from.server_device_limit());
+            let _ = std::fs::remove_dir_all(&other.config_dir);
+        }
+
+        // the switch coming on by a file ends the old apps' sessions, as in «Настройки», but not the owner's; without «Настройки»
+        // at the import it does nothing. A count of streams no app takes is no setting
+        whole["client_set"]["streams"] = 2.into();
+        whole["main_password"] = "".into();
+        for (with_settings, on) in [(false, vec![1, 2, 3]), (true, vec![2, 3])] {
+            let other = router_app("");
+            for (id, password, follows) in [(1u64, "bob-password-001", false), (2, "bob-password-001", true), (3, "owner-main-password", false)] {
+                use std::sync::atomic::{AtomicBool, Ordering};
+                let address = std::net::SocketAddr::from(([198, 51, 100, 1], 10_000 + id as u16));
+                let device = crate::protocol::DeviceKey::Id(id.into());
+                let session = crate::protocol::Session::new(id, address, password, device, 1, "salt", false, std::sync::Arc::new(AtomicBool::new(false)), 0);
+                session.follows.store(follows, Ordering::Release);
+                *crate::lock_unpoison(&session.tunnel_ip) = Some([10, 66, 67, 3]);
+                other.sessions.insert(id, session);
+            }
+            let body = serde_json::json!({ "import_clients": true, "import_settings": with_settings, "config": whole });
+            let request = Json(serde_json::from_value(body).unwrap());
+            let response = super::api_import_post(State(super::WebState { app: other.clone() }), request).await;
+            assert_eq!(response.status(), axum::http::StatusCode::OK);
+            let mut still: Vec<u64> = other.sessions.iter().map(|session| session.id).collect();
+            still.sort();
+            assert_eq!(still, on);
+            assert_eq!(other.db.read().await.client_set.streams, None);
+            let _ = std::fs::remove_dir_all(&other.config_dir);
+        }
+        let _ = std::fs::remove_dir_all(&app.config_dir);
     }
 
     #[test]
@@ -14539,17 +15723,18 @@ pub(crate) mod tests {
         assert_eq!(
             panel,
             set(&[
+                "/api/backup",
+                "/api/call-links",
+                "/api/call-links/check",
                 "/api/clients",
                 "/api/clients/{}",
                 "/api/clients/{}/toggle",
                 "/api/clients/{}/unbind",
                 "/api/dion-account",
-                "/api/export",
                 "/api/groups",
                 "/api/groups/{}",
                 "/api/groups/{}/admin-link",
                 "/api/groups/{}/admin-link/regenerate",
-                "/api/import",
                 "/api/local-proxy",
                 "/api/local-proxy/activate/{}",
                 "/api/local-proxy/deactivate",
@@ -14561,10 +15746,14 @@ pub(crate) mod tests {
                 "/api/notices",
                 "/api/notices/{}",
                 "/api/reboot",
+                "/api/restore/add",
+                "/api/restore/apply",
+                "/api/restore/check",
                 "/api/routing-rules",
                 "/api/routing-rules/{}",
                 "/api/settings",
                 "/api/settings/link-title-preview",
+                "/api/settings/net-dns-look",
                 "/api/stats",
                 "/api/template-domains",
                 "/api/third-party",
@@ -14641,8 +15830,9 @@ pub(crate) mod tests {
         }
         assert!(include_str!("../NOTICE").contains("amurcanov") && include_str!("../LICENSE").contains("PolyForm Noncommercial"));
         // NOTICE's title line is said in the panel's words (the operator, 2026-12-15: «Remove the line csqtt, SanityProtocol'
-        // fork. Instead put "сборка SanityProtocol"»)
-        assert!(include_str!("../NOTICE").starts_with("CSQTT, SanityProtocol's fork\n"));
+        // fork. Instead put "сборка SanityProtocol"»); the line reads «build» since the repository stopped being a fork
+        // (the operator, 2026-12-18, csqtt 2.6.1 item 5)
+        assert!(include_str!("../NOTICE").starts_with("CSQTT, SanityProtocol's build\n"));
         assert!(PANEL_HTML.contains("const notice = 'сборка SanityProtocol\\n\\n' + text('licenceNotice').replace(/^[^\\n]*\\n/, '');"));
         assert!(!GROUP_ADMIN_HTML.contains("about-card") && !GROUP_ADMIN_HTML.contains("licenceDlg"));
     }
@@ -14739,7 +15929,7 @@ pub(crate) mod tests {
             // an id is asked for by getElementById itself, through the helpers that take one, and by a segmented
             // control naming the select it sets
             let mut asked = 0;
-            for call in ["getElementById(", "show(", "togglePasswordReveal(", "nameNoLimit("] {
+            for call in ["getElementById(", "show(", "togglePasswordReveal(", "limitValue(", "setLimit(", "iceLine("] {
                 let mut rest = page;
                 while let Some(at) = rest.find(call) {
                     rest = &rest[at + call.len()..];
@@ -14796,6 +15986,18 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_backups_password_is_kept_by_the_browser_under_a_name_of_its_own() {
+        // a password manager takes the text field nearest before a password, in its form, for the login: outside a form that
+        // was the links' title on another page of the panel
+        for id in ["backupPass", "restorePass"] {
+            let field = PANEL_HTML.find(&format!("<input id=\"{id}\"")).unwrap();
+            let form = &PANEL_HTML[PANEL_HTML[..field].rfind("<form ").unwrap()..field];
+            assert!(!form.contains("</form>"), "{id} stands in no form");
+            assert!(form.contains("autocomplete=\"username\" value=\"Файл копии csqttPanel\" readonly hidden"), "{id}: {form}");
+        }
+    }
+
+    #[test]
     fn every_action_of_the_pages_is_still_on_them() {
         // What the owner and a group's admin can do, by the function each button, field and switch calls. A button
         // dropped in a redrawing leaves its function in the script and every other test green: this list does not.
@@ -14803,16 +16005,22 @@ pub(crate) mod tests {
             handler_names(PANEL_HTML),
             set(&[
                 "activateProxy",
+                "addRestore",
+                "applyHubDeviceLimitDirect",
                 "applyHubVkHashesDirect",
                 "applyHubVkTokenDirect",
                 "applyHubWorkersDirect",
+                "askUnbind",
                 "autoSaveHubVkHashes",
                 "changeUpdateInterval",
+                "checkRestore",
+                "checkVkLinks",
+                "renderVkLinkMake",
                 "clearGroupSearch",
                 "clearHubSearch",
                 "clearLogs",
                 "clearMainSearch",
-                "confirmIceLock",
+                "clientSetChanged",
                 "copyClientSubLink",
                 "copyGroupAdminLink",
                 "copyGroupSubLink",
@@ -14832,73 +16040,83 @@ pub(crate) mod tests {
                 "deleteGroupAdminLink",
                 "deleteProxy",
                 "executeDelete",
-                "executeExportCopy",
-                "executeExportDownload",
-                "executeImportFromClipboard",
                 "executeReboot",
                 "executeToggle",
                 "filterTemplateDomains",
                 "handleGroupSearch",
                 "handleHubClientCbChange",
                 "handleHubSearch",
-                "handleImportFile",
                 "filterThirdParty",
                 "handleMainSearch",
                 "insertLinkTitleToken",
+                "limitValue",
                 "linkTitleChanged",
+                "listRestore",
                 "logout",
-                "nameNoLimit",
+                "makeCallLink",
+                "nameEmptyLimits",
                 "noticeGroupHint",
                 "noticeTextChanged",
                 "noticeToChanged",
                 "onRuleDomainsModeChange",
                 "onRuleModeChange",
                 "openApiDocsDlg",
+                "openBackupDlg",
                 "openEditClientDlgByPassword",
                 "openEditRoutingRuleDlg",
                 "openGroupDlg",
                 "openIceLockDlg",
                 "openLicenceDlg",
-                "openImportExportDlg",
                 "openLinksAndTokensDlg",
                 "openNewClientDlg",
                 "openNewGroupDlg",
+                "openOwnerSwitchDlg",
                 "openProfileDlg",
                 "openQrModalForActiveClient",
                 "openQrModalForClient",
+                "openRestoreDlg",
                 "openRoutingRulesDlg",
                 "openTemplateDomainsDlg",
                 "openThirdPartyDlg",
+                "pickRestore",
                 "promptBatchAction",
                 "removeDionAccount",
+                "removeTeamsLink",
+                "renderBackupDlg",
                 "renderNoticePick",
                 "removeVkAccount",
                 "saveAutoRestartInterval",
+                "saveBackup",
                 "saveClientChanges",
+                "saveClientSet",
                 "saveDionAccount",
                 "saveDnsSettings",
                 "saveGroupSettings",
                 "saveLinkTitle",
                 "saveMainPassword",
+                "saveNetDns",
                 "saveNoticeEdit",
                 "saveProfileDlg",
                 "saveProv",
                 "saveRoutingRule",
+                "saveServerDeviceLimit",
                 "saveVkAccount",
                 "saveVkCalls",
                 "selectAllRuleTargets",
                 "sendNotice",
+                "serverDeviceLimitChanged",
                 "switchApiDocsTab",
-                "switchImportExportTab",
                 "switchTab",
+                "takeRestoreFile",
                 "toggleGroupInlineEdit",
                 "toggleIceSwitch",
                 "toggleLoggingActive",
+                "toggleOwnerSwitch",
                 "togglePasswordReveal",
                 "toggleRuleTargetItem",
                 "toggleSelectAllHubClients",
                 "toggleTheme",
-                "workersValue",
+                "undoRestore",
             ])
         );
         assert_eq!(
@@ -14907,6 +16125,7 @@ pub(crate) mod tests {
                 "applyHubVkHashesDirect",
                 "applyHubVkTokenDirect",
                 "applyHubWorkersDirect",
+                "askUnbind",
                 "autoSaveHubVkHashes",
                 "clearHubSearch",
                 "copyClientSubLink",
@@ -15035,23 +16254,68 @@ pub(crate) mod tests {
             ("hubWorkersInput", "без своего ограничения"),
         ] {
             let tag = field(PANEL_HTML, id).unwrap_or_else(|| panic!("{id}"));
-            assert!(tag.contains("oninput=\"workersValue(this.id)\""), "{id}");
+            assert!(tag.contains("oninput=\"limitValue(this.id)\""), "{id}");
             assert!(tag.contains(&format!("placeholder=\"{empty}\"")), "{id}");
+        }
+        // card p3-controls-panel: «Подключений одновременно» the same way, from 1; the server's number and a fixed count of the
+        // client settings are never empty
+        for (id, min, tail) in [
+            ("new_device_limit", 1, "placeholder=\"как у сервера: 3\" oninput=\"limitValue(this.id)\""),
+            ("edit_device_limit", 1, "placeholder=\"как у сервера: 3\" oninput=\"limitValue(this.id)\""),
+            ("group_device_limit", 1, "placeholder=\"как у сервера: 3\" oninput=\"limitValue(this.id)\""),
+            ("hubDeviceLimitInput", 1, "placeholder=\"без своего числа\" oninput=\"limitValue(this.id)\""),
+            ("server_device_limit", 1, "required oninput=\"serverDeviceLimitChanged()\""),
+            ("setStreamsCount", 3, "required aria-label=\"Число потоков\" oninput=\"clientSetChanged()\""),
+        ] {
+            let tag = format!("<input type=\"number\" id=\"{id}\" min=\"{min}\" max=\"100\" step=\"1\" inputmode=\"numeric\" {tail}");
+            assert!(PANEL_HTML.contains(&tag), "{id}");
         }
         assert!(field(GROUP_ADMIN_HTML, "hubWorkersInput").unwrap().contains("placeholder=\"как у группы\""));
         for page in [PANEL_HTML, GROUP_ADMIN_HTML] {
             assert!(!page.contains("workers-select"), "no select is left");
-            assert!(page.contains("function workersValue(id) {"));
-            assert!(page.contains("(n === 0 || (n >= 3 && n <= 100))"));
-            assert!(page.contains("`3–100, пусто — ${esc(input.placeholder)}`"));
-            for id in ["new_workers", "edit_workers", "group_workers", "hubWorkersInput"] {
+            for id in ["new_workers", "edit_workers", "group_workers", "hubWorkersInput", "new_device_limit", "edit_device_limit", "group_device_limit", "hubDeviceLimitInput", "server_device_limit"] {
                 for read in [format!("getElementById('{id}')?.value"), format!("getElementById('{id}').value")] {
                     assert!(!page.contains(&read), "{id} is read past the check");
                 }
             }
         }
+        assert!(GROUP_ADMIN_HTML.contains("(n === 0 || (n >= 3 && n <= 100))"));
+        assert!(GROUP_ADMIN_HTML.contains("`3–100, пусто — ${esc(input.placeholder)}`"));
+        assert!(PANEL_HTML.contains("(n === 0 ? !input.required : n >= min && n <= 100)"));
+        assert!(PANEL_HTML.contains("`${min}–100` + (input.required ? '' : `, пусто — ${esc(input.placeholder)}`)"));
         // a key of a group says the group's limit in its empty field
-        assert!(PANEL_HTML.contains("placeholder = inGroup ? 'как у группы' : 'без ограничения'"));
+        assert!(PANEL_HTML.contains("placeholder = groupId ? 'как у группы' : 'без ограничения'"));
+    }
+
+    /// Card p3-controls-panel: a dialog that stored the number in force would make it the key's own, and the group's and the
+    /// server's would reach nobody (card p3-limits-server); «Отвязать» goes by the one word that says it was done.
+    #[test]
+    fn the_dialogs_show_and_send_a_keys_own_number_and_one_exact_unbind() {
+        let body = |page: &'static str, name: &str| {
+            page.split(&format!("function {name}(")).nth(1).unwrap().split("\n        }\n").next().unwrap().to_owned()
+        };
+        assert!(body(PANEL_HTML, "openEditClientDlg").contains("setLimit('edit_device_limit', c.device_limit_own);"));
+        assert!(body(PANEL_HTML, "openNewClientDlg").contains("setLimit('new_device_limit', 0);"));
+        for (name, field) in [("createClient", "new_device_limit"), ("saveClientChanges", "edit_device_limit")] {
+            let body = body(PANEL_HTML, name);
+            assert!(body.contains(&format!("limitValue('{field}')")) && body.contains("device_limit: deviceLimit"), "{name}");
+        }
+        assert!(!PANEL_HTML.contains("device_limit').value"));
+        assert!(body(PANEL_HTML, "saveRoutingRule").contains("forced: document.getElementById('ruleForced').checked"));
+        for page in [PANEL_HTML, GROUP_ADMIN_HTML] {
+            let unbind = body(page, "unbindDevice");
+            assert!(unbind.contains("JSON.stringify({ device: bound.device, bound_at: bound.bound_at })") && unbind.contains(".unbound"));
+            assert!(body(page, "askUnbind").contains("10 минут не сможет подключиться"));
+        }
+        // the server gives the client settings in an order of its own: a comparison of texts would take them for edited, and save
+        // the old ones over what an import has just brought
+        assert!(!PANEL_HTML.contains("JSON.stringify(savedClientSet)") && !PANEL_HTML.contains("JSON.stringify(typedClientSet())"));
+        // a switch waits for the settings: before them it cannot name who would be cut off
+        for id in ["strictAppsToggle", "bindDevicesToggle"] {
+            assert!(PANEL_HTML.contains(&format!("id=\"{id}\" disabled onchange=")), "{id}");
+        }
+        // the group's owner sees the number and has no field for it
+        assert!(GROUP_ADMIN_HTML.contains("id=\"editDeviceLimit\"") && !GROUP_ADMIN_HTML.contains("device_limit:"));
     }
 
     #[test]
@@ -15224,6 +16488,231 @@ pub(crate) mod tests {
         let _ = std::fs::remove_dir_all(&app.config_dir);
     }
 
+    /// Card p3-limits-server: the connections number through the API — a key's own, its group's, the server's — and through
+    /// an export and an import, a version 1 file's 3 being no key's own number.
+    #[tokio::test]
+    async fn the_connections_number_through_the_api_and_an_export() {
+        use axum::extract::{Path, State};
+        use axum::{Json, response::IntoResponse};
+        let app = router_app("");
+        let state = || super::WebState { app: app.clone() };
+        let (ok, bad) = (axum::http::StatusCode::OK, axum::http::StatusCode::BAD_REQUEST);
+        async fn body(response: axum::response::Response) -> serde_json::Value {
+            serde_json::from_slice(&axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap()).unwrap()
+        }
+        fn read<T: serde::de::DeserializeOwned>(value: serde_json::Value) -> Json<T> {
+            Json(serde_json::from_value(value).unwrap())
+        }
+        let settings = |limit: u32| super::settings_post(State(state()), read(serde_json::json!({ "device_limit": limit })));
+        let group = |limit: u32| {
+            super::groups_update(State(state()), Path("g1".to_owned()), read(serde_json::json!({ "device_limit": limit })))
+        };
+        let key = |password: &str, limit: Option<u32>| {
+            let mut value = serde_json::json!({"name": password, "days": 0, "password": password, "group_id": "g1"});
+            if let Some(limit) = limit {
+                value["device_limit"] = limit.into();
+            }
+            value
+        };
+        let create = |password: &'static str, limit| {
+            super::clients_create(State(state()), axum::http::HeaderMap::new(), read(key(password, limit)))
+        };
+        let update = |password: &'static str, limit| {
+            super::client_update(State(state()), Path(password.to_owned()), read(key(password, limit)))
+        };
+        // the number in force and the key's own, as the lists give them
+        let shown = || async {
+            let db = app.db.read().await;
+            ["with-own-number-1", "with-none-of-its-1"].map(|password| {
+                let info = super::entry_client_info(&db, "203.0.113.5", 46000, 0, password, &db.passwords[password]);
+                (info.device_limit.unwrap(), info.device_limit_own)
+            })
+        };
+        assert_eq!(create("with-own-number-1", Some(3)).await.status(), ok);
+        assert_eq!(create("with-none-of-its-1", None).await.status(), ok);
+        assert_eq!(shown().await, [(3, Some(3)), (3, None)]);
+        assert_eq!(settings(8).await.status(), ok);
+        assert_eq!(shown().await, [(3, Some(3)), (8, None)]);
+        assert_eq!(group(5).await.status(), ok);
+        assert_eq!(shown().await, [(3, Some(3)), (5, None)]);
+        let data = body(super::group_admin_data_get(State(state()), Path("group-admin".to_owned())).await.into_response()).await;
+        let numbers: BTreeSet<u64> = data["clients"].as_array().unwrap().iter().map(|c| c["device_limit"].as_u64().unwrap()).collect();
+        assert_eq!(numbers, BTreeSet::from([3, 5]), "the group's owner sees the number in force");
+        // absent keeps a key's own, 0 clears it; the group's 0 leaves the server's; out of range is refused, the server's 0 too
+        assert_eq!(update("with-own-number-1", None).await.status(), ok);
+        assert_eq!(shown().await[0], (3, Some(3)));
+        assert_eq!(update("with-own-number-1", Some(0)).await.status(), ok);
+        assert_eq!(shown().await[0], (5, None));
+        assert_eq!(group(0).await.status(), ok);
+        assert_eq!(shown().await, [(8, None), (8, None)]);
+        for response in [settings(0).await, settings(101).await, group(101).await, update("with-own-number-1", Some(101)).await] {
+            assert_eq!(response.status(), bad);
+        }
+        assert_eq!(body(super::settings_get(State(state())).await.into_response()).await["device_limit"], 8);
+
+        // an export and an import on another server: a 3 of a key's own stays one, also where the file has no server's number
+        assert_eq!(update("with-own-number-1", Some(3)).await.status(), ok);
+        let exported = body(super::api_export_get(State(state())).await.into_response()).await;
+        assert_eq!((&exported["version"], &exported["device_limit"]), (&2.into(), &8.into()));
+        let mut no_number = exported.clone();
+        no_number.as_object_mut().unwrap().remove("device_limit");
+        let mut version_1 = no_number.clone();
+        version_1["version"] = 1.into();
+        for (file, own, servers) in [(exported, Some(3), Some(8)), (no_number, Some(3), None), (version_1, None, None)] {
+            let other = router_app("");
+            let response = super::api_import_post(State(super::WebState { app: other.clone() }), read(serde_json::json!({ "config": file }))).await;
+            assert_eq!(response.status(), ok);
+            let db = other.db.read().await;
+            assert_eq!((db.passwords["with-own-number-1"].device_limit, db.device_limit), (own, servers));
+            let _ = std::fs::remove_dir_all(&other.config_dir);
+        }
+        let _ = std::fs::remove_dir_all(&app.config_dir);
+    }
+
+    /// Card p3-controls-server: the two switches, the client settings, the forced mark and an exact unbind through the API.
+    #[tokio::test]
+    async fn the_owners_controls_through_the_api() {
+        use axum::extract::{Path, State};
+        use axum::{Json, response::IntoResponse};
+        let app = router_app("");
+        let state = || super::WebState { app: app.clone() };
+        let (ok, bad) = (axum::http::StatusCode::OK, axum::http::StatusCode::BAD_REQUEST);
+        async fn body(response: axum::response::Response) -> serde_json::Value {
+            serde_json::from_slice(&axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap()).unwrap()
+        }
+        fn read<T: serde::de::DeserializeOwned>(value: serde_json::Value) -> Json<T> {
+            Json(serde_json::from_value(value).unwrap())
+        }
+        let settings = |value: serde_json::Value| super::settings_post(State(state()), read(value));
+        let shown = || async { body(super::settings_get(State(state())).await.into_response()).await };
+        let now = crate::model::now();
+        {
+            let mut db = app.db.write().await;
+            db.vk_calls = crate::model::VK_CALLS_SERVER.into();
+            db.words_since = 5;
+            for (password, name, no_word_at, no_id_at) in [
+                ("alice-password-1", "Алиса", Some(now - 60), None),
+                ("bob-password-001", "Боб", Some(now - 30), Some(now - 30)),
+                ("carol-password-1", "Карина", Some(now - 8 * 86_400), None),
+            ] {
+                let entry = crate::model::PasswordEntry {
+                    name: name.into(),
+                    group_id: "g1".into(),
+                    ip: "10.66.67.3".into(),
+                    device_limit: Some(1),
+                    no_word_at,
+                    no_id_at,
+                    ..Default::default()
+                };
+                db.passwords.insert(password.into(), entry);
+            }
+        }
+        let first = shown().await;
+        assert_eq!(first["strict_apps"], serde_json::json!({"on": false, "since": 5, "keys": [{"name": "Боб", "at": now - 30}, {"name": "Алиса", "at": now - 60}]}));
+        assert_eq!(first["bind_devices"], serde_json::json!({"on": false, "since": 5, "keys": [{"name": "Боб", "at": now - 30}]}));
+        assert_eq!(first["client_set"], serde_json::json!({}));
+        let key = || async {
+            let db = app.db.read().await;
+            super::entry_client_info(&db, "203.0.113.5", 46000, 0, "alice-password-1", &db.passwords["alice-password-1"])
+        };
+        assert!(key().await.link_plain.is_some());
+        assert!(serde_json::to_value(key().await).unwrap().get("bound_devices").is_none(), "nothing new while it is off");
+
+        assert_eq!(settings(serde_json::json!({"client_set": {"streams": 2}})).await.status(), bad);
+        assert_eq!(settings(serde_json::json!({"client_set": {"streams": 101}})).await.status(), bad);
+        let set = serde_json::json!({"prov": true, "streams": 3, "lan": false});
+        // three phones on: one came without the word, one with it, and the owner's own
+        let phone = |id: u64, password: &str, device: u128, follows: bool| {
+            use std::sync::atomic::{AtomicBool, Ordering};
+            let (address, device) = (std::net::SocketAddr::from(([198, 51, 100, 1], 10_000 + id as u16)), crate::protocol::DeviceKey::Id(device));
+            let session = crate::protocol::Session::new(id, address, password, device, 1, "salt", false, std::sync::Arc::new(AtomicBool::new(false)), 0);
+            session.follows.store(follows, Ordering::Release);
+            *crate::lock_unpoison(&session.tunnel_ip) = Some([10, 66, 67, 3]);
+            app.sessions.insert(id, session);
+        };
+        let on = || {
+            let mut ids: Vec<u64> = app.sessions.iter().map(|session| session.id).collect();
+            ids.sort();
+            ids
+        };
+        phone(1, "bob-password-001", 0xb, false);
+        phone(2, "alice-password-1", 0xa, true);
+        phone(3, "owner-main-password", 0xc, false);
+        assert_eq!(settings(serde_json::json!({"client_set": set, "strict_apps": true, "bind_devices": true})).await.status(), ok);
+        assert_eq!(on(), [2, 3], "the switch ends what came without the word, but not the owner's own");
+        assert_eq!(shown().await["net_dns"]["on"], true, "on by itself");
+        assert_eq!(settings(serde_json::json!({"net_dns": false})).await.status(), ok);
+        // a save of something else keeps all four
+        assert_eq!(settings(serde_json::json!({"device_limit": 2})).await.status(), ok);
+        let now_shown = shown().await;
+        assert_eq!(now_shown["net_dns"]["on"], false);
+        assert_eq!(
+            (&now_shown["strict_apps"]["on"], &now_shown["bind_devices"]["on"], &now_shown["client_set"]),
+            (&true.into(), &true.into(), &set)
+        );
+        assert!(key().await.link_plain.is_none(), "no link is offered for an app that would be refused");
+
+        app.db.write().await.bind_device("alice-password-1", 0xa, true, 1_000);
+        let named = "0000000000000000000000000000000a";
+        assert_eq!(
+            serde_json::to_value(key().await).unwrap()["bound_devices"],
+            serde_json::json!([{"device": named, "bound_at": 1_000, "last_at": 1_000}])
+        );
+        let unbind = |value: Option<serde_json::Value>| {
+            let sent = value.map(|value| value.to_string()).unwrap_or_default();
+            super::client_unbind(State(state()), Path("alice-password-1".to_owned()), sent.into())
+        };
+        let unbind_raw = |sent: &'static str| super::client_unbind(State(state()), Path("alice-password-1".to_owned()), sent.into());
+        // the old call, with no body, ends the key's sessions and unbinds nothing
+        assert_eq!(unbind(None).await.status(), ok);
+        assert_eq!(on(), [3]);
+        phone(4, "alice-password-1", 0xa, true);
+        phone(5, "alice-password-1", 0xd, true);
+        assert_eq!(app.db.read().await.passwords["alice-password-1"].bound.len(), 1);
+        for wrong in [serde_json::json!({"bound_at": 1_000}), serde_json::json!({"device": "a", "bound_at": 1_000}), serde_json::json!({"device": named})] {
+            assert_eq!(unbind(Some(wrong)).await.status(), bad);
+        }
+        let exact = || Some(serde_json::json!({"device": named, "bound_at": 1_000}));
+        assert_eq!(body(unbind(Some(serde_json::json!({"device": named, "bound_at": 999}))).await).await["unbound"], false);
+        assert_eq!(on(), [3, 4, 5]);
+        assert_eq!(body(unbind(exact()).await).await["unbound"], true);
+        assert_eq!(on(), [3, 5], "that device is cut, no other of the key");
+        assert_eq!(body(unbind(exact()).await).await["unbound"], false, "a second time it does nothing");
+        assert!(app.db.read().await.passwords["alice-password-1"].bound.is_empty());
+        assert_eq!(unbind(Some(serde_json::json!({"anything": 1}))).await.status(), ok, "a body that names nothing: the old call");
+        assert_eq!(on(), [3]);
+        assert_eq!(unbind_raw("{\"device\": \"00").await.status(), ok, "nor does a body that is no JSON: the old call, which reads none");
+
+        // the group's admin: their own group's keys only
+        app.db.write().await.bind_device("bob-password-001", 0xb, true, 2_000);
+        app.db.write().await.passwords.get_mut("carol-password-1").unwrap().group_id.clear();
+        let by_admin = |password: &'static str| {
+            let sent = serde_json::json!({"device": "0000000000000000000000000000000b", "bound_at": 2_000}).to_string();
+            super::group_admin_client_unbind(State(state()), Path(("group-admin".to_owned(), password.to_owned())), sent.into())
+        };
+        assert_eq!(by_admin("carol-password-1").await.status(), axum::http::StatusCode::FORBIDDEN);
+        assert_eq!(body(by_admin("bob-password-001").await).await["unbound"], true);
+
+        // a forced rule: with something in it, and kept by a save that does not name the mark (today's dialog)
+        let rule = |mut value: serde_json::Value| {
+            value["name"] = "Правило".into();
+            value
+        };
+        let create = |value| super::routing_rules_create(State(state()), read(rule(value)));
+        assert_eq!(create(serde_json::json!({"forced": true})).await.status(), bad);
+        assert_eq!(create(serde_json::json!({"forced": true, "direct_domains": ["ya.ru"]})).await.status(), ok);
+        let id = app.db.read().await.routing_rules.keys().next().unwrap().clone();
+        let update = |value| super::routing_rules_update(State(state()), Path(id.clone()), read(rule(value)));
+        assert_eq!(update(serde_json::json!({"direct_domains": ["vk.com"]})).await.status(), ok);
+        assert!(app.db.read().await.routing_rules[&id].forced);
+        assert_eq!(update(serde_json::json!({"direct_domains": []})).await.status(), bad, "nothing left to force");
+        assert_eq!(update(serde_json::json!({"direct_domains": [], "forced": false})).await.status(), ok);
+        assert!(!app.db.read().await.routing_rules[&id].forced);
+        // the store holds the rule's last mark, not its first (the save waits for the writer)
+        assert!(!crate::model::load_database(&app.config_dir).unwrap().routing_rules[&id].forced);
+        let _ = std::fs::remove_dir_all(&app.config_dir);
+    }
+
     /// An App as `main` makes one, its store in a fresh directory: the panel's path `secret`, the owner's link page at
     /// `/owner-sub/sub`, a group's at `/group-sub/sub-group` and its admin page at `/group-admin/admin`.
     pub(crate) fn router_app(secret: &str) -> std::sync::Arc<crate::App> {
@@ -15271,6 +16760,7 @@ pub(crate) mod tests {
             web_sessions: dashmap::DashMap::new(),
             login_limits: dashmap::DashMap::new(),
             web_auth_admission: std::sync::Mutex::new(()),
+            ended_traffic: Default::default(),
             bytes_from_client: std::sync::Arc::new(AtomicU64::new(0)),
             bytes_to_client: std::sync::Arc::new(AtomicU64::new(0)),
             total_connections: AtomicU64::new(0),
@@ -15295,9 +16785,9 @@ pub(crate) mod tests {
             memory_trim_last_unix: AtomicU64::new(0),
             auto_restart_interval_tx,
             restart_pending: AtomicBool::new(false),
+            networks: Default::default(),
             dataplane: std::sync::OnceLock::new(),
             vk: crate::vk_server::VkServer::new(dir.clone(), Box::new(crate::vk_http::Https::new(&dir))),
-            notice_send: tokio::sync::Mutex::new(()),
         })
     }
 
@@ -15313,6 +16803,138 @@ pub(crate) mod tests {
         let (status, headers) = (response.status(), response.headers().clone());
         let body = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
         (status, headers, body.to_vec())
+    }
+
+    /// Card p3-panel-rule-size: a rule and a copy of the store have limits of their own, after the login check; every other
+    /// route keeps the 16 KB. Whatever the panel exports it loads again, and a refused file changes nothing.
+    #[tokio::test]
+    async fn a_whole_rule_and_the_panels_own_copy_fit_and_nothing_else_grows() {
+        use super::{EXPORT_LIMIT_BYTES, IMPORT_BODY_LIMIT_BYTES, RULE_BODY_LIMIT_BYTES, WEB_BODY_LIMIT_BYTES};
+        use axum::{body::Body, http::StatusCode};
+        use tower_service::Service;
+        let ask = async |app: &std::sync::Arc<crate::App>, method: &str, path: &str, login: bool, body: Body| {
+            let from = axum::extract::ConnectInfo(std::net::SocketAddr::from(([203, 0, 113, 9], 50_000)));
+            let mut request = axum::http::Request::builder().method(method).uri(path).header("content-type", "application/json").extension(from);
+            if login {
+                request = request.header("x-api-key", "owner-main-password");
+            }
+            let response = super::web_router(app).call(request.body(body).unwrap()).await.unwrap();
+            let (status, stealth) = (response.status(), response.headers().contains_key(super::STEALTH_ABORT_HEADER));
+            let text = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
+            (status, String::from_utf8(text.to_vec()).unwrap(), stealth)
+        };
+        let store = async |app: &std::sync::Arc<crate::App>| serde_json::to_string(&*app.db.read().await).unwrap();
+        let app = router_app("");
+
+        // the longest rule the server keeps, every list full of the longest names
+        let name = |i: usize, dot: &str, len: usize| format!("{}{dot}n{i:04}", "a".repeat(len - 5 - dot.len()));
+        let list = |dot: &str, len: usize| (0..crate::model::ROUTING_LIST_MAX).map(|i| name(i, dot, len)).collect::<Vec<_>>();
+        let ips: Vec<String> = (0..crate::model::ROUTING_LIST_MAX).map(|i| format!("100.100.{}.{}-200.200.200.200", 100 + i / 256, i % 256)).collect();
+        let longest = serde_json::json!({ "name": "r", "packages": list(".", 255), "domains": list(".", 254), "ips": ips, "forced": true }).to_string();
+        assert!((2_200_000..RULE_BODY_LIMIT_BYTES).contains(&longest.len()), "{}", longest.len());
+        let (status, text, _) = ask(&app, "POST", "/api/routing-rules", true, longest.clone().into()).await;
+        assert_eq!(status, StatusCode::OK, "{}", &text[..text.len().min(200)]);
+        let id = serde_json::from_str::<serde_json::Value>(&text).unwrap()["id"].as_str().unwrap().to_owned();
+        let rule = format!("/api/routing-rules/{id}");
+        assert_eq!(ask(&app, "PUT", &rule, true, longest.into()).await.0, StatusCode::OK);
+        assert_eq!(app.db.read().await.routing_rules[&id].direct_domains.len(), crate::model::ROUTING_LIST_MAX);
+
+        // over its limit: the owner's own language, and the store as it was
+        let filler = |bytes: usize| Body::from(format!("{{\"name\":\"{}\"}}", "x".repeat(bytes)));
+        let before = store(&app).await;
+        for (method, path, limit, words) in [
+            ("POST", "/api/routing-rules", RULE_BODY_LIMIT_BYTES, super::RULE_TOO_BIG),
+            ("PUT", rule.as_str(), RULE_BODY_LIMIT_BYTES, super::RULE_TOO_BIG),
+            ("POST", "/api/import", IMPORT_BODY_LIMIT_BYTES, super::IMPORT_TOO_BIG),
+        ] {
+            assert_eq!(ask(&app, method, path, true, filler(limit)).await, (StatusCode::PAYLOAD_TOO_LARGE, words.to_owned(), false));
+        }
+        // every other route as before
+        for path in ["/api/groups", "/api/clients", "/api/settings", "/api/notices", "/api/login"] {
+            assert_eq!(ask(&app, "POST", path, true, filler(WEB_BODY_LIMIT_BYTES)).await.0, StatusCode::PAYLOAD_TOO_LARGE, "{path}");
+        }
+        // nobody's body is read before the login check
+        for (method, path) in [("POST", "/api/routing-rules"), ("PUT", rule.as_str()), ("POST", "/api/import")] {
+            let unread = Body::from_stream(tokio_util::io::ReaderStream::new(NeverRead));
+            assert!(ask(&app, method, path, false, unread).await.2, "{method} {path}");
+        }
+        // a file cut short, and one that waits, unread, while another is loading
+        let half = Body::from(r#"{"import_clients":true,"config":{"version":2,"exported_at":1,"clients":[{"password":"half-a-file-1","na"#);
+        assert_eq!(ask(&app, "POST", "/api/import", true, half).await.0, StatusCode::BAD_REQUEST);
+        {
+            let _one = super::IMPORTING.lock().await;
+            let unread = Body::from_stream(tokio_util::io::ReaderStream::new(NeverRead));
+            let waits = tokio::time::timeout(std::time::Duration::from_millis(200), ask(&app, "POST", "/api/import", true, unread)).await;
+            assert!(waits.is_err(), "{waits:?}");
+        }
+        assert_eq!(store(&app).await, before);
+
+        // the largest copy the panel gives out, to the last bytes, is loaded whole by a new server as the page sends it
+        {
+            let mut db = app.db.write().await;
+            for i in 0..248 {
+                let key = crate::model::PasswordEntry { name: format!("Телефон {i}"), sub_uuid: format!("sub-{i}"), ..Default::default() };
+                db.passwords.insert(format!("a-key-of-the-copy-{i:03}"), key);
+            }
+            let mut more = db.routing_rules[&id].clone();
+            for i in 0..2 {
+                more.id = format!("rule_more{i}");
+                db.routing_rules.insert(more.id.clone(), more.clone());
+            }
+        }
+        let size = ask(&app, "GET", "/api/export", true, Body::empty()).await.1.len();
+        let fill = crate::model::RoutingRule { id: "rule_fill".into(), direct_domains: vec![String::new()], ..Default::default() };
+        app.db.write().await.routing_rules.insert("rule_fill".into(), fill);
+        let with_rule = ask(&app, "GET", "/api/export", true, Body::empty()).await.1.len();
+        assert!(size < with_rule && with_rule < EXPORT_LIMIT_BYTES);
+        let to_the_brim = "x".repeat(EXPORT_LIMIT_BYTES - with_rule);
+        app.db.write().await.routing_rules.get_mut("rule_fill").unwrap().direct_domains = vec![to_the_brim.clone()];
+        let (status, copy, _) = ask(&app, "GET", "/api/export", true, Body::empty()).await;
+        assert_eq!((status, copy.len()), (StatusCode::OK, EXPORT_LIMIT_BYTES));
+        let other = router_app("");
+        let sent = format!("{{\"import_clients\":true,\"import_settings\":true,\"config\":{copy}}}");
+        let (status, text, _) = ask(&other, "POST", "/api/import", true, sent.into()).await;
+        assert_eq!(status, StatusCode::OK, "{text}");
+        assert!(text.contains("\"added_clients\":248"), "{text}");
+        assert_eq!(serde_json::to_string(&other.db.read().await.routing_rules).unwrap(), serde_json::to_string(&app.db.read().await.routing_rules).unwrap());
+        // one byte more is not given out: it could not be loaded
+        app.db.write().await.routing_rules.get_mut("rule_fill").unwrap().direct_domains = vec![to_the_brim + "x"];
+        let refused = ask(&app, "GET", "/api/export", true, Body::empty()).await;
+        assert_eq!(refused, (StatusCode::CONFLICT, super::EXPORT_TOO_BIG.to_owned(), false));
+
+        // a term a group's admin mistyped is ten years at most, as one the owner types: with 15 digits the page could not write it back
+        let mistyped = r#"{"name":"Срок","days":999999999999999}"#;
+        assert_eq!(ask(&other, "POST", "/group-admin/api/clients", false, mistyped.into()).await.0, StatusCode::OK);
+        let term = other.db.read().await.passwords.values().find(|key| key.name == "Срок").unwrap().expires_at - crate::model::now();
+        assert!((3649 * 86400..=3650 * 86400).contains(&term), "{term}");
+
+        // the page holds a body to the same numbers before it sends it
+        let numbers = format!("const RULE_BODY_LIMIT = {RULE_BODY_LIMIT_BYTES};");
+        let copies = format!("const BACKUP_FILE_LIMIT = {};", super::backup::FILE_LIMIT_BYTES);
+        assert!(PANEL_HTML.contains(&copies) && PANEL_HTML.contains(super::backup::TOO_BIG));
+        assert!(PANEL_HTML.contains(&numbers) && PANEL_HTML.contains(super::RULE_TOO_BIG));
+        for app in [app, other] {
+            let _ = std::fs::remove_dir_all(&app.config_dir);
+        }
+    }
+
+    /// A file that stops on its way does not hold the next one's turn for ever.
+    #[tokio::test(start_paused = true)]
+    async fn an_import_that_stops_coming_ends_in_two_minutes() {
+        let (_never_written, stalled) = tokio::io::duplex(16);
+        let body = axum::body::Body::from_stream(tokio_util::io::ReaderStream::new(stalled));
+        let request = axum::http::Request::builder().header("content-type", "application/json").body(body).unwrap();
+        let begun = tokio::time::Instant::now();
+        let ended = super::read_big_json::<serde_json::Value>(request, "").await.map(|_| ()).unwrap_err();
+        assert_eq!((ended.status(), begun.elapsed().as_secs()), (axum::http::StatusCode::REQUEST_TIMEOUT, 120));
+    }
+
+    /// A body nobody may touch.
+    struct NeverRead;
+    impl tokio::io::AsyncRead for NeverRead {
+        fn poll_read(self: std::pin::Pin<&mut Self>, _: &mut std::task::Context<'_>, _: &mut tokio::io::ReadBuf<'_>) -> std::task::Poll<std::io::Result<()>> {
+            panic!("the body was read before the login check")
+        }
     }
 
     /// The files the panel's page links beside itself.

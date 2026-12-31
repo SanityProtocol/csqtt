@@ -82,7 +82,7 @@ internal fun WifiRulesSheet(close: () -> Unit) {
         SwitchRow(
             stringResource(R.string.wifi_title), rules.enabled,
             { on -> change(rules.copy(enabled = on)) { saveAutoPauseOnWifi(on) } },
-            sub = stringResource(R.string.wifi_switch_sub),
+            sub = modeText(R.string.wifi_switch_sub, R.string.proxy_wifi_switch_sub),
         )
         if (!rules.enabled) {
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) { TextBtn(stringResource(R.string.action_done), close) }
@@ -91,7 +91,10 @@ internal fun WifiRulesSheet(close: () -> Unit) {
         Row(Modifier.fillMaxWidth().defaultMinSize(minHeight = 48.dp), verticalAlignment = Alignment.CenterVertically) {
             Column(Modifier.weight(1f).padding(end = 12.dp)) {
                 Text(stringResource(R.string.wifi_unknown), style = Type.body, color = colors.text)
-                Text(stringResource(unknownSub(rules.unknown)), style = Type.sub, color = colors.muted)
+                Text(
+                    if (rules.unknown == WifiUnknown.NoPause) modeText(R.string.wifi_unknown_no_pause_sub, R.string.proxy_wifi_no_pause_sub)
+                    else stringResource(unknownSub(rules.unknown)),
+                    style = Type.sub, color = colors.muted)
             }
             Select(
                 rules.unknown,

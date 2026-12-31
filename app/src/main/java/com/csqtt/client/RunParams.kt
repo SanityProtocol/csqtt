@@ -74,6 +74,7 @@ internal suspend fun storedRunParams(
         vkIdentity = access.coreIdentity(identity, held),
         provider = own?.providers?.main ?: settings.provider,
         streamsPerHash = settings.streamsPerHash,
+        ownerStreams = settings.ownerStreams,
         serverLogins = if (access == VkAccess.Server) store.serverLogins(source.peer, source.password) else "",
         serverBinds = store.serverBinds(source.peer, source.password),
         domainRoutingEnabled = routing.hasDomainRules,
@@ -83,6 +84,7 @@ internal suspend fun storedRunParams(
         ipRoutingEnabled = routing.hasIpRules,
         ipIsWhitelist = routing.ipIsWhitelist,
         directIps = routing.activeIps,
+        proxy = read.proxy,
     )
     if (
         params.peer.isNotEmpty() && restored != null &&
@@ -254,6 +256,14 @@ internal fun serverFallbackParams(params: TunnelParams, account: String, token: 
     vkAccessToken = token,
     serverFallback = true,
 )
+
+/**
+ * Whether the server's logins this run's core says (`TURN_LOGINS`) are kept for the next start: «С сервера»'s, and those of a
+ * «С сервера» run that goes on as «Свой звонок» (card p3-from-server-start) — it reaches the server through VK's relay, so
+ * the next start is «С сервера» again. Never a run of a user who chose «Свой звонок»: its core announces nothing.
+ */
+internal fun keepsServerLogins(params: TunnelParams): Boolean =
+    params.vkHashMode == CsqttConstants.VkAutoHash.MODE_SERVER || params.serverFallback
 
 /** Base64 of [text]'s UTF-8, on one line: what the core's stdin lines carry (android.util.Base64's NO_WRAP is the same). */
 private fun base64(text: String): String = java.util.Base64.getEncoder().encodeToString(text.toByteArray(Charsets.UTF_8))

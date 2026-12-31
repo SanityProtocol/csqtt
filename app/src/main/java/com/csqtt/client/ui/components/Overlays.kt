@@ -1,5 +1,6 @@
 package com.csqtt.client.ui.components
 
+import android.view.WindowManager
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
@@ -8,6 +9,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxScope
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
@@ -60,6 +62,7 @@ import androidx.compose.ui.platform.LocalAccessibilityManager
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.Role
@@ -71,6 +74,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import androidx.compose.ui.window.DialogWindowProvider
+import androidx.core.view.WindowCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.csqtt.client.Messages
 import com.csqtt.client.ui.shell.LocalOwners
@@ -291,6 +295,42 @@ internal fun DialogFrame(
                     verticalArrangement = Arrangement.spacedBy(6.dp), itemVerticalAlignment = Alignment.CenterVertically,
                 ) { actions() }
             }
+        }
+    }
+}
+
+/** [PageWindow]'s place for the page, for a test that measures it. */
+internal const val PAGE_WINDOW_TAG = "page-window"
+
+/**
+ * Another site's page over the whole screen: the sign-ins to VK and to Dion (csqtt 2.6.1 item 8; the operator,
+ * 2026-12-22: «make them both edge to edge»). Only the title and «Отмена» stand over it, so the page has the rest of the
+ * screen to scroll in — Dion's stood in a box of 460 dp inside a dialog. Its fields stay above the keyboard.
+ */
+@Composable
+internal fun PageWindow(title: String, onDismiss: () -> Unit, content: @Composable BoxScope.() -> Unit) {
+    val colors = Csq.colors
+    Dialog(onDismissRequest = onDismiss, properties = DialogProperties(usePlatformDefaultWidth = false, decorFitsSystemWindows = false)) {
+        val view = LocalView.current
+        val window = (view.parent as? DialogWindowProvider)?.window
+        // the window's own ground is under the system's bars: their icons are drawn for it
+        SideEffect {
+            if (window != null) WindowCompat.getInsetsController(window, view).apply {
+                isAppearanceLightStatusBars = !colors.isDark
+                isAppearanceLightNavigationBars = !colors.isDark
+            }
+        }
+        DisposableEffect(window) {
+            val before = window?.attributes?.softInputMode
+            window?.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE)
+            onDispose { if (before != null) window.setSoftInputMode(before) }
+        }
+        Column(Modifier.fillMaxSize().background(colors.surface).windowInsetsPadding(WindowInsets.safeDrawing)) {
+            Row(Modifier.fillMaxWidth().padding(start = 16.dp, end = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+                Text(title, style = Type.dialogTitle, color = colors.text, modifier = Modifier.weight(1f).semantics { heading() })
+                TextBtn(stringResource(R.string.action_cancel), onDismiss)
+            }
+            Box(Modifier.fillMaxWidth().weight(1f).testTag(PAGE_WINDOW_TAG), contentAlignment = Alignment.Center, content = content)
         }
     }
 }

@@ -96,6 +96,19 @@ internal object StopCause {
     fun linksKind(cause: String): LinkKind = if (cause == NO_VK_LINKS) LinkKind.Vk else LinkKind.Teams
     const val FOREGROUND_REFUSED = "Android не дал запустить туннель в фоне"
     const val VPN_REVOKED = "VPN отключён Android или другим приложением: включите снова"
+
+    /** Card p3-proxy-run: the core could not open the proxy's port ([error]: its own word). */
+    fun proxyPort(error: String, port: Int): String =
+        if (error == "port_busy") "Порт $port занят другим приложением" else "Порт $port не открылся"
+
+    /** Card p3-proxy-run: this phone can no longer read the proxy's password, and without one the port is not opened. */
+    const val PROXY_PASSWORD = "Пароль прокси не читается"
+
+    private val proxyPortCause = Regex("Порт (\\d+) (занят другим приложением|не открылся)")
+
+    /** The port a [proxyPort] stop was about, null for any other stop. */
+    fun proxyPortOf(cause: String): Int? = proxyPortCause.matchEntire(cause)?.groupValues?.get(1)?.toIntOrNull()
+
     /** B6: the server refused this phone: the password's other devices fill its limit, none silent long enough to give way. */
     const val DEVICE_LIMIT = "Достигнут лимит устройств для этого пароля. Отключите VPN на другом устройстве, подождите " +
         "несколько минут, если оно уже выключено, или попросите владельца поднять лимит"
@@ -107,6 +120,14 @@ internal object StopCause {
     fun deviceLimit(coreLine: String): String? = DEVICE_LIMIT.takeIf { coreLine.contains("лимит устройств") }
 
     /**
+     * Card p3-controls-app: the key is bound to devices and has no place for this one, or the owner unbound this one less than
+     * ten minutes ago — the server says the same word for both, and the owner can help with both (the operator, 2026-12-23).
+     */
+    const val DEVICE_BOUND = "Для этого устройства нет места на ключе: обратитесь к владельцу сервера"
+
+    fun deviceBound(coreLine: String): String? = DEVICE_BOUND.takeIf { coreLine.contains("нет места для этого устройства") }
+
+    /**
      * P3 B4b-2: the server answered and refused the connection password (the core's «FATAL_AUTH: неверный пароль
      * подключения», or a worker's AUTH_RETRY copy of it) — the one refusal «Обновить с сервера» answers on «Главная» (the
      * canvas, F-HomeOneRefused). An expired or deactivated password, or the device limit, is another's to change.
@@ -114,6 +135,26 @@ internal object StopCause {
     const val PASSWORD_REFUSED = "Сервер отклонил пароль подключения"
 
     fun passwordRefused(coreLine: String): String? = PASSWORD_REFUSED.takeIf { coreLine.contains("неверный пароль") }
+
+    /** Card p3-last-fixes (the operator, 2026-12-25): the owner switched this key off. */
+    const val KEY_DISABLED = "Ваш ключ деактивирован"
+
+    /** Card p3-last-fixes: the key's days are over. */
+    const val KEY_EXPIRED = "Срок действия вашего ключа истёк"
+
+    const val PROTOCOL_DIFFERS = "Клиент и сервер используют разные версии протокола; выполните деплой из этой версии приложения"
+
+    /**
+     * The server's refusal in the app's words: [coreLine] is the core's own — its fatal event, a worker's line, or a cause an
+     * earlier version stored — and carries the core's mark («FATAL_AUTH: …»), which no screen shows. Null for any other line.
+     */
+    fun refused(coreLine: String): String? =
+        deviceLimit(coreLine) ?: deviceBound(coreLine) ?: passwordRefused(coreLine) ?: when {
+            coreLine.contains("аккаунт деактивирован") -> KEY_DISABLED
+            coreLine.contains("срок действия пароля истёк") -> KEY_EXPIRED
+            coreLine.contains("разные версии протокола") -> PROTOCOL_DIFFERS
+            else -> null
+        }
 
     fun startError(message: String?): String = "Ошибка запуска: ${message?.trim()?.takeIf { it.isNotEmpty() } ?: "неизвестная"}"
 
@@ -129,7 +170,7 @@ internal object StopCause {
      * and no advice (P3 §1.9: the app asks for no battery exemption); the screen puts «Настройки приложения» under it.
      */
     const val SYSTEM_KILLED = "Туннель остановлен системой"
-    /** B5f: the phone restarted with the tunnel on; nothing brings it back by itself. */
+    /** B5f: the phone restarted with the tunnel on; only «Подключаться после перезагрузки» brings it back ([AfterRestart]). */
     const val REBOOTED = "Телефон перезагрузился: туннель выключен"
     /** B5f (review F1): installing an update stops the app, and Android restarts none of its services. */
     const val UPDATED = "CSQTT обновился: туннель выключен"
@@ -145,7 +186,7 @@ internal object StopCause {
      * for a sticky restart Android has pending to show as a start. [wasRunning]: the run's own flag (set at its start,
      * cleared by every stop); [savedBoot] and [bootNow]: the phone's boot count then and now; [savedUpdate] and
      * [updateNow]: the app's install time then and now (none saved: an earlier build set the flag, so an update came);
-     * [userStopped]: Android says the user stopped the app. Null when there is nothing to say: no run was cut, a run or a
+     * [userStopped]: Android says the user stopped the app, after that run began. Null when there is nothing to say: no run was cut, a run or a
      * start is on, or a cause is already shown.
      */
     fun systemStop(
@@ -160,8 +201,9 @@ internal object StopCause {
     ): String? = when {
         !wasRunning || runOn || failure != null -> null
         savedUpdate == null || (updateNow != null && savedUpdate != updateNow) -> UPDATED
-        savedBoot != null && bootNow != null && savedBoot != bootNow -> REBOOTED
+        // before the restart: a run the user had ended in Android's own list does not come back with it (item 48's review)
         userStopped -> STOPPED_OUTSIDE
+        savedBoot != null && bootNow != null && savedBoot != bootNow -> REBOOTED
         else -> SYSTEM_KILLED
     }
 
@@ -214,10 +256,12 @@ internal object StopCause {
 
     /**
      * At the app's start, a cause an earlier process stored is shown only while no run is on or starting and none is
-     * held: a system restart's restore that began meanwhile is the state, not the old stop.
+     * held: a system restart's restore that began meanwhile is the state, not the old stop. One stored before 2.6.1 can be
+     * the core's own line, mark and all: it is said in the app's words.
      */
     fun restored(stored: String?, running: Boolean, starting: Boolean, current: String?): String? =
         stored?.trim()?.takeIf { it.isNotEmpty() && !running && !starting && current == null }
+            ?.let { refused(it) ?: withoutCoreMarks(it) }
 }
 
 /** What a fatal word of the core comes to ([RunKeeps.onFatal]). */
@@ -325,7 +369,7 @@ internal object RunKeeps {
             ServerCallsWord.fallsBack(code) -> CoreFatal.ServerCalls(code, message)
             // the server's own refusals in the app's words: the event is the run's first cause, before any line of the log
             // (the review's F1 of p3-b4b2-pause: «Обновить с сервера» keys on PASSWORD_REFUSED)
-            refusal == null -> CoreFatal.Stop(StopCause.deviceLimit(message) ?: StopCause.passwordRefused(message) ?: message)
+            refusal == null -> CoreFatal.Stop(StopCause.refused(message) ?: message)
             else -> CoreFatal.Hold(refusal)
         }
     }

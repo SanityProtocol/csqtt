@@ -83,8 +83,8 @@ internal fun compactWordSp(context: Context, word: String, widthDp: Int): Float?
 }
 
 /** The C's drawable for a tone: its ground and ink are resources, so the launcher draws them in the mode it is in (F1). */
-internal fun widgetRoundel(tone: Tone): Int = when (tone) {
-    Tone.Working, Tone.Done -> R.drawable.widget_roundel_working
+internal fun widgetRoundel(tone: Tone, proxy: Boolean = false): Int = when (tone) {
+    Tone.Working, Tone.Done -> if (proxy) R.drawable.widget_roundel_proxy else R.drawable.widget_roundel_working
     Tone.NeedsYou -> R.drawable.widget_roundel_needs_you
     Tone.Off, Tone.Failed -> R.drawable.widget_roundel_off
 }
@@ -94,13 +94,17 @@ internal fun widgetRoundel(tone: Tone): Int = when (tone) {
  * (RemoteViews fail only when applied). F-TileWidget (P3 B6b-3): the C in its state's tone, the state's word, the button's
  * word — all of the state's word alone, which is what redraws the widget (TunnelManager); every colour a resource.
  */
-internal fun widgetViews(context: Context, appWidgetId: Int, state: ConnectionState, widthDp: Int = 0): RemoteViews {
+internal fun widgetViews(
+    context: Context, appWidgetId: Int, state: ConnectionState, widthDp: Int = 0, proxy: Boolean = TunnelManager.proxyShown.value,
+    wait: ProxyWait? = ProxyWait.of(state, TunnelManager.waitSaid.value),
+): RemoteViews {
     val full = widthDp == 0 || widthDp >= widgetFullFromDp(context.resources.configuration.fontScale)
     val views = RemoteViews(context.packageName, if (full) R.layout.vpn_widget else R.layout.vpn_widget_compact)
-    val look = widgetLook(state)
-    views.setImageViewResource(R.id.widget_roundel, widgetRoundel(look.tone))
+    val look = widgetLook(state, wait)
+    views.setImageViewResource(R.id.widget_roundel, widgetRoundel(look.tone, proxy))
     views.setTextViewText(R.id.widget_status, look.word)
     if (full) {
+        views.setTextViewText(R.id.widget_title, context.getString(if (proxy) R.string.proxy_app_name else R.string.app_name))
         val shown = if (look.primary) R.id.widget_toggle_primary else R.id.widget_toggle_outline
         val hidden = if (look.primary) R.id.widget_toggle_outline else R.id.widget_toggle_primary
         views.setViewVisibility(shown, View.VISIBLE)

@@ -9,7 +9,6 @@ import com.csqtt.deploy.wire.LineCodec
 import com.csqtt.deploy.wire.Report
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
-import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Assert.fail
@@ -48,7 +47,7 @@ class ManagerTest {
             assertTrue(entry.offers.first().recommended)
             val remove = entry.offers.last()
             assertTrue(remove.folded)
-            assertEquals("удалить csqtt.service", remove.confirm)
+            assertEquals("the store stays", "УДАЛИТЬ", remove.confirm)
         }
         // the 2.1 line: «Обновить до 2.6» with its warning, never the plain update
         offers("v219-systemd-noble").let { (entry, actions) ->
@@ -73,7 +72,7 @@ class ManagerTest {
         // the stock uninstall's leftovers: removal only, typed (its store holds the clients)
         offers("v253main-systemd-noble+B13").let { (entry, actions) ->
             assertEquals(listOf(Action.REMOVE_LEFTOVERS), actions)
-            assertNotNull(entry.offers.single().confirm)
+            assertEquals("УДАЛИТЬ С БАЗОЙ", entry.offers.single().confirm)
         }
     }
 
@@ -121,6 +120,18 @@ class ManagerTest {
     }
 
     @Test
+    fun theOldPortsAreNeverDrawn() {
+        // free are only them and 60 others: a draw that did not look would soon give one (card p3-backup)
+        val free = Proposer.FAMILY_PORTS + (45_000..45_059)
+        val (c, inv) = box(*(Proposer.PORT_LO..Proposer.PORT_HI).filter { it !in free }
+            .map { "CSQTT_INV|listen|proto=udp|addr=0.0.0.0|port=$it|comm=x|pid=1" }.toTypedArray())
+        repeat(100) { seed ->
+            val p = Proposer.propose(c, inv, Random(seed))
+            assertTrue("seed $seed: ${p.udpPort}, ${p.webPort}", p.udpPort in 45_000..45_059 && p.webPort in 45_000..45_059)
+        }
+    }
+
+    @Test
     fun takenSubnetsPortsAndSlotsAreSkippedOrRefused() {
         // 10.77.0.0/24 an address, 10.77.1.0/24 a route, 10.77.2.0/24 a claim: the first free is 10.77.3.0/24
         val (c, inv) = box(
@@ -132,8 +143,10 @@ class ManagerTest {
         val p = Proposer.propose(c, inv, Random(7))
         assertEquals("10.77.3.0/24", p.subnet)
         assertEquals("sqc1", p.iface)
-        // an edit that takes a listener's port, the family's, or an unknown slot says which field and why
-        val bad = p.copy(udpPort = 41000, webPort = 46002, slot = 9, webBind = "0.0.0.0", subnet = "10.77.1.0/24")
+        // the family's ports are never proposed, but a server put back from a copy asks for them (card p3-backup)
+        assertEquals(emptyList<ProposalProblem>(), Proposer.problems(p.copy(udpPort = 46000, webPort = 46002), c, inv))
+        // an edit that takes a listener's port, swgPanel's, or an unknown slot says which field and why
+        val bad = p.copy(udpPort = 41000, webPort = 56000, slot = 9, webBind = "0.0.0.0", subnet = "10.77.1.0/24")
         assertEquals(setOf("udpPort", "webPort", "slot", "webBind", "subnet"), Proposer.problems(bad, c, inv).map { it.field }.toSet())
         // six instances of ours already hold slots 2–7: a seventh is refused with the reason
         val ours = (2..7).flatMap { slot ->
@@ -171,7 +184,7 @@ class ManagerTest {
         assertEquals("csqtt.service", move.expect.unit)
         assertEquals(64, move.expect.binarySha?.length)
         val remove = Proposer.offerPlan(entry, entry.offers.last(), c, inv, carried)
-        assertEquals("удалить csqtt.service", remove.confirm)
+        assertEquals("УДАЛИТЬ", remove.confirm)
         // a stock install's removal lists every object it has before the typed confirmation (B11b)
         assertTrue(remove.will.joinToString(), remove.will.first().startsWith("Будет удалено: csqtt.service, /usr/local/bin/csqtt"))
         assertTrue(remove.will.joinToString(), "База /etc/csqtt останется" in remove.will)
@@ -266,9 +279,9 @@ class ManagerTest {
         assertEquals(Compatibility.UNKNOWN, unknown.compatibility)
         assertEquals(listOf(Action.REMOVE), unknown.offers.map { it.action })
         assertEquals("Сборка не определена: обновлять её не будем", unknown.note)
-        // ours, running: connected to, restarted, removed; nothing else, and nothing named a clean reinstall
+        // ours, running: connected to, restarted, its panel's certificate, removed; nothing else, and nothing named a clean reinstall
         val ours = box(*ours("0a1b2c", 2, "active")).let { (c, i) -> Manager.entries(c, carried, i) }.single()
-        assertEquals(listOf(Action.CONNECT, Action.RESTART, Action.REMOVE, Action.REMOVE_WITH_STORE), ours.offers.map { it.action })
+        assertEquals(listOf(Action.CONNECT, Action.RESTART, Action.CERTIFICATE, Action.REMOVE, Action.REMOVE_WITH_STORE), ours.offers.map { it.action })
         assertFalse(Action.entries.any { it.name == "REINSTALL_CLEAN" })
     }
 
@@ -307,7 +320,8 @@ class ManagerTest {
             assertEquals(listOf(Action.REMOVE_LEFTOVERS), newer.offers.map { it.action })
             // verify N2: its clients are the newer app's to bring back, so its removal is folded and typed, recommended to nobody
             val removal = newer.offers.single()
-            assertTrue(removal.folded && !removal.recommended && removal.confirm != null)
+            assertTrue(removal.folded && !removal.recommended)
+            assertEquals("УДАЛИТЬ С БАЗОЙ", removal.confirm)
             assertEquals("Восстановить можно приложением версии 2.6.1 или новее", newer.note)
         }
     }
@@ -319,7 +333,7 @@ class ManagerTest {
         val remove = entry.offers.single { it.action == Action.REMOVE }
         assertEquals(null, remove.confirm)
         assertTrue(Proposer.offerPlan(entry, remove, c, inv, carried).will.single().contains("«Восстановить» вернёт клиентов"))
-        assertEquals("удалить sanity-csqtt-0a1b2c.service вместе с базой", entry.offers.single { it.action == Action.REMOVE_WITH_STORE }.confirm)
+        assertEquals("УДАЛИТЬ С БАЗОЙ", entry.offers.single { it.action == Action.REMOVE_WITH_STORE }.confirm)
     }
 
     @Test
@@ -367,11 +381,58 @@ class ManagerTest {
         val stock = Manager.entries(c, carried, inv).single { it.installation.name == "csqtt.service" }
         assertEquals(listOf(Action.REMOVE), stock.offers.map { it.action })
         assertEquals("UDP 46000 занят: csqtt-swg", stock.note)
-        // a move whose new instance cannot be made (every 10.77 /24 under a 10/8 route) is named, not offered (N3)
-        val (routed, routedInv) = box(*stockMain(), "CSQTT_INV|route|dst=10.0.0.0/8|dev=wg0|table=main")
+        // a move whose new instance cannot be made (every private /24 on the box's own addresses) is named, not offered (N3)
+        val (routed, routedInv) = box(*stockMain(), "CSQTT_INV|addr|dev=wg0|cidr=10.0.0.1/8", "CSQTT_INV|addr|dev=eth1|cidr=172.16.0.1/12",
+            "CSQTT_INV|addr|dev=eth2|cidr=192.168.0.1/16")
         val entry = Manager.entries(routed, carried, routedInv).single()
         assertFalse(Action.UPDATE in entry.offers.map { it.action })
-        assertTrue(entry.note.orEmpty(), entry.note.orEmpty().startsWith("Переезд невозможен:"))
+        assertEquals("Переезд невозможен: все частные подсети /24 на сервере заняты (10.0.0.0/8 (wg0))", entry.note)
+    }
+
+    private fun route(dst: String, dev: String = "eth1", table: String = "main") = "CSQTT_INV|route|dst=$dst|dev=$dev|table=$table"
+
+    /** What is proposed on a box with [lines], what the note beside it says; the proposal itself always stands. */
+    private fun subnetOn(vararg lines: String): Pair<String, String?> {
+        val (c, inv) = box(*lines)
+        val p = Proposer.propose(c, inv, Random(1))
+        assertEquals(emptyList<ProposalProblem>(), Proposer.problems(p, c, inv))
+        return p.subnet to Proposer.subnetNote(p.subnet, c, inv)
+    }
+
+    @Test
+    fun aCovered1077LeavesTheOtherPrivateRanges() {
+        // 2.6.1 item 11: a client's VPS, one wide route: no «Создать новый», no «Переезд»
+        assertEquals("10.77.0.0/24" to null, subnetOn())
+        assertEquals("10.78.0.0/24" to "Подсети 10.77.0.0/16 заняты: 10.77.0.0/16 (wg0). Взята свободная 10.78.0.0/24",
+            subnetOn("CSQTT_INV|addr|dev=wg0|cidr=10.77.0.1/16", route("10.77.0.0/16", "wg0")))
+        assertEquals("172.16.77.0/24" to "Подсети 10.77.0.0/16 заняты: 10.0.0.0/8 (eth1). Взята свободная 172.16.77.0/24", subnetOn(route("10.0.0.0/8")))
+        assertEquals("192.168.77.0/24", subnetOn(route("10.0.0.0/8"), route("172.16.0.0/12")).first)
+        // the stock family's 10.66/16 is never taken: all the rest of 10/8 in use
+        assertEquals("172.16.77.0/24", subnetOn(*(0..255).filter { it != 66 }.map { route("10.$it.0.0/16") }.toTypedArray()).first)
+        // the move is offered, takes the same subnet, and says why
+        val (c, inv) = box(*stockMain(), route("10.0.0.0/8"))
+        val entry = Manager.entries(c, carried, inv).single()
+        val move = Proposer.offerPlan(entry, entry.offers.first { it.action == Action.UPDATE }, c, inv, carried)
+        assertEquals("172.16.77.0/24", move.proposal?.subnet)
+        assertTrue(move.will.joinToString(), "Подсети 10.77.0.0/16 заняты: 10.0.0.0/8 (eth1). Взята свободная 172.16.77.0/24" in move.will)
+        // while some subnet is free, one inside a wide route is refused by name, and nothing is said of one in 10.77 that is free
+        val typed = Proposer.propose(c, inv, Random(1)).copy(subnet = "10.77.0.0/24")
+        assertEquals(listOf("subnet" to "пересекается с 10.0.0.0/8 (eth1)"), Proposer.problems(typed, c, inv).map { it.field to it.reason })
+        assertNull(Proposer.subnetNote("10.77.0.0/24", c, inv))
+    }
+
+    @Test
+    fun whereEveryPrivateRangeIsRoutedTheSubnetIsTakenInsideAWideRoute() {
+        val all = arrayOf(route("10.0.0.0/8"), route("172.16.0.0/12"), route("192.168.0.0/16"))
+        val inside = "10.77.0.0/24" to "Свободных подсетей на сервере нет, поэтому 10.77.0.0/24 взята внутри 10.0.0.0/8 (eth1): эти 256 адресов той сети станут серверу недоступны"
+        assertEquals(inside, subnetOn(*all))
+        // a VPN's halves of the default route
+        assertEquals("10.77.0.0/24", subnetOn(route("0.0.0.0/1", "tun0"), route("128.0.0.0/1", "tun0")).first)
+        // an address, a narrower route and another table's route are never taken over
+        assertEquals("10.78.0.0/24", subnetOn(*all, "CSQTT_INV|addr|dev=eth2|cidr=10.77.3.4/16").first)
+        assertEquals("10.77.1.0/24", subnetOn(*all, route("10.77.0.0/24", "wg0")).first)
+        assertEquals("172.16.77.0/24", subnetOn(*all, route("10.0.0.0/8", "eth1", "100")).first)
+        assertEquals("172.16.77.0/24", subnetOn(*all, "CSQTT_INV|addr|dev=eth1|cidr=10.5.0.2/8").first)
     }
 
     @Test

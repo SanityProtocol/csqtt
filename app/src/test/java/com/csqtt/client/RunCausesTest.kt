@@ -26,9 +26,10 @@ class RunCausesTest {
             "iv_iface" to "csq3", "rr_unit" to UNIT, "cr_unit" to UNIT, "in_unit" to UNIT, "up_unit" to UNIT, "iv_unit" to UNIT,
             "rb_unit" to "csqtt-docker-prereq.service", "cr_mv_unit" to "csqtt.service", "rr_bin" to "/usr/local/bin/csqtt",
             "hf_r" to "51820/udp", "cr_id" to "3f2a1c", "up_id" to "3f2a1c", "rm_id" to "3f2a1c", "rs_id" to "3f2a1c", "rt_id" to "3f2a1c",
-            "le_id" to "3f2a1c", "rbm_id" to "3f2a1c", "cr_of" to "20261210120000-ab12", "cr_made_by" to "20261210130000-cd34",
+            "cv_id" to "3f2a1c", "cv_ctr" to CTR, "cv_key" to "CSQTT_WEB_PASS", "cv_to" to "docker", "cs_why" to "$UNIT is not active", "CV_GUARD" to "/etc/systemd/system/sanityprotocol-convert.service",
+            "le_id" to "3f2a1c", "rbm_id" to "3f2a1c", "ct_id" to "3f2a1c", "cr_of" to "20261210120000-ab12", "cr_made_by" to "20261210130000-cd34",
             "cr_slot" to "2", "rs_slot" to "2", "cr_who" to "sanity-csqtt-7a7a7a.service", "rs_who" to "sanity-csqtt-7a7a7a.service",
-            "cr_state" to STATE, "in_state" to STATE, "cr_release" to RELEASE, "up_new" to RELEASE, "up_old" to RELEASE,
+            "RUN_DIR" to "/var/lib/sanityprotocol/csqtt-deploy/20261224-1", "cr_state" to STATE, "in_state" to STATE, "cr_release" to RELEASE, "up_new" to RELEASE, "up_old" to RELEASE,
             "rc_new" to RELEASE, "cr_mv_dropin" to "/etc/systemd/system/csqtt.service.d/sanity-move.conf", "cr_mv_store" to "/etc/csqtt",
             "fr_v" to "/etc/csqtt", "cr_mv_role" to "main", "fr_role" to "main", "cr_mv_ctr" to CTR, "cr_ctr" to CTR, "rs_ctr" to CTR,
             "rt_ctr" to CTR, "up_ctr" to CTR, "iv_c" to CTR, "MV_STOCK" to "/var/lib/sanityprotocol/stock-", "cr_f" to "web_cert.pem",
@@ -41,25 +42,28 @@ class RunCausesTest {
             // card p3-create-swg
             "sf_ref" to "main", "si_role" to "master", "si_method" to "bare", "si_rc" to "1", "su_left" to " swg-panel-server.service swg-node",
             "su_rc" to "0",
+            // the owner's own certificate: the server's own Russian, its field before it
+            "cj_why" to "key: Ключ не от этого сертификата",
         )
 
         /** A program's own words a cause carries: never on the card (they go to the report). */
         val WORDS = mapOf("cr_said" to "bash: cannot execute binary file", "up_said" to "bash: cannot execute binary file",
             "rs_said" to "bash: cannot execute binary file", "rbm_why" to "its --config-dir is not /var/lib/sanityprotocol/csqtt/vkcard",
             // a reason of inst_verify's that a cause quotes: said in its own Russian, its English never on the card
-            "up_why" to "$UNIT is not active", "cr_why" to "its container $CTR is not running: exec format error")
+            "up_why" to "$UNIT is not active", "cr_why" to "its container $CTR is not running: exec format error",
+            "cv_said" to "bash: cannot execute binary file", "cv_why" to "its container $CTR is not running: exec format error")
 
         /** `$(…)` in a cause, by its command: a name, or a program's words. */
         val COMMANDS = mapOf(
             "apt_lock_holder" to ("unattended-upgr (812)" to true), "readlink" to (RELEASE to true), "python3" to ("Python 3.8.10" to true),
             "plan" to ("frobnicate" to true), "inst_start_lines" to ("Failed to start the server" to false),
-            "dk_lines" to ("exec format error" to false), "head" to ("cp: No space left on device" to false),
+            "dk_lines" to ("exec format error" to false), "cv_lines" to ("exec format error" to false), "head" to ("cp: No space left on device" to false),
             "up_where_runs" to ("activating" to false), "grep" to ("Certbot failed to authenticate some domains" to false),
-            "tail" to ("ERROR: Could not find a version" to false),
+            "tail" to ("ERROR: Could not find a version" to false), "cat" to ("Ключ не от этого сертификата" to true),
         )
 
         /** The causes that only pass another one on: each of those is read where it is made. */
-        val PASSING = setOf("\$1", "\$cr_why", "\$rs_why", "\$rt_why", "\$le_why", "\$rc_cause")
+        val PASSING = setOf("\$1", "\$cr_why", "\$rs_why", "\$rt_why", "\$le_why", "\$rc_cause", "\$cs_why", "\$cj_note")
 
         /** Words a card may hold in Latin letters: the names of programs and protocols. */
         val VOCABULARY = listOf("Let's Encrypt", "net.ipv4.ip_forward", "iptable_nat", "xt_TCPMSS", "python3-venv", "python3", "Python",
@@ -182,6 +186,22 @@ class RunCausesTest {
     }
 
     @Test
+    fun aCopyTheServerRefusesIsSaidInItsOwnWords() {
+        assertEquals("Сервер не принял копию: файл повреждён или скачан не полностью. Возьмите другую копию. Подробности в отчёте",
+            RunCauses.say("the copy is not taken: Файл повреждён или скачан не полностью. Возьмите другую копию. Ничего не изменилось."))
+    }
+
+    @Test
+    fun aRefusedCertificateIsSaidInTheServersOwnWords() {
+        assertEquals("Ключ не от этого сертификата", RunCauses.say("own certificate, key: Ключ не от этого сертификата"))
+        assertEquals(mapOf("panel" to "Сертификат выдан на a.example, а панель открывается по 203.0.113.5"),
+            CreateTexts.refusedFiles("own certificate, host: Сертификат выдан на a.example, а панель открывается по 203.0.113.5"))
+        assertEquals(mapOf(CreateTexts.KEY to "Ключ закрыт паролем: панель не сможет его открыть"),
+            CreateTexts.refusedFiles("own certificate, key: Ключ закрыт паролем: панель не сможет его открыть"))
+        assertEquals(emptyMap<String, String>(), CreateTexts.refusedFiles("cannot make /opt/x"))
+    }
+
+    @Test
     fun theCausesThatOnlyPassAnotherOnAreTheKnownOnes() {
         assertEquals(PASSING, runShCauses().filter { Regex("""\$[A-Za-z0-9_]+""").matches(it) }.toSet())
     }
@@ -217,6 +237,11 @@ class RunCausesTest {
             "TCP 8443 is held by pids 4242 4250  (ours: 4243): docker said" to "Порт TCP 8443 заняли другие процессы (4242 4250): сервер его не открыл",
             "UDP 51820 is held by pids 4242 4243  (ours: 4243)" to "Порт UDP 51820 держит не только сервер: процессы 4242",
             "the panel listens on 127.0.0.1 only" to "Панель открыта только на 127.0.0.1 — сертификат ей не нужен",
+            "the move was cut off" to "Перенос прервался",
+            "sqc-3f2a1c does not serve in its new mode: its container $CTR is not running: exec format error" to
+                "На новом месте сервер sqc-3f2a1c не заработал: контейнер $CTR не запущен",
+            "its env sets export X in a form Docker and systemd read differently" to
+                "Значение export X в настройках сервера Docker и systemd прочли бы по-разному: перенести такой сервер нельзя",
             "the move cut off before does not serve: its container $CTR is not running: exec format error" to
                 "Прерванный ранее перенос не работает: контейнер $CTR не запущен",
             "the new build does not serve: $UNIT is not active; cannot switch back to $RELEASE" to
@@ -284,6 +309,7 @@ class RunCausesTest {
         // a run's own cause: through the table, or said as the server's failure
         assertEquals("Служба $UNIT не запущена", RunTexts.shownCause(end("failed-cleaned", "$UNIT is not active")))
         assertEquals(RunCauses.SERVER_FAILED, RunTexts.shownCause(end("failed-rolled-back", "something run.sh says one day")))
+        assertEquals("Файла сертификата нет на сервере", RunTexts.shownCause(end("failed-cleaned", "own certificate, cert: Файла сертификата нет на сервере")))
         assertEquals("", RunTexts.shownCause(end("failed-cleaned", "cancelled")))
         assertEquals("", RunTexts.shownCause(end("failed-cleaned", "")))
         // the app's own kinds: its sentence as it is

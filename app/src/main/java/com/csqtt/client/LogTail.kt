@@ -127,7 +127,8 @@ internal object LogTail {
         val array = runCatching { JSONArray(text) }.getOrNull() ?: return emptyList()
         return (0 until array.length()).mapNotNull { index ->
             val json = array.optJSONObject(index) ?: return@mapNotNull null
-            val message = json.optString("m").take(LogBook.MAX_TEXT)
+            // a tail an earlier version wrote can hold the core's marks (withoutCoreMarks)
+            val message = withoutCoreMarks(json.optString("m")).take(LogBook.MAX_TEXT)
             if (message.isEmpty()) return@mapNotNull null
             LogEntry(
                 id = 0,

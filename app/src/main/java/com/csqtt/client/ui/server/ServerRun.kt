@@ -1,5 +1,6 @@
 package com.csqtt.client.ui.server
 
+import com.csqtt.client.ui.settings.modeText
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
@@ -54,6 +55,8 @@ import com.csqtt.client.RunTexts
 import com.csqtt.client.RunProgress
 import com.csqtt.client.ServerBox
 import com.csqtt.client.ServerProfile
+import com.csqtt.client.SwgNodeView
+import com.csqtt.client.SwgRows
 import com.csqtt.client.TunnelManager
 import com.csqtt.client.pauseRowShown
 import com.csqtt.client.tunnelRunsOn
@@ -61,6 +64,7 @@ import com.csqtt.client.VpsEntry
 import com.csqtt.client.VpsState
 import com.csqtt.client.Work
 import com.csqtt.client.cancelled
+import com.csqtt.client.repeats
 import com.csqtt.client.ui.components.Btn
 import com.csqtt.client.ui.components.BtnKind
 import com.csqtt.client.ui.components.Card
@@ -166,7 +170,13 @@ internal fun RunCard(index: Int, run: RunProgress) {
             ).joinToString(" · "),
             style = Type.sub, color = colors.muted,
         )
-        if (run.lost) Text(stringResource(R.string.server_run_lost), style = Type.sub, color = colors.warn)
+        val note = if (run.lost) RunTexts.lostNote(run.request.work) else run.quiet?.let { RunTexts.quietNote(run.request.work, it) }
+        if (note != null) {
+            Column(Modifier.fillMaxWidth().clip(Shape.context).background(colors.warnSoft).padding(12.dp), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                Text(note.first, style = Type.bodyStrong, color = colors.text)
+                Text(note.second, style = Type.sub, color = colors.text)
+            }
+        } else if (run.lost) Text(stringResource(R.string.server_run_lost), style = Type.sub, color = colors.warn)
         RunPauseRow(index, run)
         if (run.log.isNotEmpty()) {
             Row(
@@ -182,13 +192,18 @@ internal fun RunCard(index: Int, run: RunProgress) {
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically) {
             Text(
                 when {
-                    run.cancelling -> stringResource(R.string.server_run_cancelling)
+                    run.cancelling -> stringResource(if (run.installing) R.string.server_run_stopping else R.string.server_run_cancelling)
                     run.phase == "switch" -> stringResource(R.string.server_run_no_cancel)
                     else -> ""
                 },
                 style = Type.sub, color = colors.muted, modifier = Modifier.weight(1f),
             )
-            Btn(stringResource(R.string.server_run_cancel), { deploy.cancelRun(index) }, small = true, enabled = run.cancellable)
+            // (any other run's «Отменить» stays: asked while the link is lost, it is told at the next one — the review's R1)
+            if (run.lost && note != null) Btn(stringResource(R.string.server_run_no_wait), { deploy.stopWaiting(index) }, small = true)
+            else Btn(
+                stringResource(if (run.installing) R.string.server_run_stop else R.string.server_run_cancel),
+                { deploy.cancelRun(index) }, small = true, enabled = run.cancellable,
+            )
         }
     }
     Text(stringResource(R.string.server_run_leave), style = Type.sub, color = colors.muted, modifier = Modifier.padding(horizontal = 6.dp))
@@ -273,6 +288,12 @@ internal fun ResultCard(entry: VpsEntry, state: VpsState.Ended) {
             Btn(stringResource(R.string.server_check), { deploy.check(entry.index) }, small = true)
             when {
                 end.kind == RunEnd.LOST -> Btn(stringResource(R.string.server_result_again), { deploy.followAgain(entry.index) }, kind = BtnKind.Primary, small = true)
+                // cut off by a reboot: over what it left, as after one that failed (2.6.1 item 31)
+                end.repeats -> Btn(
+                    stringResource(R.string.server_retry),
+                    { startRun(context, owners, entry.index, if (end.request.work == Work.SwgInstall) end.request.copy(swg = end.request.swg?.copy(again = true)) else end.request) },
+                    kind = BtnKind.Primary, small = true,
+                )
                 end.resumable -> Btn(
                     stringResource(R.string.server_result_resume),
                     {
@@ -455,14 +476,80 @@ internal fun RunConfirm(arg: String, close: () -> Unit) {
         CreateForm(arg, close)
         return
     }
+    arg.split('|').let { parts ->
+        val kind = parts.getOrNull(1)
+        if (kind == Routes.CONFIRM_SWG_RESTART || kind == Routes.CONFIRM_SWG_REMOVE) {
+            SwgServerConfirm(parts[0].toIntOrNull() ?: -1, parts.getOrNull(2).orEmpty(), kind == Routes.CONFIRM_SWG_REMOVE, close)
+            return
+        }
+    }
+    val (entry, _, confirmation) = rememberConfirmation(arg, close) ?: return
+    RunQuestion(entry.index, confirmation, close)
+}
+
+/**
+ * «Перезапустить» or «Удалить» ([removes]) of the server [iface] of VPS [vps]'s swgPanel node (card p3-swg-actions): a
+ * standalone server's own question. How many devices lose it is read from the panel as the question opens; nothing is
+ * deleted before it is known.
+ */
+@Composable
+private fun SwgServerConfirm(vps: Int, iface: String, removes: Boolean, close: () -> Unit) {
+    val deploy = LocalOwners.current.deploy
+    val store = LocalStore.current
+    val ready by deploy.ready.collectAsStateWithLifecycle()
+    val states by deploy.states.collectAsStateWithLifecycle()
+    val written by store.swgServerProfiles.collectAsStateWithLifecycle(initialValue = null)
+    if (!ready) return
+    val profiles = written ?: return
+    val box = when (val state = states[vps]) {
+        is VpsState.Checked -> state.box
+        is VpsState.Ended -> state.box
+        else -> null
+    }
+    // the list it was opened from is gone, or has no such server: so is the question
+    if (box?.swg?.servers?.any { it.iface == iface } != true) {
+        LaunchedEffect(Unit) { close() }
+        return
+    }
+    val mine = SwgRows.profiles(vps, iface, profiles.map { it.first }, profiles.associate { it.first.index to it.second })
+    val nodes by deploy.swgNodes.collectAsStateWithLifecycle()
+    val title = SwgRows.title(nodes[vps], iface)
+    if (!removes) {
+        RunQuestion(vps, Confirmations.swgRestart(iface, mine, title), close)
+        return
+    }
+    val read by produceState<Pair<SwgNodeView?, String>?>(null, vps, iface) { value = deploy.swgNode(vps) }
+    val server = read?.first?.servers?.firstOrNull { it.iface == iface }
+    val devices = server?.devices
+    val waiting: (@Composable () -> Unit)? = if (devices != null) null else {
+        {
+            val answer = read
+            when {
+                answer == null -> Row(horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Loader(18.dp, Csq.colors.accentText)
+                    Text(stringResource(R.string.swg_remove_reading), style = Type.body, color = Csq.colors.muted)
+                }
+                answer.first == null -> Text(stringResource(R.string.swg_remove_unread, answer.second), style = Type.body, color = Csq.colors.danger)
+                else -> Text(stringResource(R.string.swg_server_gone), style = Type.body, color = Csq.colors.text)
+            }
+        }
+    }
+    RunQuestion(vps, Confirmations.swgRemove(iface, devices, mine, title), close, waiting)
+}
+
+/**
+ * [confirmation] asked, and its run started on VPS [vps]. [waiting]: what a removal's dialog shows while the question is not
+ * whole yet, or cannot be (a swgPanel server's devices are read as it opens): nothing is started meanwhile.
+ */
+@Composable
+internal fun RunQuestion(vps: Int, confirmation: Confirmation, close: () -> Unit, waiting: (@Composable () -> Unit)? = null) {
     val owners = LocalOwners.current
     val context = LocalContext.current.applicationContext
-    val (entry, _, confirmation) = rememberConfirmation(arg, close) ?: return
     // «Приостановить туннель» (variant C): off by default, offered while the tunnel runs on a profile on this server
     var pause by rememberSaveable { mutableStateOf(false) }
     val tunnelOn = rememberTunnelOn(confirmation.onServer)
     val start = { request: RunRequest ->
-        startRun(context, owners, entry.index, request.copy(pauseTunnel = pause && tunnelOn != null))
+        startRun(context, owners, vps, request.copy(pauseTunnel = pause && tunnelOn != null))
         close()
     }
     val pauseRow = @Composable {
@@ -488,9 +575,10 @@ internal fun RunConfirm(arg: String, close: () -> Unit) {
     var typed by rememberSaveable { mutableStateOf("") }
     val phrase = confirmation.phrase
     val names = confirmation.profiles.joinToString(", ") { "«${it.name}»" }
-    val running = stringResource(R.string.profile_delete_running)
+    val running = modeText(R.string.profile_delete_running, R.string.proxy_profile_delete_running)
     DialogFrame(
         title = confirmation.title,
+        subtitle = confirmation.subtitle,
         onDismiss = close,
         actions = {
             TextBtn(stringResource(R.string.action_cancel), close)
@@ -502,10 +590,14 @@ internal fun RunConfirm(arg: String, close: () -> Unit) {
                     if (TunnelManager.connectionState.value.powerIsOn && TunnelManager.runTargetProfile() in drop) owners.messages.show(running)
                     else start(confirmation.request.copy(dropProfiles = drop))
                 },
-                kind = BtnKind.Destroy, enabled = phrase == null || typed.trim().equals(phrase, ignoreCase = true),
+                kind = BtnKind.Destroy, enabled = waiting == null && (phrase == null || typed.trim().equals(phrase, ignoreCase = true)),
             )
         },
     ) {
+        if (waiting != null) {
+            waiting()
+            return@DialogFrame
+        }
         confirmation.lead?.let { Text(it, style = Type.body, color = Csq.colors.text) }
         confirmation.warning?.let { Text(it, style = Type.fact, color = Csq.colors.warn) }
         Facts(
@@ -525,7 +617,7 @@ internal fun RunConfirm(arg: String, close: () -> Unit) {
         pauseRow()
         if (phrase != null) {
             Text(stringResource(R.string.server_confirm_type), style = Type.sub, color = Csq.colors.muted)
-            // whole, to be typed as it stands
+            // in any case, spaces at the ends dropped
             Text(phrase, style = Type.mono, color = Csq.colors.text)
             Field(stringResource(R.string.server_confirm_typed), typed, { typed = it }, mono = true)
         }

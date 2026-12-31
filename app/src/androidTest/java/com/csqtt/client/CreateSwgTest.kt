@@ -1,6 +1,8 @@
 package com.csqtt.client
 
 import android.content.Context
+import androidx.compose.ui.test.assert
+import androidx.compose.ui.test.hasContentDescription
 import androidx.compose.ui.test.hasSetTextAction
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.v2.createEmptyComposeRule
@@ -96,8 +98,18 @@ class CreateSwgTest {
         @Volatile var attachDrops = false
         /** The port the panel's device answer names (card p3-swg-connect: a server it moved). */
         @Volatile var devicePort = 56002
+        /** The link drops at a server's account given through the panel (csqtt 2.6.1 item 4), and the bodies it took. */
+        @Volatile var accountDrops = false
+        /** The box does not answer SSH, so nothing reaches the panel; [accountHeld]: the panel's answer waits for it. */
+        @Volatile var closed = false
+        @Volatile var accountHeld: java.util.concurrent.CountDownLatch? = null
+        val given = CopyOnWriteArrayList<String>()
         /** The node's own servers on the box (`INV unit` + `proc`), as its inspection shows them (card p3-swg-connect). */
         @Volatile var node: List<String> = emptyList()
+        /** How many devices lose csqtt0 when it is deleted, as the panel counts them; null: a panel before 1.8.14, which has neither call (card p3-swg-actions). */
+        @Volatile var devices: Int? = null
+        /** The answer's `online`: false, the node does it at its next sync. */
+        @Volatile var online = true
         /** How the next runs end, in turn; then ok. */
         val ends = java.util.concurrent.ConcurrentLinkedQueue<String>()
 
@@ -115,6 +127,21 @@ class CreateSwgTest {
                 path == "nodes/n1/csqtt" -> ok(JSONObject(body).put("state", "starting"))
                 path == "nodes/n1/csqtt/csqtt0/device" -> ok(JSONObject().put("host", HOST).put("port", devicePort).put("password", "DevPass16chars000")
                     .put("hashes", JSONArray().put("E".repeat(20))))
+                path == "nodes/n1/csqtt/csqtt0/account" -> {
+                    given += body
+                    if (accountDrops) throw com.csqtt.deploy.ssh.SshError(com.csqtt.deploy.ssh.SshFailure.CLOSED, "the link dropped")
+                    accountHeld?.await(20, TimeUnit.SECONDS)
+                    ok(JSONObject())
+                }
+                devices != null && path == "nodes/n1/csqtt/csqtt0/restart" -> {
+                    node = node.map { it.replace("pid=9|", "pid=10|") }
+                    ok(JSONObject().put("iface", "csqtt0").put("online", online))
+                }
+                devices != null && path == "nodes/n1/csqtt/csqtt0/delete" -> {
+                    listed = false
+                    if (online) node = emptyList()
+                    ok(JSONObject().put("iface", "csqtt0").put("online", online))
+                }
                 path == "nodes/n1" && dropAtWait -> throw com.csqtt.deploy.ssh.SshError(com.csqtt.deploy.ssh.SshFailure.CLOSED, "the link dropped")
                 path == "nodes/n1" -> ok(node())
                 else -> SwgRelayed.Answer(404, "{}")
@@ -125,10 +152,10 @@ class CreateSwgTest {
             .put("endpoint_host", HOST).put("csqtt", JSONObject().put("lines", JSONArray().put("2.5")))
             .put("servers", JSONArray().apply {
                 if (listed || calls.any { it == "POST nodes/n1/csqtt" }) put(JSONObject().put("iface", "csqtt0").put("port", 56002).put("line", "2.5")
-                    .put("build", "2.6.0-1").put("state", "running"))
+                    .put("build", "2.6.0-1").put("state", "running").apply { devices?.let { put("devices", it) } })
             })
 
-        override fun open(access: VpsAccess, pins: HostKeyPins, stage: (CheckStage, RootWay?) -> Unit): Box = opens.incrementAndGet().let { object : Box {
+        override fun open(access: VpsAccess, pins: HostKeyPins, stage: (CheckStage, RootWay?) -> Unit): Box = opens.incrementAndGet().let { if (closed) throw com.csqtt.deploy.ssh.SshError(com.csqtt.deploy.ssh.SshFailure.CLOSED, "no answer"); object : Box {
             override fun inspect(reach: List<String>): String =
                 report(swg, ports.map { "CSQTT_INV|swgport|iface=$it|port=5600${it.last()}|fw=ufw" } + node)
             override fun start(runId: String, plan: RunPlan): StartOutcome = StartOutcome.Started(runId).also { started = plan }
@@ -492,6 +519,64 @@ class CreateSwgTest {
         }
     }
 
+    /**
+     * csqtt 2.6.1 item 4: the phone's Dion account goes to a server on swgPanel by the button with the arrow — it stays while
+     * the panel does not answer, with what to check said, and leaves the phone once the panel took it.
+     */
+    @Test
+    fun thePhonesDionAccountMovesToTheServerThroughThePanel() {
+        val now = System.currentTimeMillis() / 1000
+        val access = DionAccountScreenTest.jwt(JSONObject().put("exp", now + 60 * 3600).put("user_id", "u-63"))
+        val refresh = DionAccountScreenTest.jwt(JSONObject().put("exp", now + 30 * 86400).put("refresh_id", "r"))
+        val link = SwgDevice(HOST, 56002, "DevPass16chars000", listOf("E".repeat(20)), emptyList(), emptyList(), "", "", false).link("Тестовый csqtt0")
+        val before = runBlocking { store.dionAccountsStash() }
+        try {
+            val profile = runBlocking {
+                store.dionAccountsRestore(null to null)
+                store.saveDionAccount("u-63", access, refresh, now + 30 * 86400, "anna@example.ru")
+                store.saveSwgPanel(SwgPanel.onVps(vps, "swgat_test", "https://$HOST"))
+                checkNotNull(store.saveSwgProfile(link, null, "Тестовый csqtt0", vps, SwgRef("vps:$vps", "n1", "csqtt0"))).first
+            }
+            ActivityScenario.launch(MainActivity::class.java).use { scenario ->
+                compose.waitUntil(15_000) { shown("Главная") }
+                scenario.onActivity { it.nav.open(com.csqtt.client.ui.shell.Routes.dionAccounts(profile)) }
+                val move = androidx.compose.ui.test.hasContentDescription("Перенести аккаунт с телефона")
+                compose.waitUntil(10_000) { compose.onAllNodes(move).fetchSemanticsNodes().isNotEmpty() }
+                compose.onNode(move).performScrollTo().performClick()
+                compose.waitUntil(5_000) { shown("Аккаунт с телефона") && shown("anna@example.ru · выбран на этом телефоне") }
+                // the panel's VPS does not answer: nothing was sent, and nothing is said to be unknown
+                server.closed = true
+                compose.onNodeWithText("Перенести").performClick()
+                compose.waitUntil(10_000) { shown("Панель не отвечает", substring = true) }
+                assertTrue(server.given.isEmpty() && !shown("Неизвестно, дошёл ли до сервера аккаунт", substring = true))
+                server.closed = false
+                server.accountDrops = true
+                compose.onNodeWithText("Перенести").performClick()
+                compose.waitUntil(10_000) { shown("Неизвестно, дошёл ли до сервера аккаунт", substring = true) }
+                assertEquals("no answer: the account stays", listOf("u-63"), runBlocking { store.dionAccounts.first() }.map { it.key })
+                server.accountDrops = false
+                // the sheet closed and opened again while the answer is waited for: no second move of the same account
+                val answer = java.util.concurrent.CountDownLatch(1)
+                server.accountHeld = answer
+                compose.onNodeWithText("Перенести").performClick()
+                compose.waitUntil(10_000) { server.given.size == 2 }
+                compose.onNodeWithText("Отмена").performClick()
+                compose.waitUntil(5_000) { !shown("Аккаунт с телефона") }
+                compose.onNode(move).performScrollTo().performClick()
+                compose.waitUntil(5_000) { shown("Аккаунт с телефона") }
+                compose.onNode(hasText("Перенести")).assert(androidx.compose.ui.test.isNotEnabled())
+                answer.countDown()
+                compose.waitUntil(10_000) { shown("Аккаунт Dion перенесён на сервер") && shown("Передан через панель") }
+                assertTrue("nothing red over a server that has it", !shown("Вход в этот аккаунт закончился", substring = true))
+                val cookies = "vc-access-token=$access; vc-refresh-token=$refresh"
+                assertEquals(List(2) { "dion" to cookies }, server.given.map { JSONObject(it) }.map { it.getString("kind") to it.getString("cookies") })
+                assertTrue("it left the phone", runBlocking { store.dionAccounts.first() }.isEmpty())
+            }
+        } finally {
+            runBlocking { store.dionAccountsRestore(before) }
+        }
+    }
+
     /** The panel moved the server's port: «профиль устарел» and «Обновить с сервера», which rewrites it and starts no VPN. */
     @Test
     fun aRowWhosePortMovedRefreshesItsProfileWithoutTheVpn() = startsRecorded {
@@ -609,8 +694,8 @@ class CreateSwgTest {
             compose.waitUntil(10_000) { shown("Установить отдельно") }
             assertFalse(shown("Установить на swgPanel"))
             iface?.let { name ->
-                // the form's fields: the connection's address, its UDP port, the subnet, the interface…
-                val field = compose.onAllNodes(hasSetTextAction())[3]
+                // the form's fields: the server's name, the connection's address, its UDP port, the subnet, the interface…
+                val field = compose.onAllNodes(hasSetTextAction())[4]
                 field.performScrollTo()
                 field.performTextClearance()
                 field.performTextInput(name)
@@ -620,6 +705,94 @@ class CreateSwgTest {
             assertTrue(server.calls.toString(), server.calls.none { it.startsWith("POST nodes/n1/csqtt") })
             assertEquals("create", server.started?.action)
             then()
+        }
+    }
+
+    // ---- card p3-swg-actions: «Перезапустить» and «Удалить» on a swgPanel server's row -------------------------------------
+
+    /** The row of a server the app has a profile for, with this phone's access to the panel kept. */
+    private fun actionsRow(): Int {
+        server.node = csqtt0(56002)
+        server.listed = true
+        val link = SwgDevice(HOST, 56002, "DevPass16chars000", listOf("E".repeat(20)), emptyList(), emptyList(), "", "", false).link("Тестовый csqtt0")
+        return runBlocking {
+            store.saveSwgPanel(SwgPanel.onVps(vps, "swgat_test", "http://127.0.0.1:8088"))
+            checkNotNull(store.saveSwgProfile(link, null, "Тестовый csqtt0", vps, SwgRef("vps:$vps", "n1", "csqtt0"))).first
+        }
+    }
+
+    private fun idle() = compose.waitUntil(20_000) { deploy.active.value == null }
+
+    @Test
+    fun aRowRestartsItsServerThroughThePanel() {
+        server.devices = 3
+        actionsRow()
+        ActivityScenario.launch(MainActivity::class.java).use {
+            swgRow()
+            compose.waitUntil(10_000) { shown("Перезапустить") }
+            // «В панели» is under ⋮ now, and one more server is one more
+            assertTrue(shown("Ещё один CSQTT в панель") && !shown("В панели"))
+            compose.onNodeWithText("Перезапустить").performScrollTo().performClick()
+            compose.waitUntil(10_000) { shown("Перезапустить csqtt0") }
+            assertTrue("nothing before the answer", "POST nodes/n1/csqtt/csqtt0/restart" !in server.calls)
+            compose.onAllNodes(hasText("Перезапустить")).onLast().performClick()
+            compose.waitUntil(20_000) { "POST nodes/n1/csqtt/csqtt0/restart" in server.calls }
+            idle()
+            assertEquals("ok", ended().kind)
+            compose.waitUntil(10_000) { shown("CSQTT · csqtt0") && shown("Перезапустить") }
+        }
+    }
+
+    @Test
+    fun aRowDeletesItsServerWithItsProfileAfterItsQuestion() {
+        server.devices = 3
+        val profile = actionsRow()
+        ActivityScenario.launch(MainActivity::class.java).use {
+            swgRow()
+            compose.waitUntil(10_000) { shown("Перезапустить") }
+            compose.onNode(hasContentDescription("Ещё действия")).performScrollTo().performClick()
+            compose.waitUntil(10_000) { shown("В панели") && shown("Удалить") }
+            // another device came since the list was read: the question counts again
+            server.devices = 5
+            compose.onNodeWithText("Удалить").performClick()
+            compose.waitUntil(10_000) { shown("Этот сервер потеряют 5 устройств", substring = true) }
+            assertTrue(shown("Удалить csqtt0?") && shown("понадобится новая ссылка", substring = true))
+            assertTrue("nothing before the answer", "POST nodes/n1/csqtt/csqtt0/delete" !in server.calls)
+            compose.onAllNodes(hasText("Удалить")).onLast().performClick()
+            compose.waitUntil(20_000) { "POST nodes/n1/csqtt/csqtt0/delete" in server.calls }
+            idle()
+            assertEquals("ok", ended().kind)
+            assertTrue("its profile gone with it", runBlocking { store.swgRefs() }[profile] == null)
+            compose.waitUntil(10_000) { !shown("CSQTT · csqtt0") && shown("Добавить сервер CSQTT в панель") }
+        }
+    }
+
+    /** The node is away: the panel has the server no more, the box still does, and its row says so with nothing to press. */
+    @Test
+    fun aServerDeletedWithItsNodeAwayIsLeaving() {
+        server.devices = 3
+        server.online = false
+        actionsRow()
+        ActivityScenario.launch(MainActivity::class.java).use {
+            swgRow()
+            compose.waitUntil(10_000) { shown("Перезапустить") }
+            assertTrue(deploy.run(vps, RunRequest(Work.SwgRemove, "csqtt0")))
+            compose.waitUntil(20_000) { shown("нет в панели") }
+            assertTrue(shown("нода его ещё не убрала", substring = true))
+            assertTrue(!shown("Перезапустить") && !shown("Подключиться"))
+        }
+    }
+
+    /** A panel before 1.8.14 says no `devices`: the row as it was, with no new button. */
+    @Test
+    fun anOlderPanelsRowHasNoNewButtons() {
+        actionsRow()
+        ActivityScenario.launch(MainActivity::class.java).use {
+            swgRow()
+            compose.waitUntil(10_000) { deploy.swgNodes.value[vps] != null }
+            compose.waitForIdle()
+            assertTrue(shown("В панели") && !shown("Перезапустить"))
+            assertTrue(compose.onAllNodes(hasContentDescription("Ещё действия")).fetchSemanticsNodes().isEmpty())
         }
     }
 }

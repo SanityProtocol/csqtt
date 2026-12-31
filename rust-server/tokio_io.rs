@@ -1134,9 +1134,17 @@ fn set_kernel_parameter(path: &str, value: &str) {
     }
 }
 
+/// How many packets wait for this program on the way to the phones. Linux's own default for a TUN device: a short queue (48
+/// until 2.6.1) drops packets whenever the program does not get to run in time, and the site's sender slows down for each loss.
+const TUN_QUEUE_PACKETS: &str = "500";
+
+fn tun_queue_args(tun_iface: &str) -> [&str; 6] {
+    ["link", "set", "dev", tun_iface, "txqueuelen", TUN_QUEUE_PACKETS]
+}
+
 fn set_tun_txqueuelen(tun_iface: &str) {
     match std::process::Command::new("ip")
-        .args(["link", "set", "dev", tun_iface, "txqueuelen", "48"])
+        .args(tun_queue_args(tun_iface))
         .output()
     {
         Ok(output) if output.status.success() => {}
@@ -1148,7 +1156,15 @@ fn set_tun_txqueuelen(tun_iface: &str) {
     }
 }
 
-struct FirewallRule {
+/// Port 53 of `own` let in (card p3-dns-question): the listener's, for as long as it holds the port. The instance's tag is on it,
+/// so its removal sweeps one a killed server left. Neither under `--no-nat`: the firewall is the node's there.
+pub(crate) fn dns_opening(own: Ipv4Addr) -> Option<FirewallRule> {
+    let own = own.to_string();
+    (!crate::swgpanel::no_nat())
+        .then(|| FirewallRule::new("iptables", None, "INPUT", &["-d", &own, "-p", "udp", "--dport", "53"], &["-j", "ACCEPT"]))
+}
+
+pub(crate) struct FirewallRule {
     program: &'static str,
     table: Option<&'static str>,
     chain: &'static str,
@@ -1197,7 +1213,7 @@ impl FirewallRule {
             .is_ok_and(|output| output.status.success())
     }
 
-    fn install(&self) -> Result<()> {
+    pub(crate) fn install(&self) -> Result<()> {
         if self.is_present() {
             return Ok(());
         }
@@ -1215,7 +1231,7 @@ impl FirewallRule {
         Ok(())
     }
 
-    fn remove(&self) {
+    pub(crate) fn remove(&self) {
         for _ in 0..FIREWALL_REMOVE_PASSES {
             if !self.is_present() {
                 return;
@@ -1641,6 +1657,12 @@ const _: () = {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_tun_queue_holds_five_hundred_packets() {
+        // card p3-last-fixes: with 48 the server dropped packets towards the phones and downloads were slower
+        assert_eq!(tun_queue_args("csqtt0"), ["link", "set", "dev", "csqtt0", "txqueuelen", "500"]);
+    }
 
     #[test]
     fn the_managed_rules_hold_no_mss_clamp_and_the_start_purges_the_last_pair() {

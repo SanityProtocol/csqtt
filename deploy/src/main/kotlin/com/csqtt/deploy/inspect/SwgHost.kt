@@ -102,13 +102,13 @@ data class SwgHost(
             val found = linkedMapOf<String, SwgServer>()
             inv.units.filter { it.id.startsWith("swg-csqtt-") && it.id.endsWith(".service") }.forEach { u ->
                 val iface = u.id.removePrefix("swg-csqtt-").removeSuffix(".service")
-                val port = inv.procs.firstOrNull { it.unit == u.id }?.flags?.udpPort ?: u.flags.udpPort
-                found[iface] = SwgServer(iface, port, u.active == "active")
+                val proc = inv.procs.firstOrNull { it.unit == u.id }
+                found[iface] = SwgServer(iface, proc?.flags?.udpPort ?: u.flags.udpPort, u.active == "active", proc?.pid ?: u.mainPid?.takeIf { it > 0 })
             }
             val node = inv.containers.filter { it.name == "swg-node" }
             inv.procs.filter { p -> p.container.isNotEmpty() && node.any { it.id.startsWith(p.container) } }.forEach { p ->
                 val iface = p.flags["--iface"] ?: return@forEach
-                found[iface] = SwgServer(iface, p.flags.udpPort, true)
+                found[iface] = SwgServer(iface, p.flags.udpPort, true, p.pid)
             }
             inv.stores.forEach { s ->
                 val iface = (listOf(BARE_STORE) + DOCKER_STORES).firstNotNullOfOrNull { root ->
@@ -121,5 +121,5 @@ data class SwgHost(
     }
 }
 
-/** A csqtt server of a swgPanel node: its interface, its UDP port where the box shows it, whether it runs. */
-data class SwgServer(val iface: String, val port: Int?, val running: Boolean)
+/** A csqtt server of a swgPanel node: its interface, its UDP port where the box shows it, whether it runs, and its process ([pid]: another one after a restart). */
+data class SwgServer(val iface: String, val port: Int?, val running: Boolean, val pid: Int? = null)

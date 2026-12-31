@@ -42,13 +42,13 @@
     <string name="update_postponed">Обновление отложено на 24 часа</string>
 
     <!-- «Главная» (B1) -->
-    <string name="home_hint_start">Нажмите, чтобы подключиться</string>
+    <string name="home_hint_start">Нажмите С, чтобы подключиться</string>
     <string name="home_hint_resume">Нажмите С, чтобы возобновить</string>
-    <!-- the letter of home_hint_resume drawn in the title's colour: the C of the logo the user taps -->
-    <string name="home_hint_resume_letter">С</string>
-    <!-- what TalkBack says for home_hint_resume: a lone letter does not say it is the logo (the operator, 2026-12-09) -->
+    <!-- the letter of these two drawn in a colour of its own: the C of the logo the user taps -->
+    <string name="home_hint_letter">С</string>
+    <!-- what TalkBack says for them: a lone letter does not say it is the logo (the operator, 2026-12-09) -->
+    <string name="home_hint_start_spoken">Нажмите на логотип, чтобы подключиться</string>
     <string name="home_hint_resume_spoken">Нажмите на логотип, чтобы возобновить</string>
-    <string name="home_hint_captcha">VK просит проверку. Без неё подключение не продолжится.</string>
     <!-- card p3-server-gone: under «Ожидание сервера» — nothing to do, the tunnel comes back by itself (the notice says the same) -->
     <string name="home_hint_server_waiting">VPN вернётся, когда сервер ответит</string>
     <string name="home_stage_vk">Получение доступа VK…</string>
@@ -65,10 +65,6 @@
     <string name="home_no_ssh">Доступа по SSH к нему у приложения нет</string>
     <string name="home_captcha_solve">Решить капчу</string>
     <string name="home_streams">Потоки: %1$d / %2$d</string>
-    <string name="home_streams_label">Потоки:</string>
-    <string name="home_streams_figure">%1$d / %2$d</string>
-    <string name="home_rate">%1$s/с</string>
-    <string name="home_total">всего</string>
     <string name="home_notifications_off">Уведомления выключены — капча не появится</string>
     <string name="home_notifications_enable">Включить</string>
     <string name="home_stopped_itself">Туннель остановлен сам.</string>
@@ -109,7 +105,6 @@
     <string name="ping_button">Пинг</string>
     <string name="ping_cancel">Отменить</string>
     <string name="ping_checking">Идёт проверка</string>
-    <string name="ping_running_hint">Идёт пинг профилей…</string>
     <string name="ping_idle_note">Пинг идёт через звонок и сервер, без VPN.</string>
     <string name="ping_no_network">Нет сети: пинг не начат</string>
     <!-- card p3-ping-light (PL-5): no login could be made for the row's relays (a VK Teams guest, a Dion guest) -->
@@ -301,14 +296,15 @@
     <string name="whats_new_title">CSQTT %1$s</string>
     <string name="whats_new_installed">у вас установлена</string>
     <string name="whats_new_heading">Что нового</string>
-    <!-- this release's words; they change with every release (the operator, 2026-12-13: a lead, then five lines) -->
-    <string name="whats_new_lead">Практически всё — от интерфейса до самого подключения. Обратите внимание:</string>
+    <!-- this release's words; they change with every release (the operator, 2026-12-13: a lead, then a few lines) -->
+    <string name="whats_new_lead">Главное в этой версии:</string>
     <string-array name="whats_new_lines">
-        <item>Главная в двух видах: одно подключение или список всех.</item>
-        <item>Свой сервер ставится из приложения на ваш VPS — профиль появится сам.</item>
-        <item>В настройках туннеля: звонки VK, VK Teams или Dion, потоки, MTU и обход DPI.</item>
-        <item>Меньше расход батареи: туннель засыпает вместе с телефоном.</item>
-        <item>«Защита от сканеров» в панели сервера: чужим сервер не отвечает.</item>
+        <item>«Раздать VPN»: телевизор и ноутбук — в интернет через ваш телефон.</item>
+        <item>Ссылка VK Teams, VK или комната Dion — одной кнопкой.</item>
+        <item>«С сервера» — и там, где сервер недоступен напрямую.</item>
+        <item>Потерянный сервер собирается заново из резервной копии.</item>
+        <item>Владелец сервера может задать клиентам правила и настройки.</item>
+        <item>Настройка «Подключаться после перезагрузки»: после перезапуска телефона csqtt подключится сам, если до этого был подключён. По умолчанию выключена.</item>
     </string-array>
     <string name="whats_new_issues">Задачи</string>
     <!-- one line beside «Задачи» at 360 dp and 1.3× font (the operator, 2026-12-13: «"Ошибка?" looks good») -->
@@ -329,9 +325,8 @@
     <string name="about_issues">Открыть существующие задачи</string>
     <string name="about_report_bug">Сообщить об ошибке или сбое</string>
     <string name="about_collect">Собрать отчёт для разработчиков</string>
-    <string name="about_collect_sub">версии, устройство, последние события — без паролей и ссылок на звонки</string>
-    <string name="about_collected">Отчёт скопирован</string>
-    <string name="about_collect_failed">Не удалось скопировать отчёт</string>
+    <string name="about_collect_sub">файл .txt: версии, устройство, последние события — без паролей и ссылок на звонки</string>
+    <string name="about_collect_failed">Не удалось поделиться отчётом</string>
     <string name="about_licence_section">Лицензия</string>
     <string name="about_licence">PolyForm Noncommercial 1.0.0</string>
     <string name="about_licence_sub">© amurcanov · уведомления об использованных компонентах</string>
@@ -436,6 +431,8 @@
     <string name="settings_theme_light">Светлая</string>
     <string name="settings_theme_dark">Тёмная</string>
     <string name="settings_background">Работа в фоне</string>
+    <string name="settings_after_restart">Подключаться после перезагрузки</string>
+    <string name="settings_after_restart_sub">если до перезагрузки было подключено</string>
     <string name="settings_updates">Обновления</string>
     <string name="settings_updates_auto">Проверять автоматически</string>
     <string name="settings_updates_latest">У вас последняя версия %1$s</string>
@@ -457,6 +454,7 @@
     <string name="channel_stops">CSQTT: отключения</string>
     <string name="channel_background">CSQTT: фоновые операции</string>
     <string name="channel_wifi">CSQTT: новые сети Wi-Fi</string>
+    <string name="channel_share">CSQTT: настройка раздачи VPN</string>
     <!-- the update dialog (P3 B6b-2, F-Update; D13, M-91) and «Проверить»'s answers in the shell's message -->
     <string name="update_title">Доступно обновление</string>
     <string name="update_text">Вышла новая версия %1$s. Можно открыть страницу выпуска и обновиться вручную.</string>
@@ -621,9 +619,8 @@
     <string name="dion_page_network">нет связи (%1$s)</string>
     <string name="dion_page_http">сервер Dion ответил %1$d</string>
     <string name="dion_page_closed">страница закрылась</string>
-    <string name="dion_phone_sign_in_note">Вход останется только в приложении — на сервер он не уйдёт. В вашем Dion появится одна встреча: не удаляйте её.</string>
-    <string name="dion_phone_signed_in">Вход в Dion выполнен, комната создана</string>
-    <string name="dion_phone_signed_in_no_room">Вход в Dion выполнен. Комната создастся при подключении.</string>
+    <string name="dion_phone_signed_in">Вход в Dion выполнен. В вашем Dion появилась встреча — не удаляйте её.</string>
+    <string name="dion_phone_signed_in_no_room">Вход в Dion выполнен. Комната создастся при подключении: в вашем Dion появится встреча — не удаляйте её.</string>
     <string name="dion_phone_sign_in_refused">Dion не принял вход — войдите снова</string>
     <string name="tunnel_provider">Провайдер</string>
     <string name="provider_vk">VK</string>
@@ -663,6 +660,7 @@
     <string name="home_to_server">Включить «С сервера»</string>
     <!-- card p3-dion: the owner's «Аккаунт Dion сервера» (D35, owner.png) -->
     <string name="server_dion_title">Аккаунт Dion сервера</string>
+    <string name="server_dion_too_old">Эта версия сервера не знает Dion — обновите сервер</string>
     <string name="server_dion_none">Нет. Нужен, чтобы сервер мог раздавать звонки Dion.</string>
     <string name="server_dion_ok">Работает · %1$s</string>
     <string name="server_dion_no_room">Работает · комната создаётся</string>
@@ -684,8 +682,19 @@
     <string name="server_dion_paste_field">Cookie входа в Dion</string>
     <string name="server_dion_paste_hint">vc-authentication-token и vc-refresh-token одного входа. Один вход — один сервер.</string>
     <string name="server_dion_paste_placeholder">vc-authentication-token=…; vc-refresh-token=…</string>
+    <!-- csqtt 2.6.1 item 4: «Перенести» of the phone's Dion account -->
+    <string name="server_dion_move_sub">Какой аккаунт Dion будет раздавать звонки на сервере</string>
+    <string name="server_dion_move_selected">%1$s · выбран на этом телефоне</string>
+    <string name="server_dion_move_room">Комнату для звонков сервер создаст сам.</string>
+    <string name="server_dion_move_rooms">Комнату для звонков сервер создаст сам. Встреча телефона останется в вашем Dion — удалите её там, если не нужна.</string>
+    <string name="server_dion_move_selected_warn">Это выбранный аккаунт телефона. После переноса «Свой звонок» на телефоне не пойдёт через Dion, пока вы не выберете другой аккаунт или не войдёте в Dion.</string>
+    <string name="server_dion_move_none">На телефоне нет аккаунта Dion с действующим входом. Войдите в Dion для сервера.</string>
+    <string name="server_dion_move_no_dion">Dion не ответил: аккаунт остался на телефоне. Попробуйте ещё раз.</string>
+    <string name="server_dion_move_ended">Вход в этот аккаунт закончился — войдите в Dion для сервера.</string>
+    <string name="server_dion_move_unknown">Сервер не ответил, и неизвестно, дошёл ли до него аккаунт. На телефоне он остался; если сервер его уже получил, удалите его с телефона.</string>
+    <string name="server_dion_move_unknown_swg">%1$s. Неизвестно, дошёл ли до сервера аккаунт. На телефоне он остался; если в панели он уже есть, удалите его с телефона.</string>
+    <string name="server_dion_moved">Аккаунт Dion перенесён на сервер</string>
     <string name="dion_sign_in_title">Вход в Dion для сервера</string>
-    <string name="dion_sign_in_note">Вход уйдёт на ваш сервер и сразу сотрётся с телефона.</string>
     <string name="dion_sign_in_sent">Аккаунт Dion отправлен на сервер</string>
     <string name="dion_sign_in_not_sent">Не отправлено — войдите снова</string>
     <string name="home_choose_vk">Выбрать VK</string>
@@ -711,9 +720,10 @@
     <string name="home_server_unreachable_text">Из этой сети не получить звонки VK с сервера. Подключитесь к другой сети или войдите в VK.</string>
     <string name="server_paste_expiring">Это временный токен: через сутки сервер перестал бы раздавать звонки. Нужен постоянный или cookie</string>
     <string name="server_account_title">Аккаунт VK сервера</string>
-    <string name="server_account_none">Нет. Сервер входит в звонки гостем — аккаунт не нужен.</string>
+    <string name="server_account_none">Нет. Сервер входит в звонки гостем. Аккаунт нужен, чтобы создавать и проверять ссылки VK, и как запасной, если VK не пустит гостя.</string>
     <string name="server_account_broken">Не работает: войдите заново</string>
     <string name="server_account_unreachable">Панель сервера не ответила</string>
+    <string name="server_account_asking">Спрашиваем панель сервера…</string>
     <string name="server_account_under">Запасной путь: сервер войдёт через этот аккаунт, если VK закроет вход гостям.</string>
     <string name="server_account_paste">Вставить токен или cookie</string>
     <string name="server_account_move">Перенести аккаунт с телефона</string>
@@ -773,10 +783,10 @@
     <string name="tunnel_hashes_received_on">Обновлены сервером %1$s</string>
     <string name="tunnel_accept_hint">Если все ссылки на звонки перестанут работать, нужна новая ссылка подключения с сервера.</string>
     <plurals name="server_account_spare">
-        <item quantity="one">id %1$s · запасной, не используется · выдан %2$d логин</item>
-        <item quantity="few">id %1$s · запасной, не используется · выдано %2$d логина</item>
-        <item quantity="many">id %1$s · запасной, не используется · выдано %2$d логинов</item>
-        <item quantity="other">id %1$s · запасной, не используется · выдано %2$d логинов</item>
+        <item quantity="one">id %1$s · запасной · выдан %2$d логин</item>
+        <item quantity="few">id %1$s · запасной · выдано %2$d логина</item>
+        <item quantity="many">id %1$s · запасной · выдано %2$d логинов</item>
+        <item quantity="other">id %1$s · запасной · выдано %2$d логинов</item>
     </plurals>
     <plurals name="server_account_used">
         <item quantity="one">id %1$s · используется: VK не пускает гостей · выдан %2$d логин</item>
@@ -836,6 +846,9 @@
     <!-- card p3-dynamic-old-server-line (the operator, 2026-12-11: «Всегда 20 — сервер не обновлён», no colon): a
          «Динамически» run on a server older than 2.6.0 holds its top for good -->
     <string name="tunnel_streams_held">Всегда %1$d — сервер не обновлён</string>
+    <!-- card p3-create-links: in place of «× 3 = 0», where a start has no VK link to open streams on -->
+    <string name="tunnel_streams_links_dead">Ссылки VK не работают: проверьте их.</string>
+    <string name="tunnel_streams_links_none">Ссылок VK нет.</string>
     <!-- «6 ссылок × 3 = 18 потоков»: the links a start uses, the streams on each, the total -->
     <string name="tunnel_streams_total">%1$s × %2$d = %3$s</string>
     <string name="tunnel_srtp_wrap_says">Без DTLS туннель меньше похож на звонок, а сервер с «Только DTLS» (так по умолчанию) его не примет. Выбирайте, только если с DTLS-SRTP он не подключается.</string>
@@ -876,6 +889,21 @@
     <string name="hashes_duplicate">Такая ссылка уже есть выше</string>
     <string name="hashes_clear">Очистить ссылку %1$d</string>
     <string name="hashes_paste">Вставить в ссылку %1$d</string>
+    <!-- card p3-create-links (the operator, 2026-12-26: «+» in every empty field) -->
+    <string name="hashes_make">Создать ссылку %1$d</string>
+    <string name="hashes_making">Создаём…</string>
+    <string name="hashes_make_teams_no_answer">Ссылка не создана: VK Teams не ответил. Попробуйте ещё раз.</string>
+    <string name="hashes_make_teams_wait">Ссылка не создана: VK Teams просит подождать. Попробуйте через минуту.</string>
+    <string name="hashes_make_teams_refused">Ссылка не создана: VK Teams отказал. Попробуйте позже.</string>
+    <string name="hashes_make_vk_no_answer">Ссылка не создана: VK не ответил. Попробуйте ещё раз.</string>
+    <string name="hashes_make_vk_wait">Ссылка не создана: VK просит подождать. Попробуйте через несколько минут.</string>
+    <string name="hashes_make_vk_refused">Ссылка не создана: VK отказал. Попробуйте позже.</string>
+    <string name="hashes_make_vk_account">Ссылка не создана: VK не принял аккаунт. Нажмите «+», чтобы выбрать другой.</string>
+    <string name="hashes_make_vk_confirm">Ссылка не создана: VK просит подтвердить аккаунт. Подтвердите его на сайте VK и попробуйте ещё раз.</string>
+    <string name="hashes_make_dion_no_answer">Комната не создана: Dion не ответил. Попробуйте ещё раз.</string>
+    <string name="hashes_make_dion_refused">Комната не создана: Dion отказал. Попробуйте позже.</string>
+    <string name="hashes_make_changed">Ссылка не сохранена: список подключений изменился. Попробуйте ещё раз.</string>
+    <string name="hashes_make_dion_sign_in">Комната не создана: вход в Dion закончился. Нажмите «+», чтобы войти.</string>
     <string name="hashes_unchecked">Не удалось проверить: %1$d. Эти поля остались без статуса.</string>
     <string name="hashes_check">Проверить актив</string>
     <string name="hashes_check_count">Проверить актив (%1$d)</string>
@@ -894,7 +922,8 @@
     <string name="hashes_remove">Убрать</string>
     <string name="hashes_return">Вернуть</string>
     <string name="hashes_own">Свои ссылки</string>
-    <string name="hashes_own_hint">Как получить: в VK — Звонки → Создать звонок → Скопировать ссылку. Окно звонка можно закрыть — только не нажимайте «Завершить».</string>
+    <string name="hashes_own_make">«+» создаёт звонок от вашего аккаунта VK. VK может ограничить аккаунт: лучше отдельный, не основной. Сколько живёт ссылка, решает VK. Перестала работать — создайте новую.</string>
+    <string name="hashes_own_hint">Или в самом VK: Звонки → Создать звонок → Скопировать ссылку. Окно звонка можно закрыть, только не нажимайте «Завершить».</string>
     <string name="hashes_check_sign_in">Войдите в VK, чтобы проверить</string>
     <string name="hashes_limit">Подключение берёт первые %1$d ссылок этого вида: сначала ссылки сервера, потом ваши.</string>
     <!-- card p3-phone-2 (D6; the operator, 2026-12-16 «Build as drawn»): the three tabs, each its own top text -->
@@ -939,7 +968,6 @@
     <string name="vk_account_unreadable">Токен этого аккаунта не читается: войдите в него снова</string>
     <string name="vk_sign_in_title">Войдите в аккаунт VK</string>
     <string name="vk_sign_in_token">Получение токена…</string>
-    <string name="vk_sign_in_note">Войдите любым способом: токен приложение получит само.</string>
 
     <string name="turn_title">TURN-подсети</string>
     <string name="turn_sub">Через какие серверы VK идёт туннель</string>
@@ -967,7 +995,7 @@
     <string name="risk_title">Внимание!</string>
     <string name="risk_danger_title">Опасно!</string>
     <string name="risk_sign_in_title">Вход в VK</string>
-    <string name="risk_sign_in">Приложение повторяет шаги сайта VK и входит в звонки от имени вашего аккаунта. VK может принять это за автоматические действия и ограничить аккаунт. Если не хотите рисковать основным аккаунтом, создайте отдельный аккаунт VK для этих целей.</string>
+    <string name="risk_sign_in">Приложение повторяет шаги сайта VK, создаёт звонки и входит в них от имени вашего аккаунта. VK может принять это за автоматические действия и ограничить аккаунт. Если не хотите рисковать основным аккаунтом, создайте отдельный аккаунт VK для этих целей.</string>
     <string name="risk_streams_over_plain">Это больше рекомендуемого: %1$d потоков на один звонок VK при рекомендуемых до %2$d. Каждые десять потоков — ещё одно подключение к звонку с вашего телефона: чем их больше на одном звонке, тем вероятнее капча и отказы VK.</string>
     <string name="risk_srtp_wrap">Без DTLS туннель меньше похож на звонок: сеть, которая проверяет звонки, может его заметить. И ключи берутся из пароля и не меняются — кто узнает пароль, прочтёт и записанный раньше трафик. Выбирайте, только если с DTLS-SRTP туннель не подключается.</string>
     <string name="risk_streams_danger_plain">Опасная нагрузка: %1$d потоков на один звонок VK — больше %2$d. VK может отказывать в подключении и часто просить капчу. Уменьшите число потоков.</string>
@@ -1051,6 +1079,59 @@
     </plurals>
     <string name="routes_copy_restore_failed">Не удалось вернуть: правила изменились после копирования</string>
     <string name="routes_copy_nothing">Правила не скопированы: этих профилей или правил сервера уже нет</string>
+    <string name="locked_by_server">Задано сервером</string>
+    <string name="locked_by_server_as">Сервер задал: %1$s</string>
+    <string name="routes_forced_title">Правила задал сервер</string>
+    <string name="routes_forced_text">Их нельзя отключить, но можно добавить свои приложения, домены и адреса.</string>
+    <string name="routes_forced_direct">Напрямую: %1$s</string>
+    <string name="routes_forced_tunnel">Через туннель: %1$s</string>
+    <string name="routes_forced_none">Сервер не задал, можно добавить</string>
+    <string name="routes_forced_server_count">%1$d от сервера</string>
+    <plurals name="routes_forced_yours_apps">
+        <item quantity="one">%1$d ваше</item>
+        <item quantity="few">%1$d ваших</item>
+        <item quantity="many">%1$d ваших</item>
+        <item quantity="other">%1$d ваших</item>
+    </plurals>
+    <plurals name="routes_forced_yours">
+        <item quantity="one">%1$d ваш</item>
+        <item quantity="few">%1$d ваших</item>
+        <item quantity="many">%1$d ваших</item>
+        <item quantity="other">%1$d ваших</item>
+    </plurals>
+    <string name="routes_forced_lead_direct">Идут напрямую, мимо туннеля</string>
+    <string name="routes_forced_lead_tunnel">Идут через туннель</string>
+    <string name="routes_forced_from_server">От сервера</string>
+    <plurals name="routes_forced_apps">
+        <item quantity="one">%1$d приложение, убрать нельзя</item>
+        <item quantity="few">%1$d приложения, убрать нельзя</item>
+        <item quantity="many">%1$d приложений, убрать нельзя</item>
+        <item quantity="other">%1$d приложения, убрать нельзя</item>
+    </plurals>
+    <plurals name="routes_forced_domains">
+        <item quantity="one">%1$d домен, убрать нельзя</item>
+        <item quantity="few">%1$d домена, убрать нельзя</item>
+        <item quantity="many">%1$d доменов, убрать нельзя</item>
+        <item quantity="other">%1$d домена, убрать нельзя</item>
+    </plurals>
+    <plurals name="routes_forced_ips">
+        <item quantity="one">%1$d адрес, убрать нельзя</item>
+        <item quantity="few">%1$d адреса, убрать нельзя</item>
+        <item quantity="many">%1$d адресов, убрать нельзя</item>
+        <item quantity="other">%1$d адреса, убрать нельзя</item>
+    </plurals>
+    <string name="routes_forced_added">Вы добавили</string>
+    <string name="routes_forced_add_domain">Добавить домен</string>
+    <string name="routes_forced_add_ip">Добавить адрес</string>
+    <string name="routes_forced_remove">Убрать %1$s</string>
+    <string name="routes_forced_bang">«!домен» здесь не действует: он убрал бы домен сервера.</string>
+    <string name="routes_forced_bang_only">«!домен» здесь не нужен: впишите домен без «!».</string>
+    <string name="routes_forced_listed">Уже в списке</string>
+    <string name="routes_forced_bad_domain">Это не похоже на домен</string>
+    <string name="routes_forced_bad_ip">Это не похоже на адрес</string>
+    <string name="routes_forced_full">Список полон</string>
+    <string name="routes_imported_waits">Начнут действовать, когда сервер снимет свои правила.</string>
+    <string name="routes_copied_waits">Где правила задал сервер, они начнут действовать, когда он их снимет</string>
     <string name="routes_ru_list">Список RU доменов</string>
     <plurals name="routes_ru_on">
         <item quantity="one">%1$d домен — идут напрямую</item>
@@ -1159,7 +1240,7 @@
     <string name="server_badge_failed">Проверка сервера не удалась</string>
     <string name="server_question_go">Перейти</string>
     <string name="server_questions_title">Ждут вашего выбора: %1$d</string>
-    <string name="server_questions_action">Выбрать</string>
+    <string name="server_questions_action">Перейти</string>
     <string name="server_empty_title">Серверов пока нет</string>
     <string name="server_empty_text">1. Добавьте VPS: адрес и доступ по SSH.\n2. Приложение проверит, что на нём есть, и предложит действия.\n3. Установите сервер или подключитесь к найденному — профиль появится сам.</string>
     <string name="server_add_vps">Добавить VPS</string>
@@ -1167,7 +1248,7 @@
     <string name="server_pause">Приостановить туннель</string>
     <string name="server_pause_now">на время работы · сейчас «%1$s»</string>
     <string name="server_pause_on">туннель на паузе · вернётся сам в конце работы</string>
-    <string name="info_pause">Туннель подключён к этому серверу и прервётся, пока сервер перезапускается. Приложение ходит на сервер мимо туннеля, так что работа идёт и с ним. Если что-то пойдёт не так — приостановите туннель: работа продолжится, а туннель вернётся сам, когда она закончится.</string>
+    <string name="info_pause">Туннель прервётся, пока сервер перезапускается, и вернётся сам. Если что-то пойдёт не так — приостановите его: приложение пойдёт на сервер напрямую. Если без VPN сервер по SSH недоступен, не приостанавливайте.</string>
     <string name="server_vps_description">VPS «%1$s»: выбрать другой</string>
     <string name="server_vps_actions">Действия с VPS</string>
     <string name="server_menu_recheck">Проверить заново</string>
@@ -1267,13 +1348,56 @@
     <string name="server_create_docker_refused">%1$s: сервер встанет службой systemd</string>
     <string name="server_create_local">Панель только для своего прокси</string>
     <string name="server_create_local_sub">снаружи закрыта</string>
-    <string name="server_create_le">Сертификат Let\'s Encrypt</string>
-    <string name="server_create_le_sub">панель откроется без предупреждений</string>
+    <!-- «Сертификат панели» (2.6.1, item 39): the create form's three ways, and the sheet of a server's card -->
+    <string name="server_cert_title">Сертификат панели</string>
+    <string name="server_cert_le">Let\'s Encrypt</string>
+    <string name="server_cert_le_sub">сервер получит и продлит сам</string>
+    <string name="server_cert_files">Свои файлы на сервере</string>
+    <string name="server_cert_files_sub">выпускает и продлевает ваша программа</string>
+    <string name="server_cert_none">Без сертификата центра</string>
+    <string name="server_cert_none_sub">браузер предупредит при входе</string>
+    <string name="server_cert_chain">Файл сертификата</string>
+    <string name="server_cert_chain_hint">полная цепочка, обычно fullchain.pem</string>
+    <string name="server_cert_key">Файл ключа</string>
+    <string name="server_cert_about">Для тех, у кого сертификат уже есть и продлевается своей программой. Панель возьмёт его из файлов и сама подхватит каждое продление.</string>
+    <string name="server_cert_reading">Читаем сертификат панели с сервера</string>
+    <string name="server_cert_refused">Новый сертификат не принят</string>
+    <string name="server_cert_old">Панель работает на прежнем.</string>
+    <string name="server_cert_old_until">Панель работает на прежнем, до %1$s.</string>
+    <string name="server_cert_names">Выдан на</string>
+    <string name="server_cert_until">Действует до</string>
+    <string name="server_cert_state">Срок</string>
+    <string name="server_cert_moves">Адрес панели сменится</string>
+    <string name="server_cert_moves_text">Подписки со старым адресом перестанут обновляться, пока в них не нажать «Проверить сертификат», затем «Доверять новому». VPN у клиентов работает.</string>
+    <string name="server_cert_stop">Перестать использовать</string>
+    <string name="server_cert_stop_sub">Панель получит сертификат Let\'s Encrypt или свой, как у нового сервера</string>
+    <string name="server_cert_put">Поставить</string>
     <string name="server_create_secrets">Пароли сервера</string>
     <string name="server_create_secrets_auto">заданы автоматически</string>
     <string name="server_create_secrets_yours">заданы вами</string>
     <string name="server_create_secrets_bad">не подходят: только латиница, цифры и - _ .</string>
     <string name="server_create_changes">Что изменится на сервере · %1$s</string>
+    <string name="server_copy_title">Из резервной копии</string>
+    <string name="server_copy_sub">всё с прежнего сервера</string>
+    <string name="server_copy_pick">Выбрать файл</string>
+    <string name="server_copy_drop">Убрать копию</string>
+    <string name="server_copy_unread">Файл не открылся: выберите его ещё раз</string>
+    <string name="server_copy_locked">Копия с паролем</string>
+    <string name="server_copy_locked_text">Копию сделали с паролем. Введите его, чтобы открыть файл.</string>
+    <string name="server_copy_password">Пароль копии</string>
+    <string name="server_copy_password_hint">Файл откроется на телефоне: пароль никуда не уходит.</string>
+    <string name="server_copy_open">Открыть</string>
+    <string name="server_copy_other_host">У этого сервера другой адрес</string>
+    <string name="server_copy_other_host_text">Ссылки из копии ведут на %1$s. После установки раздайте клиентам новые.</string>
+    <string name="server_copy_other_name_text">Ссылки из копии ведут на %1$s. Они заработают, когда этот домен ведёт на новый сервер: укажите его в «Адрес подключения».</string>
+    <string name="server_copy_old">В старой копии есть не всё</string>
+    <string name="server_copy_old_text">В ней нет адреса прежнего сервера: если он был другим, после установки раздайте клиентам новые ссылки. Порта веб-панели тоже нет. Помните его — впишите ниже, в «Панель»: с другим понадобятся новые ссылки подписок. Входов VK и Dion и сертификата в ней нет.</string>
+    <string name="server_copy_le_off">у прежнего сервера он был: без него подписки не обновятся</string>
+    <string name="server_copy_as">как в копии</string>
+    <string name="server_copy_as_free">как в копии, свободен ✓</string>
+    <string name="server_copy_secrets">пароль подключения из копии, вход в панель новый</string>
+    <string name="server_copy_secrets_yours">пароль подключения из копии, вход в панель задан вами</string>
+    <string name="server_copy_secrets_sub">Вход в веб-панель. Пароль подключения будет из копии.</string>
     <string name="server_create_install_alone">Установить отдельно</string>
     <string name="server_create_install_swg">Установить на swgPanel</string>
     <string name="server_create_edit">Изменить</string>
@@ -1296,6 +1420,9 @@
     <string name="server_run_log">Журнал установки</string>
     <string name="server_run_cancel">Отменить</string>
     <string name="server_run_cancelling">Отмена: работа остановится на безопасном шаге и уберёт за собой</string>
+    <string name="server_run_stop">Остановить</string>
+    <string name="server_run_stopping">Останавливаем. Если ставятся пакеты, сначала дождёмся их конца</string>
+    <string name="server_run_no_wait">Не ждать</string>
     <string name="server_run_no_cancel">Во время переключения отмена невозможна</string>
     <string name="server_run_leave">Можно уйти: прогресс виден в уведомлении и на этой вкладке.</string>
     <string name="server_run_channel">CSQTT: работа на сервере</string>
@@ -1334,6 +1461,14 @@
     <string name="server_list_note">VPS и профили — разные записи: удаление VPS из приложения профили не трогает</string>
     <string name="server_rename_description">Переименовать «%1$s»</string>
     <string name="server_rename_title">Переименовать VPS</string>
+    <string name="server_title_field">Название сервера</string>
+    <string name="server_title_placeholder">например, Дом</string>
+    <string name="server_title_hint">необязательно: так будет называться и подключение</string>
+    <string name="server_title_rename">Переименовать</string>
+    <string name="server_title_rename_title">Переименовать сервер</string>
+    <string name="server_title_rename_hint">Сервер не перезапускается.</string>
+    <string name="server_title_rename_follow">Сервер не перезапускается. Профиль «%1$s» на этом телефоне переименуется тоже.</string>
+    <string name="server_title_rename_follow_many">Сервер не перезапускается. Профили %1$s на этом телефоне переименуются тоже.</string>
     <string name="server_delete_title">Удалить «%1$s» из приложения?</string>
     <string name="server_delete_title_address">Удалить %1$s из приложения?</string>
     <string name="server_delete_text">Телефон забудет вход на этот сервер по SSH. На сервере ничего не изменится.</string>
@@ -1368,6 +1503,7 @@
     <string name="server_panel_local">Панель открыта только на самом сервере — для вашего прокси или SSH-туннеля.</string>
     <string name="server_panel_copy_local">Копировать адрес</string>
     <string name="server_panel_title">Доступ к панели</string>
+    <string name="server_panel_reading">Читаем доступ к панели с сервера</string>
     <string name="server_panel_open">Открыть панель</string>
     <string name="server_panel_copied">Ссылка скопирована</string>
     <string name="server_panel_login">Логин</string>
@@ -1434,7 +1570,6 @@
     <string name="swg_le">Сертификат Let\'s Encrypt</string>
     <string name="swg_le_sub">Панель откроется без предупреждений</string>
     <string name="swg_docker">Установить в Docker</string>
-    <string name="swg_node_row">Название и адрес ноды</string>
     <string name="swg_endpoint_row">Адрес подключения</string>
     <string name="swg_endpoint_auto">%1$s · авто</string>
     <string name="swg_node_name">Название ноды</string>
@@ -1475,7 +1610,14 @@
     <string name="swg_server_stopped">остановлен</string>
     <string name="swg_connect">Подключиться</string>
     <string name="swg_in_panel">В панели</string>
-    <string name="swg_add_server">Добавить сервер CSQTT на панель</string>
+    <string name="swg_add_server">Добавить сервер CSQTT в панель</string>
+    <string name="swg_add_server_more">Ещё один CSQTT в панель</string>
+    <string name="swg_restart">Перезапустить</string>
+    <string name="swg_server_leaving">нет в панели</string>
+    <string name="swg_server_leaving_text">В панели этого сервера нет. «Проверить сервер» покажет, убрала ли его нода</string>
+    <string name="swg_remove_reading">Спрашиваем панель, сколько устройств на сервере…</string>
+    <string name="swg_remove_unread">Панель не ответила, сколько устройств на сервере: %1$s</string>
+    <string name="swg_server_gone">В панели этого сервера уже нет</string>
     <string name="swg_connect_panel">Подключить панель</string>
     <string name="swg_connect_panel_sub">нужен код из панели</string>
     <string name="swg_more">Ещё у панели</string>
@@ -1513,4 +1655,193 @@
     <string name="swg_will_master_kept">Панель swgPanel по адресу %1$s на этом сервере, с прежним входом.</string>
     <string name="swg_profile_stale">профиль устарел</string>
     <string name="swg_server_start_in_panel">Сервер остановлен: запустите его в панели</string>
+    <!-- «Только прокси» (card p3-proxy-screens) -->
+    <string name="proxy_app_name">CSQTT прокси</string>
+    <string name="proxy_section">Работа с другим VPN</string>
+    <string name="proxy_title">Только прокси</string>
+    <string name="proxy_row_off">CSQTT как запасной сервер для другого VPN</string>
+    <string name="proxy_row_on">VPN телефона включает другое приложение</string>
+    <string name="proxy_now_vpn">Сейчас: VPN. Сменится после переподключения</string>
+    <string name="proxy_now_proxy">Сейчас: прокси. После переподключения другой VPN выключится</string>
+    <string name="proxy_host">Адрес</string>
+    <string name="proxy_port">Порт</string>
+    <string name="proxy_login">Логин</string>
+    <string name="proxy_password">Пароль</string>
+    <string name="proxy_password_unread">не читается</string>
+    <string name="proxy_copy">Скопировать: %1$s</string>
+    <string name="proxy_seen">Другие приложения видят, что порт открыт. Без пароля войти не могут.</string>
+    <string name="proxy_copy_all">Скопировать всё</string>
+    <string name="proxy_new_password">Новый пароль</string>
+    <string name="proxy_new_password_title">Создать новый пароль?</string>
+    <string name="proxy_new_password_text">Другое приложение не войдёт, пока вы не укажете в нём новый пароль. Старый действует до переподключения.</string>
+    <string name="proxy_create">Создать</string>
+    <string name="info_proxy">VPN на телефоне включает другое приложение, а CSQTT даёт ему запасной путь через прокси SOCKS5. Он пригодится, например, когда серверы того приложения не отвечают.</string>
+    <string name="info_proxy_guard">Телефон защищает другое приложение. Пока оно выключено, приложения телефона выходят в интернет напрямую.</string>
+    <string name="info_proxy_password">Пароль нужен, чтобы через порт не ходили чужие приложения.</string>
+    <string name="info_proxy_restart">После перезагрузки телефона прокси включается сам, только если включено «Подключаться после перезагрузки».</string>
+    <string name="proxy_guide_title">Как настроить другое приложение</string>
+    <string name="proxy_guide_1">Добавьте сервер SOCKS5</string>
+    <string name="proxy_guide_1_text">Вставьте адрес, порт, логин и пароль. Если есть переключатель UDP, включите.</string>
+    <string name="proxy_guide_copy">Скопировать данные</string>
+    <string name="proxy_guide_2">Поставьте его запасным</string>
+    <string name="proxy_guide_2_text">Последним в группе с автоматической заменой. Проверка раз в 5 минут или реже: частая не даёт CSQTT отдыхать и тратит батарею.</string>
+    <string name="proxy_guide_3">Исключите CSQTT из того VPN</string>
+    <string name="proxy_guide_3_text">Обычно это «Приложения» или «Прокси по приложениям». Без этого CSQTT не подключится.</string>
+    <string name="proxy_guide_4">Проверьте настройки VPN в Android</string>
+    <string name="proxy_guide_4_text">«Блокировать соединения без VPN» должно быть выключено.</string>
+    <string name="proxy_guide_foot">Оба приложения должны стоять в одном профиле телефона: из рабочего профиля прокси может быть недоступен. Когда основной сервер пропал, другое приложение переключается не сразу: столько, сколько длится его проверка.</string>
+    <string name="proxy_badge">Прокси</string>
+    <string name="proxy_note_waits">Ждёт другое приложение.</string>
+    <string name="proxy_note_how">Как настроить</string>
+    <string name="proxy_note_port">Порт теперь %1$d: измените его в другом приложении.</string>
+    <string name="proxy_note_password">Пароль новый: измените его в другом приложении.</string>
+    <string name="proxy_stop_taken_text">Прокси выключен. Возьмите другой порт, затем укажите его в другом приложении.</string>
+    <string name="proxy_stop_closed_text">Прокси выключен. Нажмите С ещё раз или возьмите другой порт.</string>
+    <string name="proxy_stop_password_text">Телефон потерял его. Создайте новый и укажите его в другом приложении.</string>
+    <string name="proxy_take_port">Взять порт %1$d</string>
+    <string name="proxy_create_password">Создать пароль</string>
+    <string name="proxy_on">Включить прокси</string>
+    <string name="proxy_off">Отключить прокси</string>
+    <string name="proxy_stopping">Ожидание отключения прокси</string>
+    <string name="proxy_resume">Возобновить прокси</string>
+    <string name="proxy_stage">Запуск прокси…</string>
+    <string name="proxy_hint_server_waiting">Прокси вернётся, когда сервер ответит</string>
+    <string name="proxy_wifi_switch_sub">прокси делает паузу и возвращается сам</string>
+    <string name="proxy_wifi_no_pause_sub">в остальных сетях прокси работает</string>
+    <string name="proxy_info_wifi">Когда телефон подключается к Wi-Fi, прокси встаёт на паузу и сам возвращается, когда телефон уходит из этой сети.</string>
+    <string name="proxy_share_off">работает, когда CSQTT — VPN телефона</string>
+    <string name="proxy_routes_apps">выбирает другое приложение</string>
+    <string name="proxy_captcha_cancel_stop">Отменить и выключить прокси</string>
+    <string name="proxy_backup_vpn_on">Отключите прокси, чтобы восстановить копию.</string>
+    <string name="proxy_profile_delete_running">Отключите прокси, чтобы удалить профиль, на котором он работает</string>
+    <string name="proxy_link_update_running">Туннель работает на этом профиле: отключите прокси, чтобы обновить его</string>
+    <string name="proxy_sub_delete_running">Отключите прокси: туннель работает через подключение этой подписки</string>
+    <string name="proxy_home_start_refused">Android заблокировал запуск прокси. Проверьте ограничения батареи приложения.</string>
+    <string name="proxy_profiles_foot">Выбор профиля переключает туннель. Активный профиль не удалить, пока прокси включён.</string>
+    <string name="proxy_logs_empty_hint">Включите прокси или запустите установку — события появятся здесь.</string>
+    <string name="proxy_routes_lan">решает другое приложение</string>
+    <!-- «Раздать VPN» (card p3-share-screens): the row of «Настройки», the icon of «Главная», the set-up, the sheet, what is said -->
+    <string name="share_title">Раздать VPN</string>
+    <string name="share_section">Другие устройства</string>
+    <string name="share_row_on">значок точки доступа на «Главной»</string>
+    <string name="share_row_off">через точку доступа этого телефона</string>
+    <string name="info_share">К точке доступа телефона подключаются другие устройства: телевизор, ноутбук, ещё один телефон. Их интернет идёт через VPN, настраивать на них ничего не нужно.</string>
+    <string name="info_share_icon">Раздачу включает и выключает значок точки доступа на «Главной». Долгое нажатие открывает QR-код, имя и пароль сети.</string>
+    <string name="info_share_left">Раздача заканчивается вместе с VPN. Если остановить CSQTT в настройках телефона во время раздачи, точка доступа может остаться включённой, и её устройства выйдут в интернет без VPN.</string>
+    <string name="info_share_itself_title">Чтобы CSQTT включал её сам</string>
+    <string name="info_share_itself">Телефон не разрешает это CSQTT. Разрешить можно один раз:</string>
+    <string name="info_share_itself_1">1. В самом конце настроек для разработчиков включите «Disable system optimization» или «Disable permission monitoring». Если такой настройки нет, переключите телефон на английский.</string>
+    <string name="info_share_itself_2">2. Включите отладку по Wi-Fi и вернитесь в CSQTT.</string>
+    <string name="info_share_itself_3">3. Когда раздача заработает, выключите настройку из пункта 1: с ней защита телефона слабее.</string>
+    <string name="info_share_itself_usb">Если CSQTT просит об этом после каждой блокировки экрана, выберите в тех же настройках «Конфигурация USB по умолчанию» → «Только зарядка».</string>
+    <string name="share_state_off">Раздача выключена</string>
+    <string name="share_state_turning">Раздача включается или выключается</string>
+    <string name="share_state_on">Раздаётся</string>
+    <string name="share_state_on_nobody">Раздаётся, никто не подключён</string>
+    <string name="share_outside">Точка доступа раздаёт интернет без VPN</string>
+    <string name="share_details">Подробности</string>
+    <string name="share_stop">Остановить раздачу</string>
+    <string name="share_now">Раздать сейчас</string>
+    <string name="share_open_setting">Открыть настройку</string>
+    <string name="share_itself">Как не включать её каждый раз</string>
+    <string name="share_said_on">VPN раздаётся. Чтобы настроить, удерживайте значок</string>
+    <string name="share_adjust">Настроить</string>
+    <string name="share_said_idle">Раздача выключена: 5 минут никто не подключался</string>
+    <string name="share_said_hotspot_off">Раздача остановлена: точку доступа выключили на телефоне</string>
+    <string name="share_said_not_started">Раздача не включилась</string>
+    <string name="share_said_stopped">Раздача остановлена</string>
+    <string name="share_more">Подробнее</string>
+    <string name="share_setup_lead">Настроить нужно один раз. Телефон должен быть в сети Wi-Fi.</string>
+    <string name="share_setup_lead_again">Отладка по Wi-Fi выключена. Включите её, дальше CSQTT всё сделает сам.</string>
+    <string name="share_setup_lead_forgot">Телефон забыл CSQTT, поэтому код нужен ещё раз.</string>
+    <string name="share_setup_foot">Отладка по USB останется включённой: без неё раздача не работает. Новый компьютер подключится только с вашего разрешения, а разрешённые раньше перестанут забываться через 7 дней.</string>
+    <string name="share_step1">Включите режим разработчика</string>
+    <string name="share_step1_done">Режим разработчика включён</string>
+    <string name="share_step1_text">Откроется экран «О телефоне». Нажмите на нём 7 раз на эту строку:</string>
+    <string name="share_step1_line">Номер сборки</string>
+    <string name="share_step1_open">Открыть «О телефоне»</string>
+    <string name="share_step2">Включите отладку по Wi-Fi</string>
+    <string name="share_step2_done">Отладка по Wi-Fi включена</string>
+    <string name="share_step2_text">Откроется список настроек с этой строкой. Включите её. В окне с вопросом отметьте «Всегда разрешать отладку в этой сети».</string>
+    <string name="share_step2_text_again">Откроется список настроек с этой строкой. Включите её и вернитесь: код не нужен. Если телефон спросит про сеть, отметьте «Всегда разрешать отладку в этой сети».</string>
+    <string name="share_step2_line">Отладка по Wi-Fi</string>
+    <string name="share_step2_line_sub">Режим отладки при подключении по Wi-Fi</string>
+    <string name="share_step3">Введите код</string>
+    <string name="share_step3_done">Код принят</string>
+    <string name="share_step3_text">Откроется отладка по Wi-Fi. Нажмите на эту строку, и появится код из 6 цифр. Введите его в уведомлении CSQTT.</string>
+    <string name="share_step3_line">Подключить устройство с помощью кода подключения</string>
+    <string name="share_step3_line_sub">Ввести шестизначный код</string>
+    <string name="share_step3_notifications">Код вводят в уведомлении CSQTT, а уведомления выключены. Разрешите их.</string>
+    <string name="share_step3_notifications_open">Разрешить уведомления</string>
+    <string name="share_step3_nearby">CSQTT нужен доступ к устройствам рядом, без него раздача не заработает. Разрешите его.</string>
+    <string name="share_step3_nearby_open">Открыть разрешения</string>
+    <string name="share_step_waiting">Шаг %1$d</string>
+    <string name="share_step_done">Шаг %1$d, готово</string>
+    <string name="share_no_wifi">Нет сети Wi-Fi</string>
+    <string name="share_no_wifi_text">Без неё телефон не включит отладку по Wi-Fi. Подойдёт любая сеть, интернет в ней не нужен.</string>
+    <string name="share_no_wifi_open">Открыть Wi-Fi</string>
+    <string name="share_checking">Проверяем точку доступа</string>
+    <string name="share_checking_text">Она включится на несколько секунд и выключится сама.</string>
+    <string name="share_check_failed">Проверить не получилось</string>
+    <string name="share_check_failed_text">Попробуйте ещё раз. Причина записана в «Логах».</string>
+    <string name="share_check_past_text">Телефон повёл точку доступа мимо VPN, и CSQTT её выключил. Попробуйте ещё раз.</string>
+    <string name="share_check_silent">Отладка по Wi-Fi не отвечает</string>
+    <string name="share_check_silent_text">Выключите её и включите снова, дальше CSQTT всё сделает сам. Код не нужен.</string>
+    <string name="share_check_again">Проверить ещё раз</string>
+    <string name="share_ready">Готово, можно раздавать</string>
+    <string name="share_ready_text">Раздачу включает и выключает значок точки доступа на «Главной».</string>
+    <string name="share_ready_by_hand">Включать точку доступа на этом телефоне нужно самому: нажмите значок на «Главной», и CSQTT откроет нужную настройку.</string>
+    <string name="share_sheet_off">Выключено</string>
+    <string name="share_sheet_starting">Включается…</string>
+    <string name="share_sheet_stopping">Выключается…</string>
+    <string name="share_qr">QR-код сети Wi-Fi</string>
+    <string name="share_qr_text">Наведите камеру другого телефона, и он подключится</string>
+    <string name="share_net">Сеть Wi-Fi</string>
+    <string name="share_password">Пароль</string>
+    <string name="share_copy_net">Скопировать имя сети</string>
+    <string name="share_copy_password">Скопировать пароль</string>
+    <string name="share_net_copied">Имя сети скопировано</string>
+    <string name="share_password_copied">Пароль скопирован</string>
+    <string name="share_idle">Выключать без устройств</string>
+    <string name="share_idle_sub">через 5–10 минут, если никто не подключён</string>
+    <string name="share_change">Изменить имя и пароль</string>
+    <string name="share_change_sub">в настройках телефона</string>
+    <string name="share_fix">Исправить имя и пароль</string>
+    <string name="share_fix_sub">если вы сменили их в настройках телефона</string>
+    <string name="share_type_text">Телефон не сообщил имя и пароль сети. Введите их один раз, и здесь всегда будет QR-код. Они есть в настройках точки доступа.</string>
+    <string name="share_type_open">Открыть настройку точки доступа</string>
+    <string name="share_type_show">Показать QR-код</string>
+    <string name="share_type_password_hint">Если пароля нет, оставьте пустым</string>
+    <string name="share_type_password_error">В пароле от 8 до 63 знаков</string>
+    <string name="share_by_hand_title">Включите точку доступа</string>
+    <string name="share_by_hand_text">Этот телефон не даёт приложениям включать точку доступа. Включите её сами, а CSQTT направит её в VPN.</string>
+    <string name="share_not_allowed_title">Этот телефон не разрешает раздачу</string>
+    <string name="share_not_allowed_text">CSQTT проверил все способы, но телефон не пускает точку доступа в VPN. Значок с «Главной» убран.</string>
+    <string name="share_not_allowed_logs">Подробно в «Логах»</string>
+    <string name="share_wifi_title">Нужна сеть Wi-Fi</string>
+    <string name="share_wifi_text">Телефон остановил часть CSQTT, которая управляет точкой доступа: так бывает после перезапуска, если выключить отладку по USB или включить VPN с уже подключённым кабелем. Подключитесь один раз к знакомой сети Wi-Fi (подойдёт точка доступа другого телефона) и включите раздачу снова. Отладку по USB оставьте включённой.</string>
+    <string name="share_alone_note">Точку доступа сейчас можно включить и выключить только в настройках телефона.</string>
+    <string name="share_alone_text">Сам CSQTT сейчас этого не может. Включите её в настройках телефона, и она будет раздавать VPN.</string>
+    <string name="share_left_title">Раздача выключена</string>
+    <string name="share_left_text">Осталось выключить точку доступа в настройках телефона: сам CSQTT сейчас этого не может. Подключённые к ней устройства уже без интернета.</string>
+    <string name="share_strayed_text">Выключите её в настройках телефона и включите снова.</string>
+    <string name="share_past_title">Выключите точку доступа</string>
+    <string name="share_past_text">Она раздаёт интернет без VPN: CSQTT закрылся, а точка доступа осталась включённой.</string>
+    <string name="share_later">Позже</string>
+    <string name="share_off_title">Раздача отключена</string>
+    <string name="share_off_text">Отладка по USB осталась включённой. Если она вам не нужна, выключите её в настройках телефона.</string>
+    <string name="share_notice_past">Выключите её в настройках телефона.</string>
+    <string name="share_notice_on">раздача включена</string>
+    <plurals name="share_notice_devices">
+        <item quantity="one">раздача: %1$d устройство</item>
+        <item quantity="few">раздача: %1$d устройства</item>
+        <item quantity="many">раздача: %1$d устройств</item>
+        <item quantity="other">раздача: %1$d устройств</item>
+    </plurals>
+    <plurals name="share_state_on">
+        <item quantity="one">Раздаётся, подключено %1$d устройство</item>
+        <item quantity="few">Раздаётся, подключено %1$d устройства</item>
+        <item quantity="many">Раздаётся, подключено %1$d устройств</item>
+        <item quantity="other">Раздаётся, подключено %1$d устройств</item>
+    </plurals>
 </resources>

@@ -73,7 +73,8 @@ class ShellStartTest {
         runBlocking { assertTrue(store.restoreBackupJson(ShellTestKit.backup(withServer = false))) }
         ActivityScenario.launch(MainActivity::class.java).use {
             compose.waitUntil(10_000) { shown("Главная") }
-            // a participant: four tabs, and that is what the next start's first frame draws
+            // no VPS added — a server's address typed by hand into a profile is none (csqtt 2.6.1 item 6): four tabs, and
+            // that is what the next start's first frame draws
             compose.waitUntil(10_000) { !shown("Сервер") }
             compose.waitUntil(10_000) { !FirstFrame(context).hasServer }
 

@@ -89,6 +89,8 @@ internal data class TunnelStartSettings(
     val workersPerHash: Int,
     /** «Потоки на хеш» of «По хешам» (plan VK-ACCOUNT-ENTRY §3.6). */
     val streamsPerHash: Int = CsqttConstants.Tunnel.STREAMS_PER_HASH_DEFAULT,
+    /** The owner's «Потоки» in place of both (card p3-controls-app): a total, 0 — «Динамически»; null — the user's. */
+    val ownerStreams: Int? = null,
     val sni: String,
     val protocol: String,
     val vkAuthMode: String,
@@ -111,6 +113,7 @@ internal suspend fun SettingsStore.tunnelStartSettings(): TunnelStartSettings = 
     secondaryVkHash = secondaryVkHash.first(),
     workersPerHash = workersPerHash.first(),
     streamsPerHash = streamsPerHash.first(),
+    ownerStreams = ownerStreams.first(),
     sni = sni.first(),
     protocol = protocol.first(),
     vkAuthMode = vkAuthMode.first(),
@@ -147,11 +150,16 @@ internal suspend fun SettingsStore.runRead(): RunRead = RunRead(
     hashMode = vkHashMode.first(),
     turnSubnet = selectedTurnSubnet.first(),
     turnLimit = turnSubnetIpLimit.first(),
+    proxy = proxyAccess(),
 )
 
 /** Card p3-teams-links, p3-dion: [held] of the selected profile, now and after every write of the store («Главная»'s reading). */
 @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
 internal fun SettingsStore.heldNow(): Flow<Held> = writes.conflate().mapLatest { held() }.distinctUntilChanged()
+
+/** csqtt 2.6.1 item 16: [startsOnDion] of the selected profile, now and after every write of the store. */
+@OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+internal fun SettingsStore.startsOnDionNow(): Flow<Boolean> = writes.conflate().mapLatest { startsOnDion() }.distinctUntilChanged()
 
 /** The profile's reading and its VK account, now and after every write of the store: what a run's record is compared with. */
 @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
@@ -162,6 +170,7 @@ internal fun Intent.putTunnelSettings(settings: TunnelStartSettings): Intent = a
     putExtra("secondary_vk_hash", settings.secondaryVkHash)
     putExtra("workers_per_hash", settings.workersPerHash)
     putExtra("streams_per_hash", settings.streamsPerHash)
+    settings.ownerStreams?.let { putExtra("owner_streams", it) }
     putExtra("sni", settings.sni)
     putExtra("protocol", settings.protocol)
     putExtra("vk_auth_mode", settings.vkAuthMode)
@@ -183,6 +192,7 @@ internal fun Intent.tunnelSettings(): TunnelStartSettings = TunnelStartSettings(
     secondaryVkHash = getStringExtra("secondary_vk_hash").orEmpty(),
     workersPerHash = getIntExtra("workers_per_hash", CsqttConstants.Tunnel.DEFAULT_WORKERS),
     streamsPerHash = getIntExtra("streams_per_hash", CsqttConstants.Tunnel.STREAMS_PER_HASH_DEFAULT),
+    ownerStreams = if (hasExtra("owner_streams")) getIntExtra("owner_streams", 0) else null,
     sni = getStringExtra("sni").orEmpty(),
     protocol = getStringExtra("protocol") ?: "udp",
     vkAuthMode = getStringExtra("vk_auth_mode") ?: CsqttConstants.VkAuth.MODE_ACCOUNT,
@@ -215,36 +225,48 @@ internal fun quickTapFor(state: ConnectionState, stopping: Boolean): QuickTap = 
     else -> QuickTap.START
 }
 
-/** [open] starts an activity the way its caller may: the tile collapses the shade, the widget sends a PendingIntent. */
-internal suspend fun toggleTunnelFromQuickAction(context: Context, open: (Intent) -> Unit) {
+/**
+ * [open] starts an activity the way its caller may: the tile collapses the shade, the widget sends a PendingIntent. [said]
+ * hears the way the tap goes, in the log's words, before it is taken (card p3-samsung-tile: the tile's own lines in «Логи»).
+ */
+internal suspend fun toggleTunnelFromQuickAction(context: Context, said: (String) -> Unit = {}, open: (Intent) -> Unit) {
     when (quickTapFor(TunnelManager.currentConnectionState(), TunnelManager.stopping.value)) {
-        QuickTap.IGNORE -> return
+        QuickTap.IGNORE -> {
+            said("пропущено, идёт остановка")
+            return
+        }
         QuickTap.OPEN_CAPTCHA -> {
+            said("открыта капча")
             open(ManlCaptchaWebViewManager.promptIntent(context))
             return
         }
         QuickTap.STOP -> {
+            said("отключение")
             context.startService(Intent(context, TunnelService::class.java).apply { action = QuickTunnelAction.STOP })
             return
         }
         QuickTap.RESUME -> {
+            said("возобновление")
             TunnelStart.resume(context)
             return
         }
         QuickTap.START -> Unit
     }
     val openMain = Intent(context, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-    if (VpnService.prepare(context) != null) {
+    if (ProxyMode.vpnQuestion(connectionStore(context).proxyMode.first()) { VpnService.prepare(context) } != null) {
+        said("нет разрешения на VPN — открыто приложение")
         context.showRaisedToast("Откройте CSQTT и выдайте VPN-разрешение", Toast.LENGTH_LONG)
         open(openMain)
         return
     }
     val startIntent = buildTunnelStartIntent(context)
     if (startIntent == null) {
+        said("подключение не заполнено — открыт «Туннель»")
         context.showRaisedToast("Заполните настройки подключения в CSQTT", Toast.LENGTH_LONG)
         // the settings it lacks are «Туннель»'s (F-TileWidget)
         open(Intent(openMain).putExtra(MainActivity.EXTRA_TAB, Tab.Tunnel.name))
         return
     }
+    said("подключение")
     context.startForegroundService(startIntent)
 }

@@ -36,14 +36,15 @@ class RoleSwitchesMigrationTest {
     }
 
     @Test
-    fun `the role goes and no switch is written, and an owner still has a server`() {
+    fun `the role goes and no switch is written`() {
         val prefs = atVersion(4, """{"strings": {"peer": "203.0.113.5"}, "booleans": {"ui_owner_mode": true}}""")
         val (before, after) = migrate(prefs)
         assertEquals(setOf("ui_owner_mode", "store_schema_version"), changed(before, after))
         assertNull(after["ui_owner_mode"])
         assertNull(after["show_deploy_tab"])
         assertNull(after["show_logs_tab"])
-        assertTrue(SettingsStore.userHasServer(prefs))
+        // an owner of that version with no VPS record (one with a record: StoreMigrationsTest)
+        assertFalse(SettingsStore.userHasServer(prefs))
     }
 
     @Test
@@ -121,9 +122,9 @@ class RoleSwitchesMigrationTest {
     }
 
     @Test
-    fun `the user has a server with a VPS record or a profile that dials an address, whichever profile is open`() {
-        // an own-server profile that is not the open one
-        assertTrue(SettingsStore.userHasServer(load("""{"strings": {"peer_2": "192.0.2.2"}, "ints": {"active_profile": 5}}""")))
+    fun `the user has a server with a VPS record, whichever profile is open`() {
+        // a profile whose server's address was typed by hand is no VPS: «Сервер» would open on «Серверов пока нет»
+        assertFalse(SettingsStore.userHasServer(load("""{"strings": {"peer_2": "192.0.2.2"}, "ints": {"active_profile": 5}}""")))
         // a participant who also keeps a VPS record
         assertTrue(
             SettingsStore.userHasServer(

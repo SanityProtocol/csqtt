@@ -108,6 +108,7 @@ class WifiTwoListsTest {
         assertEquals(wifiKeys, wifiKeys intersect SettingsStore.notBackedUpGlobalKeys)
         assertEquals(emptySet<String>(), wifiKeys intersect SettingsStore.backupGlobalKeys.keys)
         assertTrue("auto_pause_on_wifi" in SettingsStore.backupGlobalKeys.keys)
+        assertTrue("connect_after_restart" in SettingsStore.backupGlobalKeys.keys)
         val old = setOf("wifi_network_list_mode", "wifi_network_list_ssids", "wifi_saved_ssids", "wifi_dismissed_ssids")
         assertEquals(emptySet<String>(), old intersect (SettingsStore.notBackedUpGlobalKeys + SettingsStore.backupGlobalKeys.keys))
     }

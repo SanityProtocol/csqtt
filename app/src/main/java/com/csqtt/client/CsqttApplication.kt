@@ -50,6 +50,14 @@ class CsqttApplication : Application() {
         // The QS tile and the widgets follow the tunnel from process start, not from MainActivity:
         // a tile or widget tap starts the process too, and the tile is refreshed only on request.
         TunnelManager.initObservers(this)
+        TunnelDial.core = TunnelDial.Running
+        PanelSsh.phone = object : PanelSsh.Phone {
+            private val store = SettingsStore(this@CsqttApplication)
+            override val pins = SshHostKeyStore(this@CsqttApplication)
+            override fun access(profile: Int) = kotlinx.coroutines.runBlocking { store.panelVpsAccess(profile) }
+        }
+        ShareManager.begin(this)
+        AfterRestart.follow(this)
 
         // B5h2 (verify N1): a captcha need lives in one process; a notice an earlier process left (an app update, a crash)
         // is no question any more, and its «Отменить и выключить» would stop a run the system restored

@@ -16,14 +16,21 @@ internal object LogFilter {
      * other «[ПОТОКИ]» line is news: the review's F2 —, and «Динамически»'s grow and shrink at each load and each quiet
      * minute: the operator, 2026-12-11, «Hide under «Обычные»»), the stream count, a stream ready, a stream's DTLS status, the
      * captcha WebView's steps but its result and its hand-over to the manual one (F5), the phone's sleeps and the locks,
-     * VK's network probe, the TUN interface's MTU and local network, the core's key. Shown under «Подробные» alone. An
-     * error is never one.
+     * VK's network probe, the TUN interface's MTU and local network, the core's key, the count of packets the downlink
+     * queue let go (item 24 of 2.6.1; that it happened is said once a run and is news), the core's own text on a handshake
+     * made again (HandshakeRetries: the calm line beside it is news). Shown under «Подробные» alone. An error is never one.
      */
     private val heartbeatKeys = setOf(
         "stats", "ready", "dtls_status", "sleep", "sleep_lock", "vk_probe", "vpn_mtu", "vpn_lan_bypass", "wrap_status",
         "stream_probe_ping", "stream_probe_ack", "stream_probe_rebind", "stream_probe_all", "stream_load", "stream_idle",
+        // the curtain's tile shown again at every change of the state (card p3-samsung-tile); a tap on it is news
+        "tile_state",
+        "downlink_evicted",
+        // «С сервера» asked through the network's DNS (card p3-dns-question): that the answer came that way is news
+        "server_dns_ask",
     )
-    private val heartbeatPrefixes = listOf("turn_permission", "turn_channel", "turn_ready", "turn_refresh", "captcha_wv_")
+    private val heartbeatPrefixes =
+        listOf("turn_permission", "turn_channel", "turn_ready", "turn_refresh", "captcha_wv_", HandshakeRetries.DETAIL_KEY)
     private val captchaNews = setOf("captcha_wv_step_4", "captcha_wv_fallback")
 
     /** VK's own words that its keys do not say (the review's F4): a refusal at a restore, the server's hashes. */

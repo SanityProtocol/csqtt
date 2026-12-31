@@ -10,19 +10,23 @@
 #   sh <run dir>/run.sh tail <run-id> <offset>   as the login user, no sudo: CSQTT_TAIL|<active|ended>|<size>, then the
 #                                           log's bytes from <offset>
 #   sh <run dir>/run.sh cancel <run-id>     as root: the run stops at its next safe point (never inside the switch)
+#   sh run.sh settle <run-id>               as root, by the guard: a convert that was cut off is finished or undone
 #   sh run.sh status                        any user: one CSQTT_RUN line per run kept, which is how an interrupted run
 #                                           (a log with no result and no live unit) is found
 # The run (`exec`, in the unit) writes its log as marker lines: CSQTT_PHASE, CSQTT_PCT (never goes back), CSQTT_BEAT every
 # 5 s while it waits (naming the wait), CSQTT_STEP, then CSQTT_RESULT|<kind>|<step>|<cause>|<next> and the end line.
 # Results: ok, ok-unreachable-from-outside, failed-cleaned, failed-rolled-back, failed-not-rolled-back, and swg-install's
 # installed-not-working (swgPanel is on the box and does not work yet). Secrets never reach the log: every line a command
-# prints goes through run_redact, and the secrets file is deleted when the run ends.
+# prints goes through run_redact, and the secrets file is deleted when the run ends. A copy a new server starts from comes sealed
+# (`backup`), its one-time key in the secrets: what is left of an upload that was cut opens nothing.
 
 PATH=/usr/sbin:/usr/bin:/sbin:/bin:$PATH
 export LC_ALL=C
 RUNS=/var/lib/sanityprotocol/csqtt-deploy
 LOCK=/run/sanity-csqtt-deploy.lock
 KEEP=5
+# the guard of a convert under way (action_convert): there from its first change to its last
+CV_GUARD=/etc/systemd/system/sanityprotocol-convert.service
 
 run_dir() { echo "$RUNS/$1"; }
 valid_id() { case $1 in '' | *[!a-z0-9-]*) return 1 ;; *) return 0 ;; esac; }
@@ -43,6 +47,8 @@ cmd_start() {
 	umask 022
 	valid_id "$rs_id" || { csqtt_emit START refused "a run id is a-z, 0-9 and -"; csqtt_end; exit 2; }
 	[ -f "$rs_up/plan" ] && [ -f "$rs_up/run.sh" ] || { csqtt_emit START refused "no plan in $rs_up"; csqtt_end; exit 2; }
+	# a start that is refused leaves no copy beside its key (card p3-backup): the client uploads anew for the next one
+	trap 'rm -f "$rs_up/secrets" "$rs_up/backup"' EXIT
 	# one run per box: a held lock or a live run unit means another run (the app offers to watch it)
 	rs_busy=''
 	if [ -e $LOCK ] && ! flock -n $LOCK true 2>/dev/null; then rs_busy=lock; fi
@@ -55,7 +61,7 @@ cmd_start() {
 	fi
 	# no run lives: what a killed or rebooted run left of its secrets and raw output goes now (its own ExecStopPost covers a
 	# stop; a power cut leaves them for this sweep)
-	rm -f "$RUNS"/*/secrets "$RUNS"/*/out "$RUNS"/*/core "$RUNS"/*/rootfs 2>/dev/null
+	rm -f "$RUNS"/*/secrets "$RUNS"/*/out "$RUNS"/*/core "$RUNS"/*/rootfs "$RUNS"/*/backup 2>/dev/null
 	mkdir -p "$RUNS" && chmod 755 "${RUNS%/*}" "$RUNS"
 	rs_dir=$(run_dir "$rs_id")
 	if [ -e "$rs_dir/log" ]; then csqtt_emit START refused "run $rs_id exists"; csqtt_end; exit 2; fi
@@ -75,6 +81,8 @@ cmd_start() {
 	[ ! -f "$rs_up/core" ] || install -m 700 "$rs_up/core" "$rs_dir/core"
 	# Docker mode's root filesystem, when the client brought it (P2 B13a): its sha checked against the plan before use
 	[ ! -f "$rs_up/rootfs" ] || install -m 600 "$rs_up/rootfs" "$rs_dir/rootfs"
+	# the copy a new server starts from (card p3-backup)
+	[ ! -f "$rs_up/backup" ] || { install -m 600 "$rs_up/backup" "$rs_dir/backup"; rm -f "$rs_up/backup"; }
 	: >"$rs_dir/log" && chown "$rs_uid" "$rs_dir/log" && chmod 600 "$rs_dir/log"
 	# the last KEEP runs are kept (the newest by name: run ids start with their UTC time)
 	ls -1 "$RUNS" 2>/dev/null | sort | awk -v keep=$KEEP '{a[NR] = $0} END {for (i = 1; i <= NR - keep; i++) print a[i]}' |
@@ -82,7 +90,8 @@ cmd_start() {
 			[ "$rs_old" = "$rs_id" ] || rm -rf "${RUNS:?}/$rs_old"
 		done
 	if ! systemd-run --unit "sanity-csqtt-deploy-$rs_id" --collect --quiet --property=KillMode=mixed \
-		--property="ExecStopPost=/bin/rm -f $rs_dir/secrets $rs_dir/out $rs_dir/core $rs_dir/rootfs" \
+		--property="ExecStopPost=/bin/rm -f $rs_dir/secrets $rs_dir/out $rs_dir/core $rs_dir/rootfs $rs_dir/backup" \
+		--property="ExecStopPost=-/bin/sh -c '[ ! -f $CV_GUARD ] || systemctl start ${CV_GUARD##*/}'" \
 		flock -n $LOCK /bin/sh "$rs_dir/run.sh" exec "$rs_id" >/dev/null 2>&1; then
 		csqtt_emit START failed "systemd-run refused the run"
 		csqtt_end
@@ -92,13 +101,19 @@ cmd_start() {
 	csqtt_end
 }
 
+# run_live <run>: the run goes on; `deactivating` is a cut move being settled (ExecStopPost), whose result is still to come
+run_live() {
+	case $(systemctl is-active "sanity-csqtt-deploy-$1" 2>/dev/null) in active | deactivating) return 0 ;; esac
+	return 1
+}
+
 cmd_tail() {
 	rt_dir=$(run_dir "$1")
 	[ -f "$rt_dir/log" ] || { printf 'CSQTT_TAIL|missing|0\n'; return 0; }
 	# another login's run (its log is that login's own): said so, and the engine reads it through root
 	[ -r "$rt_dir/log" ] || { printf 'CSQTT_TAIL|unreadable|0\n'; return 0; }
 	rt_state=ended
-	[ "$(systemctl is-active "sanity-csqtt-deploy-$1" 2>/dev/null)" = active ] && rt_state=active
+	run_live "$1" && rt_state=active
 	rt_size=$(wc -c <"$rt_dir/log" | tr -d ' ')
 	printf 'CSQTT_TAIL|%s|%s\n' "$rt_state" "$rt_size"
 	# a fixed size, read once: what the run writes meanwhile is the next tail's
@@ -115,7 +130,8 @@ cmd_cancel() {
 		csqtt_end
 		exit 0
 	fi
-	if [ -e "$rc_dir/switching" ]; then
+	# (swgPanel's installer that has gone quiet may be stopped: swg_watch)
+	if [ -e "$rc_dir/switching" ] && [ ! -e "$rc_dir/stoppable" ]; then
 		csqtt_emit CANCEL refused "the switch has begun: the run finishes or undoes itself"
 		csqtt_end
 		exit 0
@@ -130,7 +146,7 @@ cmd_status() {
 		[ -f "$st_dir/log" ] || continue
 		st_id=$(basename "$st_dir")
 		st_active=0
-		[ "$(systemctl is-active "sanity-csqtt-deploy-$st_id" 2>/dev/null)" = active ] && st_active=1
+		run_live "$st_id" && st_active=1
 		st_result=$(cat "$st_dir/result" 2>/dev/null)
 		[ -n "$st_result" ] || st_result=$(grep '^CSQTT_RESULT|' "$st_dir/log" 2>/dev/null | tail -n 1 | cut -d'|' -f2)
 		csqtt_emit RUN "id=$st_id" "active=$st_active" "result=$st_result" "action=$(sed -n 's/^action=//p' "$st_dir/plan" 2>/dev/null)"
@@ -170,7 +186,14 @@ run_beat_start() {
 	(while :; do
 		sleep 5
 		rb_what=$1
-		case $1 in *lock*) rb_who=$(apt_lock_holder); [ -z "$rb_who" ] || rb_what="$1: $rb_who" ;; esac
+		case $1 in
+		*lock*) rb_who=$(apt_lock_holder); [ -z "$rb_who" ] || rb_what="$1: $rb_who" ;;
+		# swgPanel's own programs (swg_stream): how long they have written nothing, and whether a stop would be taken now
+		"the swgPanel "*)
+			rb_q=$(swg_quiet)
+			[ "$rb_q" -lt 300 ] || rb_what="$1: quiet $((rb_q / 60))"
+			[ ! -e "$RUN_DIR/stoppable" ] || rb_what="$rb_what, stoppable" ;;
+		esac
 		csqtt_emit BEAT "$rb_what" >>"$RUN_LOG"
 	done) &
 	RUN_BEAT=$!
@@ -207,8 +230,11 @@ run_result() {  # run_result <kind> <cause> <next action>
 	run_emit RESULT "$1" "$RUN_STEP" "$(printf '%s\n' "$2" | run_redact)" "$(printf '%s\n' "$3" | run_redact)"
 	# the kind alone (no secret) where every login reads it: the log is its starting login's own (B7 verify N2)
 	printf '%s\n' "$1" >"$RUN_DIR/result" && chmod 644 "$RUN_DIR/result"
-	rm -f "$RUN_DIR/secrets" "$RUN_DIR/core" "$RUN_DIR/rootfs"
+	rm -f "$RUN_DIR/secrets" "$RUN_DIR/core" "$RUN_DIR/rootfs" "$RUN_DIR/backup"
 	printf 'CSQTT_END|%s\n' "$(grep -c '^CSQTT_' "$RUN_LOG")" >>"$RUN_LOG"
+	# the copy a server was made from (RUN_COPY: its state dir) goes once the good end is on the disk: a power cut in between
+	# must find the one or the other (these two files alone: the client's next run comes at once, and a whole sync may be long)
+	[ -z "${RUN_COPY:-}" ] || { sync "$RUN_DIR/result" "$RUN_LOG"; rm -f "$RUN_COPY/restore-in" "$RUN_COPY/restore-key"; }
 	exit 0
 }
 
@@ -239,13 +265,18 @@ run_recheck() {
 	rr_net=$(plan subnet)
 	if [ -n "$rr_net" ] && [ "$(plan resume)" != 1 ]; then
 		# every address and route on the box against the planned /24, read as inspect.sh reads them, which is all the planner
-		# saw: a typed route (a swg-panel exit table's `prohibit 10.0.0.0/8`) bends only the traffic sent to its table (B7 verify N1)
+		# saw: a typed route (a swg-panel exit table's `prohibit 10.0.0.0/8`) bends only the traffic sent to its table (B7 verify N1).
+		# A main-table route over a whole private range (10.0.0.0/8, 0.0.0.0/1…) is no conflict: our /24 inside it wins over it, and
+		# the planner takes one there only where nothing else is free (Proposer.Taken.broad has the same rule: change both)
 		rr_hit=$( { ip -4 -o addr show 2>/dev/null | awk '{print $4}'
-			ip -4 route show table all 2>/dev/null | awk '$1 != "default" && $1 != "broadcast" && $1 != "local" && $1 ~ /^[0-9]/ {print $1}'; } |
+			ip -4 route show table all 2>/dev/null | awk '$1 != "default" && $1 != "broadcast" && $1 != "local" && $1 ~ /^[0-9]/ {
+				t = "main"; for (i = 2; i < NF; i++) if ($i == "table") t = $(i + 1); print $1, t}'; } |
 			awk -v net="$rr_net" 'function n(a, p) {split(a, p, "."); return ((p[1] * 256 + p[2]) * 256 + p[3]) * 256 + p[4]}
+				function same(a, b, l, i, d) {d = 1; for (i = l; i < 32; i++) d *= 2; return int(a / d) == int(b / d)}
 				BEGIN {split(net, w, "/"); s = n(w[1])}
-				{split($0, c, "/"); l = (c[2] == "") ? 32 : c[2] + 0; m = (l < 24) ? l : 24; d = 1; for (i = m; i < 32; i++) d *= 2
-				 if (int(s / d) == int(n(c[1]) / d)) {print $0; exit}}')
+				{split($1, c, "/"); l = (c[2] == "") ? 32 : c[2] + 0; a = n(c[1])
+				 if ($2 == "main" && (l <= 8 && same(a, n("10.0.0.0"), l) || l <= 12 && same(a, n("172.16.0.0"), l) || l <= 16 && same(a, n("192.168.0.0"), l))) next
+				 if (same(s, a, (l < 24) ? l : 24)) {print $1; exit}}')
 		[ -z "$rr_hit" ] || run_result failed-cleaned "$rr_net now overlaps $rr_hit" "check again: the app proposes another subnet"
 	fi
 	if [ -n "$rr_own" ] && ip link show "$rr_own" >/dev/null 2>&1 && [ "$(plan resume)" != 1 ]; then
@@ -377,6 +408,9 @@ host_fw_mode() {
 	fi
 }
 
+# host_ufw_open <port/proto>: ufw lets everybody in there already; a rule for one address opens nothing to the others (item 45)
+host_ufw_open() { ufw status 2>/dev/null | grep -qE "^$1[[:space:]]+ALLOW[[:space:]]+Anywhere([[:space:]]|\$)"; }
+
 # waits for the package lock up to 20 minutes, the heartbeat naming its holder; false when it is still held
 host_lock_wait() {
 	[ -n "$(apt_lock_holder)" ] || return 0
@@ -478,7 +512,7 @@ host_firewall() {
 	case $cr_fw in
 	ufw)
 		for hf_r in $cr_open; do
-			ufw status 2>/dev/null | grep -qE "^${hf_r}[[:space:]]+ALLOW" && continue
+			host_ufw_open "$hf_r" && continue
 			host_add ufw "rule=$hf_r"
 			run_cmd ufw allow "$hf_r" comment "sqc-$cr_id" || cr_fail "ufw would not open $hf_r"
 		done
@@ -1006,6 +1040,10 @@ dk_rootfs_sweep() {
 # the last lines a container wrote, for a result's cause
 dk_lines() { docker logs --tail 5 "$1" 2>&1 | tr '\n' ' ' | cut -c1-300; }
 
+# dk_answers: Docker runs and answers. A stopped one is not asked: its socket would start it, with every container that has a
+# restart policy
+dk_answers() { systemctl is-active --quiet docker.service && timeout 20 docker info >/dev/null 2>&1; }
+
 # dk_daemon: Docker running now and enabled at boot, so its restart policy brings our container back after a reboot (§6.11
 # rule 6); each, when it was not so, is this run's host change: undone if the run fails, kept by a removal (others may rely
 # on it by then)
@@ -1062,9 +1100,19 @@ dk_run() {
 	dn_c=$1 dn_img=$2 dn_state=$3 dn_open=''
 	[ "$4" != iptables ] || dn_open=$3/open.sh
 	shift 4
-	docker run -d --name "$dn_c" --restart unless-stopped --network host --cap-add NET_ADMIN --device /dev/net/tun \
+	# (DK_DO=create: made and not started, a convert's)
+	# shellcheck disable=SC2086 # docker's own words
+	docker ${DK_DO:-run -d} --name "$dn_c" --restart unless-stopped --network host --cap-add NET_ADMIN --device /dev/net/tun \
 		--log-driver local --env-file "$dn_state/env" -e "SANITY_IPTABLES=$(dk_backend)" -e "SANITY_OPEN=$dn_open" \
 		-v "$dn_state:$dn_state" --label "net.sanityprotocol.csqtt.instance=$dn_c" "$dn_img" /opt/sanityprotocol/csqtt-server "$@"
+}
+
+# the name the owner gave a server (card p3-server-title): the file `title` of its state dir, base64url of the name's UTF-8 as the
+# app encodes it (ServerTitle.kt), so no shell and no line here ever holds what was typed. None: no file
+title_ok() { case $1 in *[!A-Za-z0-9_-]*) return 1 ;; esac; [ ${#1} -le 400 ]; }
+title_put() {  # title_put <state dir> <encoded name, or ''>
+	if [ -z "$2" ]; then rm -f "$1/title"; return; fi
+	printf '%s\n' "$2" >"$1/title.new" && mv -f "$1/title.new" "$1/title" || { rm -f "$1/title.new"; return 1; }
 }
 
 action_create() {
@@ -1073,7 +1121,8 @@ action_create() {
 	case $cr_id in [0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]) ;; *) run_result failed-cleaned "bad instance id $cr_id" "update the app" ;; esac
 	# the two addresses («Адрес подключения», «Адрес панели»: CREATE-NEW-PLAN §1.3) are typed by the user and land in the env
 	# file systemd and Docker read: an address or a name's characters only
-	case "$(plan public_ip)$(plan panel_host)" in *[!A-Za-z0-9.:_-]*) run_result failed-cleaned "the plan's address is no address" "update the app" ;; esac
+	case "$(plan public_ip)$(plan panel_host)$(plan own_ip)" in *[!A-Za-z0-9.:_-]*) run_result failed-cleaned "the plan's address is no address" "update the app" ;; esac
+	title_ok "$(plan title)" || run_result failed-cleaned "the plan's title is not encoded" "update the app"
 	cr_root=/opt/sanityprotocol/csqtt/$cr_id cr_state=/var/lib/sanityprotocol/csqtt/$cr_id
 	cr_unit=sanity-csqtt-$cr_id.service
 	cr_release=$cr_root/releases/$cr_version-$(printf '%.8s' "$cr_sha")
@@ -1161,6 +1210,12 @@ action_create() {
 				break
 			done
 			run_cmd systemctl stop "$cr_unit"
+			# the copy that run was to start from (card p3-backup), out of the state dir before it goes
+			if [ -s "$cr_state/restore-in" ] && [ -s "$cr_state/restore-key" ]; then
+				# (moved: a full disk must not leave neither)
+				printf 'backup_key=%s\n' "$(cat "$cr_state/restore-key")" >>"$RUN_DIR/secrets" && mv -f "$cr_state/restore-in" "$RUN_DIR/backup" ||
+					run_result failed-cleaned "cannot write $RUN_DIR/secrets" "check again"
+			fi
 			mf_undo
 			cr_server_undo
 			host_undo
@@ -1195,6 +1250,11 @@ action_create() {
 	# shellcheck disable=SC2086 # the flags are words of ours
 	cr_said=$("$RUN_DIR/core" $cr_flags --version 2>&1 | head -n 1)
 	[ "$cr_said" = "csqtt $cr_version CSQTT-WIRE-3" ] || cr_fail "the core does not run here: $cr_said" "check the box's architecture"
+	# the owner's own certificate (card p3-own-cert), judged before anything is made
+	if [ -n "$(plan cert_from)$(plan cert_key)" ]; then
+		cert_judge "$RUN_DIR/core" "$(plan cert_from)" "$(plan cert_key)" "$(plan panel_host)" || cr_fail "the core cannot check the certificate" "update the app"
+		[ -z "$cj_why" ] || cr_fail "own certificate, $cj_why" ""
+	fi
 	# the TUN and the NAT the server needs, tried for real (M-130), as inspect.sh does: in a network namespace of their own
 	# where the box allows one, so what they make goes with it (iptables-nft's nat table included); else undone here
 	cr_probe=sqcp$cr_id
@@ -1220,6 +1280,16 @@ action_create() {
 	mf_add dir "$cr_state"
 	mkdir -m 700 "$cr_state" || cr_fail "cannot make $cr_state"
 	mf_write
+	title_put "$cr_state" "$(plan title)" || cr_fail "cannot write $cr_state/title"
+	# from a copy (card p3-backup): it stays here until the run ends well, for a «Продолжить» after a reboot. Without it nothing
+	# is made: an empty server in place of the one asked for would look like clients lost
+	if [ "$(plan backup)" = 1 ]; then
+		cr_key=$(sed -n 's/^backup_key=//p' "$RUN_DIR/secrets")
+		[ -s "$RUN_DIR/backup" ] && [ -n "$cr_key" ] || cr_fail "the copy is not on the box any more" "choose the file again"
+		install -m 600 "$RUN_DIR/backup" "$cr_state/restore-in" && (umask 077 && printf '%s\n' "$cr_key" >"$cr_state/restore-key") && sync ||
+			cr_fail "cannot write $cr_state/restore-in"
+		rm -f "$RUN_DIR/backup"
+	fi
 	# (once the state dir is there, so its manifest names each image and Docker change as it is made: a cut leaves them
 	# named for «Продолжить», P2 B13a review F1)
 	if [ $cr_docker = 1 ]; then
@@ -1261,8 +1331,27 @@ action_create() {
 			printf 'CSQTT_PUBLIC_IP=%s\n' "$(plan public_ip)"
 			printf 'CSQTT_PANEL_HOST=%s\n' "$(plan panel_host)"
 		} >"$cr_state/env" && chmod 600 "$cr_state/env" || cr_fail "cannot write $cr_state/env"
-		( umask 077 && printf '{"main_password":"%s"}\n' "$(sed -n 's/^main_password=//p' "$RUN_DIR/secrets" | sed 's/[\\"]/\\&/g')" \
+		cr_main=0 cr_notes=''
+		if [ "$(plan backup)" = 1 ]; then
+			# the server itself makes its store from the copy, before it runs for the first time; what the owner must know of it
+			# comes back as NOTE lines
+			(umask 077 && : >"$RUN_DIR/out")
+			# shellcheck disable=SC2086 # the flags are words of ours
+			CSQTT_PUBLIC_IP=$(plan public_ip) CSQTT_OWN_IP=$(plan own_ip) CSQTT_PANEL_HOST=$(plan panel_host) "$cr_release/csqtt-server" $cr_flags --restore-in >"$RUN_DIR/out" 2>&1 &&
+				grep -q '^CSQTT_END|' "$RUN_DIR/out" ||
+				cr_fail "the copy is not taken: $(grep -v '^CSQTT_' "$RUN_DIR/out" | tail -n 1 | sed 's/^Error: //')"
+			cr_notes=$(grep '^CSQTT_NOTE|' "$RUN_DIR/out")
+			! grep -q '^CSQTT_RESTORED|.*main_password=1' "$RUN_DIR/out" || cr_main=1
+			rm -f "$RUN_DIR/out"
+		fi
+		# (the copy's own main password stays: the links of everybody who connects by it name it)
+		[ $cr_main = 1 ] || ( umask 077 && printf '{"main_password":"%s"}\n' "$(sed -n 's/^main_password=//p' "$RUN_DIR/secrets" | sed 's/[\\"]/\\&/g')" \
 			>"$cr_state/deploy-overrides.json" ) || cr_fail "cannot write the main password"
+	fi
+	# the owner's own certificate (card p3-own-cert), there before the server's first start; its address is in the env by now
+	if [ -n "$(plan cert_from)" ]; then
+		cert_from_put "$cr_state" && "$cr_release/csqtt-server" --take-cert "$cr_state" 2>/dev/null | grep -q '^CSQTT_CERT|taken' ||
+			cr_fail "own certificate: $(cat "$cr_state/cert_why" 2>/dev/null)" ""
 	fi
 	cr_open_unit=''
 	if [ "$cr_fw" = iptables ]; then
@@ -1366,8 +1455,14 @@ action_create() {
 	[ -z "$cr_why" ] || cr_fail "$cr_why"
 	# a move ends in the plan's order: its unit without the condition, the stock install's objects, the marker last
 	[ $cr_move = 0 ] || mv_finish
+	# (the server itself is on the disk before the result is said)
+	[ ! -e "$cr_state/restore-in" ] || { sync; RUN_COPY=$cr_state; }
+	[ -z "${cr_notes:-}" ] || printf '%s\n' "$cr_notes" >>"$RUN_LOG"
+	# (the server runs with the owner's certificate already: a timer that would not start is said, never the server undone)
+	if [ -f "$cr_state/cert_from" ] && ! cert_on; then cj_note="Продления не подхватятся сами: таймер не запустился"; fi
 	run_phase "done" 100
-	run_result ok "" "read the connection back"
+	cj_note=${cj_note:+own certificate: $cj_note}
+	run_result ok "$cj_note" "read the connection back"
 }
 
 # ── update: an instance of ours to another build, or the same one again («Починить») (P2-PLAN §3 B10) ─────────────────
@@ -1634,6 +1729,8 @@ action_update() {
 	[ -z "$up_why" ] || up_rollback "the new build does not serve: $up_why" "$up_with"
 	up_prune
 	rm -f "$UP_PENDING"
+	# (the hourly look at the owner's certificate files, as this version has it)
+	[ ! -f "$up_state/cert_from" ] || cert_on
 	run_phase "done" 100
 	run_result ok "" "read the connection back"
 }
@@ -1763,6 +1860,21 @@ inst_ours_only() {
 	return 0
 }
 
+# inst_ctr_gone <container> [image] (after inst_paths): an instance's container stopped gracefully (its server takes its own
+# rules), then gone; our images once no container uses them (Docker refuses while one does: its own count), the instance's
+# before the root filesystem's: every release's, the one before an update is kept with its release (B13c review F1); a restore
+# taking a cut restore down keeps them, the same again
+inst_ctr_gone() {
+	if [ -n "$1" ] && docker container inspect "$1" >/dev/null 2>&1; then
+		run_cmd docker stop -t 15 "$1"
+		run_cmd docker rm -f "$1"
+	fi
+	[ "${IN_KEEP_IMAGES:-0}" = 0 ] || return 0
+	dk_image_rm "${2:-}"
+	for in_r in "$in_root"/releases/*/; do [ ! -d "$in_r" ] || dk_image_rm "sanity-csqtt:$(basename "$in_r")"; done
+	dk_rootfs_sweep
+}
+
 # inst_take_down <id> (after inst_paths): an instance of ours stopped and taken off the box by its id alone: its unit, its
 # tagged rules, its openings (ufw's and firewalld's through their tool; the iptables ones go with its unit's stop), the drop-in
 # with the last instance, its release. The state dir stays as it is
@@ -1779,20 +1891,7 @@ inst_take_down() {
 		systemctl reset-failed "$in_unit" >/dev/null 2>&1
 	fi
 	if [ -f "$in_state/docker" ]; then
-		# its container stopped gracefully (its server takes its own rules), then gone; our images once no container uses
-		# them (Docker refuses while one does: its own count), the instance's before the root filesystem's
-		in_ctr=$(sed -n 's/^# docker //p' "$in_state/docker")
-		if [ -n "$in_ctr" ] && docker container inspect "$in_ctr" >/dev/null 2>&1; then
-			run_cmd docker stop -t 15 "$in_ctr"
-			run_cmd docker rm -f "$in_ctr"
-		fi
-		# (every release's image: the one before an update is kept with its release, B13c review F1; a restore taking a cut
-		# restore down keeps them, the same again)
-		if [ "${IN_KEEP_IMAGES:-0}" = 0 ]; then
-			dk_image_rm "$(sed -n 's/^# image //p' "$in_state/docker")"
-			for in_r in "$in_root"/releases/*/; do [ ! -d "$in_r" ] || dk_image_rm "sanity-csqtt:$(basename "$in_r")"; done
-			dk_rootfs_sweep
-		fi
+		inst_ctr_gone "$(sed -n 's/^# docker //p' "$in_state/docker")" "$(sed -n 's/^# image //p' "$in_state/docker")"
 		# (its lines are unit.saved's now, for «Восстановить»: the file alone marks a live instance, review F4)
 		rm -f "$in_state/docker"
 	fi
@@ -1809,6 +1908,9 @@ action_remove() {
 	rm_id=$(plan id) rm_purge=$(plan purge)
 	inst_paths "$rm_id"
 	[ -e "$in_state" ] || [ -e "$in_root" ] || [ -f "/etc/systemd/system/$in_unit" ] || run_result failed-cleaned "sqc-$rm_id is not here" "check again"
+	# (a silent Docker shows no container: the removal would pass over it, say ok, and its server would come back with Docker)
+	[ ! -f "$in_state/docker" ] || ! command -v docker >/dev/null 2>&1 || dk_answers ||
+		run_result failed-cleaned "Docker does not answer" "start Docker, then remove again"
 	# its flags kept for «Восстановить» when the store stays, with the release it ran (a phone with an older core must not
 	# restore it: M-150, B11a review F6); nothing has changed if they cannot be
 	# (a Docker instance's are its docker file's, its release its image's tag: P2 B13a)
@@ -1834,6 +1936,7 @@ action_remove() {
 		MF_OBJECTS="dir $in_state" MF_HOST=''
 		mf_write
 	fi
+	cert_gone
 	rmdir /opt/sanityprotocol/csqtt /opt/sanityprotocol 2>/dev/null
 	run_phase "done" 100
 	if [ "$rm_purge" = 1 ]; then run_result ok "" "sqc-$rm_id is gone, its clients with it"; fi
@@ -1974,8 +2077,136 @@ action_restore() {
 	MF_OBJECTS="dir $in_state$(printf '\n%s' "$MF_OBJECTS")"
 	mf_write
 	rm -f "$in_state/unit.saved"
+	# (the owner's certificate files, named before the removal: one that is gone or refused leaves the last pair and its cause)
+	[ ! -f "$in_state/cert_from" ] || cert_on
 	run_phase "done" 100
 	run_result ok "" "read the connection back"
+}
+
+# ── the owner's own certificate (card p3-own-cert) ───────────────────────────────────────────────────────────────────────
+# A server whose state dir has `cert_from` (two lines: the paths of the full chain and of its key) shows the owner's certificate.
+# The server's binary checks and copies the pair (--take-cert), on the host for a service and a container alike; the timer asks it
+# every hour, so a renewal by the owner's program arrives by itself. The unit is not named sanity-csqtt-*: every such service is
+# read as a server, by the apps already out too.
+CERT_SCRIPT=/opt/sanityprotocol/panel-cert.sh
+CERT_UNIT=/etc/systemd/system/sanity-panel-cert
+
+cert_script_text() {
+	cat <<'EOF'
+#!/bin/sh
+# SanityProtocol csqtt (card p3-own-cert): the panels' certificates from the files their owner named, run by sanity-panel-cert.timer
+SQC_DIR=${SQC_DIR:-/var/lib/sanityprotocol/csqtt}
+SQC_ROOT=${SQC_ROOT:-/opt/sanityprotocol/csqtt}
+CERT_UNIT=${CERT_UNIT:-/etc/systemd/system/sanity-panel-cert}
+exec 9<"$0"
+flock 9
+used=0
+for d in "$SQC_DIR"/*/; do
+	d=${d%/}
+	i=${d##*/}
+	[ -f "$d/cert_from" ] && [ ! -f "$d/unit.saved" ] || continue
+	used=1
+	# (one writer of the pair: a Let's Encrypt lineage beside the owner's files is left from a run that was cut)
+	rm -f "$d/le"
+	case $("$SQC_ROOT/$i/current/csqtt-server" --take-cert "$d" 2>/dev/null) in 'CSQTT_CERT|taken'*) ;; *) continue ;; esac
+	if [ -f "$d/docker" ]; then
+		# (a stopped Docker is not started through its socket for this: its container reads the files when it starts)
+		systemctl is-active --quiet docker.service || continue
+		docker kill -s USR1 "sanity-csqtt-$i" >/dev/null 2>&1 || logger -t sanity-panel-cert "cannot signal sanity-csqtt-$i"
+	else
+		p=$(systemctl show -p MainPID --value "sanity-csqtt-$i.service" 2>/dev/null)
+		[ "${p:-0}" -gt 0 ] 2>/dev/null || continue
+		kill -USR1 "$p" || logger -t sanity-panel-cert "cannot signal sanity-csqtt-$i.service"
+	fi
+done
+[ $used = 0 ] || exit 0
+# nobody uses it any more, whoever removed the last such server: nothing of it stays
+systemctl disable --now sanity-panel-cert.timer >/dev/null 2>&1
+rm -f "$CERT_UNIT.timer" "$CERT_UNIT.service" "$0"
+systemctl daemon-reload
+rmdir "${0%/*}" 2>/dev/null
+exit 0
+EOF
+}
+
+# cert_on: the script and its timer in place, and one pass now
+cert_on() {
+	mkdir -p "${CERT_SCRIPT%/*}" && cert_script_text >"$CERT_SCRIPT.new" && chmod 755 "$CERT_SCRIPT.new" || return 1
+	# (one that says the same stays: its lock is the file itself)
+	if cmp -s "$CERT_SCRIPT.new" "$CERT_SCRIPT"; then rm -f "$CERT_SCRIPT.new"; else mv -f "$CERT_SCRIPT.new" "$CERT_SCRIPT" || return 1; fi
+	printf '[Unit]\nDescription=SanityProtocol csqtt: the panel certificates their owner renews\n\n[Service]\nType=oneshot\nExecStart=%s\n' \
+			"$CERT_SCRIPT" >"$CERT_UNIT.service" &&
+		printf '[Unit]\nDescription=SanityProtocol csqtt: the panel certificates their owner renews, every hour\n\n[Timer]\nOnBootSec=30s\nOnCalendar=hourly\n\n[Install]\nWantedBy=timers.target\n' \
+			>"$CERT_UNIT.timer" || return 1
+	systemctl daemon-reload
+	run_cmd systemctl enable --now sanity-panel-cert.timer || return 1
+	"$CERT_SCRIPT"
+}
+
+# cert_gone: after a removal, the script's own look at whether anybody is left who needs it
+cert_gone() { [ ! -x "$CERT_SCRIPT" ] || "$CERT_SCRIPT"; }
+
+# cert_judge <binary> <chain> <key> <panel address>: whether the panel could use the pair. A refusal in cj_why, as «<field>: <words>»;
+# the words of a good pair the owner should read in cj_note, its last day in cj_until, its names in cj_names
+cert_judge() {
+	cj_why='' cj_note='' cj_until='' cj_names=''
+	cj_said=$("$1" --check-cert "$2" "$3" "$4" 2>/dev/null | grep '^CSQTT_CERT|' | head -n 1)
+	cj_field() { printf '%s\n' "$cj_said" | cut -d'|' -f"$1" | sed 's/%0[AD]/ /g; s/%7C/|/g; s/%25/%/g'; }
+	case $cj_said in
+	'CSQTT_CERT|good|'*) cj_until=$(cj_field 3) cj_note=$(cj_field 4) cj_names=$(cj_field 5) ;;
+	'CSQTT_CERT|refused|'*) cj_why="$(cj_field 3): $(cj_field 4)" ;;
+	*) return 1 ;;
+	esac
+	return 0
+}
+
+# cert_from_put <state dir>: the plan's two paths as the choice
+cert_from_put() {
+	(umask 077 && printf '%s\n%s\n' "$(plan cert_from)" "$(plan cert_key)" >"$1/cert_from.new") && mv -f "$1/cert_from.new" "$1/cert_from"
+}
+
+# «Сертификат панели» of a server that runs: the plan's pair, for the plan's panel address; no paths: the owner's files no longer
+# used, and the server's own certificate made anew
+action_cert() {
+	ct_id=$(plan id) ct_host=$(plan panel_host)
+	inst_paths "$ct_id"
+	ct_def=/etc/systemd/system/$in_unit ct_bin=$in_root/current/csqtt-server le_id=$ct_id
+	[ -f "$ct_def" ] || ct_def=$in_state/docker
+	[ -f "$ct_def" ] && [ -f "$in_state/env" ] && [ ! -f "$in_state/unit.saved" ] ||
+		run_result failed-cleaned "sqc-$ct_id is not installed here" "check again"
+	run_phase prepare 10
+	if [ -z "$(plan cert_from)$(plan cert_key)" ]; then
+		[ -f "$in_state/cert_from" ] || run_result ok "" "read the connection back"
+		rm -f "$in_state/cert_from" "$in_state/cert_why"
+		cert_gone
+		"$ct_bin" --take-cert "$in_state" >/dev/null 2>&1 || run_result failed-not-rolled-back "the server's own certificate could not be made" "check the box's disk"
+		le_signal
+		run_phase "done" 100
+		run_result ok "" "read the connection back"
+	fi
+	! grep -q -- '--web-bind 127\.0\.0\.1' "$ct_def" || run_result failed-cleaned "own certificate: the panel listens on 127.0.0.1 only" ""
+	case $ct_host in '' | *[!A-Za-z0-9.:_-]*) run_result failed-cleaned "the plan's address is no address" "update the app" ;; esac
+	cert_judge "$ct_bin" "$(plan cert_from)" "$(plan cert_key)" "$ct_host" ||
+		run_result failed-cleaned "own certificate: this server's version cannot use the owner's files" "update the server"
+	[ -z "$cj_why" ] || run_result failed-cleaned "own certificate, $cj_why" ""
+	run_safe_point
+	run_phase install 60
+	# the address first: the pair is checked against it again when it is taken
+	if [ "$(inst_env "$in_state" CSQTT_PANEL_HOST)" != "$ct_host" ]; then
+		(umask 077 && { grep -v '^CSQTT_PANEL_HOST=' "$in_state/env"; printf 'CSQTT_PANEL_HOST=%s\n' "$ct_host"; } >"$in_state/env.new") &&
+			mv -f "$in_state/env.new" "$in_state/env" || run_result failed-cleaned "cannot write $in_state/env" "check the box's disk"
+	fi
+	cert_from_put "$in_state" || run_result failed-not-rolled-back "cannot write $in_state/cert_from" "check the box's disk"
+	[ ! -f "$in_state/le" ] || le_drop "$in_state"
+	cert_on || run_result failed-not-rolled-back "the certificate's timer would not start" "try again"
+	[ ! -s "$in_state/cert_why" ] || run_result failed-not-rolled-back "own certificate: $(cat "$in_state/cert_why")" "try again"
+	run_phase verify 90
+	# (against the owner's file, so a pair that never got into place is seen)
+	tls_serves "$ct_def" "$(plan cert_from)" ||
+		run_result failed-not-rolled-back "the server did not take the new certificate (it keeps the one it had)" "«Перезапустить», then read the connection back"
+	run_phase "done" 100
+	cj_note=${cj_note:+own certificate: $cj_note}
+	run_result ok "$cj_note" "read the connection back"
 }
 
 # «Перезапустить» and «Запустить»: the unit (re)started and verified
@@ -2028,6 +2259,261 @@ action_restart() {
 	[ "${rt_ctr:-}" = "" ] || rm -f "$in_state/update.pending"
 	run_phase "done" 100
 	run_result ok "" ""
+}
+
+# ── convert: an instance of ours from its unit into Docker, or back (csqtt 2.6.1 item 10) ─────────────────────────────────
+# Nothing of it moves: both modes run the same binary on the same state dir (dk_run mounts it at its own path), and the server's
+# own lock on it (.server.lock) keeps a second one off. The file `docker` in the state dir, which tells every reader the mode,
+# is the commit: put there by one rename, taken by one unlink. Until then the old one is stopped, never changed, and every way
+# back is cv_undo. The guard, a unit that settles this run at a boot, stands from the first change to the last; the run's own
+# unit starts it when the run dies (cmd_start). Its name holds no `csqtt`: nothing may take it for a server.
+cv_load() {
+	cv_id=$(plan id) cv_to=$(plan mode)
+	inst_paths "$cv_id"
+	case $cv_to in docker) cv_from=systemd ;; systemd) cv_from=docker ;; *) run_result failed-cleaned "bad mode $cv_to" "update the app" ;; esac
+	cv_unit=/etc/systemd/system/$in_unit cv_ctr=sanity-csqtt-$cv_id
+	# this run's own list, beside the instance's: only the commit writes that one
+	MF=$RUN_DIR/manifest.json MF_ID=$cv_id MF_OBJECTS='' MF_HOST=''
+	cv_def=$cv_unit
+	[ "$(cv_mode)" != docker ] || cv_def=$in_state/docker
+	# (the server's own tuning is off in a container alone, whose /proc/sys it cannot write)
+	cv_flags=$(sed -n 's|^ExecStart=[^ ]*csqtt-server ||p' "$cv_def" 2>/dev/null | head -n 1 | sed 's/ --host-tuning [^ ]*//')
+	cv_udp=$(printf '%s\n' "$cv_flags" | sed -n 's/.*--listen [^ ]*:\([0-9]*\).*/\1/p')
+	cv_web=$(printf '%s\n' "$cv_flags" | sed -n 's/.*--web-port \([0-9]*\).*/\1/p')
+	cv_iface=$(printf '%s\n' "$cv_flags" | sed -n 's/.*--iface \([^ ]*\).*/\1/p')
+}
+cv_mode() { if [ -f "$in_state/docker" ]; then echo docker; else echo systemd; fi; }
+cv_running() {
+	if [ "$1" = docker ]; then [ "$(docker inspect -f '{{.State.Running}}' "$cv_ctr" 2>/dev/null)" = true ]
+	else systemctl is-active --quiet "$in_unit"; fi
+}
+cv_up() {
+	if [ "$1" = docker ]; then run_cmd docker start "$cv_ctr"
+	else run_cmd systemctl enable "$in_unit" && run_cmd systemctl start "$in_unit"; fi
+}
+cv_down() {  # (stopped by hand, a container stays down at a boot, as a disabled unit does)
+	if [ "$1" = docker ]; then run_cmd docker stop -t 15 "$cv_ctr"
+	else run_cmd systemctl disable "$in_unit" && run_cmd systemctl stop "$in_unit"; fi
+}
+cv_verify() {  # cv_verify <mode>: why it does not serve, or nothing
+	cy_unit=$in_unit
+	[ "$1" != docker ] || cy_unit=docker:$cv_ctr
+	inst_verify "$cy_unit" "$cv_udp" "$cv_web" "$cv_iface" "$(inst_env "$in_state" CSQTT_WEB_SECRET_PATH)"
+}
+cv_lines() { if [ "$1" = docker ]; then dk_lines "$cv_ctr"; else inst_start_lines "$in_unit"; fi; }
+
+# From the switch on, a docker command that hangs is a failure, and the old one comes back: after the first the others of the
+# run fail at once (six waits in a row are nine minutes with no server), and the guard stays (cv_guard_done)
+cv_bound() {
+	rm -f "$RUN_DIR/silent"
+	docker() {
+		[ ! -e "$RUN_DIR/silent" ] || return 124
+		timeout -k 5 90 docker "$@"
+		cv_rc=$?
+		case $cv_rc in 124 | 137) : >"$RUN_DIR/silent" ;; esac
+		return $cv_rc
+	}
+}
+
+cv_guard() {
+	printf '[Unit]\nDescription=SanityProtocol csqtt: settles a move between Docker and systemd that was cut off\nWants=network-online.target\nAfter=network-online.target docker.service\n\n[Service]\nType=oneshot\nExecStart=/bin/sh -c "exec flock %s /bin/sh %s/run.sh settle %s"\n\n[Install]\nWantedBy=multi-user.target\n' \
+		"$LOCK" "$RUN_DIR" "$RUN_ID" >"$CV_GUARD" && systemctl daemon-reload && systemctl enable "${CV_GUARD##*/}" >/dev/null 2>&1 && sync
+}
+# (no daemon-reload once it is gone: the guard's own settle would lose its unit, and with it the right to run past 90 s)
+cv_guard_rm() {
+	systemctl disable "${CV_GUARD##*/}" >/dev/null 2>&1
+	rm -f "$CV_GUARD"
+}
+cv_again() { systemd-run --quiet --collect --on-active=60 systemctl start --no-block "${CV_GUARD##*/}" >/dev/null 2>&1; }
+# all is done; but a silent Docker keeps what it was told to remove, and may yet start the container it was told to: again then
+cv_guard_done() { if [ -e "$RUN_DIR/silent" ]; then cv_again; else cv_guard_rm; fi; }
+
+# cv_env: the env as both readers read it alike: systemd takes double quotes off a value, Docker keeps them (a server moved from
+# a stock install has them). Prints the key whose value has no such form, or nothing; the file is written only
+# when it changes, and means the same to the running server
+cv_env() {
+	(umask 077 && awk -v sysd="$([ "$cv_from" = systemd ] && echo 1)" -v out="$in_state/env.new" '
+		BEGIN {printf "" >out}
+		/^[ \t]*([#;]|$)/ {next}
+		{sub(/^[ \t]+/, ""); i = index($0, "="); k = i ? substr($0, 1, i - 1) : $0; v = i ? substr($0, i + 1) : ""
+		 if (sysd) {sub(/[ \t]+$/, "", v); if (v ~ /^".*"$/ && length(v) > 1) v = substr(v, 2, length(v) - 2)}
+		 if (!i || k !~ /^[A-Za-z_][A-Za-z0-9_]*$/ || v ~ /["\047\\]/ || v ~ /^[ \t]|[ \t]$/) {print k; exit 1}
+		 print k "=" v >out}' "$in_state/env") || { rm -f "$in_state/env.new"; return 0; }
+	if cmp -s "$in_state/env" "$in_state/env.new"; then rm -f "$in_state/env.new"; else mv -f "$in_state/env.new" "$in_state/env"; fi
+}
+
+# cv_undo: what this run made goes, the old one serves again; why it does not, in cv_why. The guard goes once it does. One that
+# still runs is started too: a run cut inside cv_down leaves it disabled. A container's stop cut there may go on, and a start
+# during it does nothing: so past the switch it is stopped to its end first. Its rules are its own affair: every start of the
+# server sets what is missing, and one that is just starting has set them already
+cv_undo() {
+	[ "$cv_to" != docker ] || ! docker container inspect "$cv_ctr" >/dev/null 2>&1 || docker stop -t 15 "$cv_ctr" >/dev/null 2>&1
+	mf_undo
+	rm -f "$in_state/docker.new"
+	host_undo
+	if [ "$cv_from" = docker ] && [ -e "$RUN_DIR/switching" ]; then
+		docker stop -t 15 "$cv_ctr" >/dev/null 2>&1 || { cv_why="Docker does not answer"; return 0; }
+	fi
+	cv_up "$cv_from" || { cv_why="sqc-$cv_id did not start: $(cv_lines "$cv_from")"; return 0; }
+	cv_why=$(cv_verify "$cv_from")
+	[ -n "$cv_why" ] || cv_guard_done
+}
+
+# cv_finish: after the commit, what is left of the old mode goes, and the instance's manifest names the new one
+cv_finish() {
+	cv_host=$(printf '%s\n%s\n' "$(mf_host_of "$in_state/manifest.json")" "$MF_HOST" | awk 'NF && !seen[$0]++')
+	if [ "$cv_to" = docker ]; then
+		rm -f "$cv_unit"
+		systemctl daemon-reload
+		systemctl reset-failed "$in_unit" >/dev/null 2>&1
+		MF_OBJECTS="dir $in_state
+image $(sed -n 's/^# rootfs //p' "$in_state/docker")
+image $(sed -n 's/^# image //p' "$in_state/docker")
+dir $in_root
+container $cv_ctr"
+	else
+		inst_ctr_gone "$cv_ctr"
+		MF_OBJECTS="dir $in_state
+dir $in_root
+unit $cv_unit"
+	fi
+	# (it names the run that made the instance, not this one)
+	cv_run=$(sed -n 's/.*"run":"\([a-z0-9-]*\)".*/\1/p' "$in_state/manifest.json")
+	MF=$in_state/manifest.json MF_HOST=$cv_host
+	(RUN_ID=${cv_run:-$RUN_ID} && mf_write)
+	cv_guard_done
+}
+
+action_convert() {
+	cv_load
+	run_phase prepare 10
+	[ -f "$in_state/manifest.json" ] && [ -L "$in_root/current" ] && [ ! -f "$in_state/unit.saved" ] && [ -n "$cv_udp" ] ||
+		run_result failed-cleaned "sqc-$cv_id is not installed here" "check again"
+	[ "$(cv_mode)" = "$cv_from" ] || run_result failed-cleaned "sqc-$cv_id is in that mode already" "check again"
+	[ ! -f "$in_state/update.pending" ] || run_result failed-cleaned "an update of sqc-$cv_id was left unfinished" "«Починить», then try again"
+	[ "$cv_from" = systemd ] || dk_answers || run_result failed-cleaned "Docker does not answer" "check Docker on the box"
+	# (it must serve now: there is nothing to go back to otherwise)
+	cv_why=$(cv_verify "$cv_from")
+	[ -z "$cv_why" ] || run_result failed-cleaned "sqc-$cv_id does not serve now: $cv_why" "start it, then try again"
+	inst_env_main_out "$in_state" "$in_root/current/csqtt-server" >/dev/null
+	cv_key=$(cv_env)
+	[ -z "$cv_key" ] || run_result failed-cleaned "its env sets $cv_key in a form Docker and systemd read differently" "check again"
+	if [ "$cv_from" = systemd ]; then
+		cv_why=$(inst_form_why "$cv_id" env-judged)
+		[ -z "$cv_why" ] || run_result failed-cleaned "the unit of sqc-$cv_id does not start it as the app's do: $cv_why" "check again"
+	fi
+	action_cleanup() { cv_undo; }
+	cr_fail() {
+		if [ ! -e "$RUN_DIR/switching" ]; then
+			action_cleanup
+			run_result failed-cleaned "$1" "${2:-check again}"
+		fi
+		run_phase "roll back" 90
+		# (for a settle after this run: why it was undone)
+		(umask 077 && printf '%s\n' "$1" | run_redact >"$RUN_DIR/why")
+		cv_undo
+		[ -z "$cv_why" ] || run_result failed-not-rolled-back "$1; the rollback did not serve either: $cv_why" "read its journal («Журнал»)"
+		run_result failed-rolled-back "$1" "it runs as it did before"
+	}
+	cv_guard || { cv_guard_rm; run_result failed-cleaned "cannot write $CV_GUARD" "check the box's disk"; }
+	if [ "$cv_to" = docker ]; then
+		command -v docker >/dev/null 2>&1 || cr_fail "Docker is not installed here" "install Docker, then try again"
+		dk_daemon
+		cv_rootfs=sanity-csqtt-rootfs:$(printf '%.8s' "$(plan rootfs_sha256)")
+		cv_image=sanity-csqtt:$(basename "$(readlink "$in_root/current")")
+		dk_rootfs "$(plan rootfs_sha256)" "$(plan rootfs_url)"
+		dk_image "$cv_rootfs" "$cv_image" "$in_root/current/csqtt-server"
+		cv_flags="$cv_flags --host-tuning off"
+		# shellcheck disable=SC2086 # the instance's own flags
+		cv_said=$(docker run --rm --network none "$cv_image" /opt/sanityprotocol/csqtt-server $cv_flags --version 2>&1 | head -n 1)
+		# shellcheck disable=SC2086 # the instance's own flags
+		[ "$cv_said" = "$("$in_root/current/csqtt-server" $cv_flags --version 2>&1 | head -n 1)" ] ||
+			cr_fail "the core does not run in its image: $cv_said" "check the box's architecture"
+		run_safe_point
+		host_sysctl tuning
+		cv_fw=none
+		[ ! -f "$in_state/open.sh" ] || cv_fw=iptables
+		docker rm -f "$cv_ctr" >/dev/null 2>&1
+		mf_add container "$cv_ctr"
+		# shellcheck disable=SC2086 # the instance's own flags
+		DK_DO=create run_cmd dk_run "$cv_ctr" "$cv_image" "$in_state" "$cv_fw" $cv_flags || cr_fail "Docker would not make $cv_ctr"
+		printf '# docker %s\n# image %s\n# rootfs %s\nExecStart=/opt/sanityprotocol/csqtt-server %s\n' "$cv_ctr" "$cv_image" "$cv_rootfs" \
+			"$cv_flags" >"$in_state/docker.new" || cr_fail "cannot write $in_state/docker"
+	else
+		cv_open=''
+		if [ -f "$in_state/open.sh" ]; then
+			cv_open="$cv_udp/udp"
+			printf '%s\n' "$cv_flags" | grep -qE -- '--web-bind 127\.0\.0\.1( |$)' || cv_open="$cv_open $cv_web/tcp"
+			cv_open=$(inst_open_sh "$cv_id" "$in_state" "$cv_open") || cr_fail "cannot write $in_state/open.sh"
+		fi
+		mf_add unit "$cv_unit"
+		inst_unit_text "$cv_id" "$in_root" "$in_state" "$cv_flags" "$cv_open" >"$cv_unit" || cr_fail "cannot write $in_unit"
+		systemctl daemon-reload
+	fi
+	run_safe_point
+
+	run_phase switch 60
+	: >"$RUN_DIR/switching"
+	sync
+	cv_bound
+	cv_down "$cv_from" || cr_fail "sqc-$cv_id would not stop"
+	cv_up "$cv_to" || cr_fail "sqc-$cv_id did not start: $(cv_lines "$cv_to")"
+	run_phase verify 80
+	cv_why=$(cv_verify "$cv_to")
+	[ -z "$cv_why" ] || cr_fail "sqc-$cv_id does not serve in its new mode: $cv_why"
+	if [ "$cv_to" = docker ]; then mv -f "$in_state/docker.new" "$in_state/docker"; else rm -f "$in_state/docker"; fi ||
+		cr_fail "cannot write $in_state/docker"
+	sync
+	cv_finish
+	run_phase "done" 100
+	run_result ok "" "read the connection back"
+}
+
+# settle <run id>: a convert that was cut off (a reboot, a kill), by its guard, or by a later run before its own work: finished
+# when its commit was made, undone otherwise. Its result goes into the cut run's own log
+cmd_settle() {
+	[ -f "$CV_GUARD" ] || exit 0
+	RUN_ID=$1
+	RUN_DIR=$(run_dir "$RUN_ID")
+	RUN_LOG=$RUN_DIR/log
+	[ -f "$RUN_DIR/plan" ] || { cv_guard_rm; exit 0; }
+	cv_load
+	# (removed since, by a run that went on past a settle that failed)
+	[ -f "$in_state/manifest.json" ] && [ ! -f "$in_state/unit.saved" ] || { cv_guard_rm; exit 0; }
+	# Docker went silent on this move and still is: a server that is in Docker, or runs without it, waits for it with one question
+	# a minute and no line in the log. (One that is stopped or gone is not waited for)
+	if [ -e "$RUN_DIR/silent" ] && { [ "$(cv_mode)" = docker ] || cv_running systemd; } && systemctl is-active --quiet docker.service && ! dk_answers; then
+		cv_again
+		exit 0
+	fi
+	cv_bound
+	cs_why=$(cat "$RUN_DIR/why" 2>/dev/null)
+	cs_why=${cs_why:-the move was cut off}
+	[ -e "$RUN_DIR/said" ] || run_phase recover 90
+	if [ -f "$MF" ]; then
+		MF_OBJECTS=$(mf_objects_of "$MF" | mf_objects_ours "$cv_id") MF_HOST=$(mf_host_of "$MF")
+	fi
+	if [ "$(cv_mode)" = "$cv_to" ]; then
+		cv_running "$cv_to" || cv_up "$cv_to"
+		cv_finish
+		cs_once ok
+		run_result ok "" "the move cut off before is finished: read the connection back"
+	fi
+	cv_undo
+	if [ -n "$cv_why" ]; then
+		# nothing serves (Docker down, a full disk): again in a minute, until it does
+		cv_running "$cv_from" || cv_again
+		cs_why="$cs_why; the rollback did not serve either: $cv_why"
+		cs_once "$cs_why"
+		run_result failed-not-rolled-back "$cs_why" "read its journal («Журнал»)"
+	fi
+	cs_once "back: $cs_why"
+	run_result failed-rolled-back "$cs_why" "it runs as it did before"
+}
+# cs_once <end>: ends here when the try before this one ended the same: each end is one line in the log, not one a try
+cs_once() {
+	[ "$(cat "$RUN_DIR/said" 2>/dev/null)" != "$1" ] || exit 0
+	(umask 077 && printf '%s\n' "$1" >"$RUN_DIR/said")
 }
 
 # ── remove-foreign: a stock systemd install (P2-PLAN §3 B11b; APP-PLAN §6.10; M-116, M-120, M-126, M-131) ────────────────
@@ -2249,7 +2735,7 @@ case ${1:-} in
 open)
 	# (the rule itself is asked, never the note alone: a reboot drops a runtime rule and keeps the note, B14 review F5)
 	case $(fw) in
-	ufw) ufw status 2>/dev/null | grep -qE '^80/tcp[[:space:]]+ALLOW' ||
+	ufw) ufw status 2>/dev/null | grep -qE '^80/tcp[[:space:]]+ALLOW[[:space:]]+Anywhere([[:space:]]|$)' ||
 		{ ufw allow 80/tcp comment sanity-csqtt-le >/dev/null && echo ufw >"$LE_DIR/port80"; } ;;
 	firewalld) z=$(firewall-cmd --get-default-zone 2>/dev/null)
 		firewall-cmd -q --zone="$z" --query-port=80/tcp 2>/dev/null ||
@@ -2436,6 +2922,21 @@ le_signal() {
 	return 0
 }
 
+# tls_serves <unit or docker file> <chain>: whether the panel shows that certificate, asked for up to ten seconds; no openssl
+# here: taken as it is
+tls_serves() {
+	ts_want=$(openssl x509 -noout -fingerprint -sha256 -in "$2" 2>/dev/null)
+	[ -n "$ts_want" ] || return 0
+	ts_web=$(sed -n 's/.*--web-port \([0-9]*\).*/\1/p' "$1" | head -n 1)
+	ts_at=$(sed -n 's/.*--web-bind \([^ ]*\).*/\1/p' "$1" | head -n 1)
+	case ${ts_at:-0.0.0.0} in 0.0.0.0 | ::) ts_at=127.0.0.1 ;; esac
+	for _ in 1 2 3 4 5 6 7 8 9 10; do
+		[ "$(echo | timeout 5 openssl s_client -connect "$ts_at:$ts_web" 2>/dev/null | openssl x509 -noout -fingerprint -sha256 2>/dev/null)" != "$ts_want" ] || return 0
+		sleep 1
+	done
+	return 1
+}
+
 action_le() {
 	# (le_panel: the panel's address, this run's alone; le_venv has a le_host of its own, the wheelhouse's)
 	le_id=$(plan id) le_panel=$(plan panel_host | tr '[:upper:]' '[:lower:]') le_url=$(plan acme_url)
@@ -2444,6 +2945,8 @@ action_le() {
 	[ -f "$le_def" ] || le_def=$in_state/docker
 	[ -f "$le_def" ] && [ -f "$in_state/env" ] && [ ! -f "$in_state/unit.saved" ] ||
 		run_result failed-cleaned "sqc-$le_id is not installed here" "check again"
+	# the owner's own files are the choice until they stop using them (card p3-own-cert)
+	[ ! -f "$in_state/cert_from" ] || run_result ok "the panel keeps its own certificate: it is the owner's own" ""
 	# a panel bound to loopback is reached through the tunnel alone: no certificate to get for it
 	! grep -q -- '--web-bind 127\.0\.0\.1' "$le_def" || run_result ok "the panel keeps its own certificate: the panel listens on 127.0.0.1 only" ""
 	# what is certified: an IPv4 address, or a domain name; anything else gets none
@@ -2500,18 +3003,7 @@ action_le() {
 		run_result failed-not-rolled-back "our renewal timer would not start" "get the certificate again"
 	# the server reloads on SIGUSR1: it serves the lineage's certificate now, or the reload failed
 	run_phase verify 90
-	le_want=$(openssl x509 -noout -fingerprint -sha256 -in "$LE_DIR/live/$le_name/fullchain.pem" 2>/dev/null)
-	le_web=$(sed -n 's/.*--web-port \([0-9]*\).*/\1/p' "$le_def" | head -n 1)
-	le_at=$(sed -n 's/.*--web-bind \([^ ]*\).*/\1/p' "$le_def" | head -n 1)
-	case ${le_at:-0.0.0.0} in 0.0.0.0 | ::) le_at=127.0.0.1 ;; esac
-	le_i=0 le_got=''
-	while [ $le_i -lt 10 ]; do
-		le_got=$(echo | timeout 5 openssl s_client -connect "$le_at:$le_web" 2>/dev/null | openssl x509 -noout -fingerprint -sha256 2>/dev/null)
-		[ -z "$le_want" ] || [ "$le_got" != "$le_want" ] || break
-		le_i=$((le_i + 1))
-		sleep 1
-	done
-	[ -z "$le_want" ] || [ "$le_got" = "$le_want" ] ||
+	tls_serves "$le_def" "$LE_DIR/live/$le_name/fullchain.pem" ||
 		run_result failed-not-rolled-back "the server did not take the new certificate (it keeps the one it had)" "«Перезапустить», then read the connection back"
 	run_phase "done" 100
 	run_result ok "" "read the connection back"
@@ -2647,9 +3139,9 @@ INST_FLAGS='--listen --web-port --config-dir --instance --iface --tun-addr --ins
 # first thing that differs. That form is what every run reads of a server: the unit's one ExecStart= line — the binary of its
 # own folder, then the app's flags as `--name value` — and the panel's access in <state>/env alone; the server itself would
 # also take settings from other lines, files and drop-ins, which no run reads (P3 plan §0 item 26b, the fix redesign R1: the
-# allowed form, where a list of forbidden ones kept missing one)
+# allowed form, where a list of forbidden ones kept missing one). env-judged: a convert's cv_env has read the env already
 inst_form_why() {
-	fw_id=$1 fw_u=/etc/systemd/system/$in_unit fw_bin=$in_root/current/csqtt-server
+	fw_id=$1 fw_env=${2:-} fw_u=/etc/systemd/system/$in_unit fw_bin=$in_root/current/csqtt-server
 	[ "$(grep -c '^[[:space:]]*ExecStart[[:space:]]*=' "$fw_u")" = 1 ] && grep -q '^ExecStart=' "$fw_u" ||
 		{ echo "its unit has not one ExecStart= line"; return 0; }
 	fw_exec=$(sed -n 's/^ExecStart=//p' "$fw_u")
@@ -2682,6 +3174,7 @@ inst_form_why() {
 	! grep -q '^[[:space:]]*Environment[[:space:]]*=' "$fw_u" || { echo "its unit sets Environment="; return 0; }
 	[ -f "$in_state/env" ] || { echo "it has no $in_state/env"; return 0; }
 	for fw_k in CSQTT_WEB_USER CSQTT_WEB_PASS CSQTT_WEB_SECRET_PATH CSQTT_PUBLIC_IP CSQTT_PANEL_HOST; do
+		[ "$fw_env" != env-judged ] || break
 		fw_n=$(grep -c "^[[:space:]]*${fw_k}[[:space:]]*=" "$in_state/env")
 		[ "$fw_n" -le 1 ] && [ "$fw_n" = "$(grep -c "^$fw_k=" "$in_state/env")" ] &&
 			! grep "^$fw_k=" "$in_state/env" | cut -d= -f2- | grep -q "[[:space:]\"'\\\\\$]" ||
@@ -2765,22 +3258,86 @@ swg_fetch() {
 # swgPanel's installer, its output streamed into the log as it comes (a run_cmd keeps it until the end; an install takes
 # minutes), colours off, every secret redacted (the secrets read in BEGIN: with an empty first file, `NR == FNR` would take
 # every line of the output for a secret); its exit status in $RUN_DIR/rc. Debian's and Ubuntu's awk is mawk, which reads a pipe
-# in blocks until its end unless told `-W interactive` (the review's ES2: a whole install's log came at its end, or never)
+# in blocks until its end unless told `-W interactive` (the review's ES2: a whole install's log came at its end, or never).
+# It runs in a session of its own, watched while it runs (swg_watch): one that was stopped leaves $RUN_DIR/cut
 swg_stream() {
 	run_emit STEP "$RUN_STEP" "$(printf '%s\n' "$*" | run_redact)"
 	(umask 077 && : >"$RUN_DIR/rc")
+	rm -f "$RUN_DIR/cut" "$RUN_DIR/pgid" "$RUN_DIR/stoppable"
+	run_up >"$RUN_DIR/heard"
+	# there while its output is read: made first and removed at the end, which a full disk cannot refuse
+	: >"$RUN_DIR/streaming"
 	ss_awk='awk'
 	awk -W version 2>/dev/null | grep -q mawk && ss_awk='awk -W interactive'
 	# shellcheck disable=SC2086 # $ss_awk is the command and its option, split on purpose
-	{ "$@" </dev/null 2>&1; echo $? >"$RUN_DIR/rc"; } |
+	{ setsid -w /bin/sh -c 'echo $$ >"$0"; exec "$@"' "$RUN_DIR/pgid" "$@" </dev/null 2>&1; echo $? >"$RUN_DIR/rc"; } |
 		$ss_awk -v f="$RUN_DIR/secrets" 'BEGIN {while ((getline l < f) > 0) {i = index(l, "="); if (i && length(l) > i) s[++n] = substr(l, i + 1)}}
 			{gsub(/\033\[[0-9;]*[A-Za-z]/, ""); gsub(/\r/, "")
 			 for (k = 1; k <= n; k++) {while ((p = index($0, s[k])) > 0) $0 = substr($0, 1, p - 1) "***" substr($0, p + length(s[k]))}
 			 print; fflush()}' |
-		while IFS= read -r ss_l || [ -n "$ss_l" ]; do csqtt_emit OUT "$ss_l" >>"$RUN_LOG"; done
+		{ while IFS= read -r ss_l || [ -n "$ss_l" ]; do csqtt_emit OUT "$ss_l" >>"$RUN_LOG"; run_up >"$RUN_DIR/heard"; done
+			rm -f "$RUN_DIR/streaming"; } &
+	swg_watch
 	ss_rc=$(cat "$RUN_DIR/rc" 2>/dev/null)
-	rm -f "$RUN_DIR/rc"
+	rm -f "$RUN_DIR/rc" "$RUN_DIR/heard" "$RUN_DIR/pgid" "$RUN_DIR/stoppable"
 	return "${ss_rc:-1}"
+}
+
+# A silent installer (2.6.1 item 31: a user's install stood at 30 % for an hour, with no way out). Nothing here tells a hung
+# installer from a slow one but the time it writes nothing, so nothing is stopped by itself: after SWG_QUIET_ASK seconds the
+# user may stop it (the operator, 2026-12-23). Never while a package manager works, whose lock says so.
+SWG_QUIET_ASK=600
+
+# seconds since the box started (the wall clock of a new VPS may jump)
+run_up() {
+	read -r ru_s _ </proc/uptime
+	echo "${ru_s%%.*}"
+}
+
+# seconds since the program's last line, or since a package manager last worked
+swg_quiet() {
+	sq_at=$(cat "$RUN_DIR/heard" 2>/dev/null)
+	# (none yet, or a line is being noted this moment: not silent)
+	[ -n "$sq_at" ] || { echo 0; return 0; }
+	echo $(($(run_up) - sq_at))
+}
+
+# until the program's output has ended; stops it when the user asked while they might (cmd_cancel takes that only once
+# $RUN_DIR/stoppable is there; a line that comes after it does not undo it)
+swg_watch() {
+	sw_i=0
+	while [ -e "$RUN_DIR/streaming" ]; do
+		sleep 1
+		sw_i=$((sw_i + 1))
+		[ $((sw_i % 5)) = 0 ] || continue
+		sw_asked=''
+		[ ! -e "$RUN_DIR/cancel" ] || [ ! -e "$RUN_DIR/stoppable" ] || sw_asked=1
+		if [ -n "$(apt_lock_holder)" ]; then
+			run_up >"$RUN_DIR/heard"
+			[ -n "$sw_asked" ] || rm -f "$RUN_DIR/stoppable"
+		elif [ -n "$sw_asked" ]; then
+			# (one that ended by itself this second is not one that was stopped)
+			[ ! -e "$RUN_DIR/streaming" ] || swg_cut
+			return 0
+		elif [ "$(swg_quiet)" -ge "$SWG_QUIET_ASK" ]; then
+			# (a cancel left from before the offer is not taken now)
+			[ -e "$RUN_DIR/stoppable" ] || { rm -f "$RUN_DIR/cancel"; : >"$RUN_DIR/stoppable"; }
+		else rm -f "$RUN_DIR/stoppable"; fi
+	done
+}
+
+# the program and all it started, told to end, then made to; what of its output is still on its way gets a moment
+swg_cut() {
+	: >"$RUN_DIR/cut"
+	sc_g=$(cat "$RUN_DIR/pgid" 2>/dev/null)
+	[ -n "$sc_g" ] || return 0
+	kill -s TERM -- "-$sc_g" 2>/dev/null
+	sc_i=0
+	while kill -s 0 -- "-$sc_g" 2>/dev/null && [ $sc_i -lt 20 ]; do sleep 1; sc_i=$((sc_i + 1)); done
+	kill -s KILL -- "-$sc_g" 2>/dev/null
+	sc_i=0
+	while [ -e "$RUN_DIR/streaming" ] && [ $sc_i -lt 10 ]; do sleep 1; sc_i=$((sc_i + 1)); done
+	return 0
 }
 
 # root's own home for swgPanel's scripts: the run's transient unit has no HOME, and acme.sh, which a master's installer sets
@@ -2837,6 +3394,7 @@ action_swg_install() {
 	swg_stream bash "$RUN_DIR/bootstrap.sh" "$si_word" "$si_role" -on-conflict abort || si_rc=$?
 	run_beat_stop
 	rm -f "$RUN_DIR/bootstrap.sh"
+	[ ! -e "$RUN_DIR/cut" ] || run_result failed-not-rolled-back "swgPanel's installer was stopped as asked" "try again: the installer finishes what it began"
 	# the status says it all (swgPanel's W1): 0 = the panel answers and the node's first sync went through, 3 = installed and
 	# not working (its reason from the result file); the file holds no more the app needs (it set the login itself). A failure
 	# is said at the step it happened in.
@@ -2895,6 +3453,7 @@ action_swg_uninstall() {
 	swg_stream bash "$RUN_DIR/bootstrap.sh" uninstall --yes || su_rc=$?
 	run_beat_stop
 	rm -f "$RUN_DIR/bootstrap.sh"
+	[ ! -e "$RUN_DIR/cut" ] || run_result failed-not-rolled-back "swgPanel's uninstaller was stopped as asked" "try again"
 	run_phase result 95
 	su_left=''
 	for su_u in swg-panel-server swg-noded; do
@@ -2983,7 +3542,7 @@ cmd_fw_open() {
 	fo_fw=$(host_fw_mode) fo_zone=-
 	case $fo_fw in
 	ufw)
-		if ! ufw status 2>/dev/null | grep -qE "^$2/udp[[:space:]]+ALLOW"; then
+		if ! host_ufw_open "$2/udp"; then
 			ufw allow "$2/udp" comment "csqtt-app $1" >/dev/null 2>&1 || { csqtt_emit SWG error "ufw would not open $2/udp"; csqtt_end; exit 1; }
 			swg_ports_add "$1" "$2" ufw -
 		fi
@@ -3059,6 +3618,28 @@ EOF
 	csqtt_end
 }
 
+# title <instance id> <encoded name, or ->: «Переименовать». One small file: nothing is restarted, and the server need not run
+cmd_title() {
+	tt_state=/var/lib/sanityprotocol/csqtt/$1 tt_name=$2
+	[ "$tt_name" != - ] || tt_name=''
+	if ! inst_id_ok "$1" || ! title_ok "$tt_name"; then csqtt_emit TITLE error "bad instance id or title"
+	elif [ ! -d "$tt_state" ]; then csqtt_emit TITLE error "sqc-$1 is not installed"
+	elif title_put "$tt_state" "$tt_name" 2>/dev/null; then csqtt_emit TITLE ok
+	else csqtt_emit TITLE error "cannot write $tt_state/title"; fi
+	csqtt_end
+}
+
+# cert-check <instance id> <chain> <key> <panel address>: whether the panel of a server that runs could use the pair; nothing is
+# written (card p3-own-cert). The paths come in base64: whatever they hold, no shell between reads it
+cmd_cert_check() {
+	cc_bin=/opt/sanityprotocol/csqtt/$1/current/csqtt-server
+	if ! inst_id_ok "$1" || [ ! -x "$cc_bin" ]; then csqtt_emit CERT error "sqc-$1 is not installed"
+	elif ! cert_judge "$cc_bin" "$(printf '%s' "$2" | base64 -d)" "$(printf '%s' "$3" | base64 -d)" "$4"; then csqtt_emit CERT error "the server said nothing"
+	elif [ -n "$cj_why" ]; then csqtt_emit CERT refused "${cj_why%%: *}" "${cj_why#*: }"
+	else csqtt_emit CERT good "$cj_until" "$cj_note"; fi
+	csqtt_end
+}
+
 # readback <instance id>: the connection to an instance of ours, for the engine alone (stdout; never a log): the ports and
 # the panel's bind from its unit, the panel's login and the two addresses (what clients dial, what the panel is opened at:
 # empty in an instance made before it had one) from its env, the main password from a copy of its store read by its
@@ -3086,7 +3667,7 @@ cmd_readback() {
 	csqtt_emit RB web_pass "$(rb_env CSQTT_WEB_PASS)"
 	csqtt_emit RB secret_path "$(rb_env CSQTT_WEB_SECRET_PATH)"
 	rb_cert=$(awk '/-----BEGIN CERTIFICATE-----/ {f = 1; next} /-----END CERTIFICATE-----/ {exit} f' "$rb_state/web_cert.pem" 2>/dev/null |
-		base64 -d 2>/dev/null | sha256sum | cut -d' ' -f1)
+		tr -d '\r' | base64 -d 2>/dev/null | sha256sum | cut -d' ' -f1)
 	[ "$rb_cert" = e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855 ] && rb_cert=
 	csqtt_emit RB cert_sha256 "$rb_cert"
 	# who issued it and until when (P2 B14: Let's Encrypt's, renewed by our timer, or the server's own), the lineage it follows
@@ -3095,6 +3676,16 @@ cmd_readback() {
 		csqtt_emit RB cert_not_after "$(openssl x509 -noout -enddate -in "$rb_state/web_cert.pem" 2>/dev/null | sed 's/^notAfter=//')"
 	fi
 	csqtt_emit RB cert_le "$(cat "$rb_state/le" 2>/dev/null)"
+	# the owner's own files, and why the newest of them was not taken (card p3-own-cert)
+	csqtt_emit RB cert_from "$(sed -n 1p "$rb_state/cert_from" 2>/dev/null)"
+	csqtt_emit RB cert_key "$(sed -n 2p "$rb_state/cert_from" 2>/dev/null)"
+	csqtt_emit RB cert_why "$(cat "$rb_state/cert_why" 2>/dev/null)"
+	if [ -f "$rb_state/cert_from" ] && cert_judge "$rb_bin" "$rb_state/web_cert.pem" "$rb_state/web_key.pem" ''; then
+		csqtt_emit RB cert_names "$cj_names"
+		csqtt_emit RB cert_until "$cj_until"
+		csqtt_emit RB cert_over "${cj_why#*: }"
+	fi
+	csqtt_emit RB title "$(head -n 1 "$rb_state/title" 2>/dev/null | tr -cd 'A-Za-z0-9_-' | cut -c1-400)"
 	# (the server's line is escaped already; a copy that could not be made reads as a store that could not be read)
 	rb_store=$(inst_store_read "$rb_state" "$rb_bin")
 	rb_main=$(printf '%s\n' "$rb_store" | grep '^CSQTT_RB|main_password|' | head -n 1)
@@ -3145,7 +3736,14 @@ cmd_exec() {
 	# (an update's marker in /run goes with the run too: UP_MARK, set by action_update)
 	trap 'run_beat_stop; rm -f "$RUN_DIR/secrets" "$RUN_DIR/out" ${UP_MARK:+"$UP_MARK"}' EXIT
 	run_emit RUN "$RUN_ID" "$(plan action)"
+	# a convert cut off before is settled first, whatever this run is for
+	ex_cut=$(sed -n 's/.* settle \([a-z0-9-]*\).*/\1/p' "$CV_GUARD" 2>/dev/null)
+	[ -z "$ex_cut" ] || sh "$RUN_DIR/run.sh" settle "$ex_cut"
 	run_recheck
+	# a server whose create was cut off and which came up by itself: any other work on it is the owner's word that it is fine, and
+	# the copy it was made from is needed no more (card p3-backup)
+	[ "$(plan action)" = create ] || ! inst_id_ok "$(plan id)" ||
+		rm -f "/var/lib/sanityprotocol/csqtt/$(plan id)/restore-in" "/var/lib/sanityprotocol/csqtt/$(plan id)/restore-key"
 	case $(plan action) in
 	selftest) action_selftest ;;
 	create) action_create ;;
@@ -3153,9 +3751,11 @@ cmd_exec() {
 	remove) action_remove ;;
 	restore) action_restore ;;
 	restart) action_restart ;;
+	convert) action_convert ;;
 	remove-foreign) action_remove_foreign ;;
 	repair-box) action_repair_box ;;
 	le) action_le ;;
+	cert) action_cert ;;
 	rebuild-manifest) action_rebuild_manifest ;;
 	swg-install) action_swg_install ;;
 	swg-uninstall) action_swg_uninstall ;;
@@ -3169,9 +3769,12 @@ tail) cmd_tail "${2:?run id}" "${3:-0}" ;;
 cancel) cmd_cancel "${2:?run id}" ;;
 status) cmd_status ;;
 exec) cmd_exec "${2:?run id}" ;;
+settle) cmd_settle "${2:?run id}" ;;
 readback) cmd_readback "${2:?instance id}" ;;
 journal) cmd_journal "${2:?instance id}" "${3:-200}" ;;
 names) shift; cmd_names "$@" ;;
+cert-check) cmd_cert_check "${2:?instance id}" "${3:?chain}" "${4:?key}" "${5:?address}" ;;
+title) cmd_title "${2:?instance id}" "${3:?title}" ;;
 swg-code) cmd_swg_code ;;
 swg-api) cmd_swg_api ;;
 fw-open) cmd_fw_open "${2:-}" "${3:-}" ;;

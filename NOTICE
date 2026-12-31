@@ -1,14 +1,14 @@
-CSQTT, SanityProtocol's fork
+CSQTT, SanityProtocol's build
 
 Required Notice: Copyright 2026 amurcanov.
 Required Notice: Commercial use of CSQTT requires a separate written license from the licensor.
 Required Notice: Redistributions and derivative works must retain attribution to the original CSQTT project and these notices.
 
-This repository is a fork of the original CSQTT project, https://github.com/amurcanov/csqtt, and is distributed under the
+This repository is based on the original CSQTT project, https://github.com/amurcanov/csqtt, and is distributed under the
 same terms: the PolyForm Noncommercial License 1.0.0, in LICENSE. The notices above are the licensor's and are kept
 unchanged.
 
-Changes made in this fork: Copyright 2026 SanityProtocol, https://github.com/SanityProtocol/csqtt. They are distributed
+Changes made here: Copyright 2026 SanityProtocol, https://github.com/SanityProtocol/csqtt. They are distributed
 under the same licence and the same notices.
 
 Third-party components keep their own licences. Each component named below ships its licence text in the app under
@@ -44,6 +44,10 @@ Both also take primp's other layers from crates.io, unchanged:
 The client core's userspace TCP/IP stack is netstack-smoltcp, vendored in rust-client/vendor/ and changed there:
 - netstack-smoltcp 0.2.4, https://github.com/cavivie/netstack-smoltcp, Copyright (c) 2024 cavivie and netstack-smoltcp
   Contributors, under the MIT License or the Apache License 2.0 (rust-client/vendor/netstack-smoltcp/).
+
+The TCP connections the client core opens and answers itself stand on smoltcp, vendored in rust-client/vendor/ and changed there:
+- smoltcp 0.14.0, https://github.com/smoltcp-rs/smoltcp, Copyright (C) smoltcp contributors, under the BSD Zero Clause License
+  (rust-client/vendor/smoltcp/LICENSE-0BSD.txt).
 
 The client core's DPI split (rust-client/dpi_split.rs) is ported from Gooby, https://github.com/Endlad2/Gooby,
 Copyright 2026 Gooby contributors, under the Apache License 2.0. Its LICENSE and NOTICE ship as

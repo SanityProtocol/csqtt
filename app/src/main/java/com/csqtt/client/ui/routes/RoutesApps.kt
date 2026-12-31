@@ -57,6 +57,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.csqtt.client.AppRoutingPresets
 import com.csqtt.client.R
 import com.csqtt.client.VpnPlan
+import com.csqtt.client.appsOnlyListed
 import com.csqtt.client.ui.components.Btn
 import com.csqtt.client.ui.components.BtnKind
 import com.csqtt.client.ui.components.Field
@@ -70,7 +71,9 @@ import com.csqtt.client.ui.design.Icons
 import com.csqtt.client.ui.design.russianPlural
 import com.csqtt.client.ui.design.Type
 import com.csqtt.client.ui.selectedApplicationsFirst
+import com.csqtt.client.ui.shell.LocalNav
 import com.csqtt.client.ui.shell.LocalOwners
+import com.csqtt.client.ui.shell.Routes
 import com.csqtt.client.ui.tunnel.HoldDraft
 import com.csqtt.client.ui.tunnel.rememberProfileStore
 import kotlinx.coroutines.Dispatchers
@@ -165,12 +168,15 @@ internal fun RoutesAppsSheet(profileArg: String, close: () -> Unit) {
     val context = LocalContext.current.applicationContext
     val store = rememberProfileStore(profile)
     val owners = LocalOwners.current
+    val nav = LocalNav.current
     val stored by store.routesView.collectAsStateWithLifecycle(initialValue = null)
     // the drafts, null until edited: the sheet shows what is stored until then
     var whiteDraft by rememberSaveable { mutableStateOf<Boolean?>(null) }
     var blackDraft by rememberSaveable { mutableStateOf<List<String>?>(null) }
     var whiteListDraft by rememberSaveable { mutableStateOf<List<String>?>(null) }
     var allDraft by rememberSaveable { mutableStateOf<Boolean?>(null) }
+    // what the drafts were made for: 0 the user's own rules, else the additions to a forced rule (1 «Всё, кроме», 2 «Только»)
+    var draftsFor by rememberSaveable { mutableStateOf<Int?>(null) }
     var query by rememberSaveable { mutableStateOf("") }
     var showSystem by rememberSaveable { mutableStateOf(false) }
     // the choice the order was made from: set when the sheet has its choice, on a mode change and on a search
@@ -194,20 +200,49 @@ internal fun RoutesAppsSheet(profileArg: String, close: () -> Unit) {
     }
 
     val view = stored
-    val white = whiteDraft ?: view?.appsWhitelist ?: false
-    val black = blackDraft?.toSet() ?: view?.blackApps.orEmpty()
-    val whiteList = whiteListDraft?.toSet() ?: view?.whiteApps.orEmpty()
-    val all = allDraft ?: view?.allApps ?: false
+    // a rule the owner forced (card p3-controls-app): the mode is theirs, their apps are behind one row and out of the list,
+    // and what is ticked here is the user's own beside them
+    val rule = view?.serverRule?.takeIf { view.forced }
+    val serverApps = rule?.packages.orEmpty().toSet()
+    val white = rule?.appsOnlyListed ?: whiteDraft ?: view?.appsWhitelist ?: false
+    val black = blackDraft?.toSet() ?: (if (rule != null) view.added.blackApps.toSet() - serverApps else view?.blackApps.orEmpty())
+    val whiteList = whiteListDraft?.toSet() ?: (if (rule != null) view.added.whiteApps.toSet() - serverApps else view?.whiteApps.orEmpty())
+    val all = rule == null && (allDraft ?: view?.allApps ?: false)
     val chosen = if (white) whiteList else black
     LaunchedEffect(view != null, white, query) { if (view != null) orderedBy = chosen.toList() }
 
-    val save = {
-        val now = stored
-        if (now != null && (whiteDraft != null || blackDraft != null || whiteListDraft != null || allDraft != null) &&
-            (white != now.appsWhitelist || black != now.blackApps || whiteList != now.whiteApps || all != now.allApps)
-        ) {
-            writeRoutes(owners.drafts, store, profile) { store.saveAppRules(white, black, whiteList, all) }
+    val sheetFor = view?.let { if (rule == null) 0 else if (rule.appsOnlyListed) 2 else 1 }
+    fun saveDrafts() {
+        val now = stored ?: return
+        val made = draftsFor ?: sheetFor ?: return
+        if (made != 0) {
+            val toWhite = made == 2
+            val picked = (if (toWhite) whiteListDraft else blackDraft) ?: return
+            // an app of the user's the owner lists too is not in the list here: it stays the user's
+            val both = now.added.apps(toWhite).filter { it in serverApps }
+            writeRoutes(owners.drafts, store, profile) { store.saveForcedAdditions { it.withApps(toWhite, (picked + both).distinct()) } }
+            return
         }
+        if (whiteDraft == null && blackDraft == null && whiteListDraft == null && allDraft == null) return
+        val ownWhite = whiteDraft ?: now.appsWhitelist
+        val ownBlack = blackDraft?.toSet() ?: now.blackApps
+        val ownWhiteList = whiteListDraft?.toSet() ?: now.whiteApps
+        val ownAll = allDraft ?: now.allApps
+        if (ownWhite == now.appsWhitelist && ownBlack == now.blackApps && ownWhiteList == now.whiteApps && ownAll == now.allApps) return
+        writeRoutes(owners.drafts, store, profile) { store.saveAppRules(ownWhite, ownBlack, ownWhiteList, ownAll) }
+    }
+    val save = { saveDrafts() }
+    // the owner's mark comes or goes under the open sheet: what was ticked is stored where it was made, never in the other set
+    LaunchedEffect(sheetFor) {
+        val next = sheetFor ?: return@LaunchedEffect
+        if (draftsFor != null && draftsFor != next) {
+            saveDrafts()
+            whiteDraft = null
+            blackDraft = null
+            whiteListDraft = null
+            allDraft = null
+        }
+        draftsFor = next
     }
     HoldDraft(save)
     fun choose(next: Set<String>) {
@@ -220,6 +255,7 @@ internal fun RoutesAppsSheet(profileArg: String, close: () -> Unit) {
             close()
         },
         title = stringResource(R.string.routes_apps), messages = owners.messages, lazy = true,
+        subtitle = if (rule == null) null else stringResource(if (white) R.string.routes_forced_lead_tunnel else R.string.routes_forced_lead_direct),
     ) {
         if (view == null) return@Sheet
         // while the keyboard is up the sheet keeps the search, the count and the list alone: the block above would leave
@@ -233,17 +269,18 @@ internal fun RoutesAppsSheet(profileArg: String, close: () -> Unit) {
         // Back, ✕, a drag down and the scrim put the search away first, the list still filtered by what was typed; the
         // next one closes the sheet (the operator: «It should go back to the normal screen before I clicked on search»)
         SheetStepBack(typing) { focus.clearFocus() }
-        if (!typing) SwitchRow(stringResource(R.string.routes_all_tunnel), all, { allDraft = it }, sub = stringResource(R.string.routes_all_apps_sub))
+        if (!typing && rule != null) ForcedHead(ServerList.APPS, white, rule.packages.size) { nav.open(Routes.serverList(profile, ServerList.APPS)) }
+        if (!typing && rule == null) SwitchRow(stringResource(R.string.routes_all_tunnel), all, { allDraft = it }, sub = stringResource(R.string.routes_all_apps_sub))
         Column(Modifier.alpha(if (all) 0.5f else 1f), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-            if (!typing) Text(stringResource(R.string.routes_through), style = Type.label, color = colors.muted, modifier = Modifier.padding(start = 4.dp))
-            if (!typing) Seg(
+            if (!typing && rule == null) Text(stringResource(R.string.routes_through), style = Type.label, color = colors.muted, modifier = Modifier.padding(start = 4.dp))
+            if (!typing && rule == null) Seg(
                 listOf(stringResource(R.string.routes_mode_except), stringResource(R.string.routes_mode_only)),
                 if (white) 1 else 0, { whiteDraft = it == 1 },
             )
             // under the mode its list belongs to, and in view however far the list is scrolled (the operator, 2026-12-10:
             // «have the ready lists item on top so that users don't need to scroll»)
             if (!typing) PresetsRow(white, enabled = !all && apps != null, loading = apps == null && !all) {
-                val installed = apps.orEmpty().mapTo(HashSet()) { it.packageName }
+                val installed = apps.orEmpty().mapTo(HashSet()) { it.packageName } - serverApps
                 val merged = AppRoutingPresets.merge(chosen, AppRoutingPresets.load(context, white), installed)
                 val added = merged.size - chosen.size
                 if (added > 0) {
@@ -282,8 +319,8 @@ internal fun RoutesAppsSheet(profileArg: String, close: () -> Unit) {
             }
         }
         val listed = apps
-        val shown = remember(listed, query, orderedBy, showSystem) {
-            listed?.let { appsShown(it, query, orderedBy.orEmpty().toSet(), showSystem) }
+        val shown = remember(listed, query, orderedBy, showSystem, serverApps) {
+            listed?.let { all -> appsShown(if (serverApps.isEmpty()) all else all.filter { it.packageName !in serverApps }, query, orderedBy.orEmpty().toSet(), showSystem) }
         }
         LazyColumn(
             state = listState,

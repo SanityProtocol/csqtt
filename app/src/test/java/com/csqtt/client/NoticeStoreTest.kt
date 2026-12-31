@@ -1,6 +1,9 @@
 package com.csqtt.client
 
 import androidx.datastore.preferences.core.mutablePreferencesOf
+import java.time.LocalDateTime
+import java.time.ZoneId
+import java.util.TimeZone
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -142,15 +145,50 @@ class NoticeStoreTest {
         assertTrue(NoticeStore.markRead(listOf(message, message.copy(id = "x")), null).all { it.read })
     }
 
+    /** [read] with the phone's time zone Berlin's: its clock goes forward on 29.03.2026 and back on 25.10.2026. */
+    private fun inBerlin(read: (at: (String) -> Long) -> Unit) {
+        val zone = TimeZone.getDefault()
+        TimeZone.setDefault(TimeZone.getTimeZone("Europe/Berlin"))
+        try {
+            read { LocalDateTime.parse(it).atZone(ZoneId.of("Europe/Berlin")).toInstant().toEpochMilli() }
+        } finally {
+            TimeZone.setDefault(zone)
+        }
+    }
+
+    private fun came(at: Long, now: Long) = MessageTimes.came(ServerMessage("a", 1, "x", at / 1000, 0), now)
+    private fun until(at: Long, now: Long) = MessageTimes.until(ServerMessage("a", 1, "x", 0, at), now)
+
     @Test
-    fun `when it came and until when, as the boards say it`() {
-        val nowMs = System.currentTimeMillis()
-        val today = ServerMessage("a", 1, "x", nowMs / 1000, nowMs + 60_000)
-        assertTrue(MessageTimes.came(today, nowMs), MessageTimes.came(today, nowMs).startsWith("сегодня "))
-        assertEquals("истекает сегодня", MessageTimes.until(today.copy(expiresAt = nowMs), nowMs))
-        assertEquals("истекает завтра", MessageTimes.until(today.copy(expiresAt = nowMs + 86_400_000), nowMs))
-        assertTrue(MessageTimes.until(today.copy(expiresAt = nowMs + 9 * 86_400_000L), nowMs).startsWith("до "))
-        assertTrue(MessageTimes.came(today.copy(changedAt = nowMs), nowMs).startsWith("изменено сегодня "))
+    fun `when it came and until when, as the boards say it`() = inBerlin { at ->
+        val now = at("2026-11-12T19:30")
+        assertEquals("сегодня 00:00", came(at("2026-11-12T00:00"), now))
+        assertEquals("вчера 23:59", came(at("2026-11-11T23:59"), now))
+        assertEquals("10 ноября", came(at("2026-11-10T19:30"), now))
+        assertEquals("истекает сегодня", until(at("2026-11-12T23:59"), now))
+        assertEquals("истекает завтра", until(at("2026-11-13T00:00"), now))
+        assertEquals("до 21 ноября", until(at("2026-11-21T19:30"), now))
+        val edited = ServerMessage("a", 1, "x", at("2026-11-10T19:30") / 1000, 0, changedAt = at("2026-11-12T19:10"))
+        assertEquals("изменено сегодня 19:10", MessageTimes.came(edited, now))
+    }
+
+    @Test
+    fun `the next day is tomorrow over the end of a year and of February, and where the clock is changed`() = inBerlin { at ->
+        for ((day, next) in listOf(
+            "2026-12-31" to "2027-01-01",
+            "2028-12-31" to "2029-01-01", // a year of 366 days
+            "2027-02-28" to "2027-03-01",
+            "2028-02-28" to "2028-02-29",
+            "2028-02-29" to "2028-03-01",
+            "2026-03-29" to "2026-03-30", // 23 hours
+            "2026-10-25" to "2026-10-26", // 25 hours
+        )) {
+            for (time in listOf("00:00", "12:00", "23:59")) {
+                assertEquals("$day $time", "истекает завтра", until(at("${next}T$time"), at("${day}T$time")))
+                assertEquals("$day $time", "вчера $time", came(at("${day}T$time"), at("${next}T$time")))
+            }
+            assertEquals(day, "истекает сегодня", until(at("${day}T23:59"), at("${day}T00:00")))
+        }
     }
 
     @Test

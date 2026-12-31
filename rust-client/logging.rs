@@ -14,17 +14,23 @@ use std::{
 const PROTOCOL_CAPACITY: usize = 128;
 const DIAGNOSTIC_CAPACITY: usize = 512;
 const MAX_LINE_BYTES: usize = 4096;
+/// Card p3-core-words: a line of the protocol (an event) has a limit of its own — cut, it is broken JSON and the app hears nothing.
+/// The largest a server can send is a routing rule with its three lists full (4096 entries each): 2.3 MB; the rest is room.
+/// [`crate::events::Events`] says an event past it with `UNREAD` and never sends it cut.
+pub const MAX_PROTOCOL_LINE_BYTES: usize = 4 * 1024 * 1024;
 const PROTOCOL_BURST: usize = 32;
 const COALESCE_BATCH: usize = 64;
 
 struct BoundedLine {
+    limit: usize,
     value: String,
     full: bool,
 }
 
 impl BoundedLine {
-    fn new() -> Self {
+    fn new(limit: usize) -> Self {
         Self {
+            limit,
             value: String::with_capacity(256),
             full: false,
         }
@@ -36,7 +42,7 @@ impl fmt::Write for BoundedLine {
         if self.full {
             return Ok(());
         }
-        let remaining = MAX_LINE_BYTES.saturating_sub(self.value.len());
+        let remaining = self.limit.saturating_sub(self.value.len());
         if value.len() <= remaining {
             self.value.push_str(value);
             return Ok(());
@@ -296,7 +302,7 @@ impl Logger {
         if !self.shared.begin_producer() {
             return;
         }
-        if let Some(line) = format_line(arguments) {
+        if let Some(line) = format_line(arguments, MAX_PROTOCOL_LINE_BYTES) {
             self.shared.push_protocol(line);
         }
         self.shared.finish_producer();
@@ -306,7 +312,7 @@ impl Logger {
         if !self.shared.begin_producer() {
             return;
         }
-        if let Some(line) = format_line(arguments) {
+        if let Some(line) = format_line(arguments, MAX_LINE_BYTES) {
             self.shared.push_diagnostic(line);
         }
         self.shared.finish_producer();
@@ -390,9 +396,9 @@ impl Drop for Logger {
     }
 }
 
-fn format_line(arguments: fmt::Arguments<'_>) -> Option<LogLine> {
+fn format_line(arguments: fmt::Arguments<'_>, limit: usize) -> Option<LogLine> {
     catch_unwind(AssertUnwindSafe(|| {
-        let mut line = BoundedLine::new();
+        let mut line = BoundedLine::new(limit);
         fmt::write(&mut line, arguments).ok()?;
         Some(LogLine {
             value: line.value.into_boxed_str(),
@@ -854,5 +860,24 @@ mod tests {
         assert_eq!(lines.len(), 1);
         assert!(lines[0].1.len() <= MAX_LINE_BYTES);
         assert!(std::str::from_utf8(lines[0].1.as_bytes()).is_ok());
+    }
+
+    /// Card p3-core-words: the app got a rule of 300 domains cut at a log line's 4096 bytes.
+    #[test]
+    fn an_event_past_a_log_lines_bound_is_written_whole() {
+        let records = Records::new();
+        let logger = Logger::with_writers(
+            RecordingWriter::new(0, records.clone()),
+            RecordingWriter::new(1, records.clone()),
+            2,
+            2,
+        );
+        let value = "я".repeat(MAX_PROTOCOL_LINE_BYTES / 2);
+        logger.enqueue_protocol(format_args!("{value}"));
+        logger.enqueue_diagnostic(format_args!("{value}"));
+        assert!(logger.shutdown(Duration::from_secs(10)));
+        let mut sizes: Vec<usize> = records.snapshot().iter().map(|line| line.1.len()).collect();
+        sizes.sort();
+        assert_eq!(sizes, [MAX_LINE_BYTES, MAX_PROTOCOL_LINE_BYTES]);
     }
 }

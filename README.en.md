@@ -1,11 +1,13 @@
 [Русский](README.md) | **English**&emsp;&emsp;&emsp;[Telegram channel](https://t.me/swgPanel)
 
-<p align="center"><code>2.6.0</code></p>
+<p align="center"><code>2.6.1</code></p>
 
 <!-- WHATS-NEW:START -->
-> **What's new in 2.6.0** — [full changelog](CHANGELOG.en.md)
-> - **This repository's first release:** the Android app, the server with its own web panel, and installing the server from the app, based on amurcanov's csqtt 2.5.0.
-> - **«Защита от сканеров» (scanner protection) is on from the start:** a 2.6.0 server with its own web panel, new or updated, does not answer older apps until its switches are turned off in the panel.
+> **What's new in 2.6.1** — [full changelog](CHANGELOG.en.md)
+> - **«Раздать VPN» (Share VPN):** a TV, a laptop or another phone reaches the internet through your phone's VPN.
+> - **The owner's rules and backup:** a server's owner sets rules and settings for their clients, and a lost server is put together again from one file.
+> - **Easier calls:** a VK Teams link, a VK link or a Dion room with one button, and «С сервера» (From the server) works where the server cannot be reached directly.
+> - New setting «Подключаться после перезагрузки» (Connect after a restart): csqtt connects by itself after the phone restarts, if it was connected before. Off by default.
 <!-- WHATS-NEW:END -->
 
 # CSQTT
@@ -32,7 +34,8 @@ The app and the server panel speak Russian; their words are quoted below as they
 You need a VPS you can log in to over SSH (root or sudo): Debian 11+, Ubuntu 20.04+, AlmaLinux, Rocky or RHEL 8+, or
 Fedora 40+, on x86_64, ARM64 or ARMv7. For «На swgPanel»: Debian 11+ or Ubuntu 20.04+ on x86_64 or ARM64.
 
-1. In the app: «Сервер» (Server) → «Добавить VPS» (Add VPS) — its address and SSH login.
+1. In the app: «Добавить профиль» (Add profile) → «Установить свой сервер» (Install your own server) → «Добавить VPS»
+   (Add VPS) — its address and SSH login.
 2. The app checks what the VPS already has and offers what can be done.
 3. «Создать новый» (Create new), then how:
    - **«Отдельно»** (on its own) — a CSQTT server with its own web panel;
@@ -43,11 +46,71 @@ The connection's profile appears in the app by itself. If the VPS already runs C
 server goes beside it on free ports.
 
 No Android phone? Install [swgPanel](https://github.com/SanityProtocol/swg-panel) and create a CSQTT server in it.
+Or install a separate server with a command:
+
+### Without a phone
+
+Sign in to the VPS over SSH and run:
+
+```bash
+sudo bash -c "$(curl -fsSL https://github.com/SanityProtocol/csqtt/releases/latest/download/bootstrap.sh)" -- install
+```
+
+The command checks the server, shows what will be installed and asks before it starts; it speaks Russian. At the end it prints
+the web panel's address, login, password and your link; to see them again, run the same command again. Add people in the web
+panel.
+
+- Update: the same command with `update` instead of `install`. Users and settings are kept.
+- Move into Docker or back: `convert`. Users and links are kept; the app can do it too.
+- Your own certificate for the web panel: `cert --cert /path/fullchain.pem --key /path/privkey.pem`. The panel takes it from the
+  files and picks up every renewal by itself; the app can do it too. To see the
+  certificate it uses now: `cert`. To stop using your own files: `cert --off`.
+- Remove: `uninstall`. Everything goes: the server, its users, passwords and settings.
+- No questions: `-y`. Your own ports and address: `--port`, `--web-port`, `--address`.
+
+Signed in as root, you do not need `sudo`; if `curl` is missing, `apt install curl`. The VPS must reach github.com; if it cannot,
+install the server from the app. It is the same server the app installs: the app finds, updates and removes it.
 
 **«Защита от сканеров»** (scanner protection): the server does not answer anyone who fails its check — scanners and
 older apps. On an «Отдельно» server both its switches, «Проверка по DTLS» (DTLS check) and «Только DTLS» (DTLS only),
 are on — on a new one and after an update from the app; to let older apps connect, switch both off in the server's web
 panel. On swgPanel they are on for new servers and are switched in swgPanel itself.
+
+The exception is port 53 (UDP). While «С сервера» (from the server) is chosen in «Настройка ссылок» (Link settings) and
+«Запасной путь через DNS» (backup way through DNS) is on, the server answers DNS requests about its own name there,
+whoever sends them. It gives a call only to someone who has a password.
+
+### Backup
+
+In the server's web panel: «Настройки» (Settings) → «Резервная копия» (Backup) → «Сохранить копию» (Save a copy). The file
+holds the clients, groups, rules, messages and settings. Keep it somewhere other than the server.
+
+- **With a password,** the VK and Dion sign-ins go in too, and the panel's certificate if the server made it itself. A
+  forgotten password cannot be recovered.
+- **Without a password,** anyone who gets the file can open it and has every client's access.
+
+While it has clients, the server also keeps a copy of its own every day, the last seven of them. They do not help when the server itself is lost.
+
+**I broke something.** «Восстановить из копии» (Restore from a copy) → a copy on the server or a file. The panel shows who
+goes, who comes back and what changes, and only then asks for the panel's password. Changed your mind? «Вернуть как было»
+(Put it back).
+
+**The server is gone, the new one has the same address.** The easiest way is in the app: «Сервер» (Server) → «Создать новый»
+(Create new) → «Из резервной копии» (From a backup). The ports and the domain are filled in from the file, and the new server
+starts with everybody already on it. The same through the web panel:
+
+1. Install the server again with the ports it had: in the app, or with the command and `install --port … --web-port …`. If
+   it had a domain, name it: in the app, or with `--address`. If you do not remember the ports, the panel names them once
+   you choose the file.
+2. Sign in to the new panel with its own password and restore the copy. The old links work again. If the copy has no password,
+   the app may ask clients to check the subscription's certificate.
+
+**The new server has another address.** If the links lead to a domain, point it at the new server first, then do the same. If
+they lead to an IP address, do the same and give clients new links from «Клиенты» (Clients).
+
+A file from 2.5 or 2.6.0 («Экспорт») works too: the panel says what it lacks. It does not name the panel's port, and for older
+apps to connect to a new server, switch off both switches of «Защита от сканеров». «Добавить к имеющимся» (Add to what is here)
+takes from a copy only those the server does not have. swgPanel has a backup of its own.
 
 ## Connecting
 
@@ -62,14 +125,55 @@ How the phone joins calls is chosen in the «Туннель» (Tunnel) tab, unde
 - **«По ссылкам»** (by links) — the phone joins calls by links; the links come from the server or are your own.
 - **«С сервера»** (from the server) — the server hands out the calls; no account sign-in on the phone.
 
+To have CSQTT connect by itself after the phone restarts, if it was connected before, turn on «Настройки» (Settings) →
+«Подключаться после перезагрузки» (Connect after a restart). If the phone does not let apps start by themselves, turn on
+autostart for CSQTT in the phone's settings; otherwise it connects when you open it.
+
 A Linux or Windows computer connects to a CSQTT server with
 [csq-socks](https://github.com/SanityProtocol/csq-socks), from the command line.
+
+## Sharing the VPN
+
+A TV, a laptop or another phone joins your phone's hotspot, and its internet goes through the VPN. Nothing has to be set
+up on it. The phone needs Android 13 or newer; no root.
+
+- **Set up once.** Tap the hotspot icon on «Главная» (Home) and go through three steps: developer options, wireless
+  debugging and a 6-digit code. The phone has to be on a Wi-Fi network for this. CSQTT then checks whether sharing works
+  on this phone; some phones do not allow it.
+- **Every day.** A tap on the icon turns sharing on and off; a long press opens the QR code and the network's name and
+  password. If the phone does not let apps turn the hotspot on, CSQTT asks you to do it. With sharing set up and the VPN
+  on, a hotspot you turn on in the phone's settings shares the VPN too. If the phone sends it past the VPN, CSQTT warns
+  you: turn it off and on again. On OnePlus, OPPO and realme phones CSQTT may sometimes ask you to turn on wireless
+  debugging; it shows there how to let it do this itself. If CSQTT cannot turn the hotspot off itself after the screen was
+  locked, set “Default USB configuration” in the developer options to “Charging only” or “No data transfer”.
+- **After a restart** the phone has to join a known Wi-Fi network once. Some phones turn wireless debugging off then:
+  CSQTT asks you to turn it on again, with no code this time.
+- **In the car.** Sharing goes on when you plug in a cable. But on some phones, while it is plugged in, you have to turn
+  the hotspot on and off in the phone's settings. Turn the VPN on before you plug in the cable.
+- **USB debugging stays on:** sharing does not work without it. A new computer can connect to the phone only with your
+  permission. If you stop using sharing, turn it off in the phone's settings.
+- **If CSQTT closes while sharing,** the hotspot may stay on, and its devices then reach the internet without the VPN.
+  CSQTT warns you once it is running again; it does not turn the hotspot off by itself. If you stopped CSQTT in the
+  phone's settings (Force stop), there is no warning until you open it: turn the hotspot off yourself.
+
+The icon can be removed: «Настройки» (Settings) → «Раздать VPN» (Share VPN).
+
+## Proxy only: CSQTT beside another VPN
+
+If another app runs the VPN on your phone, CSQTT can give it a spare way out: a SOCKS5 proxy on the phone itself.
+
+1. Turn on «Настройки» (Settings) → «Только прокси» (Proxy only) and connect.
+2. In the other app, add a SOCKS5 server with the address, port, login and password from CSQTT's settings. Turn on UDP if there is a switch for it.
+3. Put it last in a group that switches over by itself, checked every 5 minutes or less often.
+4. Exclude CSQTT from that VPN. "Block connections without VPN" in the phone's settings must be off.
+
+The other app protects the phone: while it is off, apps go online without a VPN. SOCKS5 has no password for UDP: a hostile app on the same phone can spoil a call or video and send its own data through your tunnel, but it cannot read yours.
 
 ## Updates
 
 The app checks for a new version by itself and offers its release page («Настройки» → «Обновления», Settings →
 Updates). The server is updated from the app: «Обновить» (Update) on its card in the «Сервер» tab installs the version
-that came with the app. A server on swgPanel is updated by swgPanel.
+that came with the app. Without a phone, use [the command on the server](#without-a-phone). A server on swgPanel is updated by swgPanel.
 
 ## Building from source
 

@@ -55,6 +55,8 @@ const GUEST_UNREACHABLE_TEXT: &str = "Из этой сети нет входа �
 const LINKS_DEAD_TEXT: &str = "Нет рабочих ссылок VK Teams";
 /// The run's stand-in hash for a guest own call: its groups' credentials are the guests' (`OwnCall::credentials`).
 pub const GUEST_HASH: &str = "teams";
+/// How long «Создать ссылку» waits for its guest to leave the call it made.
+const LINK_LEAVE_WITHIN: Duration = Duration::from_secs(4);
 /// A Dion link run's stand-in hash (card p3-dion): the credential lines name the provider they ask.
 pub const DION_HASH: &str = "dion";
 
@@ -217,6 +219,15 @@ impl GuestError {
             Self::NoAnswer(_) => (EVENT_DION_UNREACHABLE, DION_UNREACHABLE_TEXT),
             Self::LinksDead => (EVENT_PROVIDERS_REFUSED, "rooms"),
             _ => (EVENT_PROVIDERS_REFUSED, "closed"),
+        }
+    }
+
+    /// Why «Создать ссылку» made none, in the app's words for it (card p3-create-links, `TEAMS_LINK`).
+    pub fn link_reason(&self) -> &'static str {
+        match self {
+            Self::NoAnswer(_) => "no_answer",
+            Self::Refused(Refusal::RateLimited(_) | Refusal::Captcha) => "wait",
+            _ => "closed",
         }
     }
 
@@ -524,6 +535,29 @@ impl Guests {
     }
 
     async fn steps(&self) -> Result<TurnCredentials, GuestError> {
+        let (started, leave) = self.create_call().await?;
+        self.leave_call(&leave).await;
+        let value = started?;
+        parse_turn_credentials(&value).map_err(|error| GuestError::Refused(Refusal::Closed(format!("{error:#}"))))
+    }
+
+    /// «Создать ссылку» (card p3-create-links): a fresh guest's own call, hung up at once; its join link stays, for the user
+    /// to keep. A repeat of the creation carries the same conversation id ([send]), so one press never makes two calls. The
+    /// hang-up has a time of its own: a slow one does not throw away a link that is made.
+    pub async fn make_link(&self) -> Result<String, GuestError> {
+        let (started, leave) = tokio::time::timeout(self.timeout, self.create_call())
+            .await
+            .map_err(|_| GuestError::NoAnswer(format!("ссылка не получена за {} с", self.timeout.as_secs())))??;
+        let _ = tokio::time::timeout(LINK_LEAVE_WITHIN, self.leave_call(&leave)).await;
+        let link = vk_teams::link_of(started?.get("join_link").and_then(Value::as_str).unwrap_or_default());
+        if vk_teams::link_code(&link).is_none() {
+            return Err(GuestError::Refused(Refusal::Closed("vchat.startConversation: нет join_link".to_owned())));
+        }
+        Ok(link)
+    }
+
+    /// A fresh guest's own call: what the creation answered — its answer, or the refusal it is — and the hang-up owed for it.
+    async fn create_call(&self) -> Result<(Result<Value, GuestError>, Post), GuestError> {
         let hex = |count: usize| Uuid::new_v4().simple().to_string()[..count].to_owned();
         let (session_key, call_token) = self.session(&vk_teams::own_call_scope(&hex(12))).await?;
         let conversation_id = Uuid::new_v4().to_string();
@@ -533,13 +567,14 @@ impl Guests {
             Ok((_, value)) => vk_teams::conversation_of(value, &conversation_id).to_owned(),
             Err(_) => conversation_id.clone(),
         };
-        let hung = self.send(&vk_teams::hangup_post(&session_key, &leave)).await;
-        if hung.is_err() {
+        let started = started.and_then(|(http, value)| vk_teams::started(&value, http).map(|()| value).map_err(GuestError::Refused));
+        Ok((started, vk_teams::hangup_post(&session_key, &leave)))
+    }
+
+    async fn leave_call(&self, leave: &Post) {
+        if self.send(leave).await.is_err() {
             crate::log_error!("[VK TEAMS] Создатель гостевого звонка не вышел: ответа нет");
         }
-        let (http, value) = started?;
-        vk_teams::started(&value, http).map_err(GuestError::Refused)?;
-        parse_turn_credentials(&value).map_err(|error| GuestError::Refused(Refusal::Closed(format!("{error:#}"))))
     }
 
     /// One request, its transport failures — and an HTTP 5xx, the server's own trouble, whatever its body — tried three
@@ -979,6 +1014,8 @@ pub(crate) mod tests {
         pub(crate) healthy: AtomicBool,
         pub(crate) hosts: StdMutex<Vec<&'static str>>,
         pub(crate) delay: StdMutex<Option<Duration>>,
+        /// this one step never answers
+        silent: StdMutex<Option<&'static str>>,
         minted: AtomicUsize,
         /// a joined link's relay pair, by its code (card B: every guest of one link gets that link's pair, M-T9)
         pub(crate) link_hosts: StdMutex<HashMap<String, Vec<&'static str>>>,
@@ -1054,6 +1091,9 @@ pub(crate) mod tests {
                 let delay = *self.0.delay.lock().unwrap();
                 if let Some(delay) = delay {
                     tokio::time::sleep(delay).await;
+                }
+                if *self.0.silent.lock().unwrap() == Some(step.as_str()) {
+                    std::future::pending::<()>().await;
                 }
                 let queued = {
                     let mut answers = self.0.answers.lock().unwrap();
@@ -1629,6 +1669,53 @@ pub(crate) mod tests {
 
     fn unavailable(events: &Events) -> Vec<String> {
         events.captured().into_iter().filter(|(kind, _)| kind == "CALL_UNAVAILABLE").map(|(_, json)| json).collect()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_press_makes_one_link_and_the_creator_hangs_up() {
+        let teams = Teams::healthy();
+        teams.fail("vchat.startConversation");
+        teams.answer("vchat.startConversation", 200, json!({"id": "made", "join_link": CODE1}));
+        let link = Guests::new(Box::new(Fake(teams.clone()))).make_link().await.unwrap();
+        assert_eq!(link, vk_teams::link_of(CODE1));
+        let steps = teams.steps();
+        assert_eq!(steps.iter().filter(|step| *step == "rapi/auth/guest").count(), 1, "one guest");
+        let ids: Vec<_> = (0..steps.len()).filter(|index| steps[*index] == "vchat.startConversation").map(|index| teams.field(index, "conversationId")).collect();
+        assert_eq!(ids.len(), 2, "the lost answer is asked for again");
+        assert!(ids[0].is_some() && ids[0] == ids[1], "with the same conversation id: one call");
+        assert_eq!(steps.last().map(String::as_str), Some("vchat.hangupConversation"));
+        assert_eq!(teams.field(steps.len() - 1, "conversationId").as_deref(), Some("made"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_made_link_is_not_lost_to_a_hang_up_with_no_answer() {
+        let teams = Teams::healthy();
+        teams.answer("vchat.startConversation", 200, json!({"id": "made", "join_link": CODE1}));
+        *teams.silent.lock().unwrap() = Some("vchat.hangupConversation");
+        let began = tokio::time::Instant::now();
+        let link = Guests::new(Box::new(Fake(teams.clone()))).make_link().await.unwrap();
+        assert_eq!(link, vk_teams::link_of(CODE1));
+        assert!(began.elapsed() <= LINK_LEAVE_WITHIN + Duration::from_secs(1), "{:?}", began.elapsed());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_link_that_is_not_made_says_why() {
+        let made = |teams: Arc<Teams>| async move { Guests::new(Box::new(Fake(teams))).make_link().await.unwrap_err().link_reason() };
+        let teams = Teams::healthy();
+        (0..vk_teams::TRANSPORT_TRIES).for_each(|_| teams.fail("rapi/auth/guest"));
+        assert_eq!(made(teams).await, "no_answer");
+        let teams = Teams::healthy();
+        teams.answer("rapi/auth/guest", 429, Value::Null);
+        assert_eq!(made(teams).await, "wait");
+        let teams = Teams::healthy();
+        teams.answer("rapi/auth/guest", 200, json!({"status": {"code": 40300, "reason": "guests are disabled"}}));
+        assert_eq!(made(teams).await, "closed");
+        // an answer with no usable link is no link: nothing is handed over that a phone could not join
+        for answer in [json!({"id": "c"}), json!({"id": "c", "join_link": "short"})] {
+            let teams = Teams::healthy();
+            teams.answer("vchat.startConversation", 200, answer);
+            assert_eq!(made(teams).await, "closed");
+        }
     }
 
     #[tokio::test(start_paused = true)]

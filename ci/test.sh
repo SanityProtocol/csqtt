@@ -9,7 +9,7 @@
 #           the image's sh (dash), then deploy-cli's installDist and one run of the laid-out command (bundle-check)
 #   bundle: deploy-bundle/'s scripts: shellcheck on each, in the dialect its `shellcheck shell=` line names, BusyBox ash's
 #           parser on the POSIX ones (`shell=dash`), which must run on whatever box inspect.sh meets, and lib/marker.sh run
-#           under BusyBox ash against its expected output
+#           under BusyBox ash against its expected output; and shellcheck on the one-line install, bootstrap.sh
 #   e2e:    rust-client's #[ignore] end-to-end tests against a running server (ci/e2e-server.sh up); CSQTT_E2E_PEER (and
 #           CSQTT_E2E_WEB, the other CSQTT_E2E_* knobs) are passed through, and the container shares the host network;
 #           CSQTT_E2E_SERVER_LOG (ci/e2e-server.sh's LOG) is mounted read-only; E2E_NOCAPTURE=1 shows the cases'
@@ -18,7 +18,8 @@
 #           a moved dependency, licence text or rule without the regenerated list fails here
 # A failing or non-compiling test exits non-zero. Outside e2e, tests marked #[ignore] (a TUN, a running server) stay out.
 # Laptop knobs, as in ci/build-apk.sh: CSQTT_DOCKER_ARGS (e.g. "--network host"), CSQTT_GRADLE_HOME (a gradle.properties with
-# the proxy), CSQTT_CARGO_REGISTRY (a kept registry cache), CSQTT_SHELLCHECK_IMAGE (the bundle suite's image).
+# the proxy), CSQTT_CARGO_REGISTRY (a kept registry cache), CSQTT_SHELLCHECK_IMAGE (the bundle suite's image). CI sets the two
+# caches too, kept between its runs (.github/workflows/build.yml, card ci-cache).
 set -euo pipefail
 CI=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 SRC=$(cd "$1" && pwd); SUITE=$2; FILTER=${3:-}
@@ -58,7 +59,7 @@ if [ "$SUITE" = e2e ]; then
   [ -z "${CSQTT_E2E_SERVER_LOG:-}" ] || XARGS+=(-v "$CSQTT_E2E_SERVER_LOG:$CSQTT_E2E_SERVER_LOG:ro")
 fi
 run() {  # run <image> <script>: the tree at /w/src, caches mounted, as the calling user
-  docker run --rm ${XARGS[@]+"${XARGS[@]}"} -v "$W:/w" -v "$REG:/tmp/ch/registry" -v "$GH:/tmp/gh" -v "$CI:/ci:ro" \
+  docker run --rm --pull never ${XARGS[@]+"${XARGS[@]}"} -v "$W:/w" -v "$REG:/tmp/ch/registry" -v "$GH:/tmp/gh" -v "$CI:/ci:ro" \
     -e CARGO_HOME=/tmp/ch -e GRADLE_USER_HOME=/tmp/gh -u "$(id -u):$(id -g)" -e HOME=/tmp "$1" bash -c "$2"
 }
 case "$SUITE" in
@@ -95,21 +96,25 @@ app|deploy)
 deploy-cli/build/install/deploy-cli/bin/deploy-cli bundle-check"
     # the key tests make their keys with ssh-keygen, the reference for OpenSSH's formats, and ssh-keygen will not run as a
     # uid with no passwd entry (it looks its user up first): the image's passwd plus one line for the calling user
-    docker run --rm "${CSQTT_ANDROID_IMAGE:-csqtt-ci-android}" cat /etc/passwd > "$W/passwd"
+    docker run --rm --pull never "${CSQTT_ANDROID_IMAGE:-csqtt-ci-android}" cat /etc/passwd > "$W/passwd"
     printf 'ci:x:%s:%s:ci:/tmp:/bin/sh\n' "$(id -u)" "$(id -g)" >> "$W/passwd"
     XARGS+=(-v "$W/passwd:/etc/passwd:ro")
   fi
   run "${CSQTT_ANDROID_IMAGE:-csqtt-ci-android}" "
 set -euo pipefail
 cd /w/src && chmod +x gradlew && printf 'sdk.dir=%s\n' \"\$ANDROID_HOME\" > local.properties
-./gradlew --no-daemon --console=plain -I /ci/unsigned.init.gradle.kts $TASKS
+/ci/gradle.sh --no-daemon --console=plain -I /ci/unsigned.init.gradle.kts $TASKS
 $AFTER"
   ;;
 bundle)
-  # read-only, offline, as the calling user; the image is pinned by digest like every other input
-  docker run --rm --network none -u "$(id -u):$(id -g)" -v "$W/src/deploy-bundle:/b:ro" "$SHELLCHECK_IMAGE" sh -c '
+  # read-only, offline, as the calling user; the image is pinned by digest like every other input. It comes from Docker Hub,
+  # which refuses a hosted runner's pulls at times: pulled first, once more after 30 s (card ci-cache)
+  docker image inspect "$SHELLCHECK_IMAGE" >/dev/null 2>&1 || docker pull -q "$SHELLCHECK_IMAGE" >/dev/null \
+    || { echo "bundle: pulling $SHELLCHECK_IMAGE failed; once more in 30 s" >&2; sleep 30; docker pull -q "$SHELLCHECK_IMAGE" >/dev/null; }
+  docker run --rm --network none -u "$(id -u):$(id -g)" -v "$W/src/deploy-bundle:/b:ro" -v "$W/src:/s:ro" "$SHELLCHECK_IMAGE" sh -c '
 set -eu
 cd /b
+[ ! -f /s/bootstrap.sh ] || shellcheck --severity=warning /s/bootstrap.sh
 files=$(find . -type f -name "*.sh" | sort)
 [ -n "$files" ] || { echo "deploy-bundle carries no script" >&2; exit 1; }
 for f in $files; do

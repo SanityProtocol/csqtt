@@ -6,12 +6,16 @@ object TunnelEventParser {
     private const val PREFIX = CsqttConstants.General.CSQTT_EVENT_PREFIX
     const val CALL_NOT_FOUND_CODE = 951
     const val MIN_SERVER_WORKERS = 3
+    /** The events that carry what the server's owner set: a broken one of them is told from none ([Event.Unread]). */
+    private val SERVER_WORDS = setOf("ROUTING", "HASHES", "NOTICES")
 
     sealed class Event {
         data class Started(val message: String = "") : Event()
         data class Stopped(val message: String = "") : Event()
         data class Process(val pid: Int) : Event()
         data class Ready(val worker: Int, val message: String = "") : Event()
+        /** The stream of worker ≤ 1 ended; [Ready] again when it is back. */
+        data class Down(val worker: Int) : Event()
         data class ActiveZero(val message: String = "") : Event()
         data class CallUnavailable(val hash: String, val code: Int) : Event()
         data object NetworkSuspect : Event()
@@ -63,9 +67,21 @@ object TunnelEventParser {
         data class Routing(val routing: String) : Event()
         /** S8: the owner's hashes the server sent, already checked (ReceivedHashes). */
         /** [prov]: the server's «Провайдер» the push names (card p3-dion). */
-        data class Hashes(val hashes: List<String>, val prov: String = com.csqtt.client.Provider.VK) : Event()
+        /** [set]: the client settings the owner fixed (card p3-controls-app), with no links too; null — a server that sends none. */
+        /** [noDns]: whether the owner closed the way through DNS (card p3-dns-word); null — a server that says nothing of it. */
+        data class Hashes(
+            val hashes: List<String>,
+            val prov: String = com.csqtt.client.Provider.VK,
+            val set: ClientSet? = null,
+            val noDns: Boolean? = null,
+        ) : Event()
         /** S9 (card p3-b8-notices): the server's whole set of messages for the run's password, its JSON as sent. */
         data class Notices(val json: String) : Event()
+        /**
+         * Card p3-core-words: words of the server came and could not be handed on — [kind] the event they stand for (ROUTING,
+         * HASHES, NOTICES, TURN_LOGINS), [why] `long`, `broken` or `lost`. Not the silence of a server that has nothing to say.
+         */
+        data class Unread(val kind: String, val why: String) : Event()
         /** «С сервера»: TURN logins the server gave the run ([json], the server's own), [groups] of them; for the cache. */
         data class ServerLogins(val json: String, val groups: Int) : Event() {
             override fun toString(): String = "ServerLogins(groups=$groups)"
@@ -76,9 +92,14 @@ object TunnelEventParser {
          * run moved to the account (`closed`, `no_answer`), "" otherwise.
          */
         data class Identity(val identity: String, val reason: String) : Event()
+        /** Card p3-ssh-via-vpn: what became of the connection [id] the app asked the core for. */
+        data class Dial(val id: Long, val answer: Dialled) : Event()
         /** Card p3-dion: the run went on with the reserve [provider] (`vk` | `dion`) — the main one refused, [reason] its words. */
         data class Provider(val provider: String, val reason: String) : Event()
         data object TunLost : Event()
+
+        /** «Только прокси»: the port listens, or [error] says why it does not; [client]: another app logged in, the first of the run. */
+        data class Proxy(val error: String? = null, val client: Boolean = false) : Event()
     }
 
     fun parse(line: String): Event? {
@@ -91,7 +112,7 @@ object TunnelEventParser {
         val payload = try {
             JSONObject(withoutPrefix.substring(typeEnd + 1))
         } catch (_: Exception) {
-            return null
+            return if (type in SERVER_WORDS) Event.Unread(type, "broken") else null
         }
 
         return when (type) {
@@ -104,6 +125,7 @@ object TunnelEventParser {
                 worker = payload.optInt("worker", 0).coerceIn(0, CsqttConstants.Tunnel.MAX_WORKERS),
                 message = payload.optString("message", ""),
             )
+            "DOWN" -> Event.Down(payload.optInt("worker", 0).coerceIn(0, CsqttConstants.Tunnel.MAX_WORKERS))
             "DTLS" -> Event.Dtls(
                 worker = payload.optInt("worker", 0).coerceIn(0, CsqttConstants.Tunnel.MAX_WORKERS),
                 message = payload.optString("message", ""),
@@ -120,13 +142,33 @@ object TunnelEventParser {
             "NETWORK_SUSPECT" -> Event.NetworkSuspect
             "CONFIG" -> Event.Config(payload.optString("config", ""))
             "ROUTING" -> Event.Routing(payload.optString("routing", ""))
-            "HASHES" -> payload.optString("hashes", "").let { json -> ReceivedHashes.parse(json)?.let { Event.Hashes(it, ReceivedHashes.provOf(json)) } }
+            "HASHES" -> payload.optString("hashes", "").let { json ->
+                val set = ClientSet.ofHashes(json)
+                val hashes = ReceivedHashes.parse(json)
+                val noDns = runCatching { JSONObject(json).opt("no_dns") as? Boolean }.getOrNull()
+                if (hashes == null && set == null) null else Event.Hashes(hashes.orEmpty(), ReceivedHashes.provOf(json), set, noDns)
+            }
+            "UNREAD" -> Event.Unread(payload.optString("kind", ""), payload.optString("why", ""))
             "NOTICES" -> payload.optString("notices", "").takeIf { it.isNotEmpty() }?.let { Event.Notices(it) }
             "TURN_LOGINS" -> serverLoginsOf(payload)?.let { json ->
                 val groups = runCatching { JSONObject(json).optJSONArray("groups")?.length() ?: 0 }.getOrDefault(-1)
                 if (groups <= 0) null else Event.ServerLogins(json, groups)
             }
             "TUN_LOST" -> Event.TunLost
+            "PROXY" -> when {
+                payload.has("error") -> Event.Proxy(payload.optString("error"))
+                payload.has("listening") -> Event.Proxy()
+                payload.optBoolean("client") -> Event.Proxy(client = true)
+                else -> null
+            }
+            "DIAL" -> {
+                val port = payload.optInt("port", 0)
+                val ip = payload.optString("ip", "")
+                Event.Dial(
+                    payload.optLong("id", 0L),
+                    if (port in 1..65535 && ip.isNotEmpty()) Dialled.Open(ip, port) else Dialled.Failed(payload.optString("error", "")),
+                )
+            }
             "PROVIDER" -> payload.optString("provider", "")
                 .takeIf { it == "vk" || it == "dion" }
                 ?.let { Event.Provider(it, payload.optString("reason", "")) }

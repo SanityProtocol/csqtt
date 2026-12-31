@@ -333,6 +333,12 @@ pub struct RoutingReassembler {
     chunks: Vec<Option<String>>,
     received_count: usize,
     finished: bool,
+    /// a set came whole on this session
+    whole: bool,
+    /// it is known to follow — the connect line said so, or it was begun and asked for again
+    announced: bool,
+    /// all pieces came and were no text — two answers that differ joined, or a set the server broke: their bytes
+    broken: Option<usize>,
 }
 
 impl Default for RoutingReassembler {
@@ -347,7 +353,7 @@ impl RoutingReassembler {
     }
 
     pub fn with_prefix(prefix: &'static str) -> Self {
-        Self { prefix, total_chunks: 0, chunks: Vec::new(), received_count: 0, finished: false }
+        Self { prefix, total_chunks: 0, chunks: Vec::new(), received_count: 0, finished: false, whole: false, announced: false, broken: None }
     }
 
     pub fn feed(&mut self, payload: &[u8]) -> Option<String> {
@@ -408,15 +414,29 @@ impl RoutingReassembler {
     }
 
     fn assemble(&mut self) -> Option<String> {
+        let bytes = self.chunks.iter().flatten().map(String::len).sum();
+        let text = self.text();
+        match text {
+            Some(_) => (self.whole, self.broken) = (true, None),
+            None => self.broken = Some(bytes),
+        }
+        text
+    }
+
+    fn drop_pieces(&mut self) {
+        self.chunks.clear();
+        self.received_count = 0;
+        self.total_chunks = 0;
+        self.finished = false;
+    }
+
+    fn text(&mut self) -> Option<String> {
         use base64::Engine;
         let mut b64_combined = String::new();
         for chunk in &self.chunks {
             b64_combined.push_str(chunk.as_deref().unwrap_or_default());
         }
-        self.chunks.clear();
-        self.received_count = 0;
-        self.total_chunks = 0;
-        self.finished = false;
+        self.drop_pieces();
 
         let decoded = base64::engine::general_purpose::STANDARD
             .decode(b64_combined.trim())
@@ -444,6 +464,8 @@ pub enum ControlMessage {
     TurnLogins(String),
     /// S9 (card p3-b8-notices): the password's whole set of server messages, sent only to a client that said `n1`
     Notices(String),
+    /// Card p3-networks: the networks this device carries, sent only to a client that said `w1`
+    Networks(String),
 }
 
 impl ControlMessage {
@@ -456,6 +478,22 @@ impl ControlMessage {
             _ => Vec::new(),
         }
     }
+}
+
+/// A set of which something came and that is not whole: the event it stands for, its pieces, and the bytes of a last join
+/// that was no text (card p3-core-words).
+#[derive(Debug, PartialEq, Eq)]
+struct Missing {
+    kind: &'static str,
+    came: usize,
+    of: usize,
+    broken: Option<usize>,
+}
+
+/// A connect line as the app gets it, without what [`ControlReassembler::announced`] reads: only the stream of worker 1 has
+/// those words, and a line that differs from the last one makes the app set its VPN interface again.
+fn without_says(connect_line: &str) -> String {
+    connect_line.replace(":says-set", "").replace(":says-rule", "")
 }
 
 /// The chunked control families a session reads: ROUTING, and HASHES (S8).
@@ -481,8 +519,46 @@ impl ControlReassembler {
             Some(b'H') => payload.starts_with(b"HASHES:"),
             Some(b'T') => payload.starts_with(b"TURNLOGINS:"),
             // S9: an IPv4 header may start 0x4E, but "NOTICE:" would make its total length 0x5449 — past any tunnel MTU
-            Some(b'N') => payload.starts_with(b"NOTICE:"),
+            // ("NETWORKS:" 0x5457, the same)
+            Some(b'N') => payload.starts_with(b"NOTICE:") || payload.starts_with(b"NETWORKS:"),
             _ => false,
+        }
+    }
+
+    /// The kinds of which something came on this session and no whole set yet (card p3-core-words).
+    fn missing(&self) -> impl Iterator<Item = Missing> {
+        [
+            ("ROUTING", Some(&self.routing)),
+            ("HASHES", self.hashes.as_ref()),
+            ("TURN_LOGINS", self.turn_logins.as_ref()),
+            ("NOTICES", self.notices.as_ref()),
+        ]
+        .into_iter()
+        .filter_map(|(kind, set)| set.map(|set| (kind, set)))
+        .filter(|(_, set)| !set.whole && (set.announced || set.total_chunks > 0 || set.broken.is_some()))
+        .map(|(kind, set)| Missing { kind, came: set.received_count, of: set.total_chunks, broken: set.broken })
+    }
+
+    /// A connect line: a server that knows `o1` says in it that its settings follow, and whether a rule does. A set lost with
+    /// all its pieces is then missing too; and what is left of a rule taken away meanwhile is not waited for.
+    fn announced(&mut self, connect_line: &str) {
+        if !connect_line.contains(":says-set") {
+            return;
+        }
+        self.hashes.get_or_insert_with(|| RoutingReassembler::with_prefix("HASHES:")).announced = true;
+        self.routing.announced = connect_line.contains(":says-rule");
+        if !self.routing.announced {
+            self.routing.drop_pieces();
+            self.routing.broken = None;
+        }
+    }
+
+    /// Before the sets are asked for again: the messages say how long each has left, so no two answers are the same and
+    /// their pieces do not join. The other kinds' do. The set is still waited for.
+    fn forget_message_pieces(&mut self) {
+        if let Some(notices) = self.notices.as_mut().filter(|set| !set.whole) {
+            notices.drop_pieces();
+            notices.announced = true;
         }
     }
 
@@ -500,6 +576,10 @@ impl ControlReassembler {
             let notices = self.notices.get_or_insert_with(|| RoutingReassembler::with_prefix("NOTICE:"));
             return notices.feed(payload).map(ControlMessage::Notices);
         }
+        if payload.starts_with(b"NETWORKS:") {
+            // one whole line; one that is lost is not asked for (missing()): the server says it again within a minute
+            return std::str::from_utf8(&payload[9..]).ok().map(|json| ControlMessage::Networks(json.to_owned()));
+        }
         self.routing.feed(payload).map(ControlMessage::Routing)
     }
 }
@@ -511,11 +591,76 @@ impl Events {
             ControlMessage::Hashes(json) => self.hashes(&json),
             ControlMessage::TurnLogins(json) => crate::server_logins::pushed(&json, self),
             ControlMessage::Notices(json) => self.notices(&json),
+            ControlMessage::Networks(json) => self.networks(&json),
+        }
+    }
+}
+
+/// Card p3-core-words: a set of the server's words that is not whole. After [`QUIET`] without a piece it is asked for again
+/// with the stream's own GETCONF, which any server answers with all of them — the pieces of every answer join
+/// ([`RoutingReassembler`]) — [`ASKS`] times at most; and [`SAY`] after the first word of it it is said to be unread, before the app
+/// takes 30 s of silence for a server that has nothing to say. One that comes whole later is handed on all the same.
+const QUIET: Duration = Duration::from_millis(1_500);
+const ASKS: u8 = 3;
+const SAY: Duration = Duration::from_secs(25);
+
+#[derive(Default)]
+struct Late {
+    /// the first word of a set (its connect line, or a piece) and the last one, while it is not whole
+    waits: Option<(tokio::time::Instant, tokio::time::Instant)>,
+    asks: u8,
+    said: bool,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum LateStep {
+    Nothing,
+    AskAgain(Vec<Missing>),
+    Unread(Vec<Missing>),
+}
+
+impl Late {
+    fn ask_at(&self) -> Option<tokio::time::Instant> {
+        self.waits.filter(|_| self.asks < ASKS).map(|(_, last)| last + QUIET)
+    }
+
+    fn due(&self) -> Option<tokio::time::Instant> {
+        let say = self.waits.filter(|_| !self.said).map(|(began, _)| began + SAY);
+        self.ask_at().into_iter().chain(say).min()
+    }
+
+    /// The time of [`Self::due`] came.
+    fn act(&mut self, control: &mut ControlReassembler) -> LateStep {
+        let now = tokio::time::Instant::now();
+        let kinds: Vec<_> = control.missing().collect();
+        if kinds.is_empty() {
+            *self = Self::default();
+            LateStep::Nothing
+        } else if self.ask_at().is_some_and(|at| at <= now) {
+            self.asks += 1;
+            self.waits = self.waits.map(|(began, _)| (began, now));
+            control.forget_message_pieces();
+            LateStep::AskAgain(kinds)
+        } else {
+            self.said = true;
+            LateStep::Unread(kinds)
+        }
+    }
+
+    /// A piece came, or a connect line.
+    fn seen(&mut self, control: &ControlReassembler) {
+        if control.missing().next().is_none() {
+            *self = Self::default();
+        } else {
+            let now = tokio::time::Instant::now();
+            self.waits = Some((self.waits.map_or(now, |(began, _)| began), now));
         }
     }
 }
 
 struct ReaderRuntime {
+    /// this stream's GETCONF, sent again for a set that did not come whole
+    getconf: Bytes,
     dispatcher: Arc<Dispatcher>,
     events: Events,
     repair: Arc<RepairState>,
@@ -1222,6 +1367,7 @@ fn authenticate_inbound(
 struct ActiveConnection {
     stats: Arc<Stats>,
     events: Events,
+    worker: usize,
 }
 
 struct WorkerRegistration {
@@ -1247,14 +1393,17 @@ impl Drop for WorkerRegistration {
 }
 
 impl ActiveConnection {
-    fn new(stats: Arc<Stats>, events: Events) -> Self {
+    fn new(stats: Arc<Stats>, events: Events, worker: usize) -> Self {
         stats.active_connections.fetch_add(1, Ordering::Relaxed);
-        Self { stats, events }
+        Self { stats, events, worker }
     }
 }
 
 impl Drop for ActiveConnection {
     fn drop(&mut self) {
+        if self.worker <= 1 {
+            self.events.down(self.worker);
+        }
         if self.stats.active_connections.fetch_sub(1, Ordering::AcqRel) == 1 {
             self.events.active_zero();
         }
@@ -1734,7 +1883,7 @@ async fn run_allocated_session(
         }
         config.repair.mark_ready(config.id);
         crate::stream_demand::registered(config.id);
-        let _active = ActiveConnection::new(runtime.stats.clone(), runtime.events.clone());
+        let _active = ActiveConnection::new(runtime.stats.clone(), runtime.events.clone(), config.id);
         let mut writer = tokio::spawn(writer_loop(
             writer_transport,
             WriterRuntime {
@@ -1747,6 +1896,7 @@ async fn run_allocated_session(
             session_cancel.clone(),
         ));
         let reader_runtime = ReaderRuntime {
+            getconf: build_registration_payload(&config),
             dispatcher: runtime.dispatcher.clone(),
             events: runtime.events.clone(),
             repair: config.repair.clone(),
@@ -1783,6 +1933,10 @@ async fn run_allocated_session(
             }
             _ = config.repair.changed(config.id, repair_generation) => {
                 (Err(anyhow!("TARGET_REPAIR")), 0)
+            }
+            // card p3-silent-path: the stream's way is dead, a new connection passes
+            _ = crate::server_watch::renewed(incarnation_id) => {
+                (Err(anyhow::Error::new(crate::server_watch::Renewal)), 0)
             }
             // card p3-server-gone: the run waits for its server
             _ = crate::server_watch::gone_now() => {
@@ -2058,6 +2212,7 @@ async fn request_configuration(
                             // card p3-rtcp-idle-like-call (C2): whether this server takes call packets, from every
                             // connect line, here and in the reader loop
                             hear_connect_line(&value);
+                            routing_reassembler.announced(&value);
                             if let Some(agreed) = parse_workers_from_tunconf(&value) {
                                 // card p3-dynamic-streams: whether this server drops the streams a run does not keep —
                                 // read from a connect line only: the hot DNS line (no `workers=`, every server since
@@ -2066,7 +2221,7 @@ async fn request_configuration(
                                 apply_workers_limit(agreed, scale.target, scale.notify);
                             }
                             if let Some(sender) = &config_tx {
-                                let _ = sender.try_send(value);
+                                let _ = sender.try_send(without_says(&value));
                             }
                             crate::log_error!("[ВОРКЕР #{}] Конфиг получен", config.id);
                             if config.get_config {
@@ -2227,6 +2382,7 @@ async fn reader_loop(
     cancel: CancellationToken,
 ) -> Result<()> {
     let ReaderRuntime {
+        getconf,
         dispatcher,
         events,
         repair,
@@ -2246,10 +2402,31 @@ async fn reader_loop(
     let mut takes_call = *server_call.borrow_and_update();
     let mut rng = crate::obfs::seeded_rng();
     let started = tokio::time::Instant::now();
+    let mut late = Late::default();
+    late.seen(&routing_reassembler);
     loop {
         let (packet, gap) = tokio::select! {
             biased;
             _ = cancel.cancelled() => return Ok(()),
+            // ahead of the packets, which under a load are always there; no set waits: not polled
+            _ = async { tokio::time::sleep_until(late.due().unwrap_or(started)).await }, if late.due().is_some() => {
+                match late.act(&mut routing_reassembler) {
+                    LateStep::Nothing => {}
+                    LateStep::AskAgain(kinds) => {
+                        for Missing { kind, came, of, .. } in kinds {
+                            let came = if of == 0 { String::new() } else { format!(", {came} из {of}") };
+                            crate::log_error!("[СЕРВЕР] Пришло не целиком: {kind}{came} — запрашиваем ещё раз");
+                        }
+                        let (completion, _) = oneshot::channel();
+                        let _ = writer.try_send(WriterCommand::SendBytes { data: getconf.clone(), completion });
+                    }
+                    LateStep::Unread(kinds) => kinds.iter().for_each(|set| match set.broken {
+                        Some(bytes) => events.unread(set.kind, "broken", bytes),
+                        None => events.unread(set.kind, "lost", 0),
+                    }),
+                }
+                continue;
+            }
             result = transport.recv() => result?,
         };
         if server_call.has_changed().unwrap_or(false) {
@@ -2306,10 +2483,12 @@ async fn reader_loop(
         if packet.as_slice().starts_with(b"TUNCONF:") {
             if let Ok(ConfigResponse::Config(config)) = parse_config_response(packet.as_slice()) {
                 hear_connect_line(&config);
+                routing_reassembler.announced(&config);
+                late.seen(&routing_reassembler);
                 if let Some(agreed) = parse_workers_from_tunconf(&config) {
                     apply_workers_limit(agreed, target_workers.as_ref(), scale_notify.as_ref());
                 }
-                let _ = config_tx.try_send(config);
+                let _ = config_tx.try_send(without_says(&config));
             }
             continue;
         }
@@ -2323,6 +2502,7 @@ async fn reader_loop(
                     let _ = writer.try_send(WriterCommand::SendBytes { data: Bytes::from(answer.into_bytes()), completion });
                 }
             }
+            late.seen(&routing_reassembler);
             continue;
         }
         if packet.as_slice().starts_with(b"TUNWORKERS:")
@@ -3561,10 +3741,35 @@ mod tests {
         assert_eq!(message.answers(), ["NOTICEACK:m1:3"]);
         assert!(ControlMessage::Hashes(hashes.to_owned()).answers().is_empty(), "only a set of messages is answered");
         assert!(quiet.notices.is_none());
+        // card p3-networks: NETWORKS is control too, and one line whole: the newest is what counts, whatever was lost before it
+        for networks in [r#"{"from":"10.66.67.0/24","to":["192.168.1.0/24"],"version":1}"#, r#"{"from":"10.66.67.0/24","to":[],"version":1}"#] {
+            let line = format!("NETWORKS:{networks}");
+            assert!(ControlReassembler::is_chunked(line.as_bytes()) && crate::protocol::is_control_response(line.as_bytes()));
+            let message = control.feed(line.as_bytes()).expect("whole");
+            assert_eq!(message, ControlMessage::Networks(networks.to_owned()));
+            assert!(message.answers().is_empty());
+            let events = crate::events::Events::new(true);
+            events.control(message);
+            assert_eq!(events.captured(), [("NETWORKS".to_owned(), serde_json::json!({"networks": networks}).to_string())]);
+        }
+        assert_eq!(control.feed(b"NETWORKS:\xff"), None);
         // the event the app reads carries the set as the server wrote it
         let events = crate::events::Events::new(true);
         events.control(message);
         assert_eq!(events.captured(), [("NOTICES".to_owned(), serde_json::json!({"notices": set}).to_string())]);
+    }
+
+    /// Card p3-controls-app: the server says its rule and settings on the stream of worker ≤ 1, so the end of that one is said.
+    #[test]
+    fn the_end_of_the_first_stream_is_said_and_of_no_other() {
+        let (stats, events) = (Arc::new(Stats::default()), crate::events::Events::new(true));
+        let first = ActiveConnection::new(stats.clone(), events.clone(), 1);
+        let other = ActiveConnection::new(stats.clone(), events.clone(), 2);
+        drop(first);
+        assert_eq!(events.captured(), [("DOWN".to_owned(), serde_json::json!({"worker": 1}).to_string())]);
+        drop(other);
+        let said: Vec<String> = events.captured().into_iter().map(|(kind, _)| kind).collect();
+        assert_eq!(said, ["DOWN", "ACTIVE_ZERO"]);
     }
 
     #[test]
@@ -3582,6 +3787,162 @@ mod tests {
         assert_eq!(reassembler.feed(b"ROUTING:START:1"), None);
         assert_eq!(reassembler.feed(b"ROUTING:1:1:not-valid-base64-!!!"), None);
         assert_eq!(reassembler.feed(b"ROUTING:FINISH:1"), None);
+        // it is no whole set: the session asks for it again (card p3-core-words)
+        let mut control = ControlReassembler::new();
+        for line in ["ROUTING:START:1", "ROUTING:1:1:not-valid-base64-!!!"] {
+            assert_eq!(control.feed(line.as_bytes()), None);
+            assert_eq!(control.missing().collect::<Vec<_>>().len(), 1);
+        }
+        assert_eq!(control.feed(b"ROUTING:FINISH:1"), None);
+        assert_eq!(control.missing().collect::<Vec<_>>(), [Missing { kind: "ROUTING", came: 0, of: 0, broken: Some(20) }]);
+    }
+
+    /// Card p3-core-words: a piece lost on the way — the set is asked for again once nothing more comes, the pieces of the
+    /// answers join, and one that never comes whole is said to be lost, once, within the app's 30 s.
+    #[tokio::test(start_paused = true)]
+    async fn a_set_with_a_lost_piece_is_asked_for_again_and_joined() {
+        use base64::Engine;
+        let rule = r#"{"forced":true}"#;
+        let whole = base64::engine::general_purpose::STANDARD.encode(rule);
+        let (first, second) = whole.split_at(8);
+        let part = |came| Missing { kind: "ROUTING", came, of: 2, broken: None };
+        let began = tokio::time::Instant::now();
+        let mut control = ControlReassembler::new();
+        let mut late = Late::default();
+        late.seen(&control);
+        assert!(late.due().is_none(), "nothing came: nothing waits");
+        for line in ["ROUTING:START:2".to_owned(), format!("ROUTING:1:2:{first}"), "ROUTING:FINISH:2".into()] {
+            tokio::time::advance(Duration::from_millis(100)).await;
+            assert_eq!(control.feed(line.as_bytes()), None);
+            late.seen(&control);
+        }
+        assert_eq!(late.due(), Some(began + Duration::from_millis(300) + QUIET), "counted from the last piece");
+        tokio::time::advance(QUIET).await;
+        assert_eq!(late.act(&mut control), LateStep::AskAgain(vec![part(1)]));
+        // the second answer loses the other piece
+        assert_eq!(control.feed(b"ROUTING:START:2"), None);
+        assert_eq!(control.feed(format!("ROUTING:2:2:{second}").as_bytes()), Some(ControlMessage::Routing(rule.into())));
+        late.seen(&control);
+        assert!(late.due().is_none());
+        // the rest of that answer begins no new wait
+        assert_eq!(control.feed(b"ROUTING:FINISH:2"), None);
+        late.seen(&control);
+        assert!(late.due().is_none());
+
+        // no answer brings the missing piece
+        let began = tokio::time::Instant::now();
+        let (mut control, mut late) = (ControlReassembler::new(), Late::default());
+        control.feed(b"ROUTING:START:2");
+        late.seen(&control);
+        let mut steps = Vec::new();
+        while let Some(at) = late.due() {
+            tokio::time::advance(at.saturating_duration_since(tokio::time::Instant::now())).await;
+            steps.push((began.elapsed(), late.act(&mut control)));
+        }
+        let asked = |n: u32| (QUIET * n, LateStep::AskAgain(vec![part(0)]));
+        assert_eq!(steps, [asked(1), asked(2), asked(3), (SAY, LateStep::Unread(vec![part(0)]))]);
+        assert!(SAY < Duration::from_secs(30));
+    }
+
+    /// Card p3-core-words (the review's 2): a rule lost with all its pieces is asked for and said to be lost where the connect
+    /// line said that it follows; one that said none, or an older server's, waits for nothing.
+    #[tokio::test(start_paused = true)]
+    async fn a_rule_lost_with_all_its_pieces_is_missing_where_the_connect_line_said_it() {
+        const LINE: &str = "10.66.67.2:1.1.1.1:0:stream-v1:workers=20:keep-v1:call-v1:rtp-v1:ice-v1";
+        let none = |kind| Missing { kind, came: 0, of: 0, broken: None };
+        let missing = |control: &ControlReassembler| control.missing().collect::<Vec<_>>();
+        let mut control = ControlReassembler::new();
+        control.announced(LINE);
+        assert_eq!(missing(&control), [], "an older server");
+        control.announced(&format!("{LINE}:says-set"));
+        assert_eq!(missing(&control), [none("HASHES")]);
+        control.announced(&format!("{LINE}:says-set:says-rule"));
+        assert_eq!(missing(&control), [none("ROUTING"), none("HASHES")]);
+        assert_eq!(connect_line_words(&format!("{LINE}:says-set:says-rule")), Some((true, true, true)));
+        // the app gets every stream's line alike, so the run says it once (main.rs passes on a line that differs)
+        for says in ["", ":says-set", ":says-set:says-rule"] {
+            assert_eq!(without_says(&format!("{LINE}{says}")), LINE);
+        }
+
+        let mut late = Late::default();
+        late.seen(&control);
+        let mut steps = Vec::new();
+        while let Some(at) = late.due() {
+            tokio::time::advance(at.saturating_duration_since(tokio::time::Instant::now())).await;
+            steps.push(late.act(&mut control));
+        }
+        let both = || vec![none("ROUTING"), none("HASHES")];
+        assert_eq!(steps, [LateStep::AskAgain(both()), LateStep::AskAgain(both()), LateStep::AskAgain(both()), LateStep::Unread(both())]);
+
+        // taken away on the server between two answers: what came of it is not waited for
+        control.feed(b"ROUTING:START:2");
+        control.announced(&format!("{LINE}:says-set"));
+        assert_eq!(missing(&control), [none("HASHES")]);
+    }
+
+    /// Card p3-core-words (the review's 1): each answer's messages say the time they have left, so no two are the same: a lost
+    /// piece is asked for and the next whole answer is read; with none whole the asks end.
+    #[tokio::test(start_paused = true)]
+    async fn messages_with_a_lost_piece_are_read_from_one_answer() {
+        use base64::Engine;
+        use std::io::Write;
+        fn answer(left: u64) -> Vec<String> {
+            let text = |n: u64| -> String {
+                let mut state = n + 1;
+                let mut next = || {
+                    state = state.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+                    char::from(35 + ((state >> 40) % 56) as u8)
+                };
+                (0..1_500).map(|_| next()).collect()
+            };
+            let notices: Vec<_> = (0..3).map(|n| serde_json::json!({"id": n.to_string(), "text": text(n), "expires_in": left})).collect();
+            let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+            gz.write_all(serde_json::json!({"notices": notices}).to_string().as_bytes()).unwrap();
+            let encoded = base64::engine::general_purpose::STANDARD.encode(gz.finish().unwrap());
+            let n = encoded.len().div_ceil(650);
+            let mut lines = vec![format!("NOTICE:START:{n}")];
+            lines.extend(encoded.as_bytes().chunks(650).enumerate().map(|(i, piece)| format!("NOTICE:{}:{n}:{}", i + 1, std::str::from_utf8(piece).unwrap())));
+            lines.push(format!("NOTICE:FINISH:{n}"));
+            lines
+        }
+        let pieces = answer(86_400).len() - 2;
+        assert!(pieces > 3, "{pieces}");
+        for lost in 1..=pieces {
+            for every in [false, true] {
+                let began = tokio::time::Instant::now();
+                let (mut control, mut late) = (ControlReassembler::new(), Late::default());
+                let (mut asks, mut read, mut unread, mut left) = (0, 0, 0, 86_400);
+                // the two copies of a start fall in two seconds, and each lacks a piece of its own (or the one that never comes)
+                for skip in [lost, if every { lost } else { lost % pieces + 1 }] {
+                    left -= 1;
+                    for (_, line) in answer(left).iter().enumerate().filter(|(i, _)| *i != skip) {
+                        read += usize::from(control.feed(line.as_bytes()).is_some());
+                        late.seen(&control);
+                    }
+                }
+                while let Some(at) = late.due() {
+                    tokio::time::advance(at.saturating_duration_since(tokio::time::Instant::now())).await;
+                    match late.act(&mut control) {
+                        LateStep::AskAgain(_) => {
+                            (asks, left) = (asks + 1, left - 2);
+                            // the answer's connect line and settings come ahead of its messages
+                            late.seen(&control);
+                            for (_, line) in answer(left).iter().enumerate().filter(|(i, _)| !every || *i != lost) {
+                                read += usize::from(control.feed(line.as_bytes()).is_some());
+                                late.seen(&control);
+                            }
+                        }
+                        LateStep::Unread(_) => unread += 1,
+                        LateStep::Nothing => {}
+                    }
+                    assert!(began.elapsed() <= SAY, "piece {lost}: it goes on after {:?}", began.elapsed());
+                }
+                // a piece that is the same in both answers joins: read with no ask
+                let told = format!("piece {lost}, lost every time: {every}, asks {asks}");
+                assert_eq!((read, unread), if every { (0, 1) } else { (1, 0) }, "{told}");
+                assert!(if every { asks == ASKS } else { asks <= 1 }, "{told}");
+            }
+        }
     }
 
     #[test]

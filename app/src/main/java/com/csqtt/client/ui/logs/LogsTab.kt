@@ -1,5 +1,6 @@
 package com.csqtt.client.ui.logs
 
+import com.csqtt.client.ui.settings.modeText
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.interaction.DragInteraction
@@ -217,7 +218,7 @@ private fun Terminal(empty: Boolean, shown: List<LogEntry>, followState: Mutable
             ) {
                 androidx.compose.material3.Icon(Icons.terminal, contentDescription = null, tint = Ink.termMuted)
                 Text(stringResource(R.string.logs_empty_title), style = Type.bodyStrong, color = Ink.termText, textAlign = TextAlign.Center)
-                Text(stringResource(R.string.logs_empty_hint), style = Type.sub, color = Ink.termMuted, textAlign = TextAlign.Center)
+                Text(modeText(R.string.logs_empty_hint, R.string.proxy_logs_empty_hint), style = Type.sub, color = Ink.termMuted, textAlign = TextAlign.Center)
             }
             shown.isEmpty() -> Text(
                 stringResource(R.string.logs_filter_empty), style = Type.sub, color = Ink.termMuted, textAlign = TextAlign.Center,

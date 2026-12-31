@@ -59,8 +59,8 @@ enum DnsQueryError {
     Failed(anyhow::Error),
 }
 
-struct DnsAnswer {
-    addresses: Vec<IpAddr>,
+pub(crate) struct DnsAnswer {
+    pub(crate) addresses: Vec<IpAddr>,
     ttl: Duration,
 }
 
@@ -330,7 +330,7 @@ async fn query_dns_server(server: SocketAddr, query: Vec<u8>, query_id: u16) -> 
     }
 }
 
-fn build_query(host: &str, query_id: u16, record_type: u16) -> Result<Vec<u8>> {
+pub(crate) fn build_query(host: &str, query_id: u16, record_type: u16) -> Result<Vec<u8>> {
     let host = host.trim_end_matches('.');
     if host.is_empty() || host.len() > 253 {
         bail!("некорректное DNS-имя {host:?}");
@@ -356,7 +356,7 @@ fn build_query(host: &str, query_id: u16, record_type: u16) -> Result<Vec<u8>> {
     Ok(query)
 }
 
-fn parse_response(response: &[u8]) -> Result<DnsAnswer> {
+pub(crate) fn parse_response(response: &[u8]) -> Result<DnsAnswer> {
     if response.len() < 12 {
         bail!("слишком короткий DNS-ответ");
     }

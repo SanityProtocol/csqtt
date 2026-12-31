@@ -101,15 +101,21 @@ internal data class RoutesView(
     val dnsOverride: String = "",
     val serverRule: ServerRoutingRule? = null,
     val own: Boolean = false,
+    /** Card p3-controls-app: what the user added to a forced rule, and the settings the owner fixed (DNS, the local network). */
+    val added: ForcedAdditions = ForcedAdditions.NONE,
+    val fixed: ClientSet = ClientSet.NONE,
 ) {
-    /** «Правила сервера» is the choice and there is a rule to follow: the tab shows the server's. */
-    val onServer: Boolean get() = serverRule != null && !own
+    /** The owner forced the server's rule: it holds whatever [own] says, and the user adds to it. */
+    val forced: Boolean get() = serverRule?.forced == true
+
+    /** «Правила сервера» is the choice, or forced, and there is a rule to follow: the tab shows the server's. */
+    val onServer: Boolean get() = serverRule != null && (!own || forced)
 
     /** The profile's own rules, whole. */
     val ownRules: RuleSet get() = RuleSet(allApps, asImportCurrent)
 
     /** What the profile uses now — its server's rule or its own: what a copy takes and an export writes (B5b). */
-    val inForce: RuleSet get() = serverRule?.takeIf { onServer }?.let(RuleSet::of) ?: ownRules
+    val inForce: RuleSet get() = ruleInForce(serverRule, own, added)?.let(RuleSet::of) ?: ownRules
 
     /** What «Скопировать правила» says the profile uses. */
     val use: RulesUse get() = when {
