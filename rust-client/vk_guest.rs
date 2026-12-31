@@ -423,14 +423,15 @@ impl Guests {
     }
 
     /// Card p3-silent-start: another guest's whole login. A VK Teams link gives every guest of it the same relays (M-T9), so
-    /// the guest joins the NEXT working link, which then carries the run; none left: no other login. A Dion room's guests
-    /// land on different relays (D-M4), and a guest of one's own call makes a new call: a new guest is enough.
+    /// the guest joins the NEXT working link, which then carries the run. The only link is joined again: its first guest's login
+    /// was split, a relay a group ([`Guests::halves`]), and a new one's whole login brings the other relay too. A Dion room's
+    /// guests land on different relays (D-M4), and a guest of one's own call makes a new call: a new guest is enough.
     ///
     /// Not `onward` (card p3-one-group): the run works on the link that carries it, and another guest joins that one, for a whole
-    /// login where its groups had half of one each. A link dead by now is a refusal, not said to the app: it would make a new
-    /// room and start the run again.
+    /// login where its groups had half of one each. A Dion room gone by now is a refusal, not said to the app: it would make a
+    /// new one of its own and start the run again.
     async fn other(&self, onward: bool) -> Result<Option<TurnCredentials>, GuestError> {
-        if !onward && let Some(links) = self.links.as_ref() {
+        if !onward && self.dion && let Some(links) = self.links.as_ref() {
             let Some(index) = links.place() else {
                 return Ok(None);
             };
@@ -449,7 +450,7 @@ impl Guests {
                 }
             }
         }
-        Ok(None)
+        self.mint().await.map(Some)
     }
 
     /// One guest, after the gate: its whole login. No answer within 20 s is «no answer».
@@ -968,10 +969,9 @@ impl LinkRun {
         self.guests.dion
     }
 
-    /// Card p3-silent-start: whether a silent start has another guest to try — in a Dion room always, on VK Teams while
-    /// another link works.
+    /// Card p3-silent-start: whether a silent start has another guest to try: while a link or a room works.
     pub fn has_others(&self) -> bool {
-        self.dion() || self.guests.links.as_ref().is_some_and(|links| links.after().is_some())
+        self.guests.links.as_ref().is_some_and(|links| links.place().is_some())
     }
 
     /// Another guest's login ([`Guests::other`]). A refusal ends nothing: the run waits on with the logins it has.
@@ -2197,7 +2197,7 @@ pub(crate) mod tests {
     }
 
     /// VK Teams links: every guest of one link gets that link's relays, so a silent start goes to the next working link and
-    /// the run stays on it; a dead one on the way is skipped; the only working link is no other, and asks nobody.
+    /// the run stays on it; a dead one on the way is skipped.
     #[tokio::test(start_paused = true)]
     async fn a_silent_link_run_goes_to_the_next_working_link() {
         let teams = three_links();
@@ -2218,18 +2218,33 @@ pub(crate) mod tests {
         run.other(true).await.unwrap();
         assert_eq!(joins_of(&teams).last().unwrap(), CODE1);
         let one = link_run(&teams, &[CODE1], false, &events, &cancel);
-        let before = teams.steps().len();
-        assert!(!one.has_others());
-        assert!(one.other(true).await.unwrap().is_none());
-        assert_eq!(teams.steps().len(), before, "the only link was joined again");
-        // the run works: a silent group's new guest joins the only link, and a link that died is a refusal alone
+        // the run works: a silent group's new guest joins the only link
         assert!(one.other(false).await.unwrap().is_some());
-        let said = events.captured().len();
-        teams.answer("vchat.joinConversationByLink", 200, json!({"error_code": 951, "error_msg": "Call not found"}));
-        assert!(one.other(false).await.is_err());
-        assert_eq!(events.captured().len(), said, "the app was told");
         assert!(!cancel.is_cancelled());
         assert!(errors(&events).is_empty(), "{:?}", errors(&events));
+    }
+
+    /// The only VK Teams link: its first group has one relay of the link's two; a silent start's new guest of the same link brings
+    /// both. A captcha for that guest is a refusal: no question to the user, no end of the run, and the next change asks again.
+    #[tokio::test(start_paused = true)]
+    async fn a_silent_run_of_one_link_gets_the_links_other_relay() {
+        let teams = three_links();
+        let events = Events::new(true);
+        let cancel = CancellationToken::new();
+        let run = link_run(&teams, &[CODE1], false, &events, &cancel);
+        let first = run.credentials(1).await.unwrap();
+        let hosts = |credentials: &TurnCredentials| split_by_host(credentials).len();
+        assert_eq!(hosts(&first), 1);
+        assert!(run.has_others());
+        let said = events.captured().len();
+        teams.answer("auth.anonymLogin", 200, json!({"error_code": 14, "error_msg": "captcha needed"}));
+        assert!(run.other(true).await.is_err());
+        let other = run.other(true).await.unwrap().unwrap();
+        assert_eq!(hosts(&other), 2);
+        assert!(first.server_addresses.iter().all(|address| other.server_addresses.contains(address)));
+        assert_eq!(joins_of(&teams).last().unwrap(), CODE1);
+        assert_eq!(events.captured().len(), said, "the app was told: {:?}", events.captured());
+        assert!(!cancel.is_cancelled());
     }
 
     /// A Dion room: another guest of it. Dion refusing one neither ends the run nor moves it to VK.
@@ -2246,5 +2261,10 @@ pub(crate) mod tests {
         assert!(run.other(true).await.is_err());
         assert!(!cancel.is_cancelled(), "a silent start ended the run");
         assert!(errors(&events).is_empty(), "{:?}", errors(&events));
+        // card p3-one-group: the run works, and the room is gone: the app is not told, it would start the run again
+        let said = events.captured().len();
+        dion.answer("/conference/v1/events/slug/room-one", 404, Value::Null);
+        assert!(run.other(false).await.is_err());
+        assert_eq!(events.captured().len(), said, "{:?}", events.captured());
     }
 }
