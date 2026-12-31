@@ -897,7 +897,8 @@ object TunnelManager {
     ) { shown, running ->
         shown to running
     }.scan(null as Long?) { previous, (shown, running) ->
-        StreamsLine.fullSince(previous, shown, running, SystemClock.elapsedRealtime())
+        // no clock with nothing running: a unit test has none, and its error would fall on whichever test comes next
+        if (running <= 0) null else StreamsLine.fullSince(previous, shown, running, SystemClock.elapsedRealtime())
     }.stateIn(scope, SharingStarted.Eagerly, null)
 
     /** The state as of now, for a tap's decision: the flow above follows its inputs a moment later. */
