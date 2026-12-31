@@ -2,7 +2,7 @@
 
 Notable changes to **CSQTT** (SanityProtocol's build). · Русский: [CHANGELOG.md](CHANGELOG.md)
 
-## [2.6.1]
+## [2.6.1] — 2026-12-31
 
 ### New
 

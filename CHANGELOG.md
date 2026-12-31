@@ -2,7 +2,7 @@
 
 Заметные изменения в **CSQTT** (сборка SanityProtocol). · English: [CHANGELOG.en.md](CHANGELOG.en.md)
 
-## [2.6.1]
+## [2.6.1] — 2026-12-31
 
 ### Новое
 
