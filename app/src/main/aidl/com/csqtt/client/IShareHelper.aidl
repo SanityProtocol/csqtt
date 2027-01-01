@@ -60,4 +60,7 @@ interface IShareHelper {
      * phone did not.
      */
     boolean lend();
+
+    /** «USB-модем» off and on again. By csqtt's child alone. False: the phone refused. */
+    boolean cableAgain();
 }

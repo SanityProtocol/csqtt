@@ -487,6 +487,15 @@ object ShareHelper {
             answer.poll(CABLE_ON_S, TimeUnit.SECONDS) == true
         }
 
+        override fun cableAgain(): Boolean = asked("cable again") {
+            val types = synchronized(this) { cables }
+            if (!own || types.isEmpty()) return@asked false
+            val answer = ArrayBlockingQueue<Boolean>(1)
+            tetheringOff(types.first())
+            startTethering(types.first()) { answer.offer(it == 0) }
+            answer.poll(CABLE_ON_S, TimeUnit.SECONDS) == true
+        }
+
         /** [answer]: 0, or Android's TETHER_ERROR code. */
         private fun startTethering(type: Int, answer: (Int) -> Unit) {
             val builder = Class.forName("android.net.TetheringManager\$TetheringRequest\$Builder").getConstructor(Int::class.java).newInstance(type)

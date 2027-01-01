@@ -38,6 +38,9 @@ class ShareEngineTest {
         val past = mutableListOf<Long>()
         /** From Android 16 on no cable is taken out. */
         var takesCables = true
+        /** csqtt's own process is the helper, which the cable does not end. */
+        var switchesUsb = false
+        var usbComesBack = true
         /** Where a computer goes that is put in again; null: into our network if it stands. */
         var cableWay: ShareWay? = null
         var onBack: () -> Unit = {}
@@ -192,6 +195,14 @@ class ShareEngineTest {
             if (!alive.value && !phone.diesOnIt) return false
             phone.say { phone.usb(shared) }
             if (!alive.value) return false
+            return true
+        }
+
+        override suspend fun cableAgain(): Boolean {
+            if (!alive.value || !phone.switchesUsb) return false
+            phone.done += "usb off and on"
+            phone.usb(false)
+            if (phone.usbComesBack) phone.later(4_000) { phone.usb(true) }
             return true
         }
 
@@ -703,6 +714,35 @@ class ShareEngineTest {
         assertFalse(phone.kept)
     }
 
+    /** The devices of a hotspot nobody could switch off had no internet after the VPN came back (the Galaxy, 2027-01-01). */
+    @Test
+    fun aHotspotLeftByTheVpnsEndIsSharedWithTheNextRun() = car { engine, phone ->
+        sharing(engine, phone)
+        phone.cable()
+        phone.vpn.value = false
+        phone.runAsked.value = false
+        advanceTimeBy(5_000)
+        assertEquals(ShareState.Off(ShareEnd.VpnOff, left = true), engine.state.value)
+        assertFalse(phone.carried)
+        assertTrue(phone.network.value)
+        phone.runAsked.value = true
+        phone.vpn.value = true
+        advanceTimeBy(1_000)
+        assertEquals(ShareState.On(null, "сеть", "пароль"), engine.state.value)
+        assertTrue(phone.carried)
+        // one the user ended stays out of the next run
+        engine.off()
+        advanceTimeBy(1_000)
+        phone.vpn.value = false
+        phone.runAsked.value = false
+        advanceTimeBy(5_000)
+        phone.runAsked.value = true
+        phone.vpn.value = true
+        advanceTimeBy(60_000)
+        assertEquals(ShareState.Off(null, left = true), engine.state.value)
+        assertFalse(phone.carried)
+    }
+
     @Test
     fun onWithoutTheHelper() = car { engine, phone ->
         sharing(engine, phone)
@@ -1209,14 +1249,55 @@ class ShareEngineTest {
             advanceTimeBy(1_000)
             assertEquals(ShareWay.Ours, phone.way.value)
         }
-        // Android 16 and newer: said at once, asked once
+        // Android 16 and newer, with no helper but the debugging's own
         first { engine, phone ->
             phone.takesCables = false
             phone.helper.value = phone.next
-            advanceTimeBy(3_000)
+            advanceTimeBy(8_000)
             assertTrue(engine.cableStuck.value)
             assertEquals(ShareWay.Other, phone.way.value)
             assertEquals(0, phone.lost)
+        }
+        // with csqtt's own: «USB-модем» off and on, once
+        first { engine, phone ->
+            phone.takesCables = false
+            phone.switchesUsb = true
+            phone.helper.value = phone.next
+            advanceTimeBy(15_000)
+            assertEquals(ShareWay.Ours, phone.way.value)
+            assertEquals(1, phone.taken)
+            assertEquals(1, phone.done.count { it == "usb off and on" })
+            assertFalse(engine.cableStuck.value)
+            assertEquals(0, phone.lost)
+        }
+        // it goes past after that as well
+        first { engine, phone ->
+            phone.takesCables = false
+            phone.switchesUsb = true
+            phone.cableWay = ShareWay.Other
+            phone.helper.value = phone.next
+            advanceTimeBy(600_000)
+            assertEquals(1, phone.done.count { it == "usb off and on" })
+            assertTrue(engine.cableStuck.value)
+        }
+        // and where it does not come back the user is told
+        first { _, phone ->
+            phone.takesCables = false
+            phone.switchesUsb = true
+            phone.usbComesBack = false
+            phone.helper.value = phone.next
+            advanceTimeBy(40_000)
+            assertEquals(1, phone.lost)
+        }
+        // Android 17 finds the way by itself as our network comes: nothing is switched
+        first { engine, phone ->
+            phone.takesCables = false
+            phone.switchesUsb = true
+            phone.later(3_000) { phone.goes(ShareWay.Ours) }
+            phone.helper.value = phone.next
+            advanceTimeBy(60_000)
+            assertEquals(0, phone.done.count { it == "usb off and on" })
+            assertFalse(engine.cableStuck.value)
         }
         // our network does not come
         first { engine, phone ->
@@ -1361,7 +1442,8 @@ class ShareEngineTest {
         phone.takesCables = false
         phone.cableWay = ShareWay.Other
         phone.usb(true)
-        advanceTimeBy(5_000)
+        // the phone may find it the way by itself
+        advanceTimeBy(7_000)
         assertTrue(engine.cableStuck.value)
         phone.done.clear()
         phone.strays = ShareWay.Other

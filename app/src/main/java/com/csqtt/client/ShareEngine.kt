@@ -108,6 +108,8 @@ internal interface ShareHands {
      * phone did not, as none does from Android 16 on.
      */
     suspend fun cable(name: String, shared: Boolean): Boolean
+    /** «USB-модем» off and on again, for a phone that refuses [cable]. False: not by this helper, which would end with it, or the phone refused. */
+    suspend fun cableAgain(): Boolean
 }
 
 internal interface ShareWorld {
@@ -263,8 +265,12 @@ internal class ShareEngine(private val world: ShareWorld) {
      * that joined what the phone shares already, past the VPN, and cannot be taken out: started anew it would join it again.
      */
     private suspend fun onByHand() {
-        // one that is in our network already was there as the last sharing ended
-        if (world.network.value && isOn() && (living() != null || world.way.value == ShareWay.Ours)) offForGood(world.hotspotOn)
+        // one that is in our network already was there as the last sharing ended: by the user's word it stays out of it until it was
+        // off; where the VPN's end ended it, its devices wait for the VPN
+        if (world.network.value && isOn() && (living() != null || world.way.value == ShareWay.Ours)) {
+            val byVpn = (mutableState.value as? ShareState.Off)?.why == ShareEnd.VpnOff
+            firstOf({ offForGood(world.hotspotOn) }, { if (!byVpn) awaitCancellation(); world.vpn.first { it } })
+        }
         val free = combine(world.others, world.cable, cableIsFast) { others, cable, fast -> !others || cable != null && !fast }
         combine(world.runAsked, world.network, world.hotspotOn, world.way, combine(world.helper, free, ::Pair)) { asked, stands, on, way, (hands, free) ->
             asked && stands && on == true && (way == ShareWay.Ours || hands?.alive?.value == true && free)
@@ -397,7 +403,8 @@ internal class ShareEngine(private val world: ShareWorld) {
     /**
      * A computer that was at the cable before our network stood keeps the way out it began with. Out of what the phone shares and
      * back in, it goes through ours, with the address it has. [CABLE_TRIES] times at most, each a break of its internet; after
-     * [CABLE_CALM_MS] without one gone astray the count is new.
+     * [CABLE_CALM_MS] without one gone astray the count is new. A phone that refuses this has «USB-модем» switched off and on, once
+     * ([again]).
      */
     private suspend fun takeCable(): Nothing {
         world.helper.flatMapLatest { hands -> hands?.alive?.map { hands.takeIf { _ -> it } } ?: flowOf(null) }.collectLatest { hands ->
@@ -407,8 +414,9 @@ internal class ShareEngine(private val world: ShareWorld) {
             suspend fun takeIn() = withContext(NonCancellable) {
                 val name = cableOut(hands)
                 if (name != null) putBack(hands, name)
+                val went = name != null || cableIsFast.value && again(hands)
                 sayLost()
-                name != null
+                went
             }
             while (true) {
                 val strays = firstOf({ astray.first { it } }, { if (tries == 0 && !cableStuck.value) awaitCancellation(); delay(CABLE_CALM_MS); false })
@@ -430,13 +438,30 @@ internal class ShareEngine(private val world: ShareWorld) {
                     continue
                 }
                 tries++
-                if (!takeIn()) {
+                val went = takeIn()
+                if (cableIsFast.value) tries = CABLE_TRIES
+                if (!went) {
                     // refused, and not just pulled out
                     if (world.cable.value != null) tries = CABLE_TRIES
                 } else if (withTimeoutOrNull(CABLE_WAY_MS) { world.way.first { it == ShareWay.Ours } } != null) world.cableTaken()
             }
         }
         awaitCancellation()
+    }
+
+    /**
+     * The computer sees its cable pulled out and put in: some seconds without internet, and never twice for one. Android 17 finds it the
+     * way through our network by itself: that is waited for first.
+     */
+    private suspend fun again(hands: ShareHands): Boolean {
+        if (withTimeoutOrNull(CABLE_WAY_MS) { world.way.first { it == ShareWay.Ours } } != null) return true
+        if (world.cable.value == null || !hands.cableAgain()) return false
+        withTimeoutOrNull(CABLE_AGAIN_MS) {
+            world.cable.first { it == null }
+            world.cable.first { it != null }
+        }
+        if (world.cable.value == null) cableIsLost = true
+        return true
     }
 
     /** The cable's name, if it was there and the phone took it out. */
@@ -781,6 +806,7 @@ internal class ShareEngine(private val world: ShareWorld) {
         private const val CABLE_WAY_MS = 5_000L
         /** For our network to stand. */
         private const val CABLE_WAIT_MS = 15_000L
+        private const val CABLE_AGAIN_MS = 20_000L
         private const val CABLE_CALM_MS = 60_000L
         /** Android's word of what it shares comes this much later at most, to an app that is not in front. */
         private const val WORD_MS = 2_000L

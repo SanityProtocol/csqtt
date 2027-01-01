@@ -117,6 +117,7 @@ class ShareHotspotTest {
         }
 
         override suspend fun stop() = phone.end()
+        override suspend fun cableAgain() = false
         override suspend fun cable(name: String, shared: Boolean) = false
         override suspend fun idle() = alive.value && phone.ap == Ap.Off
         override suspend fun name() = phone.name to "пароль"

@@ -736,6 +736,8 @@ internal object ShareManager {
         override suspend fun cable(name: String, shared: Boolean): Boolean = (ask { it.cable(name, shared) } == true).also {
             if (!it) say("cable_refused", "Телефон не дал ${if (shared) "вернуть" else "переключить"} компьютер по кабелю")
         }
+        // the phone ends the debugging's own process as the cable's mode changes, in the middle of it
+        override suspend fun cableAgain(): Boolean = own && ask { it.cableAgain() } == true
         suspend fun cableOn(): Boolean? = ask { it.cableOn() }
         suspend fun share() = ask { it.share(CsqttConstants.Vpn.MTU_NO_SPLIT) }
         suspend fun unshare() { ask { it.unshare() } }
