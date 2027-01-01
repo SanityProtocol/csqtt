@@ -9,10 +9,12 @@ import android.content.pm.PackageManager
 import android.net.ConnectivityManager
 import android.net.LinkProperties
 import android.net.Network
+import android.net.NetworkCapabilities
 import android.net.NetworkRequest
 import android.net.NetworkSpecifier
 import android.net.wifi.SoftApConfiguration
 import android.os.Binder
+import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.IBinder
@@ -370,6 +372,7 @@ object ShareHelper {
             @Volatile
             var asked = false
             private val network = ArrayBlockingQueue<Network>(1)
+            var card: ParcelFileDescriptor? = null
 
             override fun onAvailable(network: Network) { this.network.offer(network) }
 
@@ -378,6 +381,10 @@ object ShareHelper {
              * stood on by csqtt's own request, and the next was waited for in vain.
              */
             fun end() {
+                card?.let { card ->
+                    attempt("card off") { tetheringOff(CARD) }
+                    attempt("card") { card.close() }
+                }
                 val named = if (asked) network.poll(NAMED_MS, TimeUnit.MILLISECONDS) else null
                 named?.let { attempt("teardown") { tests.hidden("teardownTestNetwork", Network::class.java).invoke(tests, it) } }
                 attempt("request") { connectivity.unregisterNetworkCallback(this) }
@@ -424,6 +431,7 @@ object ShareHelper {
                         .invoke(tests, properties, false, service("activity"))
                     prefer(true)
                     shared = next
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) attempt("card on") { next.card = makeCard() }
                     tun.dup()
                 } catch (error: Throwable) {
                     next.end()
@@ -432,6 +440,33 @@ object ShareHelper {
                 }
             }
         }
+
+        /**
+         * An empty network card, «shared» with nobody but the phone itself. Android looks for the way out of a hotspot or a computer as the
+         * first of them comes, and since 14 does not look again: it then knows of no network yet, is told of them one by one in an order
+         * of chance, and a guest goes past the VPN wherever the phone's own comes before ours. With this one there it is awake and knows
+         * them all, and takes ours. Nobody sends anything into it.
+         */
+        private fun makeCard(): ParcelFileDescriptor? {
+            if (CARD == TETHERING_ETHERNET) {
+                // Android shares whatever card is there: one the phone itself goes out by is not for taking
+                @Suppress("DEPRECATION")
+                if (connectivity.allNetworks.any { connectivity.getNetworkCapabilities(it)?.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) == true }) return null
+                val ethernet = system.getSystemService("ethernet") ?: return null
+                ethernet.hidden("setIncludeTestInterfaces", Boolean::class.java).invoke(ethernet, true)
+            }
+            val made = tests.hidden("createTapInterface").invoke(tests)!!
+            val card = made.hidden("getFileDescriptor").invoke(made) as ParcelFileDescriptor
+            try {
+                startTethering(CARD, made.hidden("getInterfaceName").invoke(made) as String) { if (it != 0) Log.w(TAG, "card: $it") }
+            } catch (error: Throwable) {
+                card.close()
+                throw error
+            }
+            return card
+        }
+
+        override fun card(): ParcelFileDescriptor? = asked("card") { synchronized(this) { shared?.card?.dup() } }
 
         /** `createTunInterface` takes a collection on some versions and an array on others. */
         private fun createTun(addressType: Class<*>, address: Any): Any {
@@ -505,11 +540,14 @@ object ShareHelper {
             answer.poll(CABLE_ON_S, TimeUnit.SECONDS) == true
         }
 
-        /** [answer]: 0, or Android's TETHER_ERROR code. */
-        private fun startTethering(type: Int, answer: (Int) -> Unit) {
+        /** [card]: the interface to share, and with the phone alone. [answer]: 0, or Android's TETHER_ERROR code. */
+        private fun startTethering(type: Int, card: String? = null, answer: (Int) -> Unit) {
             val builder = Class.forName("android.net.TetheringManager\$TetheringRequest\$Builder").getConstructor(Int::class.java).newInstance(type)
             builder.hidden("setShouldShowEntitlementUi", Boolean::class.java).invoke(builder, false)
+            if (card != null && type == TETHERING_VIRTUAL) builder.hidden("setInterfaceName", String::class.java).invoke(builder, card)
             val request = builder.hidden("build").invoke(builder)!!
+            // the builder takes this for some types alone
+            if (card != null) request.hidden("getParcel").invoke(request)!!.let { it.javaClass.getField("connectivityScope").setInt(it, SCOPE_LOCAL) }
             val callback = Class.forName("android.net.TetheringManager\$StartTetheringCallback")
             val told = listener(callback) { name, args ->
                 when (name) {
@@ -637,6 +675,11 @@ object ShareHelper {
     private val CABLES = setOf(TETHERING_USB, 4)
     /** An interface a cable is shared on. */
     val CABLE_NAMES = listOf("usb", "rndis", "ncm")
+    private const val TETHERING_ETHERNET = 5
+    private const val TETHERING_VIRTUAL = 7
+    /** How Android shares a card that is only there in name: as a virtual machine's since 15. */
+    private val CARD = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.VANILLA_ICE_CREAM) TETHERING_VIRTUAL else TETHERING_ETHERNET
+    private const val SCOPE_LOCAL = 2
     private const val CABLE_ON_S = 10L
     private const val NAMED_MS = 1_000L
     private const val TRANSPORT_TEST = 7

@@ -25,7 +25,6 @@ class ShareHotspotTest {
         override val network = MutableStateFlow(false)
         override val hotspotOn = MutableStateFlow<Boolean?>(null)
         override val way = MutableStateFlow(ShareWay.None)
-        override val phoneNetworks = MutableStateFlow<Set<Any>>(setOf("home"))
         override val cable = MutableStateFlow<String?>(null)
         override fun cableTaken() = Unit
         override fun cableLost() = Unit
@@ -51,12 +50,12 @@ class ShareHotspotTest {
             return null
         }
 
-        override suspend fun openNetwork(patient: Boolean): Boolean {
+        override suspend fun openNetwork(): Boolean {
             network.value = true
             return true
         }
 
-        override suspend fun standsFirst() = true
+        override fun isTaken() = true
         override suspend fun giveCore() = true
         override suspend fun dropCore() {}
         override suspend fun closeNetwork() {

@@ -63,4 +63,10 @@ interface IShareHelper {
 
     /** «USB-модем» off and on again. By csqtt's child alone. False: the phone refused. */
     boolean cableAgain();
+
+    /**
+     * The empty network card that stands beside [share]'s network from Android 14 on, for csqtt to hold as well: it lives on past
+     * this process. Null: none was made.
+     */
+    @nullable ParcelFileDescriptor card();
 }

@@ -27,7 +27,6 @@ class ShareEngineTest {
         override val network = MutableStateFlow(false)
         override val hotspotOn = MutableStateFlow<Boolean?>(null)
         override val way = MutableStateFlow(ShareWay.None)
-        override val phoneNetworks = MutableStateFlow<Set<Any>>(setOf("home"))
         override val others = MutableStateFlow(false)
         override val cable = MutableStateFlow<String?>(null)
         var taken = 0
@@ -75,7 +74,7 @@ class ShareEngineTest {
         /** The packets of our network go to the core. */
         var carried = false
         var networkComes = true
-        var first = true
+        var sure = true
         /** The phone says itself whether a hotspot is on, as Android does; else [hotspotOn] is the test's alone. */
         var speaks = false
         /** The next hotspots switched on by hand go here, though our network stands. */
@@ -100,11 +99,7 @@ class ShareEngineTest {
             return null
         }
 
-        /** In the background each network takes this long to stand first. */
-        var takes = 0L
-
-        override suspend fun openNetwork(patient: Boolean): Boolean {
-            if (patient) delay(takes)
+        override suspend fun openNetwork(): Boolean {
             done += "network"
             made++
             network.value = networkComes
@@ -112,7 +107,7 @@ class ShareEngineTest {
             return networkComes
         }
 
-        override suspend fun standsFirst() = first
+        override fun isTaken() = sure
 
         override suspend fun giveCore(): Boolean {
             delay(coreTakes)
@@ -128,7 +123,7 @@ class ShareEngineTest {
 
         override suspend fun closeNetwork() {
             if (!network.value) return
-            assertFalse("the network went while the hotspot was on", helper.value?.let { it.alive.value && it.hotspot.value.on } == true || speaks && first && hotspotOn.value == true)
+            assertFalse("the network went while the hotspot was on", helper.value?.let { it.alive.value && it.hotspot.value.on } == true || speaks && sure && hotspotOn.value == true)
             done += "network off"
             network.value = false
             carried = false
@@ -336,31 +331,6 @@ class ShareEngineTest {
             advanceTimeBy(5_000)
             assertTrue(engine.state.value is ShareState.On)
         }
-    }
-
-    /** Our network is made anew until the phone names it first, before any hotspot, and not for ever. */
-    @Test
-    fun theNetworkStandsFirst() = runTest {
-        suspend fun opened(firstAt: Int, comes: Boolean = true): Triple<Boolean?, Int, Int> {
-            var opens = 0
-            var closes = 0
-            val stands = openStandingFirst(
-                lasts = FIRST_MS,
-                now = { testScheduler.currentTime },
-                open = { opens++; delay(100); comes },
-                first = { opens >= firstAt },
-                close = { closes++; delay(100) },
-            )
-            return Triple(stands, opens, closes)
-        }
-        assertEquals(Triple(true, 1, 0), opened(1))
-        assertEquals(Triple(true, 4, 3), opened(4))
-        assertEquals(Triple(null, 1, 0), opened(1, comes = false))
-        val began = testScheduler.currentTime
-        val (stands, opens, closes) = opened(1_000)
-        assertEquals(false, stands)
-        assertEquals("the last one is kept", opens - 1, closes)
-        assertTrue(testScheduler.currentTime - began in 3_000L..3_200L)
     }
 
     /** The same three while it is on. */
@@ -990,16 +960,16 @@ class ShareEngineTest {
     }
 
     @Test
-    fun aWayBehindThePhonesOwnNetworkIsNotKept() = rules { engine, phone ->
+    fun aNetworkThatDoesNotComeIsTriedAgain() = rules { engine, phone ->
         phone.speaks = true
-        phone.first = false
+        phone.networkComes = false
         phone.runAsked.value = true
         phone.helper.value = phone.next
         advanceTimeBy(60_000)
-        assertEquals("tried again, and not over and over", List(3) { listOf("network", "network off") }.flatten(), phone.done)
+        assertEquals("tried again, and not over and over", List(3) { "network" }, phone.done)
         assertFalse(phone.network.value)
-        // chance is with it once
-        phone.first = true
+        // the phone makes it at last
+        phone.networkComes = true
         advanceTimeBy(20_000)
         assertTrue(phone.network.value)
         val made = phone.done.size
@@ -1011,9 +981,9 @@ class ShareEngineTest {
         assertTrue(engine.state.value is ShareState.On)
     }
 
-    /** Behind the phone's own network no hotspot by hand is ever shared: asking for one again and again would help nobody. */
+    /** Where a hotspot by hand may miss our network each time, asking for one again and again would help nobody. */
     @Test
-    fun aWayThatFellBehindIsNotWaitedFor() {
+    fun aHotspotThatMayMissOursIsNotAskedFor() {
         car { engine, phone ->
             sharing(engine, phone)
             phone.cable()
@@ -1021,21 +991,10 @@ class ShareEngineTest {
             advanceTimeBy(1_000)
             phone.byHand(false)
             advanceTimeBy(20_000)
-            phone.first = false
+            phone.sure = false
             engine.on()
             ends(engine, ShareEnd.NeedsWifi, 100)
             assertFalse(phone.shown.takeLast(3).any { it is ShareState.ByHand })
-        }
-        // it falls behind while the user is asked
-        car { engine, phone ->
-            phone.cable()
-            engine.on()
-            advanceTimeBy(100)
-            assertEquals(ShareState.ByHand(alone = true), engine.state.value)
-            phone.first = false
-            phone.strays = ShareWay.Other
-            phone.byHand(true)
-            ends(engine, ShareEnd.NeedsWifi, 100)
         }
         // the network is lost while the user is asked
         car { engine, phone ->
@@ -1184,30 +1143,6 @@ class ShareEngineTest {
         phone.usb(false)
         advanceTimeBy(5_000)
         assertEquals(listOf("core off", "network off", "network"), phone.done)
-    }
-
-    /** A Wi-Fi behind which ours hardly ever stands first: the search goes on while nobody waits, and gives way to the user. */
-    @Test
-    fun aLongSearchForTheFirstPlace() {
-        rules { engine, phone ->
-            phone.takes = 20_000
-            phone.helper.value = phone.next
-            phone.runAsked.value = true
-            advanceTimeBy(15_000)
-            assertEquals(emptyList<String>(), phone.done)
-            sharing(engine, phone)
-        }
-        // the phone leaves that Wi-Fi: another luck at once
-        rules { _, phone ->
-            phone.takes = 1_000_000
-            phone.helper.value = phone.next
-            phone.runAsked.value = true
-            advanceTimeBy(15_000)
-            phone.takes = 0
-            phone.phoneNetworks.value = setOf("mobile")
-            advanceTimeBy(2_000)
-            assertEquals(listOf("network"), phone.done)
-        }
     }
 
     /** «USB-модем» first, then the VPN. */
@@ -1524,61 +1459,20 @@ class ShareEngineTest {
         phone.network.value = false
         advanceTimeBy(5_000)
         assertTrue(phone.network.value)
-        phone.first = false
-        phone.phoneNetworks.value = setOf("mobile")
+        phone.networkComes = false
+        phone.network.value = false
         advanceTimeBy(100_000)
         assertFalse(phone.network.value)
-        phone.first = true
-        phone.phoneNetworks.value = setOf("another")
-        advanceTimeBy(3_000)
+        phone.networkComes = true
+        advanceTimeBy(200_000)
         assertTrue(phone.network.value)
-    }
-
-    /** From home onto the road: mobile data may stand before the network that was first at home. */
-    @Test
-    fun aWayIsLookedAtAgainAsThePhonesNetworksChange() = rules { engine, phone ->
-        phone.speaks = true
-        phone.runAsked.value = true
-        phone.helper.value = phone.next
-        advanceTimeBy(5_000)
-        assertEquals(listOf("network"), phone.done)
-        // it stands first among the new ones too
-        phone.phoneNetworks.value = setOf("home", "mobile")
-        advanceTimeBy(5_000)
-        assertEquals(listOf("network"), phone.done)
-        // it does not, and is made anew until it does
-        phone.first = false
-        phone.phoneNetworks.value = setOf("mobile")
-        advanceTimeBy(1_500)
-        assertEquals(listOf("network", "network off", "network", "network off"), phone.done)
-        phone.first = true
-        advanceTimeBy(15_000)
-        assertEquals(listOf("network", "network off", "network", "network off", "network"), phone.done)
-        assertTrue(phone.network.value)
-        phone.phoneNetworks.value = setOf("mobile", "another")
-        advanceTimeBy(600_000)
-        assertEquals(5, phone.done.size)
-        // never under a sharing, nor without a helper
-        phone.byHand(true)
-        advanceTimeBy(20_000)
-        assertTrue(engine.state.value is ShareState.On)
-        phone.first = false
-        val done = phone.done.size
-        phone.phoneNetworks.value = setOf("another")
-        advanceTimeBy(60_000)
-        assertEquals(done, phone.done.size)
-        phone.cable()
-        phone.phoneNetworks.value = setOf("mobile")
-        advanceTimeBy(60_000)
-        assertEquals(emptyList<String>(), phone.done)
-        assertTrue(engine.state.value is ShareState.On)
     }
 
     /** The helper goes before the way is made: a hotspot by hand is not taken for a shared one. */
     @Test
     fun theHelperGoesBeforeAWayIsMade() = rules { engine, phone ->
         phone.speaks = true
-        phone.first = false
+        phone.networkComes = false
         phone.runAsked.value = true
         phone.helper.value = phone.next
         advanceTimeBy(5_000)

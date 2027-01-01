@@ -16,6 +16,7 @@ import android.net.NetworkCapabilities
 import android.net.NetworkRequest
 import android.os.BatteryManager
 import android.os.Build
+import android.os.ParcelFileDescriptor
 import android.os.PowerManager
 import android.os.Process
 import android.os.SystemClock
@@ -78,7 +79,7 @@ internal object ShareManager {
     private val network = MutableStateFlow<Network?>(null)
     private val hotspotOn = MutableStateFlow<Boolean?>(null)
 
-    /** See [ShareWorld.phoneNetworks]. */
+    /** The phone's networks with internet, VPNs and ours aside. */
     private val phoneNetworks = MutableStateFlow(emptySet<Network>())
 
     /** See [ShareWorld.others]. */
@@ -196,7 +197,7 @@ internal object ShareManager {
         outOfOurs && vpn && enabled && paired && (state is ShareState.Off || state is ShareState.ByHand && state.strayed)
 
     /** Switched off and on again the hotspot would be shared. */
-    suspend fun helpsAgain(): Boolean = supported && (helper.value?.alive?.value == true || network.value != null && phone.standsFirst())
+    suspend fun helpsAgain(): Boolean = supported && (helper.value?.alive?.value == true || network.value != null && phone.isTaken())
 
     /** Devices stand behind the phone, by any of its ways to share: they would reach the debugging's port. */
     private val guests = combine(hotspotOn, others) { on, others -> on == true || others }
@@ -740,6 +741,7 @@ internal object ShareManager {
         override suspend fun cableAgain(): Boolean = own && ask { it.cableAgain() } == true
         suspend fun cableOn(): Boolean? = ask { it.cableOn() }
         suspend fun share() = ask { it.share(CsqttConstants.Vpn.MTU_NO_SPLIT) }
+        suspend fun card() = ask { it.card() }
         suspend fun unshare() { ask { it.unshare() } }
         suspend fun lend(): Boolean = ask { it.lend() } == true
         suspend fun settle(): Int? = ask { it.settle() }
@@ -758,6 +760,8 @@ internal object ShareManager {
     private class Phone : ShareWorld {
         private val connectivity = app.getSystemService(ConnectivityManager::class.java)
         private var held: ConnectivityManager.NetworkCallback? = null
+        /** See [IShareHelper.card]. */
+        private var card: ParcelFileDescriptor? = null
 
         // a run of «Только прокси» has no VPN to share
         override val vpn = combine(TunnelManager.running, TunnelManager.stopping, TunnelManager.autoPausedForWifi, TunnelManager.front) { running, stopping, paused, front ->
@@ -776,7 +780,6 @@ internal object ShareManager {
         override val way: StateFlow<ShareWay> get() = ShareManager.way
         override val others: StateFlow<Boolean> get() = ShareManager.others
         override val cable: StateFlow<String?> get() = ShareManager.cable
-        override val phoneNetworks: StateFlow<Set<Any>> get() = ShareManager.phoneNetworks
         override val stopWhenIdle: Flow<Boolean> get() = store.shareStopWhenIdle
 
         override suspend fun bringHelper(): ShareEnd? = wakeHelper()
@@ -786,7 +789,7 @@ internal object ShareManager {
          * died would take the network from under its guests while the hotspot stays on ([ShareHelper], share).
          */
         @SuppressLint("WrongConstant", "MissingPermission")
-        override suspend fun openNetwork(patient: Boolean): Boolean {
+        override suspend fun openNetwork(): Boolean {
             val hands = ShareManager.helper.value ?: return false
             val request = NetworkRequest.Builder().clearCapabilities()
                 .addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_RESTRICTED)
@@ -803,57 +806,15 @@ internal object ShareManager {
             }
             if (runCatching { connectivity.requestNetwork(request, callback) }.isFailure) return false
             held = callback
-            val first = openStandingFirst(
-                lasts = if (patient) FIRST_PATIENT_MS else FIRST_MS,
-                now = SystemClock::elapsedRealtime,
-                open = {
-                    link = hands.share()?.let(::ShareLink)
-                    link != null && withTimeoutOrNull(NETWORK_MS) { network.first { it } } != null
-                },
-                first = { standsFirst() },
-                close = {
-                    hands.unshare()
-                    link?.close()
-                    withTimeoutOrNull(NETWORK_MS) { network.first { !it } }
-                },
-            )
-            if (first == false) say("order", "Сеть раздачи стоит в телефоне не первой: точка доступа может пойти мимо VPN")
-            return first != null
+            link = hands.share()?.let(::ShareLink)
+            if (link == null || withTimeoutOrNull(NETWORK_MS) { network.first { it } } == null) return false
+            card = hands.card()
+            if (!isTaken()) say("card", "Телефон не подготовил раздачу: точка доступа может пойти мимо VPN")
+            return true
         }
 
-        /**
-         * Whether whoever asks of all networks is told of ours before the one the phone itself uses. Android 13 takes ours from any
-         * place, and a search for the first one there only took a good network from under who was about to use it.
-         */
-        override suspend fun standsFirst(): Boolean {
-            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.UPSIDE_DOWN_CAKE) return true
-            val ours = ShareManager.network.value ?: return true
-            var ear: ConnectivityManager.NetworkCallback? = null
-            try {
-                return withTimeoutOrNull(ORDER_MS) {
-                    suspendCancellableCoroutine { waiting ->
-                        val listener = object : ConnectivityManager.NetworkCallback() {
-                            private var other = false
-
-                            override fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) {
-                                if (network == ours) {
-                                    if (waiting.isActive) waiting.resume(!other)
-                                } else if (caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
-                                    !caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)
-                                ) other = true
-                            }
-                        }
-                        ear = listener
-                        connectivity.registerNetworkCallback(NetworkRequest.Builder().clearCapabilities().build(), listener)
-                    }
-                } ?: true
-            } catch (_: RuntimeException) {
-                // the phone does not let csqtt ask: the hotspot is tried as it is
-                return true
-            } finally {
-                ear?.let { runCatching { connectivity.unregisterNetworkCallback(it) } }
-            }
-        }
+        /** Android 13 looks for the way out again by itself. */
+        override fun isTaken(): Boolean = Build.VERSION.SDK_INT < Build.VERSION_CODES.UPSIDE_DOWN_CAKE || card != null || ShareManager.network.value == null
 
         override suspend fun giveCore(): Boolean = link?.give(resolvers.value) == true
         override suspend fun dropCore() { link?.letGo() }
@@ -866,6 +827,8 @@ internal object ShareManager {
             runCatching { connectivity.unregisterNetworkCallback(callback) }
             link?.close()
             link = null
+            card?.let { runCatching { it.close() } }
+            card = null
             ShareManager.network.value = null
         }
 
@@ -1079,7 +1042,6 @@ internal object ShareManager {
     private const val CABLE_NEWS_MS = 60_000L
     private const val USB_STATE = "android.hardware.usb.action.USB_STATE"
     private const val NETWORK_MS = 10_000L
-    private const val ORDER_MS = 1_000L
     private const val LOOK_MS = 100L
     private const val PUT_BACK_MS = 1_000L
     private const val ANSWER_MS = 30_000L

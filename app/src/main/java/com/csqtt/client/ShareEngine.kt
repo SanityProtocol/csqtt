@@ -128,16 +128,13 @@ internal interface ShareWorld {
     val others: StateFlow<Boolean>
     /** The cable's interface while the phone shares its internet on it. */
     val cable: StateFlow<String?>
-    /** The phone's networks with internet, VPNs and ours aside: as they change another one may stand before ours. */
-    val phoneNetworks: StateFlow<Set<Any>>
     /** «Останавливать, если никто не подключён» */
     val stopWhenIdle: Flow<Boolean>
     /** Starts the helper; null: it lives. */
     suspend fun bringHelper(): ShareEnd?
-    /** [patient]: nobody waits for it, and it is made anew for longer until it stands first ([openStandingFirst]). */
-    suspend fun openNetwork(patient: Boolean = false): Boolean
-    /** Whether a hotspot that comes on is told of our network before the phone's own ([openStandingFirst]). */
-    suspend fun standsFirst(): Boolean
+    suspend fun openNetwork(): Boolean
+    /** Whether a hotspot that comes on is sure to take our network, and not by chance ([ShareHelper], makeCard). */
+    fun isTaken(): Boolean
     /** The network's packets go to the core from now on, after a restart of it too. Waits for a core that is starting. */
     suspend fun giveCore(): Boolean
     /** They go nowhere from now on, and the network stands. */
@@ -174,8 +171,6 @@ internal class ShareEngine(private val world: ShareWorld) {
     /** The helper our network was made with, or could not be: another one takes the phone's preference for it back. */
     private val madeWith = MutableStateFlow<ShareHands?>(null)
 
-    /** The phone's networks ours was seen to stand before. */
-    private var madeAmong: Set<Any>? = null
 
     /** The hotspot's name and password as the last helper read them. */
     private var named: Pair<String, String>? = null
@@ -329,23 +324,16 @@ internal class ShareEngine(private val world: ShareWorld) {
 
     /**
      * The network is made while the helper lives, before anybody asks for a sharing: away from any Wi-Fi a phone that ends the
-     * helper has none then, and the user's own switch in its settings is enough. As the phone leaves its Wi-Fi for mobile data
-     * the place of ours is looked at again: a hotspot that finds the other one first goes past the VPN at each «on».
+     * helper has none then, and the user's own switch in its settings is enough.
      */
     private suspend fun makeReady(): Nothing {
         var pause = READY_AGAIN_MS
-        var tried: Any? = null
+        var tried: ShareHands? = null
         while (true) {
-            val here = combine(world.runAsked, world.helper, world.phoneNetworks) { asked, hands, among ->
-                hands?.takeIf { asked && it.alive.value }?.let { it to among }
-            }
-            val now = combine(here, world.network) { now, stands ->
-                now?.takeIf { it.first !== madeWith.value || it.second != madeAmong || !stands }
-            }.filterNotNull().first()
-            val (hands, among) = now
-            // another luck
-            if (now != tried) pause = READY_AGAIN_MS
-            tried = now
+            val here = combine(world.runAsked, world.helper) { asked, hands -> hands?.takeIf { asked && it.alive.value } }
+            val hands = combine(here, world.network) { now, stands -> now?.takeIf { it !== madeWith.value || !stands } }.filterNotNull().first()
+            if (hands !== tried) pause = READY_AGAIN_MS
+            tried = hands
             val free = firstOf(
                 {
                     delay(READY_AFTER_MS)
@@ -355,32 +343,26 @@ internal class ShareEngine(private val world: ShareWorld) {
                     combine(hands.hotspot, world.hotspotOn, others) { view, on, free -> !view.on && on != true && free }.first { it }
                     hands.idle() != false
                 },
-                { here.first { it != now }; false },
+                { here.first { it !== hands }; false },
                 { hands.alive.first { !it }; false },
             )
             if (!free) continue
-            if (hands === madeWith.value && world.network.value && world.standsFirst()) {
-                madeAmong = among
-                continue
-            }
             closeNetwork()
             var stands = false
             try {
-                // one that stands behind the phone's own network would be missed, with nobody there to see it
-                stands = firstOf({ world.openNetwork(patient = true) && world.standsFirst() }, { here.first { it != now }; false })
+                stands = firstOf({ world.openNetwork() }, { here.first { it !== hands }; false })
                 if (stands) hands.name()?.let { named = it }
             } finally {
                 // broken off by something else that happened: it is made another time
                 madeWith.value = hands.takeIf { stands }
-                madeAmong = among
             }
             if (stands) {
                 pause = READY_AGAIN_MS
                 continue
             }
-            // chance was against it: again, more and more rarely
+            // refused: again, more and more rarely
             world.closeNetwork()
-            firstOf({ delay(pause) }, { here.first { it != now } })
+            firstOf({ delay(pause) }, { here.first { it !== hands } })
             pause *= 2
         }
     }
@@ -603,11 +585,11 @@ internal class ShareEngine(private val world: ShareWorld) {
     }
 
     /**
-     * No helper, and none can be started here: our network stands, and the user switches the hotspot on. Behind the phone's own
-     * network it would take no hotspot however often one is switched on: then it is [lacks] that has to be put right.
+     * No helper, and none can be started here: our network stands, and the user switches the hotspot on. Where that one may miss
+     * it each time, it is [lacks] that has to be put right.
      */
     private suspend fun alone(lacks: ShareEnd): ShareEnd {
-        if (!world.standsFirst()) return lacks
+        if (!world.isTaken()) return lacks
         if (!world.giveCore()) return ShareEnd.NoCore
         // a start sent before the helper went may bring it on yet
         if (!isOn() && mayBeOn) withTimeoutOrNull(START_LATEST_MS) { world.hotspotOn.first { it == true } }
@@ -615,13 +597,12 @@ internal class ShareEngine(private val world: ShareWorld) {
         val way = combine(world.hotspotOn, world.way) { on, way -> if (on == true) way else null }
         val why = firstOf(
             {
-                val last = way.first {
-                    if (it == ShareWay.Other && !world.standsFirst()) return@first true
+                way.first {
                     // nothing is asked about a hotspot that is on until the phone has said where it goes
                     if (it == null || it == ShareWay.Other) show(ShareState.ByHand(alone = true, strayed = it != null))
                     it == ShareWay.Ours
                 }
-                lacks.takeIf { last != ShareWay.Ours }
+                null
             },
             { world.network.first { !it }; ShareEnd.NetworkLost },
             { lasts(way.map { it == ShareWay.None }, true, WAY_WAIT_MS); ShareEnd.NoWay },
@@ -818,23 +799,3 @@ internal class ShareEngine(private val world: ShareWorld) {
 
 /** What the phone's debugging stood in the way with: the set-up says what to do. */
 internal val DEBUGGING_ENDS = setOf(ShareEnd.NeedsDebugging, ShareEnd.DebuggingUnseen, ShareEnd.NoPort, ShareEnd.NoAnswer)
-
-/**
- * Android's hotspot is told of the phone's networks one by one as it starts, takes the default one if that comes before
- * ours, and since Android 14 does not look again: its guests would go past the VPN. The order is the phone's, by chance and
- * fixed for as long as a network stands: behind a Wi-Fi that drew a low place ours may need hundreds of tries until that
- * Wi-Fi is joined anew. So before any hotspot is on ours is made anew until it stands [first], for [lasts] ms at most. Null: no network came; else whether ours stands first.
- */
-internal suspend fun openStandingFirst(lasts: Long, now: () -> Long, open: suspend () -> Boolean, first: suspend () -> Boolean, close: suspend () -> Unit): Boolean? {
-    val until = now() + lasts
-    while (true) {
-        if (!open()) return null
-        if (first()) return true
-        if (now() >= until) return false
-        close()
-    }
-}
-
-/** Somebody waits. */
-internal const val FIRST_MS = 3_000L
-internal const val FIRST_PATIENT_MS = 30_000L
