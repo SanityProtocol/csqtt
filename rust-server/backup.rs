@@ -163,6 +163,7 @@ fn leave_out(content: &mut Content) {
 fn is_of_format_2(store: &Database) -> bool {
     has_own_binding(&store.passwords, &store.groups)
         || !store.default_routing_rule_id.is_empty()
+        || store.routing_rules.values().any(|rule| rule.template_apps)
         || store.passwords.values().any(|entry| entry.routing_rule_id == model::NO_ROUTING_RULE)
         || store.groups.values().any(|group| group.routing_rule_id == model::NO_ROUTING_RULE)
 }

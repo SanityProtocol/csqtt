@@ -60,8 +60,8 @@ async fn a_key_past_its_term_stays_and_says_so() {
     // its page says so, a key's that is on does not
     let over = "class=\"over\"";
     let note = |page: &str| page.split(over).nth(1).is_some_and(|rest| !rest.starts_with(" hidden"));
-    assert!(note(&ask(&app, "GET", "/sub-old", serde_json::Value::Null).await.1));
-    assert!(!note(&ask(&app, "GET", "/sub-on", serde_json::Value::Null).await.1));
+    assert!(note(&ask(&app, "GET", "/sub-old/sub", serde_json::Value::Null).await.1));
+    assert!(!note(&ask(&app, "GET", "/sub-on/sub", serde_json::Value::Null).await.1));
     gone(app);
 }
 
@@ -179,8 +179,8 @@ async fn a_new_password_takes_all_of_the_key_and_leaves_nothing_to_the_old_one()
     }
     assert_eq!(app.sessions.iter().map(|session| session.id).collect::<Vec<_>>(), [3]);
     // what the disk holds is the same, the confirmation too
-    assert!(ask(&app, "GET", "/sub-masha", serde_json::Value::Null).await.1.is_empty(), "the old subscription link opens nothing");
-    assert_eq!(ask(&app, "GET", &format!("/{}", answer["sub_uuid"].as_str().unwrap()), serde_json::Value::Null).await.0, StatusCode::OK);
+    assert!(ask(&app, "GET", "/sub-masha/sub", serde_json::Value::Null).await.1.is_empty(), "the old subscription link opens nothing");
+    assert_eq!(ask(&app, "GET", &format!("/{}/sub", answer["sub_uuid"].as_str().unwrap()), serde_json::Value::Null).await.0, StatusCode::OK);
     for _ in 0..100 {
         let db = crate::model::load_database(&app.config_dir).unwrap();
         if db.notices.get("n1").is_some_and(|notice| notice.acks.contains(&new)) && db.passwords.contains_key(&new) {
@@ -246,5 +246,27 @@ async fn the_rule_for_everyone_and_a_keys_own_through_the_api() {
     assert_eq!(send("DELETE", &format!("/api/routing-rules/{id}"), serde_json::Value::Null).await.0, ok);
     assert_eq!(stored().await, ["", "none", "none"]);
     assert_eq!(app.db.read().await.passwords["key-oleg"].routing_rule_id, "");
+    gone(app);
+}
+
+#[tokio::test]
+async fn the_ready_list_of_apps_through_the_api() {
+    let app = with(Vec::new()).await;
+    let (status, text) = ask(&app, "GET", "/api/template-apps", serde_json::Value::Null).await;
+    assert_eq!((status, text.as_str()), (StatusCode::OK, crate::model::TEMPLATE_APPS_TXT));
+    let n = crate::model::template_apps().count();
+    assert!(PANEL_HTML.contains(&format!("банки, карты, магазины, госуслуги: {n} приложени")), "the switch says how many: {n}");
+    let rule = serde_json::json!({"name": "РФ", "template_apps": true, "forced": true});
+    let (status, body) = ask(&app, "POST", "/api/routing-rules", rule).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let id = serde_json::from_str::<serde_json::Value>(&body).unwrap()["id"].as_str().unwrap().to_owned();
+    let path = format!("/api/routing-rules/{id}");
+    let list = async || told(&app, "/api/routing-rules").await[0]["template_apps"].clone();
+    assert_eq!(ask(&app, "PUT", &path, serde_json::json!({"name": "РФ"})).await.0, StatusCode::OK);
+    assert_eq!(list().await, true, "what a request does not name stays");
+    assert!(crate::model::load_database(&app.config_dir).unwrap().routing_rules[&id].template_apps);
+    let whitelist = serde_json::json!({"name": "РФ", "mode": "whitelist", "packages": ["com.example"]});
+    assert_eq!(ask(&app, "PUT", &path, whitelist).await.0, StatusCode::OK);
+    assert_eq!(list().await, false);
     gone(app);
 }

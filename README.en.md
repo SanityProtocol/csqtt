@@ -112,6 +112,9 @@ A file from 2.5 or 2.6.0 («Экспорт») works too: the panel says what it 
 apps to connect to a new server, switch off both switches of «Защита от сканеров». «Добавить к имеющимся» (Add to what is here)
 takes from a copy only those the server does not have. swgPanel has a backup of its own.
 
+**Putting the server back to 2.6.1 or older?** Save a copy first: the older version deletes the keys whose term is
+over as soon as it starts.
+
 ## Connecting
 
 The server's owner gives you a `csqtt://` link or a QR code — from the server's web panel or from a swgPanel

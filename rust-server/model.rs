@@ -61,6 +61,17 @@ pub struct RoutingRule {
     /// so an existing rule keeps its `swgpanel_rule_id` and its line in an export
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub forced: bool,
+    /// Card p3-panel-controls-2: «Готовый список приложений РФ» goes with `packages` ([template_apps]); only with «Всё, кроме списка». An
+    /// app is sent the names, never this word. Out of the JSON while false, as `forced`
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub template_apps: bool,
+}
+
+pub const TEMPLATE_APPS_TXT: &str = include_str!("../app/src/main/res/raw/app_presets_direct.txt");
+
+/// The ready list of Russian apps, the one the app's own screen offers.
+pub fn template_apps() -> impl Iterator<Item = &'static str> {
+    TEMPLATE_APPS_TXT.lines().map(str::trim).filter(|line| !line.is_empty() && !line.starts_with('#'))
 }
 
 /// «Без маршрутизации приложений» in the `routing_rule_id` of a key or a group (card p3-panel-controls-2). No rule has this id: the
@@ -119,6 +130,7 @@ impl RoutingRule {
     /// client would refuse the rule.
     pub fn check_for_save(&mut self) -> Result<(), String> {
         self.tidy();
+        self.template_apps &= !self.is_whitelist;
         if let Some(bad) = self.packages.iter().find(|name| !is_routing_package_name(name)) {
             return Err(format!("Недопустимое имя пакета приложения: «{bad}»"));
         }
@@ -127,8 +139,11 @@ impl RoutingRule {
                 return Err(format!("В списке {what} {} записей; не больше {ROUTING_LIST_MAX}", list.len()));
             }
         }
+        if self.template_apps && self.packages.len() + template_apps().count() > ROUTING_LIST_MAX {
+            return Err(format!("Вместе с готовым списком приложений больше {ROUTING_LIST_MAX}; сократите свой список или выключите готовый"));
+        }
         // card p3-controls-server: «everything through the VPN, no exceptions» is not offered as a forced rule
-        if self.forced && self.entries() == 0 && !self.template_domains {
+        if self.forced && self.entries() == 0 && !self.template_domains && !self.template_apps {
             return Err("Обязательное правило пустое: добавьте приложения, домены или адреса".to_owned());
         }
         Ok(())
@@ -162,6 +177,11 @@ impl RoutingRule {
         } else {
             RuleCleaning::None
         };
+        if rule.template_apps && !rule.is_whitelist {
+            let own: std::collections::HashSet<String> = rule.packages.iter().cloned().collect();
+            rule.packages.extend(template_apps().filter(|name| !own.contains(*name)).map(str::to_owned));
+            rule.packages.truncate(ROUTING_LIST_MAX);
+        }
         (rule, cleaning)
     }
 }
@@ -1740,7 +1760,8 @@ CREATE TABLE IF NOT EXISTS routing_rules (
     domains_is_whitelist INTEGER NOT NULL DEFAULT 0,
     ip_is_whitelist      INTEGER NOT NULL DEFAULT 0,
     ips_json             TEXT NOT NULL DEFAULT '[]',
-    forced               INTEGER NOT NULL DEFAULT 0
+    forced               INTEGER NOT NULL DEFAULT 0,
+    template_apps        INTEGER NOT NULL DEFAULT 0
 );
 CREATE TABLE IF NOT EXISTS notices (
     id         TEXT PRIMARY KEY,
@@ -1897,6 +1918,11 @@ fn ensure_routing_rule_columns(connection: &Connection) -> Result<()> {
         connection
             .execute("ALTER TABLE routing_rules ADD COLUMN forced INTEGER NOT NULL DEFAULT 0", [])
             .context("add forced column")?;
+    }
+    if !columns.iter().any(|column| column == "template_apps") {
+        connection
+            .execute("ALTER TABLE routing_rules ADD COLUMN template_apps INTEGER NOT NULL DEFAULT 0", [])
+            .context("add template_apps column")?;
     }
     Ok(())
 }
@@ -2266,8 +2292,8 @@ fn write_database_snapshot(connection: &mut Connection, db: &Database) -> Result
             .prepare(
                 "INSERT INTO routing_rules (
                     id, name, is_whitelist, packages_json, template_domains, direct_domains,
-                    domains_is_whitelist, ip_is_whitelist, ips_json, forced
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+                    domains_is_whitelist, ip_is_whitelist, ips_json, forced, template_apps
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
                  ON CONFLICT(id) DO UPDATE SET
                     name = excluded.name,
                     is_whitelist = excluded.is_whitelist,
@@ -2277,7 +2303,8 @@ fn write_database_snapshot(connection: &mut Connection, db: &Database) -> Result
                     domains_is_whitelist = excluded.domains_is_whitelist,
                     ip_is_whitelist = excluded.ip_is_whitelist,
                     ips_json = excluded.ips_json,
-                    forced = excluded.forced",
+                    forced = excluded.forced,
+                    template_apps = excluded.template_apps",
             )
             .context("prepare routing_rules insert")?;
         for rule in db.routing_rules.values() {
@@ -2297,6 +2324,7 @@ fn write_database_snapshot(connection: &mut Connection, db: &Database) -> Result
                     i64::from(rule.ip_is_whitelist),
                     ips,
                     i64::from(rule.forced),
+                    i64::from(rule.template_apps),
                 ])
                 .with_context(|| format!("write routing rule {}", rule.id))?;
         }
@@ -2671,7 +2699,7 @@ fn read_database_snapshot(config_dir: &Path) -> Result<Database> {
         let mut select = connection
             .prepare(
                 "SELECT id, name, is_whitelist, packages_json, template_domains, direct_domains,
-                        domains_is_whitelist, ip_is_whitelist, ips_json, forced
+                        domains_is_whitelist, ip_is_whitelist, ips_json, forced, template_apps
                  FROM routing_rules",
             )
             .context("prepare routing_rules select")?;
@@ -2703,6 +2731,7 @@ fn read_database_snapshot(config_dir: &Path) -> Result<Database> {
                     ip_is_whitelist,
                     ips,
                     forced: row.get::<_, i64>(9).unwrap_or(0) != 0,
+                    template_apps: row.get::<_, i64>(10).unwrap_or(0) != 0,
                 },
             );
         }
@@ -3290,6 +3319,33 @@ mod tests {
         let mut empty_white = rule(&[]);
         empty_white.is_whitelist = true;
         assert_eq!(empty_white.cleaned_for_client(), (empty_white.clone(), super::RuleCleaning::None));
+    }
+
+    /// Card p3-panel-controls-2: the ready list goes out with the rule's own apps, and only where the named apps go past the VPN.
+    #[test]
+    fn the_ready_list_of_apps_is_sent_with_the_rule() {
+        let list: Vec<&str> = super::template_apps().collect();
+        assert!(list.len() > 50 && list.iter().all(|name| super::is_routing_package_name(name)), "{list:?}");
+        assert_eq!(list.iter().collect::<std::collections::HashSet<_>>().len(), list.len());
+        let mut own = rule(&["com.example", list[0]]);
+        let before = serde_json::to_string(&own).unwrap();
+        assert!(!before.contains("template_apps"), "an older rule reads as it was");
+        own.template_apps = true;
+        let (sent, cleaning) = own.cleaned_for_client();
+        assert_eq!(cleaning, super::RuleCleaning::None);
+        assert_eq!(sent.packages, [&["com.example", list[0]], &list[1..]].concat());
+        // nothing but the list is a rule; «Только список» has none
+        let mut only = super::RoutingRule { template_apps: true, forced: true, ..rule(&[]) };
+        only.check_for_save().unwrap();
+        assert!(only.template_apps);
+        only.is_whitelist = true;
+        assert!(only.check_for_save().is_err() && !only.template_apps);
+        let stored = super::RoutingRule { template_apps: true, is_whitelist: true, ..rule(&["com.example"]) };
+        assert_eq!(stored.cleaned_for_client().0.packages, ["com.example"]);
+        let mut long = super::RoutingRule { template_apps: true, ..rule(&[]) };
+        long.packages = (0..super::ROUTING_LIST_MAX).map(|i| format!("com.a{i}")).collect();
+        assert!(long.check_for_save().is_err());
+        assert_eq!(long.cleaned_for_client().0.packages.len(), super::ROUTING_LIST_MAX);
     }
 
     #[test]

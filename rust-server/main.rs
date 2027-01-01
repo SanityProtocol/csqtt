@@ -1928,6 +1928,8 @@ fn swgpanel_app_rule(r: &SwgAppRouting) -> Option<model::RoutingRule> {
         ip_is_whitelist: ips_whitelist,
         ips: r.ips.clone(),
         forced: r.forced,
+        // swg-panel sends the names of its own ready list
+        template_apps: false,
     })
 }
 

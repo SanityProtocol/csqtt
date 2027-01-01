@@ -5216,6 +5216,7 @@ struct RoutingRuleInfo {
     ip_mode: String,
     ips: Vec<String>,
     forced: bool,
+    template_apps: bool,
     assigned_groups: Vec<String>,
     target_group_ids: Vec<String>,
     assigned_clients: Vec<String>,
@@ -5268,6 +5269,7 @@ async fn routing_rules_get(State(state): State<WebState>) -> Response {
             },
             ips: rule.ips.clone(),
             forced: rule.forced,
+            template_apps: rule.template_apps,
             assigned_groups: assigned_groups.clone(),
             target_group_ids: assigned_groups,
             assigned_clients: assigned_clients.clone(),
@@ -5287,6 +5289,10 @@ async fn template_domains_get() -> impl IntoResponse {
         )],
         TEMPLATE_DOMAINS_TXT,
     )
+}
+
+async fn template_apps_get() -> impl IntoResponse {
+    ([(header::CONTENT_TYPE, "text/plain; charset=utf-8")], model::TEMPLATE_APPS_TXT)
 }
 
 #[derive(Deserialize)]
@@ -5318,6 +5324,9 @@ struct CreateRoutingRuleRequest {
     /// Card p3-controls-server: in force whatever the user chose; absent: off (create) or the stored mark kept (update)
     #[serde(default)]
     forced: Option<bool>,
+    /// Card p3-panel-controls-2: the ready list of Russian apps beside `packages`; absent: as `forced`
+    #[serde(default)]
+    template_apps: Option<bool>,
     #[serde(default)]
     assigned_groups: Vec<String>,
     #[serde(default)]
@@ -5394,6 +5403,7 @@ async fn routing_rules_create(
         ip_is_whitelist,
         ips: request.ips,
         forced: request.forced.unwrap_or(false),
+        template_apps: request.template_apps.unwrap_or(false),
     };
     if let Err(message) = rule.check_for_save() {
         return (StatusCode::BAD_REQUEST, message).into_response();
@@ -5474,6 +5484,7 @@ async fn routing_rules_update(
         ip_is_whitelist,
         ips: request.ips,
         forced: false,
+        template_apps: false,
     };
     let revision = {
         let mut db = state.app.db.write().await;
@@ -5481,6 +5492,7 @@ async fn routing_rules_update(
             return StatusCode::NOT_FOUND.into_response();
         };
         candidate.forced = request.forced.unwrap_or(rule.forced);
+        candidate.template_apps = request.template_apps.unwrap_or(rule.template_apps);
         if let Err(message) = candidate.check_for_save() {
             return (StatusCode::BAD_REQUEST, message).into_response();
         }
@@ -6638,6 +6650,7 @@ fn web_router(app: &Arc<App>) -> Router {
             put(routing_rules_update_route).delete(routing_rules_delete).layer(DefaultBodyLimit::max(RULE_BODY_LIMIT_BYTES)),
         )
         .route("/api/template-domains", get(template_domains_get))
+        .route("/api/template-apps", get(template_apps_get))
         .route("/api/logs", get(logs_get))
         .route("/api/third-party", get(third_party_get))
         .route("/api/logs/toggle", post(logs_toggle))
@@ -9589,6 +9602,14 @@ const PANEL_HTML: &str = concat!(
             <label for="rulePackages">Список пакетов</label>
             <textarea id="rulePackages" oninput="onRuleModeChange()" rows="3" placeholder="com.instagram.android&#10;org.telegram.messenger"></textarea>
         </div>
+        <div class="toggle-row" id="ruleTemplateAppsRow">
+            <span class="grow"><label for="ruleTemplateApps" class="t">Готовый список приложений РФ</label><span class="s">банки, карты, магазины, госуслуги: 61 приложение идёт напрямую</span></span>
+            <button type="button" class="ib sm" onclick="openTemplateListDlg('apps')" title="Посмотреть список приложений РФ" aria-label="Посмотреть список приложений РФ"><svg class="ic" aria-hidden="true"><use href="#i-help"></use></svg></button>
+            <label class="switch">
+                <input type="checkbox" id="ruleTemplateApps">
+                <span class="slider"></span>
+            </label>
+        </div>
         <span class="sec">Домены · через туннель</span>
         <div class="seg" data-for="ruleDomainsMode" role="group" aria-label="Домены через туннель">
             <button type="button" data-value="blacklist">Всё, кроме списка</button>
@@ -9604,7 +9625,7 @@ const PANEL_HTML: &str = concat!(
         </div>
         <div class="toggle-row" id="ruleTemplateDomainsRow">
             <span class="grow"><label for="ruleTemplateDomains" class="t">Готовый список RU доменов</label><span class="s">домены списка идут напрямую</span></span>
-            <button type="button" class="ib sm" onclick="openTemplateDomainsDlg()" title="Посмотреть список RU доменов" aria-label="Посмотреть список RU доменов"><svg class="ic" aria-hidden="true"><use href="#i-help"></use></svg></button>
+            <button type="button" class="ib sm" onclick="openTemplateListDlg('domains')" title="Посмотреть список RU доменов" aria-label="Посмотреть список RU доменов"><svg class="ic" aria-hidden="true"><use href="#i-help"></use></svg></button>
             <label class="switch">
                 <input type="checkbox" id="ruleTemplateDomains">
                 <span class="slider"></span>
@@ -9650,13 +9671,13 @@ const PANEL_HTML: &str = concat!(
 
     <dialog id="templateDomainsDlg">
         <div class="dlg-header">
-            <h2>Список RU доменов</h2>
+            <h2 id="templateDomainsTitle">Список RU доменов</h2>
             <button class="close-btn" onclick="document.getElementById('templateDomainsDlg').close()" aria-label="Закрыть"><svg class="ic" aria-hidden="true"><use href="#i-x"></use></svg></button>
         </div>
         <p><span id="templateDomainsCount">Домены списка идут</span> напрямую, когда список включён в правиле.</p>
         <div class="search">
             <svg class="ic" aria-hidden="true"><use href="#i-search"></use></svg>
-            <input id="templateDomainsFilter" placeholder="Быстрый поиск по доменам" aria-label="Быстрый поиск по доменам" oninput="filterTemplateDomains(this.value)">
+            <input id="templateDomainsFilter" placeholder="Поиск в списке" aria-label="Поиск в списке" oninput="filterTemplateList(this.value)">
         </div>
         <div id="templateDomainsList" class="cells scroll mono"></div>
         <div class="dlg-actions">
@@ -10452,6 +10473,7 @@ const PANEL_HTML: &str = concat!(
   "name": "Обход блокировок",
   "mode": "blacklist",               // приложения (или "is_whitelist": false)
   "packages": ["org.telegram.messenger"],
+  "template_apps": true,             // готовый список приложений РФ (только для "blacklist")
   "domains_mode": "blacklist",       // домены (или "domains_is_whitelist")
   "direct_domains": ["gosuslugi.ru", "*.ru"],   // или "domains"
   "template_domains": true,          // готовый список RU доменов (только для "blacklist")
@@ -10473,7 +10495,7 @@ const PANEL_HTML: &str = concat!(
                 </div>
                 <div class="api-card-body">
                     <p style="font-size: 12px; color: var(--text-muted);">
-                        <code>PUT</code> заменяет правило целиком (те же поля, что у <code>POST</code>; группы и клиенты, не названные в запросе, от правила отвязываются; <code>forced</code>, не названное в запросе, остаётся прежним), <code>DELETE</code> удаляет правило.
+                        <code>PUT</code> заменяет правило целиком (те же поля, что у <code>POST</code>; группы и клиенты, не названные в запросе, от правила отвязываются; <code>forced</code> и <code>template_apps</code>, не названные в запросе, остаются прежними), <code>DELETE</code> удаляет правило.
                     </p>
                 </div>
             </div>
@@ -10481,12 +10503,12 @@ const PANEL_HTML: &str = concat!(
             <div class="api-card">
                 <div class="api-card-header">
                     <span class="api-method get">GET</span>
-                    <span class="api-path">/api/template-domains</span>
-                    <span class="api-desc">Готовый список RU доменов</span>
+                    <span class="api-path">/api/template-domains и /api/template-apps</span>
+                    <span class="api-desc">Готовые списки</span>
                 </div>
                 <div class="api-card-body">
                     <p style="font-size: 12px; color: var(--text-muted);">
-                        Возвращает готовый список RU доменов (текст, по домену в строке), который включает <code>"template_domains"</code>.
+                        Возвращают готовые списки RU доменов и приложений РФ (текст, по одной записи в строке), которые включают <code>"template_domains"</code> и <code>"template_apps"</code>.
                     </p>
                 </div>
             </div>
@@ -10896,6 +10918,7 @@ const PANEL_HTML: &str = concat!(
         // expect is asked first
         function askBind(clients, on, one, save) {
             const bound = on ? [] : clients.filter(c => (c.bound_devices || []).length);
+            const fresh = on ? clients.filter(c => !c.bind_devices) : [], since = ownerSwitches.bind?.since, young = fresh.length && youngCount(since);
             const old = on ? clients.filter(c => !c.bind_devices && c.no_id_at && Date.now() / 1000 - c.no_id_at < 7 * 86400) : [];
             const names = (list) => list.slice(0, 10).map(c => c.name || 'Клиент').join(', ') + (list.length > 10 ? ` и ещё ${list.length - 10}` : '');
             if (bound.length) {
@@ -10904,10 +10927,13 @@ const PANEL_HTML: &str = concat!(
                     : `Сервер забудет привязанные устройства: ${names(bound)}. Ключи заработают на любых.`)
                     + ' Если включить её снова, места займут те, кто подключится первым.',
                     'Выключить', 'btn-danger', save);
-            } else if (old.length) {
-                showConfirm('Включить привязку?', one
+            } else if (old.length || young) {
+                showConfirm('Включить привязку?', !old.length ? (one
+                    ? `Счёт идёт только с ${dayMonth(since)}: если этот ключ не подключался с тех пор, сервер не знает, какое у него приложение.`
+                    : youngText(since)) + ' Старое приложение не сообщает, что это за устройство, и не подключится, пока его не обновят.'
+                    : one
                     ? 'Этот ключ подключался за последние 7 дней старым приложением. Оно не сообщает, что это за устройство, и не подключится, пока его не обновят.'
-                    : `За последние 7 дней старым приложением подключались: ${names(old)}. Оно не сообщает, что это за устройство, и не подключится, пока его не обновят.`,
+                    : `За последние 7 дней старым приложением подключались: ${names(old)}. Оно не сообщает, что это за устройство, и не подключится, пока его не обновят.` + (young ? ' ' + youngText(since) : ''),
                     'Включить', 'btn-primary', save);
             } else {
                 return save();
@@ -12096,13 +12122,15 @@ const PANEL_HTML: &str = concat!(
                     ? names.slice(0, 3).map(n => `<span class="chip sm name"><span>${esc(n)}</span></span>`).join('')
                         + (names.length > 3 ? `<span class="chip sm">+${names.length - 3}</span>` : '')
                     : forAll ? '' : '<span class="chip sm">никому</span>';
+                const apps = [(rule.packages || []).length ? listText(rule.mode, rule.packages.length) : '',
+                    rule.template_apps ? (rule.packages || []).length ? 'список РФ' : 'всё, кроме списка РФ' : ''].filter(Boolean).join(' + ') || '—';
                 const domains = [(rule.domains || []).length ? listText(rule.domains_mode, rule.domains.length) : '',
                     rule.template_domains ? 'список RU' : ''].filter(Boolean).join(' + ') || '—';
                 return `
                 <button type="button" class="cell wrap-tags" onclick="openEditRoutingRuleDlg('${esc(rule.id)}')">
                     <span class="grow">
                         <span class="t b">${esc(rule.name || 'Без имени')}</span>
-                        <span class="s">Приложения: ${listText(rule.mode, (rule.packages || []).length)} · Домены: ${domains} · Адреса: ${listText(rule.ip_mode, (rule.ips || []).length)}</span>
+                        <span class="s">Приложения: ${apps} · Домены: ${domains} · Адреса: ${listText(rule.ip_mode, (rule.ips || []).length)}</span>
                     </span>
                     <span class="tags">${forAll ? '<span class="chip sm ok">для всех</span>' : ''}${rule.forced ? '<span class="chip sm acc">обязательное</span>' : ''}${chips}</span>
                     ${ic('chevron-right')}
@@ -12200,6 +12228,7 @@ const PANEL_HTML: &str = concat!(
             document.getElementById('ruleMode').value = rule ? (rule.mode || 'blacklist') : 'blacklist';
             document.getElementById('rulePackages').value = rule && rule.packages ? rule.packages.join('\n') : '';
             onRuleModeChange();
+            document.getElementById('ruleTemplateApps').checked = Boolean(rule && rule.template_apps);
             document.getElementById('ruleDomainsMode').value = rule ? (rule.domains_mode || (rule.domains_is_whitelist ? 'whitelist' : 'blacklist')) : 'blacklist';
             onRuleDomainsModeChange();
             document.getElementById('ruleDomains').value = rule && (rule.domains || rule.direct_domains) ? (rule.domains || rule.direct_domains).join('\n') : '';
@@ -12252,6 +12281,7 @@ const PANEL_HTML: &str = concat!(
 
         function onRuleModeChange() {
             const white = document.getElementById('ruleMode').value === 'whitelist';
+            document.getElementById('ruleTemplateAppsRow').style.display = white ? 'none' : 'flex';
             const hint = document.getElementById('ruleModeWhitelistHint');
             // the client reads an empty whitelist as "every app" (a device-wide domain/address rule)
             const empty = !document.getElementById('rulePackages').value.trim();
@@ -12347,6 +12377,7 @@ const PANEL_HTML: &str = concat!(
                     mode,
                     is_whitelist: mode === 'whitelist',
                     packages,
+                    template_apps: mode !== 'whitelist' && document.getElementById('ruleTemplateApps').checked,
                     domains_mode,
                     domains_is_whitelist: domains_mode === 'whitelist',
                     direct_domains: domains,
@@ -12702,52 +12733,35 @@ const PANEL_HTML: &str = concat!(
             }
         }
 
-        let templateDomainsCache = null;
-        async function openTemplateDomainsDlg() {
-            const listEl = document.getElementById('templateDomainsList');
-            const countEl = document.getElementById('templateDomainsCount');
-            const filterEl = document.getElementById('templateDomainsFilter');
-            if (filterEl) filterEl.value = '';
+        // the two ready lists of a rule, in one window
+        const TEMPLATE_LISTS = {
+            domains: { read: () => api('/api/template-domains'), title: 'Список RU доменов', count: (n) => countText(n, 'домен идёт', 'домена идут', 'доменов идут') },
+            apps: { read: () => api('/api/template-apps'), title: 'Список приложений РФ', count: (n) => countText(n, 'приложение идёт', 'приложения идут', 'приложений идут') }
+        };
+        let templateList = null;
+        async function openTemplateListDlg(which) {
+            const list = templateList = TEMPLATE_LISTS[which], listEl = document.getElementById('templateDomainsList');
+            document.getElementById('templateDomainsTitle').textContent = list.title;
+            document.getElementById('templateDomainsFilter').value = '';
+            document.getElementById('templateDomainsCount').textContent = 'Записи списка идут';
             document.getElementById('templateDomainsDlg').showModal();
-            if (!templateDomainsCache) {
+            if (!list.names) {
                 listEl.innerHTML = '<div class="empty-state">Загрузка...</div>';
                 try {
-                    const r = await api('/api/template-domains');
-                    if (r.ok) {
-                        const txt = await r.text();
-                        templateDomainsCache = txt.split('\n')
-                            .map(s => s.trim())
-                            .filter(s => s && !s.startsWith('#'));
-                    } else {
-                        templateDomainsCache = [];
-                    }
-                } catch(e) {
-                    templateDomainsCache = [];
-                }
+                    const r = await list.read();
+                    if (r.ok) list.names = (await r.text()).split('\n').map(s => s.trim()).filter(s => s && !s.startsWith('#'));
+                } catch (e) {}
+                if (templateList !== list) return;
+                if (!list.names) { listEl.innerHTML = '<div class="empty-state">Не удалось загрузить список. Откройте его ещё раз.</div>'; return; }
             }
-            if (countEl) countEl.textContent = countText(templateDomainsCache.length, 'домен идёт', 'домена идут', 'доменов идут');
-            renderTemplateDomainsList(templateDomainsCache);
+            document.getElementById('templateDomainsCount').textContent = list.count(list.names.length);
+            filterTemplateList(document.getElementById('templateDomainsFilter').value);
         }
-
-        function renderTemplateDomainsList(list) {
-            const listEl = document.getElementById('templateDomainsList');
-            if (!listEl) return;
-            if (!list || list.length === 0) {
-                listEl.innerHTML = '<div class="empty-state">Ничего не найдено</div>';
-                return;
-            }
-            listEl.innerHTML = list.map(d => `<div class="cell dense">${esc(d)}</div>`).join('');
-        }
-
-        function filterTemplateDomains(query) {
-            if (!templateDomainsCache) return;
-            const q = query.trim().toLowerCase();
-            if (!q) {
-                renderTemplateDomainsList(templateDomainsCache);
-                return;
-            }
-            const filtered = templateDomainsCache.filter(d => d.toLowerCase().includes(q));
-            renderTemplateDomainsList(filtered);
+        function filterTemplateList(query) {
+            if (!templateList.names) return;
+            const q = query.trim().toLowerCase(), found = templateList.names.filter(name => name.toLowerCase().includes(q));
+            document.getElementById('templateDomainsList').innerHTML = found.map(name => `<div class="cell dense">${esc(name)}</div>`).join('')
+                || '<div class="empty-state">Ничего не найдено</div>';
         }
 
         async function deleteRoutingRule(ruleId) {
@@ -14478,19 +14492,25 @@ const PANEL_HTML: &str = concat!(
                 + `</div><span class="hint">${OWNER_SWITCHES[which].note}${said ? ' ' + said : ''}</span>`;
             document.getElementById('iceLockDlg').showModal();
         }
+        // old apps are noted for less than 7 days: whoever has not come since is not among them, so the question is asked all the same
+        const youngCount = (since) => since > 0 && Date.now() / 1000 - since < 7 * 86400;
+        const youngText = (since) => `Счёт идёт только с ${dayMonth(since)}: кто не подключался с тех пор, в списке нет.`;
         function toggleOwnerSwitch(which) {
             const own = OWNER_SWITCHES[which], toggle = document.getElementById(own.id + 'Toggle');
             const on = toggle.checked, rows = ownerSwitchRows(which), n = rows.length;
-            if (on && n) {
+            const since = ownerSwitches[which].since, young = youngCount(since);
+            if (on && (n || young)) {
                 // the switch stays off until the owner says so in the question
                 toggle.checked = false;
                 document.getElementById('iceLockConfirmTitle').textContent = own.ask;
-                document.getElementById('iceLockConfirmText').textContent =
-                    `${n} ${plural(n, 'ключ подключался', 'ключа подключались', 'ключей подключались')} за последние 7 дней старым приложением: ${n === 1 ? 'он не подключится' : 'они не подключатся'}, пока приложение не обновят. ${own.then}`;
+                document.getElementById('iceLockConfirmText').textContent = n
+                    ? `${n} ${plural(n, 'ключ подключался', 'ключа подключались', 'ключей подключались')} за последние 7 дней старым приложением: ${n === 1 ? 'он не подключится' : 'они не подключатся'}, пока приложение не обновят. ${own.then}${young ? ' ' + youngText(since) : ''}`
+                    : `${youngText(since)} Старые приложения не подключатся, пока их не обновят.`;
                 const btn = document.getElementById('iceLockConfirmBtn');
                 btn.textContent = 'Включить';
                 btn.onclick = () => { document.getElementById('iceLockConfirmDlg').close(); saveOwnerSwitch(which, true); };
-                document.getElementById('iceLockConfirmKeys').innerHTML = rows.map((row) => iceRowCell(row, false)).join('');
+                document.getElementById('iceLockConfirmKeys').innerHTML = rows.map((row) => iceRowCell(row, false)).join('')
+                    || `<div class="cell dense">${ic('check')}<span class="grow"><span class="t">С ${dayMonth(since)} старых приложений не было</span></span></div>`;
                 document.getElementById('iceLockConfirmDlg').showModal();
                 return;
             }
@@ -16259,7 +16279,11 @@ pub(crate) mod tests {
                 "/api/call-links",
                 "/api/call-links/check",
                 "/api/clients",
+                "/api/clients/batch-delete",
                 "/api/clients/{}",
+                "/api/clients/{}/extend",
+                "/api/clients/{}/new-password",
+                "/api/clients/{}/sub-link/regenerate",
                 "/api/clients/{}/toggle",
                 "/api/clients/{}/unbind",
                 "/api/dion-account",
@@ -16287,6 +16311,7 @@ pub(crate) mod tests {
                 "/api/settings/link-title-preview",
                 "/api/settings/net-dns-look",
                 "/api/stats",
+                "/api/template-apps",
                 "/api/template-domains",
                 "/api/third-party",
                 "/api/vk-account",
@@ -16539,6 +16564,14 @@ pub(crate) mod tests {
                 "activateProxy",
                 "addRestore",
                 "applyHubDeviceLimitDirect",
+                "askDeleteExpired",
+                "askNewPassword",
+                "askNewSubLink",
+                "extendKey",
+                "filterClients",
+                "regenerateGroupAdminLink",
+                "saveRuleForAll",
+                "sayRule",
                 "applyHubVkHashesDirect",
                 "applyHubVkTokenDirect",
                 "applyHubWorkersDirect",
@@ -16574,7 +16607,7 @@ pub(crate) mod tests {
                 "executeDelete",
                 "executeReboot",
                 "executeToggle",
-                "filterTemplateDomains",
+                "filterTemplateList",
                 "handleGroupSearch",
                 "handleHubClientCbChange",
                 "handleHubSearch",
@@ -16608,7 +16641,7 @@ pub(crate) mod tests {
                 "openQrModalForClient",
                 "openRestoreDlg",
                 "openRoutingRulesDlg",
-                "openTemplateDomainsDlg",
+                "openTemplateListDlg",
                 "openThirdPartyDlg",
                 "pickRestore",
                 "promptBatchAction",
@@ -16754,10 +16787,10 @@ pub(crate) mod tests {
         assert!(!PANEL_HTML.contains("=== \"Главный пароль\""));
         // the owner's sheet: no name, no group, no term, no device limit; neither «Удалить» nor «Выключить», which
         // the server answers with 404; «Закрыть» in their place, for the owner alone
-        for hidden in ["edit_name_group", "edit_group_group", "edit_days_group", "edit_device_limit_group"] {
+        for hidden in ["edit_name_group", "edit_group_group", "edit_days_group", "edit_device_limit_group", "edit_rule_group", "edit_new_password"] {
             assert!(PANEL_HTML.contains(&format!("show('{hidden}', !owner);")), "{hidden}");
         }
-        assert!(PANEL_HTML.contains("show('edit_statusBtn', !owner);"));
+        assert!(PANEL_HTML.contains("document.getElementById('edit_statusBtn').style.display = c.is_owner || (over"));
         assert!(PANEL_HTML.contains("show('edit_deleteBtn', !owner);"));
         assert!(PANEL_HTML.contains("show('edit_closeBtn', owner);"));
     }

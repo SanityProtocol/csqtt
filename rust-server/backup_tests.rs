@@ -99,6 +99,7 @@ fn full() -> Database {
         ip_is_whitelist: true,
         ips: vec!["1.2.3.4".into()],
         forced: true,
+        template_apps: true,
     };
     db.routing_rules.insert("r9".into(), rule);
     let notice = Notice { id: "n1".into(), rev: 2, text: "Завтра работы".into(), created_at: 41, expires_at: 4_000_000_000, to: NoticeTo::Group("g9".into()), ..Default::default() };
@@ -213,8 +214,15 @@ fn a_file_brings_back_everything_and_without_a_password_says_what_it_leaves_out(
 }
 
 /// [full] with nobody's own binding, as every store before card p3-bind-per-key.
-fn none_has_its_own() -> Database {
+/// [full] as the kept files have it: they are older than the rule for everyone and the ready list of apps.
+fn before_the_common_rule() -> Database {
     let mut db = Database { default_routing_rule_id: String::new(), ..full() };
+    db.routing_rules.values_mut().for_each(|rule| rule.template_apps = false);
+    db
+}
+
+fn none_has_its_own() -> Database {
+    let mut db = before_the_common_rule();
     db.passwords.values_mut().for_each(|entry| entry.bind_devices = None);
     db.groups.values_mut().for_each(|group| group.bind_devices = None);
     db
@@ -224,13 +232,12 @@ fn none_has_its_own() -> Database {
 /// them are nobody's.)
 #[test]
 fn the_kept_files_still_open() {
-    // the first two are older than the switch of the way through DNS, which is on where a file says nothing of it; all four than the
-    // rule for everyone
+    // the first two are older than the switch of the way through DNS, which is on where a file says nothing of it
     for (file, password, store) in [
         (&include_bytes!("testdata/backup-1-open.json")[..], None, Database { net_dns_off: false, ..none_has_its_own() }),
         (&include_bytes!("testdata/backup-1-locked.json")[..], Some(PASSWORD), Database { net_dns_off: false, ..none_has_its_own() }),
-        (&include_bytes!("testdata/backup-2-open.json")[..], None, Database { default_routing_rule_id: String::new(), ..full() }),
-        (&include_bytes!("testdata/backup-2-locked.json")[..], Some(PASSWORD), Database { default_routing_rule_id: String::new(), ..full() }),
+        (&include_bytes!("testdata/backup-2-open.json")[..], None, before_the_common_rule()),
+        (&include_bytes!("testdata/backup-2-locked.json")[..], Some(PASSWORD), before_the_common_rule()),
     ] {
         let back = opened(file, password);
         assert_eq!((back.store.passwords.len(), back.store.groups["g9"].name.as_str(), back.server.port), (2, "Друзья", 46000));
@@ -251,11 +258,12 @@ fn a_file_is_numbered_2_only_where_2_6_1_would_lose_something() {
         group.groups.get_mut("g9").unwrap().bind_devices = Some(own);
         assert_eq!((number(key), number(group)), (2, 2));
     }
-    let (mut key, mut group, mut all) = (none_has_its_own(), none_has_its_own(), none_has_its_own());
+    let (mut key, mut group, mut all, mut apps) = (none_has_its_own(), none_has_its_own(), none_has_its_own(), none_has_its_own());
     key.passwords.get_mut("key-boris").unwrap().routing_rule_id = model::NO_ROUTING_RULE.into();
     group.groups.get_mut("g9").unwrap().routing_rule_id = model::NO_ROUTING_RULE.into();
     all.default_routing_rule_id = "r9".into();
-    assert_eq!((number(key), number(group), number(all)), (2, 2, 2));
+    apps.routing_rules.get_mut("r9").unwrap().template_apps = true;
+    assert_eq!((number(key), number(group), number(all), number(apps)), (2, 2, 2, 2));
 }
 
 #[test]
