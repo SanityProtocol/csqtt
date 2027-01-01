@@ -1546,6 +1546,15 @@
     <string name="server_panel_title">Доступ к панели</string>
     <string name="server_card_panel">Панель</string>
     <string name="server_card_hide">Скрыть</string>
+    <string name="server_all">Все серверы</string>
+    <string name="server_all_sub">всё на одном экране</string>
+    <string name="server_all_count">%1$d VPS</string>
+    <string name="server_all_description">Выбрать VPS</string>
+    <string name="server_all_check">Проверить</string>
+    <string name="server_all_actions">Действия с VPS «%1$s»</string>
+    <string name="server_pick_title">Где создать сервер?</string>
+    <string name="server_create_vps">VPS</string>
+    <string name="server_create_moved">Адреса, порты и подсеть подобраны для «%1$s»</string>
     <string name="server_menu_hidden">Показать скрытые · %1$d</string>
     <string name="server_panel_unknown">Адрес панели не найден</string>
     <string name="server_panel_reading">Читаем доступ к панели с сервера</string>

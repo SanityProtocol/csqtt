@@ -268,6 +268,39 @@ class ServerCheckTest {
     }
 
     @Test
+    fun `«Все серверы» is the session's choice, else the phone's, and only over several VPS`() {
+        fun vps(index: Int) = VpsEntry(index, "", "203.0.113.$index", 22, "root", byKey = false, profiles = emptyList())
+        val two = listOf(vps(1), vps(4))
+        assertEquals(listOf(false, true), listOf(false, true).map { serverTabAll(two, session = null, stored = it) })
+        assertFalse("a question led to one VPS: this session alone", serverTabAll(two, session = false, stored = true))
+        assertTrue(serverTabAll(two, session = true, stored = false))
+        assertFalse("one VPS is its own screen", serverTabAll(listOf(vps(1)), session = true, stored = true))
+    }
+
+    @Test
+    fun `a VPS of several is looked at where its head is whole on the screen, or it takes half of it`() {
+        fun seen(vararg sections: Triple<Int, Int, Int>) = sectionsInSight(sections.toList(), start = 0, end = 1000, head = 50)
+        assertEquals(setOf(1, 2), seen(Triple(1, 100, 400), Triple(2, 510, 900)))
+        assertEquals("the next one's head is cut at the foot", setOf(1), seen(Triple(1, 100, 860), Triple(2, 970, 400)))
+        assertEquals("one longer than the screen, its head above it", setOf(1), seen(Triple(1, -700, 3000)))
+        assertEquals("the end of one that was scrolled past", setOf(2), seen(Triple(1, -500, 600), Triple(2, 110, 400)))
+        assertEquals(emptySet<Int>(), seen())
+    }
+
+    @Test
+    fun `where a new server can go, a tap opens the form, checks first, or is refused with why`() {
+        val clean = VpsState.Checked(Reports.box(Reports.report()), 77)
+        assertEquals(NewServerOn.Opens to null, newServerOn(clean))
+        val failed = VpsState.Failed(CheckProgress("root@203.0.113.5:22", false, CheckStage.Connecting, ssh = SshFailure.TIMEOUT), atMs = 5_000, tookMs = 30_000)
+        for (state in listOf(VpsState.Unchecked, failed, VpsState.KeyRefused)) assertEquals("$state", NewServerOn.Checks to null, newServerOn(state))
+        assertEquals("a changed key is answered on its own VPS", NewServerOn.Off to null, newServerOn(VpsState.KeyChanged("h", 22, "a", "b")))
+        val full = Reports.box(Reports.report(more = (2..7).flatMap { Reports.ours("0a1b2$it", it) }))
+        val (on, why) = newServerOn(VpsState.Checked(full, 77))
+        assertEquals(NewServerOn.Off to full.noDraft, on to why)
+        assertTrue("the engine's own words", !why.isNullOrEmpty())
+    }
+
+    @Test
     fun `the line under a VPS's name says what is known of it, and its address only beside a name`() {
         val named = VpsEntry(1, "Хельсинки", "203.0.113.5", 22, "root", byKey = true, profiles = emptyList())
         val bare = named.copy(name = "")

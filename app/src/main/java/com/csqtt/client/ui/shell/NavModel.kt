@@ -141,6 +141,11 @@ internal object SecretDrafts {
         drafts[key] = value
     }
 
+    /** What was typed under the prefix [from] is the form of [to]'s now. */
+    fun move(from: String, to: String) {
+        for (key in drafts.keys.filter { it.startsWith(from) }) drafts.remove(key)?.let { drafts[to + key.removePrefix(from)] = it }
+    }
+
     /** A form that saved or was cancelled drops its drafts: every key that starts with [prefix]. */
     fun clear(prefix: String) {
         drafts.keys.filter { it.startsWith(prefix) }.forEach(drafts::remove)

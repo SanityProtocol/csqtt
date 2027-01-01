@@ -1844,10 +1844,10 @@ class DeployOwnerRunTest {
             ),
             question(),
         )
-        owner.onScreen.value = 3
+        owner.onScreen.value = setOf(3)
         assertNull(question())
         assertTrue(owner.states.value[3]!!.waits)
-        owner.onScreen.value = null
+        owner.onScreen.value = emptySet()
         assertNull("seen once is seen", question())
         assertTrue(RunRecord.decode(runFile.readText())!!.seen)
         val second = owner()
@@ -1855,11 +1855,11 @@ class DeployOwnerRunTest {
         assertTrue("«!» stays while the card does", second.states.value[3]!!.waits)
 
         // a new run, ended while its VPS is on the screen: nothing called for anywhere else
-        second.onScreen.value = 3
+        second.onScreen.value = setOf(3)
         assertTrue(second.run(3, RunRequest(Work.Update, ours)))
         assertNull(question())
         // and ended with the VPS off the screen: called for, a new thing to see
-        second.onScreen.value = null
+        second.onScreen.value = emptySet()
         assertTrue(second.run(3, RunRequest(Work.Update, ours)))
         assertEquals("Не удалось обновить сервер", question()?.title)
         assertFalse(RunRecord.decode(runFile.readText())!!.seen)
@@ -1876,8 +1876,8 @@ class DeployOwnerRunTest {
         server.attach = { _, _ -> attached ?: throw SshError(SshFailure.TIMEOUT, "no answer") }
         assertTrue(owner.run(3, RunRequest(Work.Restart, ours)))
         assertEquals(RunEnd.LOST, ended(owner).end.kind)
-        owner.onScreen.value = 3
-        owner.onScreen.value = null
+        owner.onScreen.value = setOf(3)
+        owner.onScreen.value = emptySet()
         assertTrue("the loss, seen", RunRecord.decode(runFile.readText())!!.seen && question() == null)
         attached = Attached.Done(RunResult("failed-rolled-back", "verify", "the panel answered 502", ""))
         owner.followAgain(3)
@@ -1891,8 +1891,8 @@ class DeployOwnerRunTest {
         attached = null
         assertTrue(second.run(3, RunRequest(Work.Restart, ours)))
         assertEquals(RunEnd.LOST, ended(second).end.kind)
-        second.onScreen.value = 3
-        second.onScreen.value = null
+        second.onScreen.value = setOf(3)
+        second.onScreen.value = emptySet()
         attached = Attached.Interrupted
         second.followAgain(3)
         assertEquals("Работа на сервере прервана", question()?.title)
@@ -1906,7 +1906,7 @@ class DeployOwnerRunTest {
     fun `a check's list seen stays seen in the next process, and a new check asks again`() {
         val owner = checked()
         assertEquals("Проверка «Хельсинки» готова", question()?.title)
-        owner.onScreen.value = 3
+        owner.onScreen.value = setOf(3)
         assertNull(question())
         assertTrue(stateFile.readText().contains("seen=1"))
         val second = owner()
@@ -1928,33 +1928,33 @@ class DeployOwnerRunTest {
         val owner = checked()
         assertTrue((owner.states.value[3] as VpsState.Checked).asked)
         assertTrue(mark(owner))
-        owner.onScreen.value = 3
+        owner.onScreen.value = setOf(3)
         assertFalse("seen: no «!»", mark(owner))
-        owner.onScreen.value = null
+        owner.onScreen.value = emptySet()
         assertFalse(mark(owner))
         assertFalse("seen in the process before", mark(owner()))
 
         // a check that ends with its VPS on the screen: nothing to call for
         val next = owner()
-        next.onScreen.value = 3
+        next.onScreen.value = setOf(3)
         server.reports = ArrayDeque(listOf(Reports.report()))
         next.check(3)
         assertTrue((next.states.value[3] as VpsState.Checked).asked)
         assertFalse(mark(next))
-        next.onScreen.value = null
+        next.onScreen.value = emptySet()
         assertFalse(mark(next))
 
         // a run that did not end well, and a changed host key: «!» stays after they were seen
         val failed = checked(Reports.report(more = Reports.ours("0a1b2c", 1, version = "2.5.9")))
         server.result = { RunResult("failed-rolled-back", "packages", "apt: another process holds the dpkg lock", "") }
         assertTrue(failed.run(3, RunRequest(Work.Update, ours)))
-        failed.onScreen.value = 3
+        failed.onScreen.value = setOf(3)
         assertTrue("a failure says «!» until it is put away", mark(failed))
-        failed.onScreen.value = null
+        failed.onScreen.value = emptySet()
         failed.checker = Checker { _, _, _, _ -> throw HostKeyChanged("203.0.113.5", 22, "SHA256:old", "SHA256:new") }
         failed.check(3)
         assertTrue(failed.states.value[3] is VpsState.KeyChanged)
-        failed.onScreen.value = 3
+        failed.onScreen.value = setOf(3)
         assertTrue("a changed key says «!» until it is answered", mark(failed))
     }
 
@@ -1991,13 +1991,13 @@ class DeployOwnerRunTest {
         var slow = false
         val owner = slowOwner(gate) { slow }
         owner.check(3)
-        owner.onScreen.value = 3 // the list, seen
+        owner.onScreen.value = setOf(3) // the list, seen
         assertFalse(mark(owner))
-        owner.onScreen.value = null // «Изменить доступ»: the access form over the list
+        owner.onScreen.value = emptySet() // «Изменить доступ»: the access form over the list
         slow = true
         owner.check(3) // «Проверить сервер»: the check started, its access still being read
-        owner.onScreen.value = 3 // the form closed: the VPS on the screen again, the old list still shown
-        owner.onScreen.value = null // the user goes to «Главная» while the check runs
+        owner.onScreen.value = setOf(3) // the form closed: the VPS on the screen again, the old list still shown
+        owner.onScreen.value = emptySet() // the user goes to «Главная» while the check runs
         gate.countDown()
         checkEnded(owner)
         assertTrue("a new list nobody saw: «!» on «Сервер»", mark(owner))
@@ -2011,11 +2011,11 @@ class DeployOwnerRunTest {
         var slow = false
         val owner = slowOwner(gate) { slow }
         owner.check(3)
-        owner.onScreen.value = 3
-        owner.onScreen.value = null
+        owner.onScreen.value = setOf(3)
+        owner.onScreen.value = emptySet()
         slow = true
         owner.check(3)
-        owner.onScreen.value = 3 // the form closed; the user stays and watches the check to its end
+        owner.onScreen.value = setOf(3) // the form closed; the user stays and watches the check to its end
         gate.countDown()
         checkEnded(owner)
         assertFalse("watched to its end: no «!»", mark(owner))
@@ -2032,7 +2032,7 @@ class DeployOwnerRunTest {
         owner.checker = Checker { _, _, _, _ -> throw HostKeyChanged("203.0.113.5", 22, "SHA256:old", "SHA256:new") }
         owner.check(3)
         assertEquals("SSH-ключ сервера изменился" to Tone.Warn, question()?.let { it.title to it.tone })
-        owner.onScreen.value = 3
+        owner.onScreen.value = setOf(3)
         assertNull(question())
         assertTrue(owner.states.value[3]!!.waits)
         assertTrue(stateFile.readText().contains("seen=1"))
@@ -2051,8 +2051,8 @@ class DeployOwnerRunTest {
         server.attach = { _, _ -> throw SshError(SshFailure.TIMEOUT, "no answer") }
         assertTrue(owner.run(3, RunRequest(Work.Restart, ours)))
         assertEquals("Связь с сервером потеряна", question()?.title)
-        owner.onScreen.value = 3
-        owner.onScreen.value = null
+        owner.onScreen.value = setOf(3)
+        owner.onScreen.value = emptySet()
         assertNull(question())
         val second = owner()
         assertEquals("followed again, and lost again", RunEnd.LOST, ended(second).end.kind)

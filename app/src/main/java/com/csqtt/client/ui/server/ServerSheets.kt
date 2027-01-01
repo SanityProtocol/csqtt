@@ -43,6 +43,14 @@ import com.csqtt.client.PanelAccess
 import com.csqtt.client.PanelRead
 import com.csqtt.client.InstanceView
 import com.csqtt.client.R
+import androidx.compose.foundation.layout.size
+import androidx.compose.material3.Icon
+import androidx.compose.ui.semantics.disabled
+import androidx.compose.ui.draw.alpha
+import com.csqtt.client.checkHelp
+import com.csqtt.client.NewServerOn
+import com.csqtt.client.newServerOn
+import com.csqtt.client.serverTabAll
 import com.csqtt.client.ServerBox
 import com.csqtt.client.SwgRows
 import com.csqtt.client.TunnelManager
@@ -122,17 +130,32 @@ internal fun VpsListSheet(close: () -> Unit) {
     val entries by store.vpsEntries.collectAsStateWithLifecycle(initialValue = null)
     val states by deploy.states.collectAsStateWithLifecycle()
     val picked by deploy.picked.collectAsStateWithLifecycle()
+    val session by deploy.wide.collectAsStateWithLifecycle()
+    val stored by store.allServers.collectAsStateWithLifecycle(initialValue = false)
+    // kept for the next start of the app; the session's own choice is at once
+    fun keep(all: Boolean) = TunnelManager.scope.launch { store.saveAllServers(all) }
     Sheet(onDismiss = close, title = stringResource(R.string.server_list_title)) {
         val list = entries ?: return@Sheet
         if (list.isNotEmpty()) {
+            val all = serverTabAll(list, session, stored)
             Card(flush = true, gap = 0.dp) {
+                if (list.size > 1) Cell(
+                    stringResource(R.string.server_all), sub = stringResource(R.string.server_all_sub), selected = all,
+                    onClick = {
+                        keep(true)
+                        deploy.showAll()
+                        close()
+                    },
+                    leading = { Icon(Icons.list, contentDescription = null, modifier = Modifier.size(22.dp), tint = Csq.colors.muted) },
+                )
                 list.forEachIndexed { at, entry ->
                     Cell(
                         entry.title,
                         sub = vpsLine(entry, states[entry.index] ?: VpsState.Unchecked, counts = true, ::clockText),
-                        selected = entry.index == picked,
-                        divided = at > 0,
+                        selected = !all && entry.index == picked,
+                        divided = at > 0 || list.size > 1,
                         onClick = {
+                            keep(false)
                             deploy.show(entry.index)
                             close()
                         },
@@ -158,6 +181,50 @@ internal fun VpsListSheet(close: () -> Unit) {
             stringResource(R.string.server_list_note), style = Type.sub, color = Csq.colors.muted, textAlign = TextAlign.Center,
             modifier = Modifier.fillMaxWidth(),
         )
+    }
+}
+
+/**
+ * «Где создать сервер?»: the VPS of [list], a tap [onPick]s one. One not checked yet, or that did not answer, is checked by the
+ * tap and then picked; one that takes no new server says why. [onAdd]: «Добавить VPS», where no form is left by it.
+ */
+@Composable
+internal fun VpsPickSheet(list: List<VpsEntry>, selected: Int?, onDismiss: () -> Unit, onAdd: (() -> Unit)? = null, onPick: (Int) -> Unit) {
+    val deploy = LocalOwners.current.deploy
+    val states by deploy.states.collectAsStateWithLifecycle()
+    var waiting by rememberSaveable { mutableStateOf<Int?>(null) }
+    val arrived = waiting?.takeIf { newServerOn(states[it] ?: VpsState.Unchecked).first == NewServerOn.Opens }
+    LaunchedEffect(arrived) { if (arrived != null) onPick(arrived) }
+    Sheet(onDismiss = onDismiss, title = stringResource(R.string.server_pick_title)) {
+        Card(flush = true, gap = 0.dp) {
+            list.forEachIndexed { at, entry ->
+                val state = states[entry.index] ?: VpsState.Unchecked
+                val (on, why) = newServerOn(state)
+                val tap: (() -> Unit)? = when (on) {
+                    NewServerOn.Opens -> ({ onPick(entry.index) })
+                    NewServerOn.Checks -> ({
+                        waiting = entry.index
+                        deploy.check(entry.index)
+                    })
+                    // (a check under way: the tap waits for its end)
+                    NewServerOn.Waits -> ({ waiting = entry.index })
+                    NewServerOn.Off -> null
+                }
+                Cell(
+                    entry.title,
+                    modifier = if (tap == null) Modifier.alpha(0.5f).semantics { disabled() } else Modifier,
+                    sub = listOfNotNull(
+                        vpsLine(entry, state, counts = true, ::clockText), why, (state as? VpsState.Failed)?.let { checkHelp(it.progress) },
+                    ).joinToString(". "),
+                    subColor = Csq.colors.danger.takeIf { state is VpsState.Failed },
+                    selected = selected?.let { it == entry.index },
+                    divided = at > 0,
+                    onClick = tap,
+                    trailing = if (on == NewServerOn.Waits) ({ Loader(18.dp, Csq.colors.accent) }) else null,
+                )
+            }
+        }
+        if (onAdd != null) Btn(stringResource(R.string.server_add_vps), onAdd, Modifier.fillMaxWidth(), icon = Icons.plus)
     }
 }
 

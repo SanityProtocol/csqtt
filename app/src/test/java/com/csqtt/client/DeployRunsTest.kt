@@ -593,10 +593,10 @@ class DeployRunsTest {
         val result = Question(DeployOwner.questionId(5), QuestionPlace.Server, "Установлено: CSQTT 2.6.0")
         val other = Question("vk", QuestionPlace.Tunnel, "Капча")
         val all = listOf(list, other, result)
-        assertEquals(listOf(list, result), attentionFor(all, onScreen = null))
-        assertEquals("the list the user looks at needs no notification", listOf(result), attentionFor(all, onScreen = 3))
-        assertEquals(listOf(list), attentionFor(all, onScreen = 5))
-        assertTrue(attentionFor(listOf(other), null).isEmpty())
+        assertEquals(listOf(list, result), attentionFor(all, onScreen = emptySet()))
+        assertEquals("the list the user looks at needs no notification", listOf(result), attentionFor(all, onScreen = setOf(3)))
+        assertEquals(listOf(list), attentionFor(all, onScreen = setOf(5)))
+        assertTrue(attentionFor(listOf(other), emptySet()).isEmpty())
     }
 
     @Test
@@ -719,10 +719,11 @@ class DeployRunsTest {
         assertEquals("профиль «Albania» создан", RunTexts.brief(made.copy(request = RunRequest(Work.Connect, ours), profileName = "Albania")))
         assertEquals("отменено, сервер не изменён", RunTexts.brief(update.copy(kind = "failed-cleaned", cause = "cancelled")))
         // said where the user is: on the VPS's own list, a line; elsewhere in the app, its message; in the background, a notice
-        assertEquals(ServerNews.Where.Line, ServerNews.where(3, onScreen = 3, inFront = true))
-        assertEquals(ServerNews.Where.Message, ServerNews.where(3, onScreen = 5, inFront = true))
-        assertEquals(ServerNews.Where.Message, ServerNews.where(3, onScreen = null, inFront = true))
-        assertEquals(ServerNews.Where.Notice, ServerNews.where(3, onScreen = null, inFront = false))
+        assertEquals(ServerNews.Where.Line, ServerNews.where(3, onScreen = setOf(3), inFront = true))
+        assertEquals("one of several on the screen", ServerNews.Where.Line, ServerNews.where(3, onScreen = setOf(3, 5), inFront = true))
+        assertEquals(ServerNews.Where.Message, ServerNews.where(3, onScreen = setOf(5), inFront = true))
+        assertEquals(ServerNews.Where.Message, ServerNews.where(3, onScreen = emptySet(), inFront = true))
+        assertEquals(ServerNews.Where.Notice, ServerNews.where(3, onScreen = emptySet(), inFront = false))
     }
 
     /**

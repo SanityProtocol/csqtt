@@ -5,6 +5,7 @@ import android.app.Instrumentation
 import android.app.NotificationManager
 import android.content.Context
 import android.content.Intent
+import androidx.compose.ui.test.hasContentDescription
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.v2.createEmptyComposeRule
 import androidx.compose.ui.test.onFirst
@@ -72,7 +73,7 @@ class ServerPlainTest {
 
         private const val HOST = "203.0.113.63"
         private const val ID = "0a1b2c"
-        private const val NO_PROFILE = "Профиля на телефоне нет: «Подключиться» создаст его и включит VPN"
+        private const val CARD = "CSQTT 2.6.0"
     }
 
     /** A VPS with one server of ours on it. Nothing runs there; its read-back waits on [gate] while one is set. */
@@ -194,7 +195,7 @@ class ServerPlainTest {
         compose.onAllNodes(hasText("Сервер")).onLast().performClick()
         compose.waitUntil(10_000) { shown("Проверить сервер") }
         compose.onNodeWithText("Проверить сервер").performScrollTo().performClick()
-        compose.waitUntil(10_000) { shown("sanity-csqtt-$ID.service") }
+        compose.waitUntil(10_000) { shown(CARD) }
     }
 
     @Test
@@ -202,14 +203,13 @@ class ServerPlainTest {
         server.gate = CountDownLatch(1)
         ActivityScenario.launch(MainActivity::class.java).use {
             checkTheServer()
-            assertTrue(shown(NO_PROFILE))
             compose.onAllNodes(hasText("Подключиться")).onFirst().performScrollTo().performClick()
 
             // in the server's own card: the button busy, its rows, never the run's card over the list
             compose.waitUntil(10_000) { shown("Подключение…") && shown("Читаем настройки с сервера") }
             assertTrue(shown("Включаем VPN"))
             assertFalse("no run card", shown("Отменить"))
-            assertTrue(shown("sanity-csqtt-$ID.service"))
+            assertTrue(shown(CARD))
             checkNotNull(server.gate).countDown()
 
             // said once, in its line; then the profile picked and the VPN started — the START recorded, for that profile
@@ -227,8 +227,6 @@ class ServerPlainTest {
             assertTrue(owners.questions.pending.value.none { it.id == DeployOwner.questionId(vps) })
             assertEquals(0, notices(ServerNotices.ATTENTION_ID))
             assertFalse(shown("К серверам"))
-            assertTrue(shown("Профиль на телефоне: «Хельсинки»"))
-
             // the VPN on it: Home's word in the button's place, no «Подключиться» on that server
             connected()
             compose.waitUntil(10_000) { shown("Подключено") && !shown("Подключиться") }
@@ -264,13 +262,19 @@ class ServerPlainTest {
         }
     }
 
-    /** Item 21 of 2.6.1: «Подробнее» of a server with no profile reads its panel's sign-in over SSH, and makes nothing of it. */
+    private fun panelAccess() {
+        compose.onAllNodes(hasContentDescription("Ещё действия")).onFirst().performScrollTo().performClick()
+        compose.waitUntil(5_000) { shown("Доступ к панели") }
+        compose.onNodeWithText("Доступ к панели").performClick()
+    }
+
+    /** Item 21 of 2.6.1: «Доступ к панели» of a server with no profile reads its panel's sign-in over SSH, and makes nothing of it. */
     @Test
     fun detailsReadThePanelOfAServerWithNoProfile() {
         ActivityScenario.launch(MainActivity::class.java).use {
             checkTheServer()
             server.refuse = true
-            compose.onAllNodes(hasText("Подробнее")).onFirst().performScrollTo().performClick()
+            panelAccess()
             compose.waitUntil(10_000) { shown("Настройки подключения с сервера прочитать не удалось") }
             server.refuse = false
             server.gate = CountDownLatch(1)
@@ -288,7 +292,7 @@ class ServerPlainTest {
             val opens = server.opens.get()
             compose.onNodeWithText("Закрыть").performScrollTo().performClick()
             compose.waitUntil(5_000) { !shown("Доступ к панели") }
-            compose.onAllNodes(hasText("Подробнее")).onFirst().performScrollTo().performClick()
+            panelAccess()
             compose.waitUntil(10_000) { shown("https://$HOST:41222/abcdef123456/") }
             assertFalse(shown("WebPass20characters0"))
             assertEquals(opens + 1, server.opens.get())
@@ -311,7 +315,7 @@ class ServerPlainTest {
         try {
             ActivityScenario.launch(MainActivity::class.java).use {
                 checkTheServer()
-                compose.waitUntil(10_000) { shown("Профиль на телефоне: «Хельсинки»") }
+                compose.waitForIdle()
                 val opens = server.opens.get()
                 compose.onAllNodes(hasText("Подключиться")).onFirst().performScrollTo().performClick()
                 compose.waitUntil(10_000) { monitor.hits == 1 }

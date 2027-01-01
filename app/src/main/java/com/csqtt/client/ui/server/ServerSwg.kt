@@ -199,11 +199,16 @@ private fun OpenPanelRow(url: String?) {
 
 // ---- «Шаг 1 из 2»: a master or a node ---------------------------------------------------------------------------------
 
-private object SwgDrafts {
+internal object SwgDrafts {
     fun key(vps: Int) = "swg:$vps:pass"
 
     /** A master's password, in memory while the form is open (SecretDrafts), drawn once; kept by the run before it starts. */
     fun password(vps: Int): String = SecretDrafts.typed(key(vps)) ?: SwgInstall.password().also { SecretDrafts.type(key(vps), it) }
+
+    fun move(from: Int, to: Int) {
+        SecretDrafts.clear(key(to))
+        SecretDrafts.move(key(from), key(to))
+    }
 }
 
 @Composable
@@ -217,15 +222,16 @@ private fun SwgInstallBody(vps: Int, entry: VpsEntry, box: ServerBox, close: () 
     // (a record of this VPS's own panel, kept through a removal that kept its data, is no panel to join: V2-4)
     val known = panels?.filter { it.vps != vps } ?: return
     // a master where the app knows no panel, a node where it knows one (§1.5)
-    var role by rememberSaveable(vps) { mutableStateOf(if (known.isEmpty()) "master" else "node") }
+    // (what the VPS does not decide stays as it was set, whichever VPS the form goes on for: the role, the login, the certificate, Docker)
+    var role by rememberSaveable { mutableStateOf(if (known.isEmpty()) "master" else "node") }
     val proposal = remember(vps) { SwgInstall.proposeMaster(box.preflight, box.inventory, entry.host, entry.title) }
     var address by rememberSaveable(vps) { mutableStateOf(proposal.address) }
     var port by rememberSaveable(vps) { mutableStateOf(proposal.port.toString()) }
-    var user by rememberSaveable(vps) { mutableStateOf(proposal.user) }
+    var user by rememberSaveable { mutableStateOf(proposal.user) }
     var password by remember(vps) { mutableStateOf(SwgDrafts.password(vps)) }
-    var le by rememberSaveable(vps) { mutableStateOf(proposal.letsEncrypt) }
+    var le by rememberSaveable { mutableStateOf(proposal.letsEncrypt) }
     // a login a removal kept: the install starts on the method that kept it (the verify's V-es-2)
-    var docker by rememberSaveable(vps) { mutableStateOf(box.swg?.kept == setOf(SwgHost.Method.DOCKER)) }
+    var docker by rememberSaveable { mutableStateOf(box.swg?.kept == setOf(SwgHost.Method.DOCKER)) }
     var nodeName by rememberSaveable(vps) { mutableStateOf(proposal.nodeName) }
     var endpoint by rememberSaveable(vps) { mutableStateOf(proposal.endpoint) }
     var unfolded by rememberSaveable(vps) { mutableStateOf(false) }
@@ -235,7 +241,7 @@ private fun SwgInstallBody(vps: Int, entry: VpsEntry, box: ServerBox, close: () 
     var codeSaid by rememberSaveable(vps) { mutableStateOf("") }
     var pairing by remember { mutableStateOf(false) }
     var asked by rememberSaveable(vps) { mutableStateOf(false) }
-    var all by remember { mutableStateOf(known) }
+    var all by remember(vps) { mutableStateOf(known) }
     val stop = SwgInstall.stops(box.preflight, box.swg, docker).firstOrNull()?.let { (s, d) -> SwgTexts.stop(s, d) }
     // a login a removal kept by the chosen method: that method's installer keeps it, given no password (KEEP_AUTH; the review's
     // R7); the other method's never sees it, and installs a login of the app's (the verify's V-es-2)
@@ -372,6 +378,7 @@ private fun SwgInstallBody(vps: Int, entry: VpsEntry, box: ServerBox, close: () 
                     val spec = if (role == "master") SwgSpec(master = master) else SwgSpec(node = SwgNodeAsk(panelId, nodeName, docker, endpoint))
                     if (deploy.run(vps, RunRequest(Work.SwgInstall, swg = spec), swgPassword = password.takeIf { role == "master" && !kept })) {
                         SecretDrafts.clear(SwgDrafts.key(vps))
+                        deploy.picked.value = vps
                         close()
                     } else {
                         val where = deploy.vpsTitle(deploy.active.value)
@@ -485,7 +492,10 @@ private fun SwgServerForm(vps: Int, entry: VpsEntry, box: ServerBox, read: SwgRe
                 asked = true
                 if (problems.isEmpty() && portN != null) {
                     val ask = SwgServerAsk(read.panel.id, read.node.id, iface, host, portN, subnet, title)
-                    if (deploy.run(vps, RunRequest(Work.SwgCreate, swg = SwgSpec(server = ask)))) close()
+                    if (deploy.run(vps, RunRequest(Work.SwgCreate, swg = SwgSpec(server = ask)))) {
+                        deploy.picked.value = vps
+                        close()
+                    }
                     else {
                         val where = deploy.vpsTitle(deploy.active.value)
                         owners.messages.show(if (where.isEmpty()) context.getString(R.string.server_run_wait) else context.getString(R.string.server_run_busy, where))

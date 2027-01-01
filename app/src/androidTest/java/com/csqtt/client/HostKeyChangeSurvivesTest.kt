@@ -88,7 +88,7 @@ class HostKeyChangeSurvivesTest {
             compose.onNodeWithText("Сервер").performClick()
             compose.waitUntil(10_000) { shown("Проверить сервер") }
             // a VPS without a name of its own is called by its address
-            assertTrue(shown("VPS · ещё не проверен"))
+            assertTrue(shown("ещё не проверен"))
             compose.onNodeWithText("Проверить сервер").performScrollTo().performClick()
 
             // the question opens by itself, with both fingerprints whole
@@ -107,7 +107,7 @@ class HostKeyChangeSurvivesTest {
             compose.onNodeWithText("Отмена").performClick()
             compose.waitUntil(10_000) { shown("SSH-ключ не принят") }
             assertEquals(OLD, pins.pinned(HOST, 2222))
-            assertTrue(shown("VPS · проверка остановлена"))
+            assertTrue(shown("проверка остановлена"))
 
             // «Проверить снова» asks again; «Доверять новому ключу» pins the key shown, and the check goes on to its list
             compose.onNodeWithText("Проверить снова").performClick()
@@ -115,7 +115,7 @@ class HostKeyChangeSurvivesTest {
             compose.onNodeWithText("Доверять новому ключу").performClick()
             compose.waitUntil(10_000) { shown("Создать новый") }
             assertEquals(NEW, pins.pinned(HOST, 2222))
-            assertTrue(shown("серверов CSQTT нет · проверено", substring = true))
+            assertTrue(shown("проверено", substring = true))
             assertTrue(!shown(QUESTION))
         }
     }

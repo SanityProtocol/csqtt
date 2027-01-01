@@ -42,7 +42,7 @@ class DeployChoiceSurvivesTest {
         fun noSystemPromptsOverTheApp() = ShellTestKit.noSystemPromptsOverTheApp()
 
         private const val HOST = "203.0.113.61"
-        private const val FOUND = "CSQTT 2.5.3 · сборка SanityProtocol"
+        private const val FOUND = "CSQTT 2.5.3"
         private const val ASKED = "Проверка «Хельсинки» готова"
         private const val WAITING = "На «Сервере» ждут вашего решения"
 
@@ -113,14 +113,14 @@ class DeployChoiceSurvivesTest {
             compose.onNodeWithText("Сервер").performClick()
             // a VPS nothing is known of: its access, as stored, and the one button
             compose.waitUntil(10_000) { shown("Проверить сервер") }
-            assertTrue(shown("VPS · $HOST · ещё не проверен"))
+            assertTrue(shown("$HOST · ещё не проверен"))
             assertTrue(shown("Проверка ничего не меняет на сервере"))
             compose.onNodeWithText("Проверить сервер").performScrollTo().performClick()
 
             // the list: what was found, with the actions that fit it. It ended on the screen: seen at once — nothing is asked
             // anywhere else (§0 item 26, change 3), and the tab says no «!» (§0 item 26a: «Gone once seen»)
             compose.waitUntil(10_000) { shown(FOUND) }
-            assertTrue(shown("1 сервер CSQTT · проверено", substring = true))
+            assertTrue(shown("$HOST · проверено", substring = true))
             assertTrue(shown("Обновить") && !shown("Подключиться"))
             assertTrue(shown("Создать новый"))
             assertTrue(owners.questions.pending.value.none { it.id == DeployOwner.questionId(vps) })
@@ -159,7 +159,7 @@ class DeployChoiceSurvivesTest {
             tab("Главная")
             // the tab is left once «Сервер» no longer marks its VPS as on the screen: a check that ended before that frame was
             // seen there
-            compose.waitUntil(5_000) { deploy.onScreen.value == null }
+            compose.waitUntil(5_000) { deploy.onScreen.value.isEmpty() }
             gate.countDown()
 
             // «Главная», the list: the question as a card, and its button leads to the choice — after «Логи» shows it too;

@@ -214,9 +214,9 @@ internal object ServerAttention {
 internal object ServerNews {
     enum class Where { Line, Message, Notice }
 
-    /** Where a good end on VPS [vps] is said: [onScreen] the VPS whose list is looked at, [inFront] the app in front. */
-    fun where(vps: Int, onScreen: Int?, inFront: Boolean): Where = when {
-        onScreen == vps -> Where.Line
+    /** Where a good end on VPS [vps] is said: [onScreen] the VPS whose lists are looked at, [inFront] the app in front. */
+    fun where(vps: Int, onScreen: Set<Int>, inFront: Boolean): Where = when {
+        vps in onScreen -> Where.Line
         inFront -> Where.Message
         else -> Where.Notice
     }

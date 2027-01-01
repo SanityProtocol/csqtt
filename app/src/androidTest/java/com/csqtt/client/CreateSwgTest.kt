@@ -476,7 +476,7 @@ class CreateSwgTest {
         compose.onAllNodes(hasText("Сервер")).onLast().performClick()
         compose.waitUntil(10_000) { shown("Проверить сервер") }
         compose.onNodeWithText("Проверить сервер").performScrollTo().performClick()
-        compose.waitUntil(15_000) { shown("CSQTT · csqtt0") }
+        compose.waitUntil(15_000) { shown("csqtt0") && shown("swgPanel") }
     }
 
     /** No profile for it: the line says so; the tap's run is drawn in the row, makes no server, and starts the VPN at its end. */
@@ -486,7 +486,6 @@ class CreateSwgTest {
         server.listed = true
         ActivityScenario.launch(MainActivity::class.java).use {
             swgRow()
-            assertTrue(shown("Профиля на телефоне нет: «Подключиться» создаст его и включит VPN"))
             compose.onAllNodes(hasText("Подключиться")).onFirst().performScrollTo().performClick()
             compose.waitUntil(20_000) { vpnStarts.isNotEmpty() }
             assertTrue("never the creation's card", !shown("Идёт создание сервера") && !shown("Отменить"))
@@ -506,7 +505,8 @@ class CreateSwgTest {
         ActivityScenario.launch(MainActivity::class.java).use {
             swgRow()
             // (the row's profiles come by their own flow, a moment after the list)
-            compose.waitUntil(10_000) { shown("Профиль на телефоне: «Тестовый csqtt0»") }
+            compose.waitUntil(10_000) { runBlocking { store.swgRefs() }.isNotEmpty() && shown("Подключиться") }
+            compose.waitForIdle()
             val calls = server.calls.size
             val opened = server.opens.get()
             compose.onAllNodes(hasText("Подключиться")).onFirst().performScrollTo().performClick()
@@ -721,6 +721,14 @@ class CreateSwgTest {
         }
     }
 
+    /** The row's ⋮, once the panel said what it can do: until [row] is in it. */
+    private fun rowMenu(row: String) {
+        compose.waitUntil(10_000) { deploy.swgNodes.value[vps] != null }
+        compose.waitForIdle()
+        compose.onNode(hasContentDescription("Ещё действия")).performScrollTo().performClick()
+        compose.waitUntil(10_000) { shown(row) }
+    }
+
     private fun idle() = compose.waitUntil(20_000) { deploy.active.value == null }
 
     @Test
@@ -729,17 +737,16 @@ class CreateSwgTest {
         actionsRow()
         ActivityScenario.launch(MainActivity::class.java).use {
             swgRow()
-            compose.waitUntil(10_000) { shown("Перезапустить") }
-            // «В панели» is under ⋮ now, and one more server is one more
-            assertTrue(shown("Ещё один CSQTT в панель") && !shown("В панели"))
-            compose.onNodeWithText("Перезапустить").performScrollTo().performClick()
+            assertTrue(shown("Ещё один CSQTT в панель") && shown("В панели"))
+            rowMenu("Перезапустить")
+            compose.onNodeWithText("Перезапустить").performClick()
             compose.waitUntil(10_000) { shown("Перезапустить csqtt0") }
             assertTrue("nothing before the answer", "POST nodes/n1/csqtt/csqtt0/restart" !in server.calls)
             compose.onAllNodes(hasText("Перезапустить")).onLast().performClick()
             compose.waitUntil(20_000) { "POST nodes/n1/csqtt/csqtt0/restart" in server.calls }
             idle()
             assertEquals("ok", ended().kind)
-            compose.waitUntil(10_000) { shown("CSQTT · csqtt0") && shown("Перезапустить") }
+            compose.waitUntil(10_000) { shown("csqtt0") && shown("Подключиться") }
         }
     }
 
@@ -749,9 +756,7 @@ class CreateSwgTest {
         val profile = actionsRow()
         ActivityScenario.launch(MainActivity::class.java).use {
             swgRow()
-            compose.waitUntil(10_000) { shown("Перезапустить") }
-            compose.onNode(hasContentDescription("Ещё действия")).performScrollTo().performClick()
-            compose.waitUntil(10_000) { shown("В панели") && shown("Удалить") }
+            rowMenu("Удалить")
             // another device came since the list was read: the question counts again
             server.devices = 5
             compose.onNodeWithText("Удалить").performClick()
@@ -763,7 +768,7 @@ class CreateSwgTest {
             idle()
             assertEquals("ok", ended().kind)
             assertTrue("its profile gone with it", runBlocking { store.swgRefs() }[profile] == null)
-            compose.waitUntil(10_000) { !shown("CSQTT · csqtt0") && shown("Добавить сервер CSQTT в панель") }
+            compose.waitUntil(10_000) { !shown("csqtt0") && shown("Добавить сервер CSQTT в панель") }
         }
     }
 
@@ -775,15 +780,15 @@ class CreateSwgTest {
         actionsRow()
         ActivityScenario.launch(MainActivity::class.java).use {
             swgRow()
-            compose.waitUntil(10_000) { shown("Перезапустить") }
+            compose.waitUntil(10_000) { shown("Подключиться") }
             assertTrue(deploy.run(vps, RunRequest(Work.SwgRemove, "csqtt0")))
             compose.waitUntil(20_000) { shown("нет в панели") }
             assertTrue(shown("нода его ещё не убрала", substring = true))
-            assertTrue(!shown("Перезапустить") && !shown("Подключиться"))
+            assertTrue(!shown("В панели") && !shown("Подключиться"))
         }
     }
 
-    /** A panel before 1.8.14 says no `devices`: the row as it was, with no new button. */
+    /** A panel before 1.8.14 says no `devices`: the row with what works without them. */
     @Test
     fun anOlderPanelsRowHasNoNewButtons() {
         actionsRow()
@@ -791,8 +796,9 @@ class CreateSwgTest {
             swgRow()
             compose.waitUntil(10_000) { deploy.swgNodes.value[vps] != null }
             compose.waitForIdle()
-            assertTrue(shown("В панели") && !shown("Перезапустить"))
-            assertTrue(compose.onAllNodes(hasContentDescription("Ещё действия")).fetchSemanticsNodes().isEmpty())
+            assertTrue(shown("В панели"))
+            rowMenu("Подробнее")
+            assertFalse(shown("Перезапустить") || shown("Удалить") || shown("Переименовать"))
         }
     }
 }

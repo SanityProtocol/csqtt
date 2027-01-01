@@ -625,6 +625,7 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
 
         /** «Скрыть» on «Сервер»: what is left of removed servers and not shown, as «VPS's slot|installation's name». */
         private val HIDDEN_LEFTOVERS = stringSetPreferencesKey("server_hidden_leftovers")
+        private val ALL_SERVERS = booleanPreferencesKey("server_all")
         // the phone's boot count while a hotspot csqtt started may be on; absent: none is
         private val SHARE_HOTSPOT_BOOT = intPreferencesKey("share_hotspot_boot")
         // P3 B6a-2 (§1.7): where the auto-pause acts — two lists and what any other network gets
@@ -1277,7 +1278,7 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
                 // this phone's too: another app on it was set up with them
                 PROXY_MODE, PROXY_PORT, PROXY_PASSWORD,
                 // and how «Сервер» is looked at on it
-                HIDDEN_LEFTOVERS,
+                HIDDEN_LEFTOVERS, ALL_SERVERS,
             ).mapTo(HashSet()) { it.name }
         }
 
@@ -3766,6 +3767,13 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
         val preview = vpsDeletePreview(prefs, index)
         preview to (preview.keep + preview.shadows).associateWith { profileDisplayName(prefs, it) }
     }.distinctUntilChanged()
+
+    /** «Сервер» shows «Все серверы», and not one VPS. */
+    internal val allServers: Flow<Boolean> = dataStore.data.map { it[ALL_SERVERS] == true }.distinctUntilChanged()
+
+    internal suspend fun saveAllServers(all: Boolean) {
+        dataStore.edit { if (all) it[ALL_SERVERS] = true else it.remove(ALL_SERVERS) }
+    }
 
     internal fun hiddenLeftovers(vps: Int): Flow<Set<String>> = dataStore.data.map { hiddenLeftovers(it, vps) }.distinctUntilChanged()
 

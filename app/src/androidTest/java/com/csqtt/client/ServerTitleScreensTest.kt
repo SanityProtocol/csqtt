@@ -55,7 +55,7 @@ class ServerTitleScreensTest {
 
         private const val HOST = "203.0.113.63"
         private const val ID = "0a1b2c"
-        private const val UNIT = "sanity-csqtt-$ID.service"
+        private const val CARD = "CSQTT 2.6.0"
         private const val NAME = "\"Дом\" $(id) 'a"
     }
 
@@ -169,26 +169,25 @@ class ServerTitleScreensTest {
         runBlocking { store.saveReadBack(vps, null, ServerRecord(HOST, 41111, 41222, HOST, "MainPass16chars00", "admin", "WebPass20characters0", "abcdef123456", null), fresh = true) }
         assertEquals("Хельсинки", profile())
         ActivityScenario.launch(MainActivity::class.java).use {
-            check(UNIT)
+            check(CARD)
             shot("card-plain")
             rename(NAME, follows = "Хельсинки")
             compose.waitUntil(10_000) { shown(NAME) && !shown("Переименовать сервер") }
-            assertFalse("the card has the name in the service's place", shown(UNIT))
-            assertTrue(shown("CSQTT 2.6.0 · systemd", substring = true))
+            assertTrue("what it is stands under its name", shown(CARD) && shown("bare-metal"))
             assertEquals(listOf(ID to NAME), server.renamed.toList())
             compose.waitUntil(10_000) { profile() == NAME }
             shot("card-named")
 
-            // what is asked before a delete names the server and the service it is
+            // what is asked before a delete names the server and what it is
             menu("Удалить")
             compose.waitUntil(10_000) { shown("Удалить «$NAME»?") }
-            assertTrue(shown(UNIT))
+            assertTrue(shown(CARD))
             shot("delete")
             compose.onAllNodes(hasText("Отмена")).onLast().performClick()
 
             // no name again: the card and the profile as they were
             rename("", follows = NAME)
-            compose.waitUntil(10_000) { shown(UNIT) && shown("CSQTT 2.6.0 · сборка SanityProtocol") }
+            compose.waitUntil(10_000) { shown(CARD) && !shown(NAME) }
             compose.waitUntil(10_000) { profile() == "Хельсинки" }
             assertTrue("nothing ran on the server", server.created == null)
         }

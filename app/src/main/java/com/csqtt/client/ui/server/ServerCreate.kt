@@ -1,5 +1,7 @@
 package com.csqtt.client.ui.server
 
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.text.rememberTextMeasurer
@@ -27,9 +29,11 @@ import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.input.KeyboardType
@@ -59,6 +63,7 @@ import com.csqtt.client.ui.components.TextBtn
 import com.csqtt.client.ui.components.ValueBox
 import com.csqtt.client.ui.design.Csq
 import com.csqtt.client.ui.design.Icons
+import com.csqtt.client.ui.design.Shape
 import com.csqtt.client.ui.design.Type
 import com.csqtt.client.ui.shell.LocalNav
 import com.csqtt.client.ui.shell.LocalOwners
@@ -112,6 +117,13 @@ internal object CreateDrafts {
 
     fun edited(vps: Int): Boolean = SecretDrafts.typed(key(vps, EDITED)) == "1"
 
+    /** The form goes on for VPS [to]: its passwords and its copy with it, over what an older form may have left there. */
+    fun move(from: Int, to: Int) {
+        SecretDrafts.clear("$PREFIX$to:")
+        SecretDrafts.move("$PREFIX$from:", "$PREFIX$to:")
+        CreateCopies.move(from, to)
+    }
+
     fun clear(vps: Int) {
         SecretDrafts.clear("$PREFIX$vps:")
         CreateCopies.clear(vps)
@@ -152,8 +164,29 @@ private fun Pair21(labels: Pair<String, String>, first: @Composable (Modifier, I
     }
 }
 
+/** The form's VPS, first of its fields, and where to change a wrong tap; [moved]: what it proposes is this VPS's now. */
+@Composable
+private fun VpsField(name: String, moved: Boolean, onClick: () -> Unit) {
+    val colors = Csq.colors
+    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        val label = stringResource(R.string.server_create_vps)
+        Text(label, style = Type.label, color = colors.muted, modifier = Modifier.padding(start = 2.dp))
+        Row(
+            Modifier.fillMaxWidth().defaultMinSize(minHeight = 46.dp).clip(Shape.field).background(colors.raised).border(1.dp, colors.line, Shape.field)
+                .clickable(role = Role.DropdownList, onClickLabel = stringResource(R.string.server_pick_title), onClick = onClick)
+                .padding(horizontal = 14.dp, vertical = 10.dp).semantics(mergeDescendants = true) { contentDescription = "$label: $name" },
+            horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(name, style = Type.body, color = colors.text, modifier = Modifier.weight(1f))
+            Icon(Icons.chevronDown, contentDescription = null, modifier = Modifier.size(18.dp), tint = colors.muted)
+        }
+        if (moved) Text(stringResource(R.string.server_create_moved, name), style = Type.sub, color = colors.muted, modifier = Modifier.padding(start = 2.dp))
+    }
+}
+
 /**
- * The form of VPS [arg] (its record's index), over the list it was opened from. Closed, it forgets what it held — the
+ * The form of a new server, opened for VPS [arg] (its record's index) and changed to another in its first field: what the
+ * VPS decides is proposed anew, what the user set stays (the operator, 2027-01-01). Closed, it forgets what it held — the
  * passwords with it, unless «Установить» closed it: they wait for an «Изменить» of the run it started.
  */
 @Composable
@@ -164,7 +197,8 @@ internal fun CreateForm(arg: String, close: () -> Unit) {
     val ready by deploy.ready.collectAsStateWithLifecycle()
     val states by deploy.states.collectAsStateWithLifecycle()
     val entries by store.vpsEntries.collectAsStateWithLifecycle(initialValue = null)
-    val vps = arg.substringBefore('|').toIntOrNull()
+    val opened = arg.substringBefore('|').toIntOrNull()
+    var vps by rememberSaveable { mutableStateOf(opened) }
     val entry: VpsEntry? = entries?.firstOrNull { it.index == vps }
     val state = vps?.let { states[it] }
     // the list the form was opened over: the moment its run starts the VPS shows the run, and the form keeps it
@@ -175,48 +209,68 @@ internal fun CreateForm(arg: String, close: () -> Unit) {
         else -> null
     }?.also { kept[0] = it } ?: kept[0]
     val leave = {
-        if (vps != null) CreateDrafts.clear(vps)
+        vps?.let(CreateDrafts::clear)
         close()
     }
-    if (!ready || entries == null) return
-    if (vps == null || entry == null || box == null || !box.canCreate) {
+    val list = entries
+    if (!ready || list == null) return
+    val at = vps
+    if (at == null || entry == null || box == null || !box.canCreate) {
         // the list it was opened from is gone (a new check, the VPS deleted), or puts no new server any more
         LaunchedEffect(Unit) { leave() }
         return
     }
     val draft = box.draft
     // a create that failed, asked again («Повторить», «Изменить»), opens with what was sent before; else with the check's proposal
-    val failed = (state as? VpsState.Ended)?.end?.takeIf { it.request.work == Work.Create && !it.ok }
+    // (on the VPS it was opened for: one changed to starts from its own proposal)
+    val failed = (state as? VpsState.Ended)?.end?.takeIf { at == opened && it.request.work == Work.Create && !it.ok }
     val retry = failed?.request?.create
     // a fresh sheet draws the passwords anew; one opened again over its failed run keeps what was sent — once per sheet, above
     // its two forms, so a phone turned or «На swgPanel» and back is the same sheet (the review's F1). Drawn before the form is
     // first drawn: «Пароли сервера» never reads as refused for a moment
-    rememberSaveable(vps) {
-        if (failed == null) CreateDrafts.clear(vps)
+    rememberSaveable {
+        if (failed == null) CreateDrafts.clear(at)
         true
     }
     // the one choice (card p3-create-swg; CREATE-NEW-PLAN §1.2, the operator's Q1): «На swgPanel» where swgPanel is here, or
     // where the engine has no place for one of ours; «Отдельно» everywhere else — and where «Отдельно» was asked and did
     // not end well, since its «Повторить» is that again (card p3-alone-stays: it led to the swgPanel form on alb-onyx)
-    var how by rememberSaveable(vps) { mutableStateOf(if (draft != null && (retry != null || box.swg?.role == null)) HOW_ALONE else HOW_SWG) }
+    val first = rememberSaveable(at) { if (draft != null && (retry != null || box.swg?.role == null)) HOW_ALONE else HOW_SWG }
+    var chosen by rememberSaveable { mutableStateOf<String?>(null) }
+    val how = chosen ?: first
     val forms = rememberSaveableStateHolder()
     // one name for both ways of installing: typed once, it stays while the other is looked at
     val before = (state as? VpsState.Ended)?.end?.takeIf { !it.ok }?.request
-    var title by rememberSaveable(vps) { mutableStateOf(before?.create?.title ?: before?.swg?.server?.title.orEmpty()) }
+    var title by rememberSaveable { mutableStateOf(before?.create?.title ?: before?.swg?.server?.title.orEmpty()) }
+    var picking by rememberSaveable { mutableStateOf(false) }
+    // (with one VPS there is nothing to choose from)
+    val where = @Composable {
+        if (list.size > 1) VpsField(entry.title, moved = at != opened) { picking = true }
+        // (from inside the form: its window stands over the form's, also where both are made again on a turned phone)
+        if (picking) VpsPickSheet(list, selected = at, onDismiss = { picking = false }) { to ->
+            picking = false
+            if (to != at) {
+                CreateDrafts.move(at, to)
+                SwgDrafts.move(at, to)
+                vps = to
+            }
+        }
+    }
     if (how == HOW_SWG || draft == null) {
         Sheet(
             onDismiss = leave, title = stringResource(R.string.server_create),
             subtitle = if (box.entries.isEmpty()) stringResource(R.string.server_create_sub_empty) else stringResource(R.string.server_create_sub_beside),
         ) {
+            where()
             // (a new node is named by its own field; a server is named here)
             if (box.swg?.role == SwgHost.Role.MASTER || box.swg?.role == SwgHost.Role.NODE) TitleField(title) { title = it }
-            HowChoice(how, { how = it }, box.swg, aloneRefused = if (draft == null) box.noDraft.orEmpty() else null)
-            SwgCreateBody(vps, entry, box, title, leave)
+            HowChoice(how, { chosen = it }, box.swg, aloneRefused = if (draft == null) box.noDraft.orEmpty() else null)
+            SwgCreateBody(at, entry, box, title, leave)
         }
         return
     }
     // what the form holds stays while «На swgPanel» is looked at, a phone turned meanwhile included
-    forms.SaveableStateProvider(HOW_ALONE) { AloneForm(vps, entry, box, draft, failed, how, { how = it }, title, { title = it }, leave, close) }
+    forms.SaveableStateProvider(HOW_ALONE) { AloneForm(at, entry, box, draft, failed, how, { chosen = it }, title, { title = it }, where, leave, close) }
 }
 
 /** «Название сервера» (card p3-server-title), first in the forms and never asked for. */
@@ -229,7 +283,7 @@ private fun TitleField(title: String, onTitle: (String) -> Unit) = Field(
 /** «Отдельно»: the form of a server of our own on VPS [vps], from the check's proposal [draft] or the create that [failed]. */
 @Composable
 private fun AloneForm(vps: Int, entry: VpsEntry, box: ServerBox, draft: Proposal, failed: RunEnd?, how: String, choose: (String) -> Unit,
-    title: String, onTitle: (String) -> Unit, leave: () -> Unit, close: () -> Unit) {
+    title: String, onTitle: (String) -> Unit, where: @Composable () -> Unit, leave: () -> Unit, close: () -> Unit) {
     val owners = LocalOwners.current
     val deploy = owners.deploy
     val store = LocalStore.current
@@ -244,13 +298,14 @@ private fun AloneForm(vps: Int, entry: VpsEntry, box: ServerBox, draft: Proposal
     var iface by rememberSaveable(vps) { mutableStateOf(start.iface) }
     var panel by rememberSaveable(vps) { mutableStateOf(start.panel ?: own) }
     var web by rememberSaveable(vps) { mutableStateOf(start.webPort.toString()) }
-    var docker by rememberSaveable(vps) { mutableStateOf(start.docker) }
-    var local by rememberSaveable(vps) { mutableStateOf(start.localPanel) }
-    var le by rememberSaveable(vps) { mutableStateOf(start.le) }
+    // not the VPS's to decide: as it was set, whichever VPS the form goes on for
+    var docker by rememberSaveable { mutableStateOf(start.docker) }
+    var local by rememberSaveable { mutableStateOf(start.localPanel) }
+    var le by rememberSaveable { mutableStateOf(start.le) }
     // the panel's certificate from its owner's files on the server (2.6.1 item 39), in place of `le`
-    var byFiles by rememberSaveable(vps) { mutableStateOf(start.files != null) }
-    var chain by rememberSaveable(vps) { mutableStateOf(start.files?.chain.orEmpty()) }
-    var certKey by rememberSaveable(vps) { mutableStateOf(start.files?.key.orEmpty()) }
+    var byFiles by rememberSaveable { mutableStateOf(start.files != null) }
+    var chain by rememberSaveable { mutableStateOf(start.files?.chain.orEmpty()) }
+    var certKey by rememberSaveable { mutableStateOf(start.files?.key.orEmpty()) }
     var asked by rememberSaveable(vps) { mutableStateOf(false) }
     // what the server refused, field by field (the run's «Не начато», card p3-alone-stays): shown until that field is changed
     var refused by remember(vps) { mutableStateOf(failed?.fields.orEmpty()) }
@@ -260,7 +315,7 @@ private fun AloneForm(vps: Int, entry: VpsEntry, box: ServerBox, draft: Proposal
     val dockerRefusal = DockerMode.refusal(box.preflight)
     fun typed(text: String) = text.trim().takeIf { it.isNotEmpty() && it != own }
     // «Из резервной копии» (card p3-backup): asked for, and here in memory; one asked again after the app was closed is not
-    var fromCopy by rememberSaveable(vps) { mutableStateOf(start.backup) }
+    var fromCopy by rememberSaveable { mutableStateOf(start.backup) }
     val copy = CreateCopies[vps]
     /** The copy's ports, and its domain, where its links can lead to this server; an old export names its port alone. */
     fun fill(c: ServerCopy) {
@@ -274,7 +329,7 @@ private fun AloneForm(vps: Int, entry: VpsEntry, box: ServerBox, draft: Proposal
         if (c.webPort in PORTS) web = c.webPort.toString()
     }
     // (not where the file was picked: a phone whose theme or font changed meanwhile has this form drawn anew by then)
-    LaunchedEffect(copy) {
+    LaunchedEffect(vps, copy) {
         CreateCopies.toFill(vps)?.let {
             fromCopy = true
             refused = emptyMap()
@@ -327,6 +382,7 @@ private fun AloneForm(vps: Int, entry: VpsEntry, box: ServerBox, draft: Proposal
         title = stringResource(R.string.server_create),
         subtitle = if (box.entries.isEmpty()) stringResource(R.string.server_create_sub_empty) else stringResource(R.string.server_create_sub_beside),
     ) {
+        where()
         TitleField(title, onTitle)
         HowChoice(how, choose, box.swg, aloneRefused = null)
         CopyRow(
@@ -497,6 +553,7 @@ private fun AloneForm(vps: Int, entry: VpsEntry, box: ServerBox, draft: Proposal
                         // the install screen at once (card p3-alone-stays): what only the server can say, the run's first step
                         // asks; the passwords stay for its «Изменить»
                         if (deploy.run(vps, RunRequest(Work.Create, create = spec), credentials, copy = copy?.content)) {
+                            deploy.picked.value = vps
                             close()
                         } else {
                             val where = deploy.vpsTitle(deploy.active.value)

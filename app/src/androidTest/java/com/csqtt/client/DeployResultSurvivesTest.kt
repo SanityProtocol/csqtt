@@ -65,6 +65,7 @@ class DeployResultSurvivesTest {
         private const val HOST = "203.0.113.62"
         private const val DONE = "Установлено: CSQTT 2.6.0"
         private const val FAILED = "Не удалось перезапустить сервер"
+        private const val CARD = "CSQTT 2.6.0"
         private const val WAITING = "На «Сервере» ждут вашего решения"
 
         /** A report of the engine's own test data with [more] lines after it: the box with a server of ours on it. */
@@ -222,12 +223,11 @@ class DeployResultSurvivesTest {
             // a good end, said once (§0 item 26, change 2): its line over the list as the box is now, which goes by itself
             compose.waitUntil(15_000) { shown(DONE) }
             val id = checkNotNull(server.created)
-            compose.waitUntil(10_000) { shown("CSQTT 2.6.0 · сборка SanityProtocol") }
-            assertTrue(shown("sanity-csqtt-$id.service"))
+            compose.waitUntil(10_000) { shown(CARD) && shown("bare-metal") }
             val profile = runBlocking { store.serverProfiles.first() }.single { it.vps == vps }
             assertEquals(listOf<Any>("Хельсинки", HOST, 41111), listOf(profile.name, profile.host, profile.port))
-            // the new server's card: what the phone holds for it, and the one «Подключиться»
-            assertTrue(shown("Профиль на телефоне: «Хельсинки»"))
+            // the new server's card: the one «Подключиться», and its panel
+            assertTrue(shown("Подключиться") && shown("Панель"))
             assertFalse("no result card to put away", shown("К серверам"))
             assertTrue("no question: no «!»", compose.onAllNodes(hasContentDescription(DONE, substring = true)).fetchSemanticsNodes().isEmpty())
             assertTrue(owners.questions.pending.value.none { it.id == DeployOwner.questionId(vps) })
@@ -243,7 +243,7 @@ class DeployResultSurvivesTest {
             assertEquals(false, (later.states.value[vps] as VpsState.Checked).asked)
 
             // a second good end on the same VPS, its screen still open: said again, though the first one's line went
-            compose.onAllNodes(hasText("Перезапустить")).onFirst().performScrollTo().performClick()
+            menu("Перезапустить")
             compose.waitUntil(5_000) { compose.onAllNodes(hasText("Перезапустить")).fetchSemanticsNodes().size == 2 }
             compose.onAllNodes(hasText("Перезапустить")).onLast().performClick()
             compose.waitUntil(15_000) { shown("Перезапущен") }
@@ -251,28 +251,28 @@ class DeployResultSurvivesTest {
 
             // a good end while its VPS is not on the screen: the app's short message where the user is, and nothing else
             server.gate = CountDownLatch(1)
-            compose.onAllNodes(hasText("Перезапустить")).onFirst().performScrollTo().performClick()
+            menu("Перезапустить")
             compose.waitUntil(5_000) { compose.onAllNodes(hasText("Перезапустить")).fetchSemanticsNodes().size == 2 }
             compose.onAllNodes(hasText("Перезапустить")).onLast().performClick()
             compose.waitUntil(10_000) { shown("Идёт перезапуск") }
             tab("Главная")
-            compose.waitUntil(10_000) { shown("Хельсинки") && deploy.onScreen.value == null }
+            compose.waitUntil(10_000) { shown("Хельсинки") && deploy.onScreen.value.isEmpty() }
             checkNotNull(server.gate).countDown()
             compose.waitUntil(15_000) { shown("Хельсинки: сервер перезапущен") }
             assertTrue(owners.questions.pending.value.none { it.id == DeployOwner.questionId(vps) })
             assertEquals(0, notices(ServerNotices.ATTENTION_ID) + notices(ServerNotices.NEWS_ID))
             tab("Сервер")
-            compose.waitUntil(10_000) { shown("sanity-csqtt-$id.service") }
+            compose.waitUntil(10_000) { shown(CARD) }
 
             // a run that fails while its VPS is not on the screen: called for on «Главная» and in the notifications
             server.fails = "restart"
             server.gate = CountDownLatch(1)
-            compose.onAllNodes(hasText("Перезапустить")).onFirst().performScrollTo().performClick()
+            menu("Перезапустить")
             compose.waitUntil(5_000) { compose.onAllNodes(hasText("Перезапустить")).fetchSemanticsNodes().size == 2 }
             compose.onAllNodes(hasText("Перезапустить")).onLast().performClick()
             compose.waitUntil(10_000) { shown("Идёт перезапуск") }
             tab("Главная")
-            compose.waitUntil(10_000) { shown("Хельсинки") && deploy.onScreen.value == null }
+            compose.waitUntil(10_000) { shown("Хельсинки") && deploy.onScreen.value.isEmpty() }
             checkNotNull(server.gate).countDown()
             compose.waitUntil(15_000) { shown(FAILED) }
             assertTrue(shown("Хельсинки · шаг «Проверка службы»"))
@@ -306,26 +306,35 @@ class DeployResultSurvivesTest {
             server.gate = null
             compose.onNodeWithText("К серверам").performScrollTo().performClick()
             compose.waitUntil(10_000) { !shown("Не удалось: шаг «Проверка службы»") }
-            assertTrue(shown("sanity-csqtt-$id.service"))
+            assertTrue(shown(CARD))
             assertTrue(compose.onAllNodes(hasContentDescription(WAITING, substring = true)).fetchSemanticsNodes().isEmpty())
 
-            // «Удалить вместе с базой»: what is lost is typed for, and the profile goes with its server unless unticked
-            compose.onNodeWithContentDescription("Ещё действия").performScrollTo().performClick()
-            compose.waitUntil(5_000) { shown("Удалить вместе с базой") }
-            compose.onNodeWithText("Удалить вместе с базой").performClick()
-            compose.waitUntil(5_000) { shown("Удалить sanity-csqtt-$id.service вместе с базой?") }
-            assertTrue(shown("Профиль «Хельсинки» удалится из приложения"))
-            assertTrue(shown("База клиентов: пароли и ссылки всех клиентов"))
+            // «Удалить»: what else goes is ticked, nothing beforehand; the base alone is typed for
+            menu("Удалить")
+            compose.waitUntil(5_000) { shown("Удалить CSQTT 2.6.0?") }
             val delete = compose.onAllNodes(hasText("Удалить")).onLast()
+            delete.assertIsEnabled()
+            compose.onNodeWithText("Базу клиентов").performClick()
+            compose.waitUntil(5_000) { shown("Введите УДАЛИТЬ") }
+            assertTrue(shown("Пароли и ссылки всех клиентов пропадут навсегда"))
             delete.assertIsNotEnabled()
-            compose.onNode(hasSetTextAction()).performTextInput(" удалить с базой ")
+            compose.onNode(hasSetTextAction()).performTextInput(" удалить ")
+            delete.assertIsEnabled()
+            compose.onNodeWithText("Подключение «Хельсинки» на телефоне").performClick()
             delete.assertIsEnabled()
             delete.performClick()
             compose.waitUntil(15_000) { shown("Удалено") }
             assertEquals("purge=1", "1", server.removed?.values?.get("purge"))
             compose.waitUntil(10_000) { runBlocking { store.serverProfiles.first() }.none { it.vps == vps } }
-            assertFalse("the box as it is now: the server is gone from the list", shown("sanity-csqtt-$id.service"))
+            assertFalse("the box as it is now: the server is gone from the list", shown(CARD))
         }
+    }
+
+    /** [row] behind the card's ⋮. */
+    private fun menu(row: String) {
+        compose.onAllNodes(hasContentDescription("Ещё действия")).onFirst().performScrollTo().performClick()
+        compose.waitUntil(5_000) { shown(row) }
+        compose.onAllNodes(hasText(row)).onLast().performClick()
     }
 
     @Test

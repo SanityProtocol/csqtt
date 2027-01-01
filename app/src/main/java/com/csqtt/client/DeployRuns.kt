@@ -1443,8 +1443,8 @@ internal object Confirmations {
 
 /**
  * The notification «Требуется ваше внимание» (the operator, 2026-12-02): the questions of «Сервер» that stand for a VPS
- * whose list is not on the screen — the app behind another, another tab, another VPS. [onScreen]: the VPS whose list
- * the user is looking at, null when none is.
+ * whose list is not on the screen — the app behind another, another tab, another VPS. [onScreen]: the VPS whose
+ * lists the user is looking at.
  */
-internal fun attentionFor(questions: List<Question>, onScreen: Int?): List<Question> =
-    questions.filter { it.place == QuestionPlace.Server && DeployOwner.vpsOf(it).let { vps -> vps != null && vps != onScreen } }
+internal fun attentionFor(questions: List<Question>, onScreen: Set<Int>): List<Question> =
+    questions.filter { it.place == QuestionPlace.Server && DeployOwner.vpsOf(it).let { vps -> vps != null && vps !in onScreen } }

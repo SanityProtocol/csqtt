@@ -838,6 +838,36 @@ internal fun serverTabVps(entries: List<VpsEntry>, states: Map<Int, VpsState>, p
 
 internal val Installation.hides: Boolean get() = state == InstallState.LEFTOVER && !dockerUnseen
 
+/** Whether «Сервер» shows every VPS at once: as this session chose, else as the phone keeps it; one VPS is its own screen. */
+internal fun serverTabAll(entries: List<VpsEntry>, session: Boolean?, stored: Boolean): Boolean = entries.size > 1 && (session ?: stored)
+
+/**
+ * The VPS of «Все серверы» the user is looking at, of [sections] — a VPS, where its section starts, how long it is — on a
+ * screen from [start] to [end]: those whose head, [head] long, is whole on it, and one that takes half of it.
+ */
+internal fun sectionsInSight(sections: List<Triple<Int, Int, Int>>, start: Int, end: Int, head: Int): Set<Int> =
+    sections.filter { (_, from, size) ->
+        from >= start && from + head <= end || (minOf(end, from + size) - maxOf(start, from)) * 2 >= end - start
+    }.mapTo(HashSet()) { it.first }
+
+/** What a tap on a VPS does where a new server's place is chosen. */
+internal enum class NewServerOn { Opens, Checks, Waits, Off }
+
+/** Whether a new server can be put on a VPS in [state], and why not where its line does not say it. */
+internal fun newServerOn(state: VpsState): Pair<NewServerOn, String?> = when (state) {
+    VpsState.Unchecked, VpsState.KeyRefused, is VpsState.Failed -> NewServerOn.Checks to null
+    is VpsState.Checking -> NewServerOn.Waits to null
+    // (a check in place of a result with no list would take the result away unread: it is looked at on its own VPS)
+    is VpsState.KeyChanged, is VpsState.Running -> NewServerOn.Off to null
+    is VpsState.Checked, is VpsState.Ended -> state.list.let { box ->
+        when {
+            box == null -> NewServerOn.Off to null
+            box.canCreate -> NewServerOn.Opens to null
+            else -> NewServerOn.Off to (box.stops.firstOrNull()?.let { ServerTexts.stop(it).fact } ?: box.noDraft)
+        }
+    }
+}
+
 /**
  * What is known of a VPS, and when it was learnt. [counts]: how many servers it has, where they are not on the screen
  * themselves. [time] words a moment (epoch milliseconds).

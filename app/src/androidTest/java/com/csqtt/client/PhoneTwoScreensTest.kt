@@ -29,7 +29,7 @@ import org.junit.runner.RunWith
 /**
  * Card p3-phone-2 on the device (the operator's points of 2026-12-15): «Ссылки на звонки» as three tabs over the one list, kept
  * through a recreate (APP-PLAN §4.2 rule 11); the one line under the calls fields; a panel on the server alone and the
- * password's copy icon in «Подробнее».
+ * password's copy icon in «Доступ к панели».
  */
 @RunWith(AndroidJUnit4::class)
 class PhoneTwoScreensTest {
@@ -193,10 +193,12 @@ class PhoneTwoScreensTest {
                 compose.onNodeWithText("Сервер").performClick()
                 compose.waitUntil(10_000) { shown("Проверить сервер") }
                 compose.onNodeWithText("Проверить сервер").performScrollTo().performClick()
-                compose.waitUntil(15_000) { shown("sanity-csqtt-loc1.service", substring = true) }
-                compose.onNodeWithText("Подробнее").performScrollTo().performClick()
-                compose.waitUntil(10_000) { shown("Доступ к панели") }
-                assertTrue(shown(LOCAL))
+                compose.waitUntil(15_000) { shown("CSQTT 2.6.0") }
+                assertFalse("no button to a panel that cannot open from here", shown("Панель"))
+                compose.onNode(hasContentDescription("Ещё действия")).performScrollTo().performClick()
+                compose.waitUntil(5_000) { shown("Доступ к панели") }
+                compose.onNodeWithText("Доступ к панели").performClick()
+                compose.waitUntil(10_000) { shown(LOCAL) }
                 assertTrue(shown("https://127.0.0.1:46002/secret-path-0000/"))
                 assertTrue(shown("Копировать адрес"))
                 assertFalse("no outside link that cannot open", shown("Открыть панель"))

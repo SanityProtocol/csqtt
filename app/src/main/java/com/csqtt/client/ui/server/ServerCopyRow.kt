@@ -71,6 +71,17 @@ internal object CreateCopies {
         locked -= vps
     }
 
+    /** The form goes on for VPS [to], which its copy fills anew. */
+    fun move(from: Int, to: Int) {
+        clear(to)
+        taken[from]?.let {
+            taken[to] = it
+            unfilled += to
+        }
+        locked[from]?.let { locked[to] = it }
+        clear(from)
+    }
+
     fun clear(vps: Int) {
         taken -= vps
         locked -= vps

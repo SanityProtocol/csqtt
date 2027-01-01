@@ -9,6 +9,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.IntrinsicSize
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxHeight
@@ -19,6 +20,9 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
@@ -41,6 +45,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.Role
@@ -88,7 +93,10 @@ import com.csqtt.client.checkHelp
 import com.csqtt.client.checkRows
 import com.csqtt.client.list
 import com.csqtt.client.hides
+import com.csqtt.client.sectionsInSight
+import com.csqtt.client.serverTabAll
 import com.csqtt.client.serverTabVps
+import com.csqtt.client.vpsKnown
 import com.csqtt.client.ui.components.Btn
 import com.csqtt.client.ui.components.Sheet
 import com.csqtt.client.ui.components.BtnKind
@@ -145,6 +153,13 @@ internal fun ServerTab() {
     val form by deploy.form.collectAsStateWithLifecycle()
     val connectionVps by store.connectionVps.collectAsStateWithLifecycle(initialValue = null)
     val profiles by store.serverProfiles.collectAsStateWithLifecycle(initialValue = emptyList())
+    val session by deploy.wide.collectAsStateWithLifecycle()
+    val stored by store.allServers.collectAsStateWithLifecycle(initialValue = null)
+    val all = serverTabAll(entries.orEmpty(), session, stored == true)
+    if (ready && all && form == null) {
+        AllServers(entries.orEmpty(), states, profiles)
+        return
+    }
 
     Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()), horizontalAlignment = Alignment.CenterHorizontally) {
         Column(
@@ -156,21 +171,17 @@ internal fun ServerTab() {
                 modifier = Modifier.padding(start = 4.dp, top = 2.dp).semantics { heading() },
             )
             // nothing is drawn from half of what is known: a VPS with a question would read as never checked
-            val list = entries?.takeIf { ready } ?: return@Column
-            val current = serverTabVps(list, states, picked, connectionVps)
+            val list = entries?.takeIf { ready && stored != null } ?: return@Column
+            val current = serverTabVps(list, states, form?.toIntOrNull() ?: picked, connectionVps)
             // the VPS the tab shows stays the one shown: a check that ends on another does not move the screen
-            LaunchedEffect(current?.index) { if (current != null && picked != current.index) deploy.picked.value = current.index }
+            LaunchedEffect(current?.index) { if (current != null && !all && picked != current.index) deploy.picked.value = current.index }
             when {
                 form == DeployOwner.NEW_VPS -> AccessForm(null, canLeave = true)
                 current == null -> EmptyCard { deploy.showForm(DeployOwner.NEW_VPS) }
                 else -> {
                     val state = states[current.index] ?: VpsState.Unchecked
                     // the VPS whose list is looked at: its questions need no notification meanwhile
-                    val seen = current.index.takeIf { form == null }
-                    LifecycleResumeEffect(seen) {
-                        deploy.onScreen.value = seen
-                        onPauseOrDispose { if (deploy.onScreen.value == seen) deploy.onScreen.value = null }
-                    }
+                    LookedAt(if (form == null) setOf(current.index) else emptySet())
                     VpsHead(current, state)
                     when {
                         form == current.index.toString() -> AccessForm(current, canLeave = state !is VpsState.Unchecked)
@@ -182,8 +193,116 @@ internal fun ServerTab() {
     }
 }
 
+/** Says which VPS the user is looking at while the app is in front. */
 @Composable
-private fun VpsBody(entry: VpsEntry, state: VpsState, profiles: List<ServerProfile>) {
+private fun LookedAt(vps: Set<Int>) {
+    val deploy = LocalOwners.current.deploy
+    LifecycleResumeEffect(vps) {
+        deploy.onScreen.value = vps
+        onPauseOrDispose { if (deploy.onScreen.value == vps) deploy.onScreen.value = emptySet() }
+    }
+}
+
+/**
+ * «Все серверы» (the operator, 2027-01-01): every VPS one under another, each under its name with when it was checked and its
+ * own ⋮, its servers as on its own screen. Looked at, it starts nothing: a VPS not checked yet offers «Проверить».
+ */
+@Composable
+private fun AllServers(list: List<VpsEntry>, states: Map<Int, VpsState>, profiles: List<ServerProfile>) {
+    val deploy = LocalOwners.current.deploy
+    val nav = LocalNav.current
+    val scroll = rememberLazyListState()
+    var placing by rememberSaveable { mutableStateOf(false) }
+    val head = with(LocalDensity.current) { 48.dp.roundToPx() }
+    val inSight by remember(head) {
+        derivedStateOf {
+            val shown = scroll.layoutInfo
+            sectionsInSight(
+                shown.visibleItemsInfo.mapNotNull { item -> (item.key as? Int)?.let { Triple(it, item.offset, item.size) } },
+                shown.viewportStartOffset, shown.viewportEndOffset, head,
+            )
+        }
+    }
+    LookedAt(inSight)
+    // a run has a card of its own, at its VPS's head: it is brought into sight (a read-back goes on in the card it was asked in)
+    val active by deploy.active.collectAsStateWithLifecycle()
+    LaunchedEffect(active) {
+        val at = list.indexOfFirst { it.index == active }
+        val work = (active?.let { deploy.states.value[it] } as? VpsState.Running)?.run?.request?.work
+        if (at >= 0 && work != Work.Connect && work != Work.SwgConnect && active !in inSight) scroll.animateScrollToItem(OVER_SECTIONS + at)
+    }
+    if (placing) VpsPickSheet(list, selected = null, onDismiss = { placing = false }, onAdd = { placing = false; deploy.showForm(DeployOwner.NEW_VPS) }) { vps ->
+        placing = false
+        nav.open(Routes.runConfirm(vps, Routes.CONFIRM_CREATE))
+    }
+    val wide = Modifier.widthIn(max = 720.dp).fillMaxWidth().padding(horizontal = 16.dp)
+    LazyColumn(
+        Modifier.fillMaxSize(), scroll, contentPadding = PaddingValues(bottom = 16.dp), verticalArrangement = Arrangement.spacedBy(10.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+    ) {
+        item("title") {
+            Text(
+                stringResource(R.string.tab_server), style = Type.title, color = Csq.colors.text,
+                modifier = wide.padding(start = 4.dp, top = 2.dp).semantics { heading() },
+            )
+        }
+        item("all") {
+            HeadBox(
+                Icons.list, stringResource(R.string.server_all), stringResource(R.string.server_all_count, list.size),
+                stringResource(R.string.server_all_description), wide,
+            ) { nav.open(Routes.vpsList()) }
+        }
+        items(list, key = { it.index }) { entry ->
+            val state = states[entry.index] ?: VpsState.Unchecked
+            Column(wide, verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                SectionHead(entry, state)
+                when (state) {
+                    VpsState.Unchecked -> Btn(stringResource(R.string.server_all_check), { deploy.check(entry.index) }, Modifier.fillMaxWidth())
+                    is VpsState.Failed -> CheckFailed(entry.index, state.progress)
+                    else -> VpsBody(entry, state, profiles, alone = false)
+                }
+            }
+        }
+        item("create") {
+            Btn(stringResource(R.string.server_create), { placing = true }, wide, kind = BtnKind.Tonal, icon = Icons.plus)
+        }
+    }
+}
+
+/** What stands over the first VPS of «Все серверы»: the tab's title, and the way to the list of them. */
+private const val OVER_SECTIONS = 2
+
+/** A VPS in «Все серверы»: its name, when it was checked or why that is not known, and its ⋮. */
+@Composable
+private fun SectionHead(entry: VpsEntry, state: VpsState) {
+    var menu by rememberSaveable { mutableStateOf(false) }
+    Row(
+        Modifier.fillMaxWidth().defaultMinSize(minHeight = 48.dp).padding(start = 4.dp, top = 6.dp), verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        Column(Modifier.weight(1f)) {
+            Text(entry.title, style = Type.cardTitle, color = Csq.colors.text, modifier = Modifier.semantics { heading() })
+            Text(vpsKnown(state, counts = false, ::clockText), style = Type.sub, color = if (state is VpsState.Failed) Csq.colors.danger else Csq.colors.muted)
+        }
+        Box {
+            IconBtn(Icons.more, stringResource(R.string.server_all_actions, entry.title), { menu = true })
+            VpsMenu(entry, state, menu) { menu = false }
+        }
+    }
+}
+
+/** A check of VPS [index] that failed, in «Все серверы»: why, and what to do; its steps are on the VPS's own screen. */
+@Composable
+private fun CheckFailed(index: Int, progress: CheckProgress) {
+    val deploy = LocalOwners.current.deploy
+    checkHelp(progress)?.let { Text(it, style = Type.sub, color = Csq.colors.text, modifier = Modifier.padding(horizontal = 4.dp)) }
+    Btn(stringResource(R.string.server_check_again), { deploy.check(index) }, Modifier.fillMaxWidth())
+    if (checkAsksForAccess(progress)) Btn(stringResource(R.string.server_edit_access), { deploy.showForm(index.toString()) }, Modifier.fillMaxWidth())
+}
+
+/** [alone]: the VPS has the screen to itself, not one of «Все серверы», where a question waits to be opened and «Создать новый» is once, for all. */
+@Composable
+private fun VpsBody(entry: VpsEntry, state: VpsState, profiles: List<ServerProfile>, alone: Boolean = true) {
     val deploy = LocalOwners.current.deploy
     val nav = LocalNav.current
     when (state) {
@@ -193,7 +312,7 @@ private fun VpsBody(entry: VpsEntry, state: VpsState, profiles: List<ServerProfi
         is VpsState.Failed -> CheckCard(entry.index, state.progress, sinceMs = null, tookMs = state.tookMs)
         is VpsState.KeyChanged -> {
             // D1: the question opens by itself where it arose, and stays one tap away until it is answered
-            LaunchedEffect(state) { if (nav.stack.none { it.route == Routes.HOST_KEY }) nav.open(Routes.hostKey(entry.index)) }
+            LaunchedEffect(state) { if (alone && nav.stack.none { it.route == Routes.HOST_KEY }) nav.open(Routes.hostKey(entry.index)) }
             NoteCard(
                 Icons.warning, Csq.colors.warn, stringResource(R.string.server_key_changed_title),
                 stringResource(R.string.server_key_card_text),
@@ -206,7 +325,7 @@ private fun VpsBody(entry: VpsEntry, state: VpsState, profiles: List<ServerProfi
         is VpsState.Checked -> {
             val said = rememberSaidOnce(entry.index)
             said?.let { SaidLine(it) }
-            Found(entry, state.box, profiles, said = said)
+            Found(entry, state.box, profiles, said = said, alone = alone)
         }
         is VpsState.Running -> {
             // a read-back is drawn in its server's card, over the list it was started from (§0 item 26, change 1); any
@@ -217,7 +336,7 @@ private fun VpsBody(entry: VpsEntry, state: VpsState, profiles: List<ServerProfi
             if (state.run.request.work == Work.Connect && box != null && box.entries.any { it.installation.name == target } ||
                 state.run.request.work == Work.SwgConnect && box?.swg?.servers?.any { it.iface == target } == true
             ) {
-                Found(entry, box!!, profiles, reading = state.run)
+                Found(entry, box!!, profiles, reading = state.run, alone = alone)
             } else {
                 RunCard(entry.index, state.run)
             }
@@ -225,7 +344,7 @@ private fun VpsBody(entry: VpsEntry, state: VpsState, profiles: List<ServerProfi
         // a run's result stays until it is put away, over the list as the server is now
         is VpsState.Ended -> {
             ResultCard(entry, state)
-            state.box?.let { Found(entry, it, profiles) }
+            state.box?.let { Found(entry, it, profiles, alone = alone) }
         }
     }
 }
@@ -258,21 +377,7 @@ private fun VpsHead(entry: VpsEntry, state: VpsState) {
     val line = vpsLine(entry, state, counts = false, ::clockText)
     val description = stringResource(R.string.server_vps_description, entry.title)
     Row(Modifier.fillMaxWidth().height(IntrinsicSize.Min), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-        Row(
-            Modifier.weight(1f).defaultMinSize(minHeight = 56.dp).clip(Shape.context).background(colors.surface)
-                .border(1.dp, colors.line, Shape.context)
-                .clickable(role = Role.Button, onClickLabel = description) { nav.open(Routes.vpsList()) }
-                .padding(start = 14.dp, top = 10.dp, end = 10.dp, bottom = 10.dp),
-            horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Icon(Icons.cloud, contentDescription = null, modifier = Modifier.size(22.dp), tint = colors.muted)
-            Column(Modifier.weight(1f)) {
-                Text(entry.title, style = Type.bodyStrong, color = colors.text, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                // the line wraps: what is known of the VPS is not cut at a narrow screen's edge
-                Text(line, style = Type.sub, color = colors.muted)
-            }
-            Icon(Icons.chevrons, contentDescription = null, modifier = Modifier.size(18.dp), tint = colors.muted)
-        }
+        HeadBox(Icons.cloud, entry.title, line, description, Modifier.weight(1f)) { nav.open(Routes.vpsList()) }
         Box(Modifier.fillMaxHeight()) {
             Box(
                 Modifier.width(52.dp).fillMaxHeight().clip(Shape.context).background(colors.raised)
@@ -281,6 +386,25 @@ private fun VpsHead(entry: VpsEntry, state: VpsState) {
             ) { Icon(Icons.more, contentDescription = stringResource(R.string.server_vps_actions), modifier = Modifier.size(22.dp), tint = colors.text) }
             VpsMenu(entry, state, menu) { menu = false }
         }
+    }
+}
+
+/** What the tab shows, by name, and the way to another: a tap opens the list. */
+@Composable
+private fun HeadBox(icon: ImageVector, title: String, line: String, description: String, modifier: Modifier, onClick: () -> Unit) {
+    val colors = Csq.colors
+    Row(
+        modifier.defaultMinSize(minHeight = 56.dp).clip(Shape.context).background(colors.surface).border(1.dp, colors.line, Shape.context)
+            .clickable(role = Role.Button, onClickLabel = description, onClick = onClick)
+            .padding(start = 14.dp, top = 10.dp, end = 10.dp, bottom = 10.dp),
+        horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Icon(icon, contentDescription = null, modifier = Modifier.size(22.dp), tint = colors.muted)
+        Column(Modifier.weight(1f)) {
+            Text(title, style = Type.bodyStrong, color = colors.text)
+            Text(line, style = Type.sub, color = colors.muted)
+        }
+        Icon(Icons.chevrons, contentDescription = null, modifier = Modifier.size(18.dp), tint = colors.muted)
     }
 }
 
@@ -368,10 +492,17 @@ internal fun DeployOwner.showForm(target: String?) {
     form.value = target
 }
 
-/** «Сервер» on VPS [vps]: whatever form stood is left. */
+/** «Сервер» on VPS [vps] alone: whatever form stood is left. */
 internal fun DeployOwner.show(vps: Int) {
     showForm(null)
     picked.value = vps
+    wide.value = false
+}
+
+/** «Сервер» on every VPS. */
+internal fun DeployOwner.showAll() {
+    showForm(null)
+    wide.value = true
 }
 
 /** The memory-only half of the access form of [target] (a record's index, or [DeployOwner.NEW_VPS]): its secrets. */
@@ -488,7 +619,8 @@ private fun AccessForm(entry: VpsEntry?, canLeave: Boolean) {
                         storing = false
                         owners.messages.show(context.getString(R.string.server_no_slot))
                     } else {
-                        deploy.show(index)
+                        // one of «Все серверы» is checked where it was: its form was opened from there
+                        if (entry == null) deploy.show(index) else deploy.showForm(null)
                         deploy.check(index)
                     }
                 }
@@ -638,7 +770,7 @@ private fun SaidLine(good: GoodEnd) {
  * by the phone's state for it (§0 item 26, change 1); [reading]: a read-back under way, drawn in its server's card.
  */
 @Composable
-private fun Found(entry: VpsEntry, box: ServerBox, profiles: List<ServerProfile>, reading: RunProgress? = null, said: GoodEnd? = null) {
+private fun Found(entry: VpsEntry, box: ServerBox, profiles: List<ServerProfile>, reading: RunProgress? = null, said: GoodEnd? = null, alone: Boolean = true) {
     val nav = LocalNav.current
     val owners = LocalOwners.current
     val store = LocalStore.current
@@ -720,6 +852,7 @@ private fun Found(entry: VpsEntry, box: ServerBox, profiles: List<ServerProfile>
             onHide = if (view.entry.installation.hides) ({ TunnelManager.scope.launch { store.hideLeftovers(entry.index) { it + view.key } } }) else null,
         )
     }
+    if (!alone) return
     if (box.canCreate) {
         Btn(
             stringResource(R.string.server_create), { nav.open(Routes.runConfirm(entry.index, Routes.CONFIRM_CREATE)) }, Modifier.fillMaxWidth(),

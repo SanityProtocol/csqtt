@@ -604,8 +604,11 @@ internal class DeployOwner(
     /** The VPS a run goes on, or null: one run in the app at a time (D32). */
     val active: StateFlow<Int?> = running.asStateFlow()
 
-    /** The VPS whose list the user is looking at, or null (the tab says so): its questions need no notification. */
-    val onScreen = MutableStateFlow<Int?>(null)
+    /** «Все серверы» ([wide]) or one VPS, as this session last chose; null: as the phone keeps it (SettingsStore.allServers). */
+    val wide = MutableStateFlow<Boolean?>(null)
+
+    /** The VPS whose lists the user is looking at (the tab says so): their questions need no notification. */
+    val onScreen = MutableStateFlow<Set<Int>>(emptySet())
 
     private val read = MutableStateFlow<JournalView?>(null)
 
@@ -703,7 +706,7 @@ internal class DeployOwner(
     private val seen = HashSet<Int>()
 
     init {
-        scope.launch { onScreen.collect { vps -> if (vps != null) synchronized(lock) { if (see(vps)) ask() } } }
+        scope.launch { onScreen.collect { looked -> synchronized(lock) { if (looked.count(::see) > 0) ask() } } }
     }
 
     /** Follows the store's VPS records: what is kept for a record that is gone goes, and the questions take the names. */
@@ -849,7 +852,7 @@ internal class DeployOwner(
         if (index !in records) return
         shown.update { it + (index to state) }
         // a check or a run that ends while its VPS is on the screen raises nothing anywhere else (§0 item 26, change 3)
-        if (onScreen.value == index) see(index)
+        if (index in onScreen.value) see(index)
         ask()
     }
 
