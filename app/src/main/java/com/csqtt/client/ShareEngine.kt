@@ -183,6 +183,9 @@ internal class ShareEngine(private val world: ShareWorld) {
     /** A computer was taken out and could not be put back. */
     private var cableIsLost = false
 
+    /** This phone lets no computer be taken out. */
+    private val cableIsFast = MutableStateFlow(false)
+
     /** A computer at the cable goes past the VPN, while no hotspot is on. */
     private val astray = combine(world.cable, world.way, world.vpn, world.hotspotOn) { cable, way, vpn, on ->
         cable != null && way == ShareWay.Other && vpn && on != true
@@ -257,13 +260,14 @@ internal class ShareEngine(private val world: ShareWorld) {
      * A hotspot the user switches on while our network stands goes out through it, and is shared from its start. Not always:
      * where the phone asks for a mobile network of its own for hotspots, that one's answer may come first ([ShareWorld.way]
      * tells). A living helper starts such a hotspot anew; without one it is not shared, and the next «on» is another try. Nor is one
-     * that joined what the phone shares already, past the VPN: started anew it would join it again.
+     * that joined what the phone shares already, past the VPN, and cannot be taken out: started anew it would join it again.
      */
     private suspend fun onByHand() {
         // one that is in our network already was there as the last sharing ended
         if (world.network.value && isOn() && (living() != null || world.way.value == ShareWay.Ours)) offForGood(world.hotspotOn)
-        combine(world.runAsked, world.network, world.hotspotOn, world.way, combine(world.helper, world.others, ::Pair)) { asked, stands, on, way, (hands, others) ->
-            asked && stands && on == true && (way == ShareWay.Ours || hands?.alive?.value == true && !others)
+        val free = combine(world.others, world.cable, cableIsFast) { others, cable, fast -> !others || cable != null && !fast }
+        combine(world.runAsked, world.network, world.hotspotOn, world.way, combine(world.helper, free, ::Pair)) { asked, stands, on, way, (hands, free) ->
+            asked && stands && on == true && (way == ShareWay.Ours || hands?.alive?.value == true && free)
         }.first { it }
         wish.compareAndSet(Wish.Off, Wish.TakeIn)
     }
@@ -401,10 +405,10 @@ internal class ShareEngine(private val world: ShareWorld) {
             if (hands == null) awaitCancellation()
             var tries = 0
             suspend fun takeIn() = withContext(NonCancellable) {
-                val name = cableOut(hands) ?: return@withContext false
-                putBack(hands, name)
+                val name = cableOut(hands)
+                if (name != null) putBack(hands, name)
                 sayLost()
-                true
+                name != null
             }
             while (true) {
                 val strays = firstOf({ astray.first { it } }, { if (tries == 0 && !cableStuck.value) awaitCancellation(); delay(CABLE_CALM_MS); false })
@@ -437,9 +441,17 @@ internal class ShareEngine(private val world: ShareWorld) {
 
     /** The cable's name, if it was there and the phone took it out. */
     private suspend fun cableOut(hands: ShareHands): String? {
-        val name = world.cable.value?.takeIf { hands.cable(it, false) } ?: return null
-        withTimeoutOrNull(WORD_MS) { world.cable.first { it == null } }
-        return name
+        val name = world.cable.value ?: return null
+        val done = hands.cable(name, false)
+        // no answer: the helper died on it, and may have done it all the same
+        val died = !done && withTimeoutOrNull(DEATH_MS) { hands.alive.first { !it } } != null
+        if (!done && !died) {
+            cableIsFast.value = true
+            return null
+        }
+        val stays = withTimeoutOrNull(WORD_MS) { world.cable.map { it == null }.first { it } } == null
+        if (died && !stays) cableIsLost = true
+        return name.takeIf { done }
     }
 
     private suspend fun putBack(hands: ShareHands, name: String) {
@@ -772,6 +784,8 @@ internal class ShareEngine(private val world: ShareWorld) {
         private const val CABLE_CALM_MS = 60_000L
         /** Android's word of what it shares comes this much later at most, to an app that is not in front. */
         private const val WORD_MS = 2_000L
+        /** Its death is told this much later at most than its silence. */
+        private const val DEATH_MS = 300L
     }
 }
 

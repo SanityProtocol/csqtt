@@ -3,6 +3,7 @@ package com.csqtt.client
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.advanceTimeBy
@@ -40,6 +41,7 @@ class ShareEngineTest {
         /** Where a computer goes that is put in again; null: into our network if it stands. */
         var cableWay: ShareWay? = null
         var onBack: () -> Unit = {}
+        var onOut: () -> Unit = {}
         /** The helper is gone before its answer, and the phone did it all the same. */
         var diesOnIt = false
         /** Android 13 finds a computer no other way once the network it was in is gone. */
@@ -186,7 +188,7 @@ class ShareEngineTest {
             assertEquals("rndis0", name)
             if (!alive.value || !phone.takesCables) return false
             phone.done += if (shared) "cable in" else "cable out"
-            if (shared) phone.onBack()
+            if (shared) phone.onBack() else phone.onOut()
             if (!alive.value && !phone.diesOnIt) return false
             phone.say { phone.usb(shared) }
             if (!alive.value) return false
@@ -1243,6 +1245,16 @@ class ShareEngineTest {
             assertEquals("rndis0", phone.cable.value)
             assertEquals(0, phone.lost)
         }
+        // it dies at «out», which the phone did
+        first { _, phone ->
+            phone.onOut = { phone.next.die() }
+            phone.diesOnIt = true
+            phone.word = 400
+            phone.helper.value = phone.next
+            advanceTimeBy(10_000)
+            assertEquals(null, phone.cable.value)
+            assertEquals(1, phone.lost)
+        }
     }
 
     /** A hotspot beside a computer that goes past the VPN would go out where the computer does: that one is taken in first. */
@@ -1358,6 +1370,31 @@ class ShareEngineTest {
         assertEquals(emptyList<String>(), phone.done)
         assertEquals(true, phone.hotspotOn.value)
         assertEquals(ShareState.Off(), engine.state.value)
+    }
+
+    /** Switched on before the computer was taken in, it joined that one past the VPN: where a computer can be taken out, both are brought in. */
+    @Test
+    fun aHotspotByHandBesideAComputerNotYetTakenIn() = rules { engine, phone ->
+        phone.speaks = true
+        phone.runAsked.value = true
+        phone.usb(true)
+        phone.byHand(true)
+        phone.goes(ShareWay.Other)
+        phone.helper.value = phone.next
+        phone.next.hotspot.value = HotspotView(true, 0, ShareWay.Other)
+        advanceTimeBy(5_000)
+        assertFalse(engine.isWanted)
+        // off and on again, faster than the computer is taken in
+        phone.hotspotOn.value = false
+        phone.next.hotspot.value = HotspotView()
+        phone.strays = ShareWay.Other
+        phone.network.first { it }
+        phone.byHand(true)
+        phone.strays = null
+        advanceTimeBy(20_000)
+        assertTrue("${engine.state.value}", engine.state.value is ShareState.On)
+        assertEquals(ShareWay.Ours, phone.way.value)
+        assertTrue(phone.carried)
     }
 
     /** What is shared already, past the VPN, says nothing of the phone. */

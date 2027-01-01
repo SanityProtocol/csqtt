@@ -305,7 +305,8 @@ object ShareHelper {
                 app = null
                 // the network stands until the hotspot is off, with nobody reading it: no guest goes past the VPN meanwhile
                 orphaned = shared != null
-                if (orphaned && (on || sent)) attempt("hotspot off") { tetheringOff() }
+                // one this process started goes off too where another helper made the network: that is gone with csqtt
+                if (sent || orphaned && on) attempt("hotspot off") { tetheringOff() }
                 // else after the hotspot: a phone may end this process at the cable's switch
                 if (!orphaned) cablesOff()
                 // a hotspot that never came on says no «off»
@@ -436,7 +437,11 @@ object ShareHelper {
         }
 
         override fun stop() = asked("stop") {
-            synchronized(this) { stopped = true }
+            synchronized(this) {
+                stopped = true
+                // the user switched it off before csqtt: no «off» comes any more
+                if (!on && !sent) bandBack()
+            }
             tetheringOff()
         }
 
