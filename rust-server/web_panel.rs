@@ -8155,7 +8155,7 @@ const GROUP_ADMIN_HTML: &str = concat!(
         function askUnbind(index) {
             const client = activeClient, bound = client.bound_devices[index];
             document.getElementById('batchConfirmTitle').textContent = 'Отвязать устройство?';
-            document.getElementById('batchConfirmMessage').textContent = `Устройство ${bound.device.slice(0, 8)} отключится и 10 минут не сможет подключиться с этим ключом. За это время подключите новое устройство или выключите VPN на старом: иначе старое снова займёт место.`;
+            document.getElementById('batchConfirmMessage').textContent = `Устройство ${bound.device.slice(0, 8)} отключится и 10 минут не сможет подключиться с этим ключом. За это время подключите новое устройство или выключите VPN на старом: иначе старое снова займёт место. Если вы сами подключены с этого устройства, ваш VPN отключится.`;
             const btn = document.getElementById('batchConfirmSubmitBtn');
             btn.textContent = 'Отвязать';
             btn.className = 'btn btn-danger';
@@ -8168,7 +8168,8 @@ const GROUP_ADMIN_HTML: &str = concat!(
                 const r = await fetch('/' + encodeURIComponent(adminUuid) + '/api' + '/clients/' + encodeURIComponent(client.password) + '/unbind', {
                     method: 'POST',
                     headers: { 'content-type': 'application/json' },
-                    body: JSON.stringify({ device: bound.device, bound_at: bound.bound_at })
+                    body: JSON.stringify({ device: bound.device, bound_at: bound.bound_at }),
+                    signal: typeof AbortSignal !== 'undefined' && AbortSignal.timeout ? AbortSignal.timeout(8000) : undefined
                 });
                 // the old call, which unbinds nothing, answers ok too: only this word says it was done
                 const done = r.ok ? (await r.json()).unbound : undefined;
@@ -8177,7 +8178,11 @@ const GROUP_ADMIN_HTML: &str = concat!(
                 client.bound_devices = client.bound_devices.filter(b => b !== bound);
                 if (activeClient === client) renderBound(); // what is typed in the dialog stays
                 await loadData();
-            } catch (e) { showToast('Ошибка сети', true); }
+            } catch (e) {
+                // the VPN this page is open through may have been this device's: its answer never comes
+                showToast('Сервер не ответил. Обновите страницу и проверьте, осталось ли устройство.', true);
+                if (activeClient === client) document.getElementById('editClientModal').close();
+            }
         }
 
         function askUnbindAll() {
@@ -13072,16 +13077,25 @@ const PANEL_HTML: &str = concat!(
         function askUnbind(index) {
             const client = activeClient, bound = client.bound_devices[index];
             showConfirm('Отвязать устройство?',
-                `Устройство ${bound.device.slice(0, 8)} отключится и 10 минут не сможет подключиться с этим ключом. За это время подключите новое устройство или выключите VPN на старом: иначе старое снова займёт место.`,
+                `Устройство ${bound.device.slice(0, 8)} отключится и 10 минут не сможет подключиться с этим ключом. За это время подключите новое устройство или выключите VPN на старом: иначе старое снова займёт место. Если вы сами подключены с этого устройства, ваш VPN отключится.`,
                 'Отвязать', 'btn-danger', () => unbindDevice(client, bound));
         }
 
         async function unbindDevice(client, bound) {
-            const r = await api("/api/clients/" + encodeURIComponent(client.password) + "/unbind", {
-                method: "POST", body: JSON.stringify({ device: bound.device, bound_at: bound.bound_at })
-            });
-            // the old call, which unbinds nothing, answers 200 too: only this word says it was done
-            const done = r.ok ? (await r.json().catch(() => ({}))).unbound : undefined;
+            let done;
+            try {
+                const r = await api("/api/clients/" + encodeURIComponent(client.password) + "/unbind", {
+                    method: "POST", body: JSON.stringify({ device: bound.device, bound_at: bound.bound_at })
+                });
+                // the old call, which unbinds nothing, answers 200 too: only this word says it was done
+                done = r.ok ? (await r.json()).unbound : undefined;
+            } catch (e) {
+                // the VPN this page is open through may have been this device's: its answer never comes
+                showToast('Сервер не ответил. Обновите страницу и проверьте, осталось ли устройство.', 'error');
+                if (activeClient === client) document.getElementById('editDlg').close();
+                loadClients().catch(() => {});
+                return;
+            }
             if (done === undefined) { showToast('Не удалось отвязать', 'error'); return; }
             showToast(done ? 'Устройство отвязано' : 'Это устройство уже отвязано');
             client.bound_devices = client.bound_devices.filter(b => b !== bound);
@@ -16986,7 +17000,9 @@ pub(crate) mod tests {
         for page in [PANEL_HTML, GROUP_ADMIN_HTML] {
             let unbind = body(page, "unbindDevice");
             assert!(unbind.contains("JSON.stringify({ device: bound.device, bound_at: bound.bound_at })") && unbind.contains(".unbound"));
-            assert!(body(page, "askUnbind").contains("10 минут не сможет подключиться"));
+            let asks = body(page, "askUnbind");
+            assert!(asks.contains("10 минут не сможет подключиться") && asks.contains("ваш VPN отключится"));
+            assert!(unbind.contains("Сервер не ответил.") && unbind.contains("').close()"));
             // card p3-unbind-all: the number said is the server's, the page's list may be older
             let all = body(page, "unbindAll");
             assert!(all.contains("JSON.stringify({ all: true })") && all.contains(".unbound") && all.contains("${done}"));
