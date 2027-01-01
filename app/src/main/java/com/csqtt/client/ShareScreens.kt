@@ -45,6 +45,16 @@ internal fun cableLook(cable: Boolean, stands: Boolean, way: ShareWay, vpn: Bool
     else -> CableLook.Coming
 }
 
+/**
+ * How long a computer at the cable has to be past the VPN before that is said, and no longer so before it is taken back. At once where
+ * the phone says how it ended; while it changes its network the computer goes nowhere for a moment, and that is no end of it.
+ */
+internal fun cableWordAfter(past: Boolean, look: CableLook): Long = when {
+    past -> 1_000L
+    look == CableLook.Coming || look == CableLook.Past -> 3_000L
+    else -> 0L
+}
+
 /** What is said, once, of a change: a short message or a question. */
 internal enum class ShareWord {
     Shared, ByHand, ByHandAlone, Idle, HotspotOff, NeedsWifi, SetUp, NotStarted, Stopped, NotAllowed,

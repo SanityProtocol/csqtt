@@ -148,6 +148,8 @@ internal fun ShareAskDialog(topic: String, close: () -> Unit) {
     val state by ShareManager.state.collectAsStateWithLifecycle()
     val cable by ShareNews.cable.collectAsStateWithLifecycle(initialValue = true)
     val cableLook by ShareManager.cableLook.collectAsStateWithLifecycle(initialValue = CableLook.Off)
+    val hotspotIsOff by ShareManager.hotspotIsOff.collectAsStateWithLifecycle(initialValue = false)
+    val canStart by ShareManager.canStart.collectAsStateWithLifecycle(initialValue = false)
     val cableText by produceState(R.string.share_cable_again, topic) { if (topic == ShareAsk.CABLE) value = ShareNews.cableText() }
     // the question goes once what it asks about is over: the hotspot was switched on, or off, in the phone's settings
     val over = when (topic) {
@@ -156,10 +158,12 @@ internal fun ShareAskDialog(topic: String, close: () -> Unit) {
         ShareAsk.PAST -> state !is ShareState.Lost
         ShareAsk.CABLE -> !cable
         ShareAsk.CABLE_LOST -> cableLook != CableLook.Off
+        ShareAsk.WIFI -> canStart
         else -> false
     }
     LaunchedEffect(over) { if (over) close() }
-    if (over) return
+    // the hotspot is off, and only its lasting is waited for: nothing is left to ask
+    if (over || hotspotIsOff && (topic == ShareAsk.LEFT || topic == ShareAsk.PAST)) return
     ShareAskBody(
         if (topic == ShareAsk.ALONE && (state as? ShareState.ByHand)?.strayed == true) ShareAsk.STRAYED else topic,
         dismiss = {

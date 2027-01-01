@@ -56,6 +56,14 @@ class ShareScreensTest {
         assertEquals(CableLook.Past, look(way = ShareWay.Other, stuck = true))
     }
 
+    /** «Выключите «USB-модем»» stood for 3 s, counted anew at each return to csqtt, after it was off (the operator, 2027-01-01). */
+    @Test
+    fun aMessageOfTheCableGoesAtOnceAsItIsOver() {
+        for (look in listOf(CableLook.Off, CableLook.Vpn, CableLook.Plain)) assertEquals("$look", 0L, cableWordAfter(past = false, look))
+        for (look in listOf(CableLook.Coming, CableLook.Past)) assertEquals("the phone changes its network: $look", 3_000L, cableWordAfter(past = false, look))
+        for (look in CableLook.entries) assertEquals("$look", 1_000L, cableWordAfter(past = true, look))
+    }
+
     private fun said(vararg states: ShareState, trial: Boolean = false) = ShareTeller().let { teller -> states.map { teller.next(it, trial) } }
 
     @Test

@@ -73,6 +73,8 @@ class ShareStartTest {
         ask("getCableLook") { assertEquals(CableLook.Off, ShareManager.cableLook.first()) }
         ask("getCablePast") { assertFalse(ShareManager.cablePast.first()) }
         ask("cableOn") { assertFalse(ShareManager.cableOn()) }
+        ask("getHotspotIsOff") { assertFalse(ShareManager.hotspotIsOff.first()) }
+        ask("getCanStart") { assertFalse(ShareManager.canStart.first()) }
         ask("othersAreShared") { ShareManager.othersAreShared(emptyList()) }
         ask("goesPast") { ShareManager.goesPast(true, ShareState.Off(), vpn = true, enabled = true, paired = true) }
         ask("vpnEnds") { ShareManager.vpnEnds() }

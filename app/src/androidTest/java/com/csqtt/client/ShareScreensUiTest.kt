@@ -359,6 +359,30 @@ class ShareScreensUiTest {
         }
     }
 
+    /** The hotspot is off by the phone's word: the question goes at once, not after the 10 s the engine counts, and stands again if it was only saved anew. */
+    @Test
+    fun theQuestionOfALeftHotspotGoesAsItIsOff() {
+        @Suppress("UNCHECKED_CAST")
+        val hotspot = ShareManager::class.java.getDeclaredField("hotspotOn").apply { isAccessible = true }.get(ShareManager) as MutableStateFlow<Boolean?>
+        val text = "Осталось выключить точку доступа в настройках телефона: сам CSQTT сейчас этого не может. Подключённые к ней устройства уже без интернета."
+        try {
+            ActivityScenario.launch(MainActivity::class.java).use {
+                compose.waitUntil(10_000) { iconIsThere() }
+                hotspot.value = true
+                comes(ShareState.Off(ShareEnd.VpnOff, left = true))
+                wait(text)
+                hotspot.value = false
+                compose.waitUntil(2_000) { !shown(text) }
+                hotspot.value = true
+                compose.waitUntil(2_000) { shown(text) }
+                comes(ShareState.Off(ShareEnd.VpnOff))
+                gone(text)
+            }
+        } finally {
+            hotspot.value = null
+        }
+    }
+
     /** One that goes past the VPN is said once, and no more as it is over. */
     @Test
     fun aHotspotPastTheVpnIsANotificationWhileTheAppIsAway() = runBlocking {

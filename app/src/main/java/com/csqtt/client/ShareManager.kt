@@ -163,6 +163,15 @@ internal object ShareManager {
             .distinctUntilChanged()
     }
 
+    /** By the phone's own word, before the engine counts it: it goes on again by itself as its name or password is saved. */
+    val hotspotIsOff: Flow<Boolean> by lazy { if (supported) hotspotOn.map { it == false }.distinctUntilChanged() else flowOf(false) }
+
+    /** What a start needs is there: the phone is in a Wi-Fi network, or the helper lives. */
+    val canStart: Flow<Boolean> by lazy {
+        if (!supported) flowOf(false)
+        else combine(helper, phoneNetworks) { hands, _ -> hands?.alive?.value == true || onWifi() }.distinctUntilChanged()
+    }
+
     /** The phone's «USB-модем», by the helper. False: the user has to switch it on. */
     suspend fun cableOn(): Boolean {
         if (!supported) return false

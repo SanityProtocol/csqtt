@@ -16,6 +16,8 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.transformLatest
 
 /**
@@ -120,13 +122,13 @@ internal object ShareNews {
         }
     }
 
-    /** As [outside], of the computer at the cable. */
+    /** As [outside], of the computer at the cable; it ends at once as the cable is no longer shared ([cableWordAfter]). */
     @OptIn(ExperimentalCoroutinesApi::class)
     val cable: Flow<Boolean> by lazy {
-        ShareManager.cablePast.transformLatest {
-            delay(if (it) OUTSIDE_LASTS_MS else PAST_LASTS_MS)
-            emit(it)
-        }
+        combine(ShareManager.cablePast, ShareManager.cableLook, ::Pair).transformLatest { (past, look) ->
+            delay(cableWordAfter(past, look))
+            emit(past)
+        }.distinctUntilChanged()
     }
 
     fun changed(context: Context, state: ShareState, trial: Boolean) {
