@@ -2043,6 +2043,23 @@ pub async fn unbind_device(app: &Arc<App>, password: &str, device: u128, bound_a
     true
 }
 
+/// Card p3-unbind-all: [unbind_device] for every device the key has bound at this moment, in one write. Returns how many.
+pub async fn unbind_all(app: &Arc<App>, password: &str) -> usize {
+    let devices = {
+        let mut db = app.db.write().await;
+        let devices = db.unbind_all(password, now());
+        if devices.is_empty() {
+            return 0;
+        }
+        app.db_persistence.submit(db.clone());
+        devices
+    };
+    for device in &devices {
+        cut_unbound_device(app, password, *device);
+    }
+    devices.len()
+}
+
 pub fn drop_all_sessions(app: &Arc<App>) {
     let ids = app
         .sessions

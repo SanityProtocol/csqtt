@@ -672,15 +672,23 @@ fn bound_info(db: &model::Database, entry: &PasswordEntry) -> Option<Vec<BoundIn
 
 /// Card p3-controls-server: the body of «unbind»: none — the old call, which only ends the key's sessions; one exact binding — that
 /// device is unbound, cut and refused for a while. `Ok(Some(done))`: false when the key has no such binding (any more).
-async fn unbind_asked(state: &WebState, password: &str, body: &[u8]) -> Result<Option<bool>, &'static str> {
+/// Card p3-unbind-all: exactly `{"all": true}` — every device the key has bound now; `done` is how many. Anything else with «all» in it
+/// is an error, so that no mistake in a body unbinds them all.
+async fn unbind_asked(state: &WebState, password: &str, body: &[u8]) -> Result<Option<serde_json::Value>, &'static str> {
     // a body that names neither (`{}`, say) was answered as none before the card, and still is
     let value = serde_json::from_slice::<serde_json::Value>(body).unwrap_or_default();
+    if value.get("all").is_some() {
+        if value != serde_json::json!({ "all": true }) {
+            return Err("all must be true and stand alone");
+        }
+        return Ok(Some(crate::protocol::unbind_all(&state.app, password).await.into()));
+    }
     if value.get("device").is_none() && value.get("bound_at").is_none() {
         return Ok(None);
     }
     let asked = serde_json::from_value::<BoundInfo>(value).map_err(|_| "device and bound_at are required")?;
     let device = device_from_hex(&asked.device).ok_or("device must be 32 hex digits")?;
-    Ok(Some(crate::protocol::unbind_device(&state.app, password, device, asked.bound_at).await))
+    Ok(Some(crate::protocol::unbind_device(&state.app, password, device, asked.bound_at).await.into()))
 }
 
 /// Whether this server's links carry keys our app alone reads (card p3-swg-server §4): the way of calls, the server's VK
@@ -7739,7 +7747,7 @@ const GROUP_ADMIN_HTML: &str = concat!(
             <span class="hint" id="editDaysHint">0 — бессрочно · до 365</span>
         </div>
         <div id="editBound" class="bound" style="display: none;">
-            <span class="sec" id="editBoundTitle"></span>
+            <div class="sec"><span id="editBoundTitle"></span><button type="button" class="btn btn-sm" id="editUnbindAll" onclick="askUnbindAll()" hidden>Отвязать все</button></div>
             <div class="cells" id="editBoundList"></div>
             <span class="hint">Переустановленное приложение считается новым устройством.</span>
         </div>
@@ -8136,6 +8144,7 @@ const GROUP_ADMIN_HTML: &str = concat!(
             if (!bound) return;
             const day = (seconds) => new Date(seconds * 1000).toLocaleDateString('ru-RU', { day: 'numeric', month: 'long' });
             document.getElementById('editBoundTitle').textContent = `Привязанные устройства · ${bound.length} из ${activeClient.device_limit}`;
+            document.getElementById('editUnbindAll').hidden = bound.length < 2;
             document.getElementById('editBoundList').innerHTML = bound.length ? bound.map((b, i) => `
                 <div class="cell">${ic('phone')}
                     <span class="grow"><span class="t">Устройство ${esc(b.device.slice(0, 8))}</span><span class="s">привязано ${day(b.bound_at)} · подключалось ${day(b.last_at)}</span></span>
@@ -8169,6 +8178,39 @@ const GROUP_ADMIN_HTML: &str = concat!(
                 if (activeClient === client) renderBound(); // what is typed in the dialog stays
                 await loadData();
             } catch (e) { showToast('Ошибка сети', true); }
+        }
+
+        function askUnbindAll() {
+            const client = activeClient;
+            document.getElementById('batchConfirmTitle').textContent = 'Отвязать все устройства?';
+            document.getElementById('batchConfirmMessage').textContent = `Все привязанные устройства (${client.bound_devices.length}) отключатся и 10 минут не смогут подключиться с этим ключом. За это время подключите новые устройства или выключите VPN на старых: иначе старые снова займут места. Если вы сами подключены через этот ключ, ваш VPN отключится.`;
+            const btn = document.getElementById('batchConfirmSubmitBtn');
+            btn.textContent = 'Отвязать все';
+            btn.className = 'btn btn-danger';
+            btn.onclick = () => { document.getElementById('batchConfirmDlg').close(); unbindAll(client); };
+            document.getElementById('batchConfirmDlg').showModal();
+        }
+
+        async function unbindAll(client) {
+            try {
+                const r = await fetch('/' + encodeURIComponent(adminUuid) + '/api' + '/clients/' + encodeURIComponent(client.password) + '/unbind', {
+                    method: 'POST',
+                    headers: { 'content-type': 'application/json' },
+                    body: JSON.stringify({ all: true }),
+                    signal: typeof AbortSignal !== 'undefined' && AbortSignal.timeout ? AbortSignal.timeout(8000) : undefined
+                });
+                // how many went is the server's word: the list here may be older
+                const done = r.ok ? (await r.json()).unbound : undefined;
+                if (done === undefined) { showToast('Не удалось отвязать', true); return; }
+                showToast(done ? `Отвязано устройств: ${done}` : 'Все устройства уже отвязаны');
+                client.bound_devices = [];
+                if (activeClient === client) renderBound(); // what is typed in the dialog stays
+                await loadData();
+            } catch (e) {
+                // the VPN this page is open through may have been one of them: its answer never comes, and the list here is old
+                showToast('Сервер не ответил. Обновите страницу и проверьте, остались ли устройства.', true);
+                if (activeClient === client) document.getElementById('editClientModal').close();
+            }
         }
 
         async function executeDeleteClient() {
@@ -9388,7 +9430,7 @@ const PANEL_HTML: &str = concat!(
             <span class="hint" id="edit_bind_hint"></span>
         </div>
         <div id="edit_bound" class="bound" style="display: none;">
-            <span class="sec" id="edit_bound_title"></span>
+            <div class="sec"><span id="edit_bound_title"></span><button type="button" class="btn btn-sm" id="edit_unbind_all" onclick="askUnbindAll()" hidden>Отвязать все</button></div>
             <div class="cells" id="edit_bound_list"></div>
             <span class="hint">Переустановленное приложение считается новым устройством.</span>
         </div>
@@ -10122,7 +10164,7 @@ const PANEL_HTML: &str = concat!(
                 </div>
                 <div class="api-card-body">
                     <p style="font-size: 12px; color: var(--text-muted);">
-                        Сбрасывает эпоху пароля и активные сессии клиента, позволяя подключиться заново. С телом <code>{ "device": "…", "bound_at": … }</code> (из <code>bound_devices</code> ключа, пока для него включена привязка к устройству) отвязывает одно устройство: оно отключается и 10 минут не принимается. Ответ: <code>{ "ok": true, "unbound": true }</code>.
+                        Сбрасывает эпоху пароля и активные сессии клиента, позволяя подключиться заново. С телом <code>{ "device": "…", "bound_at": … }</code> (из <code>bound_devices</code> ключа, пока для него включена привязка к устройству) отвязывает одно устройство: оно отключается и 10 минут не принимается. Ответ: <code>{ "ok": true, "unbound": true }</code>. С телом <code>{ "all": true }</code> отвязывает так же все устройства, привязанные к ключу в этот момент; <code>unbound</code> в ответе — сколько их было.
                     </p>
                 </div>
             </div>
@@ -13019,6 +13061,7 @@ const PANEL_HTML: &str = concat!(
             document.getElementById('edit_bound').style.display = bound ? '' : 'none';
             if (!bound) return;
             document.getElementById('edit_bound_title').textContent = `Привязанные устройства · ${bound.length} из ${activeClient.device_limit}`;
+            document.getElementById('edit_unbind_all').hidden = bound.length < 2;
             document.getElementById('edit_bound_list').innerHTML = bound.length ? bound.map((b, i) => `
                 <div class="cell">${ic('phone')}
                     <span class="grow"><span class="t">Устройство ${esc(b.device.slice(0, 8))}</span><span class="s">привязано ${dayMonth(b.bound_at)} · подключалось ${iceDaysAgo(b.last_at)}</span></span>
@@ -13042,6 +13085,35 @@ const PANEL_HTML: &str = concat!(
             if (done === undefined) { showToast('Не удалось отвязать', 'error'); return; }
             showToast(done ? 'Устройство отвязано' : 'Это устройство уже отвязано');
             client.bound_devices = client.bound_devices.filter(b => b !== bound);
+            if (activeClient === client) renderBound(); // what is typed in the dialog stays
+            loadClients();
+        }
+
+        function askUnbindAll() {
+            const client = activeClient;
+            showConfirm('Отвязать все устройства?',
+                `Все привязанные устройства (${client.bound_devices.length}) отключатся и 10 минут не смогут подключиться с этим ключом. За это время подключите новые устройства или выключите VPN на старых: иначе старые снова займут места. Если вы сами подключены через этот ключ, ваш VPN отключится.`,
+                'Отвязать все', 'btn-danger', () => unbindAll(client));
+        }
+
+        async function unbindAll(client) {
+            let done;
+            try {
+                const r = await api("/api/clients/" + encodeURIComponent(client.password) + "/unbind", {
+                    method: "POST", body: JSON.stringify({ all: true })
+                });
+                // how many went is the server's word: the list here may be older
+                done = r.ok ? (await r.json()).unbound : undefined;
+            } catch (e) {
+                // the VPN this page is open through may have been one of them: its answer never comes, and the list here is old
+                showToast('Сервер не ответил. Обновите страницу и проверьте, остались ли устройства.', 'error');
+                if (activeClient === client) document.getElementById('editDlg').close();
+                loadClients().catch(() => {});
+                return;
+            }
+            if (done === undefined) { showToast('Не удалось отвязать', 'error'); return; }
+            showToast(done ? `Отвязано устройств: ${done}` : 'Все устройства уже отвязаны');
+            client.bound_devices = [];
             if (activeClient === client) renderBound(); // what is typed in the dialog stays
             loadClients();
         }
@@ -16617,6 +16689,7 @@ pub(crate) mod tests {
                 "applyHubVkTokenDirect",
                 "applyHubWorkersDirect",
                 "askUnbind",
+                "askUnbindAll",
                 "autoSaveHubVkHashes",
                 "changeUpdateInterval",
                 "checkRestore",
@@ -16733,6 +16806,7 @@ pub(crate) mod tests {
                 "applyHubVkTokenDirect",
                 "applyHubWorkersDirect",
                 "askUnbind",
+                "askUnbindAll",
                 "autoSaveHubVkHashes",
                 "clearHubSearch",
                 "copyClientSubLink",
@@ -16913,6 +16987,14 @@ pub(crate) mod tests {
             let unbind = body(page, "unbindDevice");
             assert!(unbind.contains("JSON.stringify({ device: bound.device, bound_at: bound.bound_at })") && unbind.contains(".unbound"));
             assert!(body(page, "askUnbind").contains("10 минут не сможет подключиться"));
+            // card p3-unbind-all: the number said is the server's, the page's list may be older
+            let all = body(page, "unbindAll");
+            assert!(all.contains("JSON.stringify({ all: true })") && all.contains(".unbound") && all.contains("${done}"));
+            // one of them may carry this very page: said before, and a lost answer leaves no old list to press again
+            assert!(all.contains("Сервер не ответил.") && all.contains("').close()"));
+            let asks = body(page, "askUnbindAll");
+            assert!(asks.contains("10 минут не смогут подключиться") && asks.contains("ваш VPN отключится"));
+            assert!(body(page, "renderBound").contains(".hidden = bound.length < 2;"));
         }
         // the server gives the client settings in an order of its own: a comparison of texts would take them for edited, and save
         // the old ones over what an import has just brought
@@ -17439,6 +17521,123 @@ pub(crate) mod tests {
         // the store holds the rule's last mark, not its first (the save waits for the writer)
         assert!(!crate::model::load_database(&app.config_dir).unwrap().routing_rules[&id].forced);
         let _ = std::fs::remove_dir_all(&app.config_dir);
+    }
+
+    /// Card p3-unbind-all: «Отвязать все», by the owner and by a group's admin: every device of the key goes in one write, is cut and
+    /// refused for ten minutes, and nothing but the exact word means it.
+    #[tokio::test]
+    async fn every_device_of_a_key_is_unbound_at_once() {
+        use crate::protocol::{DeviceKey, Session};
+        use axum::extract::{Path, State};
+        use axum::http::StatusCode;
+        const KEY: &str = "alice-password-1";
+        const OTHER: &str = "carol-password-1";
+        for by_admin in [false, true] {
+            let app = router_app("");
+            let ask = async |password: &str, sent: &str| {
+                let (state, sent) = (State(super::WebState { app: app.clone() }), sent.to_owned().into());
+                let response = if by_admin {
+                    super::group_admin_client_unbind(state, Path(("group-admin".to_owned(), password.to_owned())), sent).await
+                } else {
+                    super::client_unbind(state, Path(password.to_owned()), sent).await
+                };
+                let status = response.status();
+                let body = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
+                (status, serde_json::from_slice::<serde_json::Value>(&body).unwrap_or_default()["unbound"].clone())
+            };
+            {
+                let mut db = app.db.write().await;
+                db.bind_devices = true;
+                db.device_limit = Some(3);
+                for (password, group) in [(KEY, "g1"), (OTHER, "")] {
+                    db.passwords.insert(password.into(), crate::model::PasswordEntry { group_id: group.into(), ..Default::default() });
+                    for device in [0xa, 0xb, 0xc] {
+                        assert!(db.bind_device(password, device, true, 1_000 + device as i64));
+                    }
+                }
+                crate::model::save_database(&app.config_dir, &db).unwrap();
+            }
+            // each bound device is on, and one of them with the other key as well
+            let come = || {
+                for (id, password, device) in [(1, KEY, 0xa), (2, KEY, 0xb), (3, KEY, 0xc), (4, OTHER, 0xa)] {
+                    let address = std::net::SocketAddr::from(([198, 51, 100, 1], 10_000 + id as u16));
+                    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+                    app.sessions.insert(id, Session::new(id, address, password, DeviceKey::Id(device), 1, "salt", false, stop, 0));
+                }
+            };
+            let on = || {
+                let mut ids: Vec<u64> = app.sessions.iter().map(|session| session.id).collect();
+                ids.sort();
+                ids
+            };
+            let bound = async |password: &str| app.db.read().await.passwords[password].bound.len();
+
+            come();
+            let named = "0000000000000000000000000000000a";
+            for wrong in [
+                r#"{"all": false}"#.to_owned(),
+                r#"{"all": null}"#.to_owned(),
+                r#"{"all": 1}"#.to_owned(),
+                r#"{"all": "true"}"#.to_owned(),
+                format!(r#"{{"all": true, "device": "{named}", "bound_at": 1010}}"#),
+                format!(r#"{{"all": false, "device": "{named}", "bound_at": 1010}}"#),
+                r#"{"all": true, "bound_at": 1010}"#.to_owned(),
+                r#"{"all": true, "password": "carol-password-1"}"#.to_owned(),
+            ] {
+                assert_eq!(ask(KEY, &wrong).await.0, StatusCode::BAD_REQUEST, "{wrong}");
+                assert_eq!((on(), bound(KEY).await), (vec![1, 2, 3, 4], 3), "{wrong}");
+            }
+            // what names nothing is the old call: the sessions end, no device is unbound
+            for old in ["", "{}", r#"{"All": true}"#, r#"{"all": true"#, "all", r#""all""#, r#"["all"]"#, "true"] {
+                come();
+                assert_eq!(ask(KEY, old).await, (StatusCode::OK, serde_json::Value::Null), "{old}");
+                assert_eq!((on(), bound(KEY).await), (vec![4], 3), "{old}");
+            }
+
+            come();
+            if by_admin {
+                assert_eq!(ask(OTHER, r#"{"all": true}"#).await.0, StatusCode::FORBIDDEN, "not a key of their group");
+                let state = State(super::WebState { app: app.clone() });
+                let stranger = Path(("no-such-admin".to_owned(), KEY.to_owned()));
+                // no such admin: the connection is broken off, whatever its status line says
+                let answer = super::group_admin_client_unbind(state, stranger, r#"{"all": true}"#.into()).await;
+                assert!(answer.headers().contains_key(super::STEALTH_ABORT_HEADER));
+                assert_eq!((on(), bound(KEY).await, bound(OTHER).await), (vec![1, 2, 3, 4], 3, 3));
+            }
+            // one bound since the page was read goes too, and is counted
+            app.db.write().await.passwords.get_mut(KEY).unwrap().device_limit = Some(4);
+            assert!(app.db.write().await.bind_device(KEY, 0xd, true, 2_000));
+            let before = crate::model::now();
+            assert_eq!(ask(KEY, r#"{"all": true}"#).await, (StatusCode::OK, 4.into()));
+            let after = crate::model::now();
+            assert_eq!((on(), bound(KEY).await, bound(OTHER).await), (vec![4], 0, 3), "another key's devices stay");
+            {
+                let db = app.db.read().await;
+                for device in [0xa, 0xb, 0xc, 0xd] {
+                    assert!(db.turns_away(KEY, Some(device), true, before + 599).is_some(), "{device:x} rests");
+                    assert!(db.turns_away(KEY, Some(device), true, after + 600).is_none(), "{device:x} may come back");
+                }
+                assert!(db.turns_away(KEY, Some(0xe), true, after).is_none(), "a new device takes a place meanwhile");
+                assert!(db.turns_away(OTHER, Some(0xa), true, after).is_none());
+            }
+            // in the store by itself
+            let mut stored = usize::MAX;
+            for _ in 0..100 {
+                stored = crate::model::load_database(&app.config_dir).unwrap().passwords[KEY].bound.len();
+                if stored == 0 {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+            assert_eq!(stored, 0);
+
+            // a second press: nobody, and a wait that runs does not start again
+            let rests = app.db.read().await.unbound_at.clone();
+            assert_eq!(ask(KEY, r#"{"all": true}"#).await, (StatusCode::OK, 0.into()));
+            assert_eq!(app.db.read().await.unbound_at, rests);
+            assert_eq!(ask("no-such-key", r#"{"all": true}"#).await.0 == StatusCode::OK, !by_admin, "as for one device");
+            let _ = std::fs::remove_dir_all(&app.config_dir);
+        }
     }
 
     /// An App as `main` makes one, its store in a fresh directory: the panel's path `secret`, the owner's link page at

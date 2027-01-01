@@ -254,7 +254,7 @@ dialog p { font-size: 14px; line-height: 20px; color: var(--muted); }
 .note.calm > .s { flex: 1 1 0; }
 .note.bad { background: var(--danger-soft); }
 .note.bad > .ic, .s.err { color: var(--danger); }
-.note[hidden], .input-group[hidden], .s[hidden] { display: none; }
+.note[hidden], .input-group[hidden], .s[hidden], .btn[hidden] { display: none; }
 #restoreTitle:focus { outline: none; }
 .restore-body { display: flex; flex-direction: column; gap: 14px; }
 .copy-btns { display: flex; gap: 6px; align-items: center; flex: none; }

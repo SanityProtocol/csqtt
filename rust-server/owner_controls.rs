@@ -197,9 +197,24 @@ impl Database {
         if entry.bound.len() == before {
             return false;
         }
-        self.unbound_at.retain(|_, at| (0..UNBOUND_REST_SECS).contains(&(now - *at)));
-        self.unbound_at.insert((key.to_owned(), device), now);
+        self.rest_unbound(key, &[device], now);
         true
+    }
+
+    /// Card p3-unbind-all: takes every binding the key has now away, each device refused as [Self::unbind_device] refuses one. Returns
+    /// the devices; none: nothing changed. The caller ends their sessions.
+    pub fn unbind_all(&mut self, key: &str, now: i64) -> Vec<u128> {
+        let Some(entry) = self.passwords.get_mut(key) else {
+            return Vec::new();
+        };
+        let devices: Vec<u128> = entry.bound.drain(..).map(|bound| bound.device).collect();
+        self.rest_unbound(key, &devices, now);
+        devices
+    }
+
+    fn rest_unbound(&mut self, key: &str, devices: &[u128], now: i64) {
+        self.unbound_at.retain(|_, at| (0..UNBOUND_REST_SECS).contains(&(now - *at)));
+        self.unbound_at.extend(devices.iter().map(|device| ((key.to_owned(), *device), now)));
     }
 
     /// «Bind to device» of the server: going off forgets the bindings of the keys that follow it. Returns whether anything changed.
