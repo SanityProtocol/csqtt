@@ -14096,10 +14096,13 @@ const PANEL_HTML: &str = concat!(
             toggle.checked = on;
             toggle.disabled = false; // until the settings are read it could not name who would be cut off
             // the last 7 days: a key whose app was updated since is still among them
-            iceLine(id + 'Icon', id + 'Line', n ? 'alert' : 'check', !n ? 'Старых приложений нет'
+            iceLine(id + 'Icon', id + 'Line', n ? 'alert' : 'check', !n ? noOldApps(which)
                 : on ? `${n} ${plural(n, 'ключ приходил', 'ключа приходили', 'ключей приходили')} старым приложением`
                 : `${n} ${plural(n, 'ключ подключался', 'ключа подключались', 'ключей подключались')} старым приложением`);
         }
+        // some keys have their own binding: the list is only of those the server's switch decides, and says so
+        const ownBindings = (which) => which === 'bind' && (ownerSwitches.bind.own_groups || ownerSwitches.bind.own_keys);
+        const noOldApps = (which) => ownBindings(which) ? 'Среди ключей, которых это касается, старых приложений нет' : 'Старых приложений нет';
         const ownerSwitchRows = (which) => ownerSwitches[which].keys.map((key) => ({
             name: key.name || 'Клиент', at: key.at, icon: 'user', reason: 'Старое приложение', fix: 'Старое приложение. Нужно обновить.'
         }));
@@ -14108,7 +14111,7 @@ const PANEL_HTML: &str = concat!(
             document.getElementById('iceLockDlgTitle').textContent = on ? 'Кто приходил старым приложением' : 'Кто не сможет подключиться';
             document.getElementById('iceLockDlgBody').innerHTML = '<div class="cells">' + (rows.length
                 ? '<div class="cell-title">Ключи за последние 7 дней</div>' + rows.map((row) => iceRowCell(row, true)).join('')
-                : `<div class="cell dense">${ic('check')}<span class="grow"><span class="t">Старых приложений нет</span><span class="s">За последние 7 дней все ключи подключались новым приложением.</span></span></div>`)
+                : `<div class="cell dense">${ic('check')}<span class="grow"><span class="t">${noOldApps(which)}</span><span class="s">За последние 7 дней ${ownBindings(which) ? 'эти' : 'все'} ключи подключались новым приложением.</span></span></div>`)
                 + `</div><span class="hint">${OWNER_SWITCHES[which].note}${said ? ' ' + said : ''}</span>`;
             document.getElementById('iceLockDlg').showModal();
         }
@@ -14132,7 +14135,7 @@ const PANEL_HTML: &str = concat!(
                 toggle.checked = true;
                 const { own_groups, own_keys } = ownerSwitches.bind;
                 showConfirm('Выключить привязку?', (own_groups || own_keys
-                    ? 'Сервер забудет привязки всех ключей, у которых нет своей настройки: они заработают на любых устройствах.'
+                    ? 'Сервер забудет привязки ключей, для которых своя настройка не задана ни у ключа, ни у его группы: они заработают на любых устройствах.'
                     : 'Сервер забудет все привязки: ключи заработают на любых устройствах.') + ' Если включить её снова, места займут те, кто подключится первым.',
                     'Выключить', 'btn-danger', () => saveOwnerSwitch(which, false));
                 return;
