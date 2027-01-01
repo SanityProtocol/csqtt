@@ -149,7 +149,11 @@ internal object ShareManager {
     /** The computer at the cable, for the sheet's row. */
     val cableLook: Flow<CableLook> by lazy {
         if (!supported) flowOf(CableLook.Off)
-        else combine(combine(cable, network, ::Pair), way, phone.vpn, engine.cableStuck) { (cable, ours), way, vpn, stuck -> cableLook(cable != null, ours != null, way, vpn, stuck) }.distinctUntilChanged()
+        else combine(
+            combine(cable, network, hears) { cable, ours, hears -> Triple(cable != null, ours != null, hears) },
+            // a hotspot that is on beside it, past the VPN too, leaves no way to take it in
+            way, combine(phone.vpn, TunnelManager.vpnReady, ::Pair), engine.cableStuck.combine(hotspotOn) { stuck, on -> stuck || on == true },
+        ) { (cable, stands, hears), way, (vpn, ready), stuck -> cableLook(cable, stands, way, vpn, ready, stuck, hears) }.distinctUntilChanged()
     }
 
     /** It goes past the VPN and csqtt cannot help it; a hotspot that does so beside it is told of instead. */
@@ -162,8 +166,11 @@ internal object ShareManager {
     /** The phone's «USB-модем», by the helper. False: the user has to switch it on. */
     suspend fun cableOn(): Boolean {
         if (!supported) return false
-        helper.value?.takeIf { it.alive.value }?.cableOn() ?: return false
-        // the phone may end the helper at the switch, and its answer with it: what counts is that the cable is shared
+        // Android says yes to a phone with no computer at it too
+        val usb = app.registerReceiver(null, IntentFilter(USB_STATE))
+        if (usb?.getBooleanExtra("connected", false) == false) return false
+        // null: the phone may end the helper at the switch, and its answer with it. What counts is that the cable is shared
+        if (helper.value?.takeIf { it.alive.value }?.let { it.cableOn() != false } != true) return false
         return withTimeoutOrNull(CABLE_ON_MS) { cable.first { it != null } } != null
     }
 
@@ -295,6 +302,8 @@ internal object ShareManager {
         SharePairing.end(app)
         engine.off()
         engine.state.first { it is ShareState.Off || it is ShareState.Lost }
+        // a computer in our network is given the phone's own internet first, which takes the helper's hand
+        if (cable.value != null && way.value == ShareWay.Ours) withTimeoutOrNull(CABLE_ON_MS) { combine(network, cable) { ours, cable -> ours == null && cable != null }.first { it } }
         // a start on its way ends first; a helper that comes later is sent away as it arrives
         starts.withLock { helper.value?.forget() }
     }
@@ -467,8 +476,9 @@ internal object ShareManager {
                     val on = wifiIsShared(shared)
                     hotspotOn.value = on
                     others.value = othersAreShared(shared)
+                    val before = cable.value
                     cable.value = cableOf(shared)
-                    if (cable.value == null) ShareNews.cableGone()
+                    if (cable.value == null) ShareNews.cableGone() else if (before == null) ShareNews.cableBack(app)
                     // here and not where it is shown: the screen may be away as it goes
                     if (!on) ShareNews.hotspotGone()
                 }
@@ -810,7 +820,8 @@ internal object ShareManager {
 
         override fun cableTaken() {
             say("cable", "Компьютер по кабелю направлен в VPN")
-            ShareNews.cableTaken()
+            // the network is there from the run's start, and the VPN may be long in coming
+            scope.launch { if (withTimeoutOrNull(CABLE_NEWS_MS) { TunnelManager.vpnReady.first { it } } != null && way.value == ShareWay.Ours) ShareNews.cableTaken() }
         }
 
         override fun cableLost() {
@@ -970,6 +981,8 @@ internal object ShareManager {
     private val OTHER_SHARES = listOf("usb", "rndis", "ncm", "bt-pan", "eth", "avf_tap")
     private const val START_MS = 25_000L
     private const val CABLE_ON_MS = 5_000L
+    private const val CABLE_NEWS_MS = 60_000L
+    private const val USB_STATE = "android.hardware.usb.action.USB_STATE"
     private const val NETWORK_MS = 10_000L
     private const val ORDER_MS = 1_000L
     private const val LOOK_MS = 100L

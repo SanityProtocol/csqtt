@@ -5,12 +5,14 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.produceState
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.repeatOnLifecycle
+import com.csqtt.client.CableLook
 import com.csqtt.client.R
 import com.csqtt.client.ShareManager
 import com.csqtt.client.ShareNews
@@ -31,7 +33,9 @@ import com.csqtt.client.ui.shell.LocalStore
 import com.csqtt.client.ui.shell.Routes
 import com.csqtt.client.ui.shell.Tab
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 
 /** The questions of «Раздать VPN», by the route's argument. */
@@ -111,8 +115,10 @@ internal fun ShareWords() {
                 launch { ShareNews.word.collect { word -> if (word != null && ShareNews.take(context, word)) say(word) } }
                 // a computer at the cable that csqtt cannot take in: asked once for each
                 launch {
-                    ShareNews.cable.collect { past ->
+                    ShareNews.cable.collectLatest { past ->
                         if (past && !ShareNews.cableSaid) {
+                            // another question that is open is answered first
+                            snapshotFlow { nav.stack.none { it.route == Routes.SHARE_ASK } }.first { it }
                             ShareNews.cableSaid = true
                             nav.open(Routes.shareAsk(ShareAsk.CABLE))
                         }
@@ -140,7 +146,8 @@ internal fun ShareAskDialog(topic: String, close: () -> Unit) {
     val nav = LocalNav.current
     val context = LocalContext.current
     val state by ShareManager.state.collectAsStateWithLifecycle()
-    val cable by ShareManager.cablePast.collectAsStateWithLifecycle(initialValue = true)
+    val cable by ShareNews.cable.collectAsStateWithLifecycle(initialValue = true)
+    val cableLook by ShareManager.cableLook.collectAsStateWithLifecycle(initialValue = CableLook.Off)
     val cableText by produceState(R.string.share_cable_again, topic) { if (topic == ShareAsk.CABLE) value = ShareNews.cableText() }
     // the question goes once what it asks about is over: the hotspot was switched on, or off, in the phone's settings
     val over = when (topic) {
@@ -148,6 +155,7 @@ internal fun ShareAskDialog(topic: String, close: () -> Unit) {
         ShareAsk.LEFT -> (state as? ShareState.Off)?.left != true
         ShareAsk.PAST -> state !is ShareState.Lost
         ShareAsk.CABLE -> !cable
+        ShareAsk.CABLE_LOST -> cableLook != CableLook.Off
         else -> false
     }
     LaunchedEffect(over) { if (over) close() }

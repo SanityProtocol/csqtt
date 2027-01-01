@@ -42,10 +42,14 @@ class ShareScreensTest {
     /** The rows of the plan's table. */
     @Test
     fun whereAComputerAtTheCableGoes() {
-        fun look(cable: Boolean = true, stands: Boolean = true, way: ShareWay = ShareWay.Ours, vpn: Boolean = true, stuck: Boolean = false) = cableLook(cable, stands, way, vpn, stuck)
+        fun look(cable: Boolean = true, stands: Boolean = true, way: ShareWay = ShareWay.Ours, vpn: Boolean = true, ready: Boolean = true, stuck: Boolean = false, hears: Boolean = true) =
+            cableLook(cable, stands, way, vpn, ready, stuck, hears)
         assertEquals(CableLook.Off, look(cable = false, way = ShareWay.Other, stuck = true))
         assertEquals(CableLook.Plain, look(vpn = false, way = ShareWay.Other, stuck = true))
         assertEquals(CableLook.Vpn, look())
+        assertEquals("the VPN is not connected yet", CableLook.Coming, look(ready = false))
+        assertEquals("the phone does not say where: it is never taken in", CableLook.Past, look(stands = false, way = ShareWay.None, hears = false))
+        assertEquals(CableLook.Plain, look(stands = false, way = ShareWay.None, vpn = false, hears = false))
         assertEquals("one on its way out of the VPN is not said to be in it", CableLook.Coming, look(stands = false))
         assertEquals(CableLook.Coming, look(way = ShareWay.Other))
         assertEquals(CableLook.Coming, look(way = ShareWay.None, stuck = true))

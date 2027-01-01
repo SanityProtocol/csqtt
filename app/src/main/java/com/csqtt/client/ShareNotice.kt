@@ -63,9 +63,15 @@ internal object ShareNews {
         if (MainActivity.isForeground) waiting.value = ShareWord.CableTaken
     }
 
+    /** It has the phone's internet or ours again. */
+    fun cableBack(context: Context) {
+        waiting.compareAndSet(ShareWord.CableLost, null)
+        cancel(context, CABLE_ID)
+    }
+
     fun cableLost(context: Context) {
         waiting.value = ShareWord.CableLost
-        if (!MainActivity.isForeground) runCatching { post(context, NOTICE_ID, R.string.share_cable_lost, R.string.share_cable_lost_text) }
+        if (!MainActivity.isForeground) runCatching { post(context, CABLE_ID, R.string.share_cable_lost, R.string.share_cable_lost_text) }
     }
 
     fun hotspotGone() {
@@ -74,7 +80,7 @@ internal object ShareNews {
     }
 
     /** A hotspot that goes past the VPN is said while csqtt is not in front too, once for each; what is said goes as it is over. */
-    suspend fun watch(context: Context, past: Flow<Boolean>) = watch(context, past, PAST_ID) {
+    suspend fun watch(context: Context, past: Flow<Boolean>) = watch(context, past, PAST_ID, over = {}) {
         if (!pastSaid) {
             pastSaid = true
             val text = if (ShareManager.helpsAgain()) R.string.share_strayed_text else R.string.share_notice_past
@@ -83,7 +89,7 @@ internal object ShareNews {
     }
 
     /** The same of a computer at the cable. */
-    suspend fun watchCable(context: Context, past: Flow<Boolean>) = watch(context, past, CABLE_ID) {
+    suspend fun watchCable(context: Context, past: Flow<Boolean>) = watch(context, past, CABLE_ID, over = { cableNoticed = false }) {
         if (!cableNoticed) {
             cableNoticed = true
             if (!MainActivity.isForeground) runCatching { post(context, CABLE_ID, R.string.share_cable_past, cableText()) }
@@ -92,12 +98,17 @@ internal object ShareNews {
 
     suspend fun cableText() = if (ShareManager.helpsAgain()) R.string.share_cable_again else R.string.share_cable_off
 
+    /** While the phone changes its network it goes nowhere for a moment: that is no end of it. */
     @OptIn(ExperimentalCoroutinesApi::class)
-    private suspend fun watch(context: Context, past: Flow<Boolean>, id: Int, say: suspend () -> Unit) {
+    private suspend fun watch(context: Context, past: Flow<Boolean>, id: Int, over: () -> Unit, say: suspend () -> Unit) {
         past.transformLatest {
-            if (it) delay(PAST_LASTS_MS)
+            delay(PAST_LASTS_MS)
             emit(it)
-        }.collect { if (it) say() else context.getSystemService(NotificationManager::class.java)?.cancel(id) }
+        }.collect {
+            if (it) return@collect say()
+            over()
+            cancel(context, id)
+        }
     }
 
     /** Android's word of a hotspot that goes off comes a moment after the sharing's end. */
@@ -113,7 +124,7 @@ internal object ShareNews {
     @OptIn(ExperimentalCoroutinesApi::class)
     val cable: Flow<Boolean> by lazy {
         ShareManager.cablePast.transformLatest {
-            if (it) delay(OUTSIDE_LASTS_MS)
+            delay(if (it) OUTSIDE_LASTS_MS else PAST_LASTS_MS)
             emit(it)
         }
     }
@@ -132,7 +143,7 @@ internal object ShareNews {
     /** True for the one who says it. */
     fun take(context: Context, word: ShareWord): Boolean {
         if (!waiting.compareAndSet(word, null)) return false
-        cancel(context)
+        cancel(context, if (word == ShareWord.CableLost) CABLE_ID else NOTICE_ID)
         return true
     }
 
@@ -177,8 +188,8 @@ internal object ShareNews {
         context.getSystemService(NotificationManager::class.java)?.notify(id, notice)
     }
 
-    private fun cancel(context: Context) {
-        context.getSystemService(NotificationManager::class.java)?.cancel(NOTICE_ID)
+    private fun cancel(context: Context, id: Int = NOTICE_ID) {
+        context.getSystemService(NotificationManager::class.java)?.cancel(id)
     }
 
     /** «раздача: 2 устройства» of the tunnel's notification; null: nothing is shared. */

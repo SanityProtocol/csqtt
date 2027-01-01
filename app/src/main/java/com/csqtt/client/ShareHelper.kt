@@ -109,6 +109,10 @@ object ShareHelper {
         /** What is shared by a cable, as Android's types of it; a phone may have two: the older form and the newer. */
         private var cables = emptySet<Int>()
         private var way: Network? = null
+        /** What is shared goes out through our network, whichever helper made it. */
+        private var ours = false
+        /** csqtt's own word switches the hotspot off: the sharing is over. */
+        private var stopped = false
         /** To end once the hotspot is off. */
         private var leaving = false
         /** The hotspot's settings before we set 2.4 GHz. */
@@ -163,7 +167,11 @@ object ShareHelper {
                         if (orphaned && !was && !on && !sent) orphanOver()
                     }
                     "onClientsChanged" -> devices = (value as? Collection<*>).orEmpty().count(::isWifi)
-                    "onUpstreamChanged" -> way = value as? Network
+                    "onUpstreamChanged" -> {
+                        way = value as? Network
+                        @SuppressLint("WrongConstant")
+                        ours = way?.let { runCatching { connectivity.getNetworkCapabilities(it) }.getOrNull()?.hasTransport(TRANSPORT_TEST) } == true
+                    }
                     else -> return
                 }
                 if (was && !on) wentOff()
@@ -177,14 +185,25 @@ object ShareHelper {
             devices = 0
             sent = false
             // the phone's settings switch it off and on again as they save its name: it needs our band until the sharing ends
-            if (shared == null || orphaned) bandBack()
-            if (orphaned) orphanOver()
-            else if (shared == null) attempt("preference off") { prefer(false) }
+            if (shared == null || orphaned || stopped) bandBack()
+            stopped = false
+            if (orphaned) {
+                cablesOff()
+                orphanOver()
+            } else if (shared == null && !serves()) attempt("preference off") { prefer(false) }
+        }
+
+        /** A computer at the cable is in our network. */
+        private fun serves() = ours && cables.isNotEmpty()
+
+        /** csqtt died: nobody is left to carry such a computer, and past the VPN it must not go in silence. */
+        private fun cablesOff() {
+            if (serves()) cables.forEach { type -> attempt("cable off") { tetheringOff(type) } }
         }
 
         /** csqtt died: once nobody is left in the network, it goes. */
         private fun orphanOver() {
-            if (on || cables.isNotEmpty()) return
+            if (on || serves()) return
             release()
             attempt("preference off") { prefer(false) }
             if (leaving) Runtime.getRuntime().halt(0)
@@ -287,8 +306,8 @@ object ShareHelper {
                 // the network stands until the hotspot is off, with nobody reading it: no guest goes past the VPN meanwhile
                 orphaned = shared != null
                 if (orphaned && (on || sent)) attempt("hotspot off") { tetheringOff() }
-                // and a computer at the cable: nobody is left to carry it, and past the VPN it must not go in silence
-                if (orphaned) cables.forEach { type -> attempt("cable off") { tetheringOff(type) } }
+                // else after the hotspot: a phone may end this process at the cable's switch
+                if (!orphaned) cablesOff()
                 // a hotspot that never came on says no «off»
                 main.postDelayed({ synchronized(this) { if (orphaned && !on) wentOff() } }, if (sent) 15_000L else 0L)
             }
@@ -402,7 +421,10 @@ object ShareHelper {
         }
 
         override fun start(band24: Boolean) = asked("start") {
-            synchronized(this) { sent = true }
+            synchronized(this) {
+                sent = true
+                stopped = false
+            }
             val called = attempt("hotspot on") {
                 if (band24) synchronized(this) {
                     val now = softAp()
@@ -413,7 +435,10 @@ object ShareHelper {
             if (!called) synchronized(this) { tell { it.started(-1) } }
         }
 
-        override fun stop() = asked("stop") { tetheringOff() }
+        override fun stop() = asked("stop") {
+            synchronized(this) { stopped = true }
+            tetheringOff()
+        }
 
         override fun accessPoint(): Int = asked("access point") { runCatching { wifi.hidden("getWifiApState").invoke(wifi) as Int }.getOrDefault(-1) }
 
@@ -518,9 +543,9 @@ object ShareHelper {
             synchronized(this) {
                 // csqtt died while it shared and is back with a newer helper, the hotspot's «off» still on its way: without this
                 // process its guests would go past the VPN
-                leaving = orphaned && (on || cables.isNotEmpty())
+                leaving = orphaned && (on || serves())
                 if (leaving) return
-                if (shared != null && !on && cables.isEmpty()) attempt("preference off") { prefer(false) }
+                if (shared != null && !on && !serves()) attempt("preference off") { prefer(false) }
             }
             // after this call's answer is on its way
             main.postDelayed({ Runtime.getRuntime().halt(0) }, 200L)

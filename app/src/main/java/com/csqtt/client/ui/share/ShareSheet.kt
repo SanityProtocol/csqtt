@@ -22,6 +22,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -76,7 +77,7 @@ import com.google.zxing.EncodeHintType
 import com.google.zxing.qrcode.decoder.ErrorCorrectionLevel
 import com.google.zxing.qrcode.encoder.ByteMatrix
 import com.google.zxing.qrcode.encoder.Encoder
-import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 
 private const val PASSWORD_DRAFT = "share-net:password"
@@ -95,6 +96,8 @@ internal fun ShareSheet(close: () -> Unit) {
     val cable by ShareManager.cableLook.collectAsStateWithLifecycle(initialValue = null)
     val netCopied = stringResource(R.string.share_net_copied)
     val passwordCopied = stringResource(R.string.share_password_copied)
+    val scope = rememberCoroutineScope()
+    var turning by remember { mutableStateOf<Job?>(null) }
     val leave = {
         SecretDrafts.clear(PASSWORD_DRAFT)
         close()
@@ -118,7 +121,7 @@ internal fun ShareSheet(close: () -> Unit) {
                 copyPassword = { if (context.copySensitive("CSQTT", it)) messages.show(passwordCopied) },
                 cable = {
                     // a phone that does not let csqtt: its own page has the switch
-                    TunnelManager.scope.launch(Dispatchers.Main) { if (!ShareManager.cableOn()) SharePages.openHotspot(context) }
+                    if (turning?.isActive != true) turning = scope.launch { if (!ShareManager.cableOn()) SharePages.openHotspot(context) }
                 },
                 keep = { net -> TunnelManager.scope.launch { store.saveShareNet(net) } },
             ),

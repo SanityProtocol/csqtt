@@ -36,11 +36,12 @@ internal enum class CableLook {
     Coming,
 }
 
-internal fun cableLook(cable: Boolean, stands: Boolean, way: ShareWay, vpn: Boolean, stuck: Boolean): CableLook = when {
+/** [ready]: the VPN is connected; [hears]: the phone says where a computer goes, without that it is never taken in. */
+internal fun cableLook(cable: Boolean, stands: Boolean, way: ShareWay, vpn: Boolean, ready: Boolean, stuck: Boolean, hears: Boolean): CableLook = when {
     !cable -> CableLook.Off
     !vpn -> CableLook.Plain
-    way == ShareWay.Ours && stands -> CableLook.Vpn
-    way == ShareWay.Other && stuck -> CableLook.Past
+    way == ShareWay.Ours && stands && ready -> CableLook.Vpn
+    way == ShareWay.Other && stuck || !stands && !hears -> CableLook.Past
     else -> CableLook.Coming
 }
 
@@ -213,7 +214,7 @@ internal fun shareSetup(facts: ShareFacts, trial: ShareTrial?, passed: Boolean? 
         else -> done(SetupEnd.Again).copy(
             miss = when (trial.end) {
                 ShareEnd.NoPort, ShareEnd.NoAnswer -> CheckMiss.Debugging
-                ShareEnd.NotOurs -> CheckMiss.PastVpn
+                ShareEnd.NotOurs, ShareEnd.NotOursBeside -> CheckMiss.PastVpn
                 else -> CheckMiss.Other
             },
         )

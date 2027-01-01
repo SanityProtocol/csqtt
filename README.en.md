@@ -151,8 +151,8 @@ up on it. The phone needs Android 13 or newer; no root.
   locked, set “Default USB configuration” in the developer options to “Charging only” or “No data transfer”.
 - **A computer on a cable** goes through the VPN too: turn on USB tethering in the phone's settings or in CSQTT (long press
   on the icon → «Компьютер по кабелю», Computer on a cable). Turn on the VPN first, then USB tethering. The other way
-  round, CSQTT on Android 13–15 tries to bring the computer into the VPN itself; if it cannot, it asks you to turn USB
-  tethering off and on again. Not every Mac can take a phone's internet over a cable.
+  round, CSQTT on Android 13–15 tries to bring the computer into the VPN itself. On Android 16 and newer, or if that did
+  not work, turn USB tethering off and on again. Not every Mac can take a phone's internet over a cable.
 - **After a restart** the phone has to join a known Wi-Fi network once. Some phones turn wireless debugging off then:
   CSQTT asks you to turn it on again, with no code this time.
 - **In the car.** Sharing goes on when you plug in a cable. But on some phones, while it is plugged in, you have to turn
