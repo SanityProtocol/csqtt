@@ -512,21 +512,22 @@ async fn a_direct_request_for_logins_is_judged_by_the_switches_too() {
 fn a_keys_own_choice_counts_first_then_its_groups_then_the_servers() {
     use crate::model::{ClientGroup, Database, PasswordEntry};
     let any = [None, Some(true), Some(false)];
-    for server in [false, true] {
+    for (by_swg, server) in [(false, false), (false, true), (true, false), (true, true)] {
+        crate::swgpanel::TEST_RUN_BY_SWG.with(|word| word.set(Some(by_swg)));
         for group in [None, Some(None), Some(Some(true)), Some(Some(false))] {
             for own in any {
                 let mut db = Database { bind_devices: server, ..Default::default() };
                 if let Some(bind_devices) = group {
                     db.groups.insert("g".into(), ClientGroup { id: "g".into(), bind_devices, ..Default::default() });
                 }
-                // a key whose group is not there any more is a key without one
+                // a key whose group is not there any more is a key without one; under swg-panel a group left from before is none
                 let entry = PasswordEntry { group_id: "g".into(), bind_devices: own, ..Default::default() };
-                let wanted = match (own, group.flatten()) {
+                let wanted = match (own, group.flatten().filter(|_| !by_swg)) {
                     (Some(own), _) => own,
                     (None, Some(group)) => group,
                     (None, None) => server,
                 };
-                assert_eq!(db.binds(&entry), wanted, "key {own:?}, group {group:?}, server {server}");
+                assert_eq!(db.binds(&entry), wanted, "key {own:?}, group {group:?}, server {server}, swg {by_swg}");
                 db.passwords.insert("alice".into(), entry);
                 assert_eq!(db.bind_device("alice", 0xa, true, 1_000), wanted);
                 // what is asked at a connect, and what is kept

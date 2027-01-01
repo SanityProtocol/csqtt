@@ -117,9 +117,10 @@ pub fn parse_unbind(text: &str) -> Option<(u128, i64)> {
 
 impl Database {
     /// Card p3-bind-per-key: what was chosen for a key apart from the server's switch: its own choice, else its group's; none:
-    /// it follows the switch.
+    /// it follows the switch. Under swg-panel only what desired.json wrote on the key counts: a group is one from before a take-over.
     pub fn binds_by_choice(&self, entry: &PasswordEntry) -> Option<bool> {
-        entry.bind_devices.or_else(|| self.groups.get(&entry.group_id)?.bind_devices)
+        let group = || self.groups.get(&entry.group_id).filter(|_| !crate::swgpanel::run_by_swg());
+        entry.bind_devices.or_else(|| group()?.bind_devices)
     }
 
     /// Card p3-bind-per-key: whether a key is bound to its devices. Everything that depends on it asks here.

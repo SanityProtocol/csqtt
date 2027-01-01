@@ -10672,9 +10672,10 @@ const PANEL_HTML: &str = concat!(
         // what the default is now and who set it, or that it does not count
         function sayBind(dialog, groupId) {
             const group = groupOf(groupId), byGroup = group && group.bind_devices != null;
+            // (until the server's switch is read nothing is said of it)
             document.getElementById(dialog + '_bind_hint').textContent = ownBind(dialog) !== null
                 ? `Только для ${dialog === 'group' ? 'ключей этой группы' : 'этого ключа'}. Настройка по умолчанию не действует.`
-                : `Сейчас по умолчанию ${bindDefault(groupId) ? 'включена' : 'выключена'}: так задано ${byGroup ? `в группе «${group.name}»` : 'в настройках сервера'}.`;
+                : !byGroup && !ownerSwitches.bind ? '' : `Сейчас по умолчанию ${bindDefault(groupId) ? 'включена' : 'выключена'}: так задано ${byGroup ? `в группе «${group.name}»` : 'в настройках сервера'}.`;
         }
         // before a save after which the binding of these clients is `on` (`one`: of the key being edited): what the owner would not
         // expect is asked first
@@ -11361,8 +11362,11 @@ const PANEL_HTML: &str = concat!(
             if (clientsInFlight) return;
             clientsInFlight = true;
             try {
-                const [rC, rG] = await Promise.all([api("/api/clients"), api("/api/groups")]);
+                // the server's «Привязка к устройству» is what a key and a group have by default: read with them, and only it, so that
+                // nothing typed in «Настройки» is lost
+                const [rC, rG, rS] = await Promise.all([api("/api/clients"), api("/api/groups"), api("/api/settings")]);
                 if (!rC.ok) return;
+                if (rS.ok) renderBindSwitch((await rS.json()).bind_devices);
                 const a = await rC.json() || [];
                 window.clientsData = a;
                 if (a.length > 0 && a[0].peer_port) {
@@ -11627,7 +11631,6 @@ const PANEL_HTML: &str = concat!(
                     document.getElementById('groupDlg').close();
                     renderMainClientsCards();
                     loadClients();
-                    loadSettings(); // how many groups and keys have their own binding
                 } else {
                     showToast(await r.text(), "error");
                 }
@@ -12702,7 +12705,6 @@ const PANEL_HTML: &str = concat!(
                     showToast("Изменения сохранены");
                     document.getElementById('editDlg').close();
                     loadClients();
-                    if (!client.is_owner) loadSettings(); // how many groups and keys have their own binding
                 }
             } finally { btn.textContent = 'Сохранить'; btn.disabled = false; }
         }
@@ -14047,7 +14049,7 @@ const PANEL_HTML: &str = concat!(
         const dayMonth = (seconds) => new Date(seconds * 1000).toLocaleDateString('ru-RU', { day: 'numeric', month: 'long' });
         let savedDeviceLimit = 3;
         let savedClientSet = {};
-        let ownerSwitches = {};
+        const ownerSwitches = {};
         const OWNER_SWITCHES = {
             strict: {
                 field: 'strict_apps', id: 'strictApps', on: 'Старые приложения больше не подключатся', off: 'Подключаются любые приложения',
@@ -14069,11 +14071,9 @@ const PANEL_HTML: &str = concat!(
             savedDeviceLimit = x.device_limit || 3;
             if (!typed) limit.value = String(savedDeviceLimit);
             serverDeviceLimitChanged();
-            ownerSwitches = { strict: x.strict_apps, bind: x.bind_devices };
-            for (const which of ['strict', 'bind']) renderOwnerSwitch(which);
-            const { own_groups: groups, own_keys: keys } = ownerSwitches.bind;
-            const own = [groups && `${groups} ${plural(groups, 'группы', 'групп', 'групп')}`, keys && `${keys} ${plural(keys, 'ключа', 'ключей', 'ключей')}`].filter(Boolean);
-            document.getElementById('bindOwnCounts').textContent = 'Это настройка по умолчанию.' + (own.length ? ` Своя настройка: у ${own.join(' и ')}.` : ' Свою можно задать в окне группы или ключа.');
+            ownerSwitches.strict = x.strict_apps;
+            renderOwnerSwitch('strict');
+            renderBindSwitch(x.bind_devices);
             const since = document.getElementById('ownerSwitchSince');
             since.textContent = sinceText(ownerSwitches.strict.since);
             since.hidden = !since.textContent;
@@ -14082,6 +14082,13 @@ const PANEL_HTML: &str = concat!(
             if (!edited) showClientSet();
             nameServerValues();
             clientSetChanged();
+        }
+        function renderBindSwitch(view) {
+            ownerSwitches.bind = view;
+            renderOwnerSwitch('bind');
+            const { own_groups: groups, own_keys: keys } = view;
+            const own = [groups && `${groups} ${plural(groups, 'группы', 'групп', 'групп')}`, keys && `${keys} ${plural(keys, 'ключа', 'ключей', 'ключей')}`].filter(Boolean);
+            document.getElementById('bindOwnCounts').textContent = 'Это настройка по умолчанию.' + (own.length ? ` Своя настройка: у ${own.join(' и ')}.` : ' Свою можно задать в окне группы или ключа.');
         }
         function renderOwnerSwitch(which) {
             const { on, keys } = ownerSwitches[which], id = OWNER_SWITCHES[which].id, n = keys.length;
