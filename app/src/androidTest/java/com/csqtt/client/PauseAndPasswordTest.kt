@@ -185,12 +185,10 @@ class PauseAndPasswordTest {
         pauseSwitch().performScrollTo().performTouchInput { click(centerRight - Offset(60f, 0f)) }
     }
 
-    /** «Перезапустить» of the server's card: in its row, or behind ⋮. */
+    /** «Перезапустить» of the server's card, behind ⋮. */
     private fun restart() {
-        if (!shown("Перезапустить")) {
-            compose.onNode(hasContentDescription("Ещё действия")).performScrollTo().performClick()
-            compose.waitUntil(5_000) { shown("Перезапустить") }
-        }
+        compose.onNode(hasContentDescription("Ещё действия")).performScrollTo().performClick()
+        compose.waitUntil(5_000) { shown("Перезапустить") }
         compose.onNodeWithText("Перезапустить").performClick()
     }
 
@@ -244,7 +242,7 @@ class PauseAndPasswordTest {
             compose.onNodeWithText("Проверить сервер").performScrollTo().performClick()
             compose.waitUntil(10_000) { shown("Создать новый") }
             restart()
-            compose.waitUntil(5_000) { compose.onAllNodes(hasText("Перезапустить")).fetchSemanticsNodes().size >= 2 }
+            compose.waitUntil(5_000) { shown("Отмена") && shown("Перезапустить") }
             assertFalse(shown("Приостановить туннель"))
             compose.onAllNodes(hasText("Перезапустить")).onLast().performClick()
             compose.waitUntil(10_000) { shown("Идёт перезапуск") }
