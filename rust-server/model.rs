@@ -883,7 +883,7 @@ impl Database {
     }
 
     /// Card p3-limits-server: with fewer than [FREE_ADDRESSES_KEPT] pool addresses free (a resting one counts: it is on its
-    /// way), as many further addresses as are missing go back, the longest unused first, each unused for
+    /// way; so does one an expired key keeps, where [Database::take_ip] may give it to another), as many further addresses as are missing go back, the longest unused first, each unused for
     /// [EXTRA_ADDRESS_IDLE_SECS], also while another device of its key is on. `held` may hold one of them: a device silent for
     /// that long, whose sessions the caller ends. Returns the keys and their addresses.
     pub fn give_back_idle_extra_ips(
@@ -894,7 +894,9 @@ impl Database {
     ) -> Vec<(String, [u8; 4])> {
         let rules_at = self.rules_at;
         self.address_given_back.retain(|_, (at, _)| still_rests(*at, now, rules_at));
-        let recorded: std::collections::HashSet<[u8; 4]> = self.passwords.values().flat_map(PasswordEntry::addresses).collect();
+        let by_swg = crate::swgpanel::run_by_swg();
+        let recorded: std::collections::HashSet<[u8; 4]> =
+            self.passwords.values().filter(|entry| by_swg || !is_expired(entry)).flat_map(PasswordEntry::addresses).collect();
         let free = pool_addresses().filter(|address| !held.contains(address) && !recorded.contains(address)).count();
         let mut idle: Vec<(Option<i64>, [u8; 4], String)> = self
             .passwords

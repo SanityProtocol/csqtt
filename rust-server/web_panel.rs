@@ -10877,6 +10877,8 @@ const PANEL_HTML: &str = concat!(
             serverRules = { all: settings.routing_rule_id || '', names: new Map((settings.routing_rules || []).map(r => [r.id, r.name || 'Без имени'])) };
         }
         const ruleOptions = (first, rules) => [['', first], ...rules].map(([id, name]) => `<option value="${esc(id)}">${esc(name)}</option>`).join('');
+        // the rule each window was opened with: an untouched one is not sent, it may have changed since
+        const shownRule = {};
         function setRule(dialog, own, groupId) {
             const select = document.getElementById(dialog + '_rule');
             // (until the server's rules are read there is nothing to choose, and a save leaves the rule alone)
@@ -10884,8 +10886,10 @@ const PANEL_HTML: &str = concat!(
             select.innerHTML = ruleOptions('По умолчанию', serverRules ? [['none', 'Без маршрутизации приложений'], ...serverRules.names] : []);
             select.value = own || '';
             if (select.selectedIndex < 0) select.value = '';
+            shownRule[dialog] = select.value;
             sayRule(dialog, groupId);
         }
+        const typedRule = (dialog) => ownRule(dialog) === shownRule[dialog] ? undefined : ownRule(dialog);
         const ownRule = (dialog) => serverRules ? document.getElementById(dialog + '_rule').value : undefined;
         // the rule in force and who set it, or whom this one is for
         function sayRule(dialog, groupId) {
@@ -11908,7 +11912,7 @@ const PANEL_HTML: &str = concat!(
             if (!groupId) return;
             const workers = limitValue('group_workers'), device_limit = limitValue('group_device_limit');
             if (workers === null || device_limit === null) return;
-            const body = { workers, device_limit, bind_devices: ownBind('group'), routing_rule_id: ownRule('group') };
+            const body = { workers, device_limit, bind_devices: ownBind('group'), routing_rule_id: typedRule('group') };
             // a name being typed in the title is saved with the rest, not dropped
             if (isGroupInlineEditing) {
                 body.name = document.getElementById('groupDlgTitleInput').value.trim();
@@ -12879,12 +12883,22 @@ const PANEL_HTML: &str = concat!(
             const client = activeClient, group = groupOf(client.group_id);
             showConfirm(`Сменить пароль ключа «${client.name || 'Клиент'}»?`,
                 'Старый пароль, ссылка и ссылка подписки перестанут работать сразу, подключённые устройства отключатся. Привязанные устройства сервер забудет. '
-                + 'Имя, срок, группа, ограничения и трафик останутся. Отправьте клиенту новую ссылку.'
+                + 'Имя, срок, группа, ограничения и трафик останутся. Отправьте клиенту новую ссылку. Если вы сами подключены через этот ключ, ваш VPN отключится.'
                 + (group && group.sub_uuid ? ` Ссылка подписки группы «${group.name || 'Группа'}» покажет новый ключ; сменить её можно в окне группы.` : ''),
                 'Сменить пароль', 'btn-danger', async () => {
-                    const r = await api("/api/clients/" + encodeURIComponent(client.password) + "/new-password", { method: "POST" });
-                    if (!r.ok) { showToast('Не удалось сменить пароль', 'error'); return; }
-                    const renewed = (await r.json()).password;
+                    let renewed;
+                    try {
+                        const r = await api("/api/clients/" + encodeURIComponent(client.password) + "/new-password", { method: "POST" });
+                        if (r.status === 404 || r.status === 409) { showToast('Не удалось сменить пароль', 'error'); return; }
+                        renewed = r.ok && (await r.json()).password;
+                    } catch (e) {}
+                    if (!renewed) {
+                        // the VPN this page is open through may have been this key's, or the disk was slow: the old password is over
+                        showToast('Сервер не подтвердил новый пароль. Обновите страницу: старая ссылка могла перестать работать.', 'error');
+                        if (activeClient === client) document.getElementById('editDlg').close();
+                        loadClients().catch(() => {});
+                        return;
+                    }
                     if (!await listWith(x => x.password === renewed)) { document.getElementById('editDlg').close(); return; }
                     // the window goes on with the key as it is now: what was typed in it is not lost, the old link is
                     renewActive(client, renewed);
@@ -13084,7 +13098,7 @@ const PANEL_HTML: &str = concat!(
             };
             if (client.is_owner) return sendClientChanges(client, body);
             body.bind_devices = ownBind('edit');
-            body.routing_rule_id = ownRule('edit');
+            body.routing_rule_id = typedRule('edit');
             await askBind([client], body.bind_devices ?? bindDefault(targetGid), true, () => sendClientChanges(client, body));
         }
 
@@ -14073,14 +14087,10 @@ const PANEL_HTML: &str = concat!(
             try {
                 let successCount = 0;
                 for (const c of clients) {
-                    let remainingDays = 0;
-                    if (c.expires) {
-                        remainingDays = Math.max(1, Math.ceil((c.expires * 1000 - Date.now()) / 86400000));
-                    }
+                    // no «days»: the term stays as it is, one that is over too
                     const payload = {
                         name: c.name || '',
                         group_id: c.group_id || '',
-                        days: c.expires ? remainingDays : 0,
                         hash: (hashesVal !== null) ? hashesVal : (c.vk_hashes || c.vk_hash || ''),
                         vk_token: (tokenVal !== null) ? tokenVal : Boolean(c.vk_token),
                         peer_port: c.peer_port || window.serverDefaultPeerPort || 46000,

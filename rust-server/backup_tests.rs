@@ -566,10 +566,15 @@ async fn the_links_after_a_restore_name_this_servers_port() {
         assert_eq!(ports(&app).await, wanted);
         gone(app);
     }
-    // added to those here, the same
+    // added to those here, the same; the rule for everyone stays this server's, with the settings taken too
     let app = router_app("");
-    let head = serde_json::json!({ "clients": true, "settings": false });
-    assert_eq!(ask(&app, "POST", "/api/restore/add", true, sent(head, &pack(file, None).unwrap())).await.0, StatusCode::OK);
+    app.db.write().await.default_routing_rule_id = "here".to_owned();
+    for rule in ["", "r9"] {
+        file.store.default_routing_rule_id = rule.to_owned();
+        let head = serde_json::json!({ "clients": true, "settings": true });
+        assert_eq!(ask(&app, "POST", "/api/restore/add", true, sent(head, &pack(file.clone(), None).unwrap())).await.0, StatusCode::OK);
+        assert_eq!(app.db.read().await.default_routing_rule_id, "here");
+    }
     assert_eq!(ports(&app).await, wanted);
     gone(app);
 }

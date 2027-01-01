@@ -211,6 +211,12 @@ async fn only_with_no_address_left_an_expired_key_gives_up_its_own() {
             db
         };
         let mut server = Server::with(full(&[(7, 2), (9, 40), (11, 50)]), by_swg);
+        // and while there are such addresses to take, no device of a live key loses its own
+        let mut idle = full(&(20..40).map(|last| (last, 9)).collect::<Vec<_>>());
+        idle.passwords.remove("k250");
+        idle.passwords.get_mut("k3").unwrap().extra_ips = vec![pool(250)];
+        let back = idle.give_back_idle_extra_ips(&Default::default(), now() - day, now());
+        assert_eq!(back, if by_swg { vec![("k3".to_owned(), [10, 66, 67, 250])] } else { Vec::new() });
         let held = std::collections::HashSet::from([[10, 66, 67, 11]]);
         let given = server.app.db.write().await.take_ip(&held);
         if by_swg {

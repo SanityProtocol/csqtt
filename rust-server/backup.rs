@@ -1468,6 +1468,8 @@ pub(super) async fn restore_add(State(state): State<WebState>, request: Request<
             export_of(&content.store, content.made_at)
         }
     };
+    // what the page says an addition takes over does not name the rule for everyone: the server keeps its own
+    config.default_routing_rule_id = None;
     let here = state.app.listen.port();
     for client in &mut config.clients {
         move_port(was, here, &mut client.dtls_port, &mut client.ports);
