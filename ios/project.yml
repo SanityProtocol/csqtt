@@ -80,7 +80,7 @@ targets:
         NSLocalNetworkUsageDescription: The other end of the check may be a computer in this network.
         CFBundleURLTypes: [{ CFBundleURLName: org.csqtt.memorycheck, CFBundleURLSchemes: [csqttcheck] }]
     settings:
-      base: { PRODUCT_BUNDLE_IDENTIFIER: org.csqtt.memorycheck, OTHER_LDFLAGS: [-lcsqtt_core], SWIFT_ACTIVE_COMPILATION_CONDITIONS: "$(inherited) MEMORY_CHECK" }
+      base: { PRODUCT_BUNDLE_IDENTIFIER: org.csqtt.memorycheck, CLANG_WARN_COMMA: NO, OTHER_LDFLAGS: [-lcsqtt_core], SWIFT_ACTIVE_COMPILATION_CONDITIONS: "$(inherited) MEMORY_CHECK" }
     dependencies: [{ sdk: Security.framework }, { sdk: SystemConfiguration.framework }]
 
 schemes:

@@ -57,6 +57,7 @@ struct CheckScreen: View {
                 }
             }
             .navigationTitle("Run \(number) of \(Check.counts.count)")
+            .onAppear { if UserDefaults.standard.bool(forKey: "start") { check.begin() } }  // simulator.sh's: -start YES
         }
         .sheet(isPresented: $sharing) { ShareSheet(files: [Check.report]) }
     }

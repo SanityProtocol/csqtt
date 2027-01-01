@@ -14,14 +14,14 @@ enum {
     HOLES = 16,
     WINDOW = 256 * 1024,
     UNREAD_WINDOW = 128 * 1024,
-    FLIGHT = 64 * 1024,
+    FLIGHT = 128 * 1024,
     SCALE = 3,
     FIRST_PORT = 20000,
     PORTS = 40000,
 };
 
 #define OPEN_WAIT 20.0
-#define SEND_AGAIN 0.7
+#define SEND_AGAIN 0.4
 
 enum { FIN = 1, SYN = 2, RST = 4, PSH = 8, ACK = 16 };
 enum { IDLE, OPENING, OPEN, OVER };
@@ -36,7 +36,9 @@ typedef struct {
     uint16_t port;
     uint32_t first, una, next, top;  // what we sent: its start, the first byte not confirmed, the next one, the highest sent
     uint32_t peer_first, got;        // what came: its start, and the first byte missing
-    uint32_t peer_window;
+    uint32_t peer_window, segment;
+    uint32_t flight, calm, mend;  // how much may be under way, where its growth slows, and the end of the loss being mended
+    bool mending;
     int peer_scale, due, repeats;
     bool peer_fin_known;
     uint32_t peer_fin;
@@ -146,16 +148,21 @@ static void speak(connection *c, double t) {
     if (c->state != OPEN) return;
     uint32_t end = c->first + 1 + (uint32_t)c->out_length;  // where our FIN stands
     if (c->again || (c->una != c->top && t - c->sent_at > SEND_AGAIN)) {
-        // the rest is sent again too, unless one packet alone was missed
         uint32_t from = c->una;
-        if (!c->again) c->next = from;
-        else if (before(from, end)) packet(c, ACK, from, end - from < SEGMENT ? end - from : SEGMENT);
+        if (!c->mending || !c->again) {  // one loss slows the connection once
+            c->calm = c->flight / 2 > 4 * c->segment ? c->flight / 2 : 4 * c->segment;
+            c->flight = c->again ? c->calm : 2 * c->segment;
+            c->mending = true, c->mend = c->top;
+        }
+        // a silence sends all the rest again, a hole only its first packet
+        if (!c->again) c->next = from, c->mending = false;
+        else if (before(from, end)) packet(c, ACK, from, end - from < c->segment ? end - from : c->segment);
         c->again = false, c->sent_at = t, c->repeats = 0;
     }
-    uint32_t allowed = c->peer_window < FLIGHT ? c->peer_window : FLIGHT;
+    uint32_t allowed = c->peer_window < c->flight ? c->peer_window : c->flight;
     while (batched < BATCH && before(c->next, end) && c->next - c->una < allowed) {
         uint32_t length = end - c->next, left = allowed - (c->next - c->una);
-        if (length > SEGMENT) length = SEGMENT;
+        if (length > c->segment) length = c->segment;
         if (length > left) length = left;
         size_t was = batched;
         packet(c, ACK | PSH, c->next, length);
@@ -251,6 +258,7 @@ static void hear(const uint8_t *ip, size_t length) {
         for (size_t i = 20; i < head && tcp[i];) {
             if (tcp[i] == 1) { i++; continue; }
             if (i + 1 >= head || tcp[i + 1] < 2) break;
+            if (tcp[i] == 2 && i + 3 < head && get16(tcp + i + 2) >= 256 && get16(tcp + i + 2) < SEGMENT) c->segment = get16(tcp + i + 2);
             if (tcp[i] == 3 && i + 2 < head) c->peer_scale = tcp[i + 2] < 14 ? tcp[i + 2] : 14;
             i += tcp[i + 1];
         }
@@ -267,6 +275,9 @@ static void hear(const uint8_t *ip, size_t length) {
             if (c->kind == LOAD_UP) tally.bytes += ack - c->una, c->heard_at = t;
             c->una = ack, c->repeats = 0, c->sent_at = t;
             if (before(c->next, ack)) c->next = ack;
+            if (c->mending && before(ack, c->mend)) c->again = true;  // the next hole of the same loss
+            else c->mending = false;
+            if (!c->mending && c->flight < FLIGHT) c->flight += c->flight < c->calm ? c->segment : c->segment * c->segment / c->flight + 1;
         } else if (ack == c->una && c->una != c->top && !size && ++c->repeats == 3) c->again = true;
     }
     uint32_t was = c->got;
@@ -334,7 +345,7 @@ int32_t load_begin(const char *host, uint16_t port, int32_t kind, int32_t connec
         tally.asked = connections, began = ended = now();
         for (int i = 0; i < connections; i++) {
             connection *c = &all[i];
-            c->state = OPENING, c->kind = kind, c->port = next_port, c->began = began;
+            c->state = OPENING, c->kind = kind, c->segment = SEGMENT, c->flight = 10 * SEGMENT, c->calm = FLIGHT, c->port = next_port, c->began = began;
             next_port = next_port + 1 < FIRST_PORT + PORTS ? next_port + 1 : FIRST_PORT;
             c->first = (uint32_t)(began * 250000) + (uint32_t)i * 7919;
             if (kind == LOAD_UP) strcpy(c->words, "u");
