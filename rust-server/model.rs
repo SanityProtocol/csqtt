@@ -35,6 +35,9 @@ pub struct ClientGroup {
     /// Card p3-limits-server: «Подключений одновременно» of the group's keys that set none of their own; none: the server's
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub device_limit: Option<u32>,
+    /// Card p3-bind-per-key: «Привязка к устройству» of the group's keys that set none of their own; none: the server's
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bind_devices: Option<bool>,
     /// Read from older stores and exports only, and dropped at load (M-169); never written out again.
     #[serde(default, skip_serializing)]
     pub vk_token: Option<String>,
@@ -194,6 +197,10 @@ pub struct PasswordEntry {
     /// server's (`Database::device_limit_of`). Under `--desired` always written, 1 where desired.json names none
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub device_limit: Option<u32>,
+    /// Card p3-bind-per-key: the key's own «Привязка к устройству»; none: its group's, else the server's (`Database::binds`).
+    /// Under `--desired` what desired.json names on the key
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bind_devices: Option<bool>,
     /// Card p3-limits-server: the key's further tunnel addresses, beside `ip` — one more the first time two of its devices are
     /// on at once, kept across restarts (`settle_extra_ips` and `give_back_idle_extra_ips` give them back). The column is
     /// comma-separated; swg-noded reads it beside `ip`
@@ -217,7 +224,7 @@ pub struct PasswordEntry {
     pub no_word_at: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub no_id_at: Option<i64>,
-    /// Card p3-controls-server: the devices that hold the key's places while «bind to device» is on (table `bound_devices`)
+    /// Card p3-controls-server: the devices that hold the key's places while it is bound (table `bound_devices`)
     #[serde(default, skip_serializing_if = "Vec::is_empty", with = "crate::owner_controls::bound_json")]
     pub bound: Vec<crate::owner_controls::BoundDevice>,
 }
@@ -1635,7 +1642,8 @@ CREATE TABLE IF NOT EXISTS passwords (
     clock_off_at   INTEGER,
     wrap_at        INTEGER,
     no_word_at     INTEGER,
-    no_id_at       INTEGER
+    no_id_at       INTEGER,
+    bind_devices   INTEGER
 );
 CREATE TABLE IF NOT EXISTS bound_devices (
     password TEXT    NOT NULL,
@@ -1666,6 +1674,7 @@ CREATE TABLE IF NOT EXISTS client_groups (
     sub_uuid        TEXT NOT NULL DEFAULT '',
     workers         INTEGER,
     device_limit    INTEGER,
+    bind_devices    INTEGER,
     vk_token        TEXT,
     vk_hashes       TEXT
 );
@@ -1776,6 +1785,12 @@ fn ensure_client_group_columns(connection: &Connection) -> Result<()> {
         connection
             .execute("ALTER TABLE client_groups ADD COLUMN device_limit INTEGER", [])
             .context("add group device_limit column")?;
+    }
+    // card p3-bind-per-key: NULL = the server's switch
+    if !columns.iter().any(|column| column == "bind_devices") {
+        connection
+            .execute("ALTER TABLE client_groups ADD COLUMN bind_devices INTEGER", [])
+            .context("add group bind_devices column")?;
     }
     if !columns.iter().any(|column| column == "vk_token") {
         connection
@@ -1931,8 +1946,8 @@ fn ensure_password_columns(connection: &Connection) -> Result<()> {
             .context("add extra_ips column")?;
     }
     // card p3-ice-in-channel (and p3-server-panel-fixes' wrap_at): NULL = never seen; swg-noded reads the store by named
-    // columns, so new ones are invisible to it
-    for column in ["old_app_at", "clock_off_at", "wrap_at", "no_word_at", "no_id_at"] {
+    // columns, so new ones are invisible to it; bind_devices (card p3-bind-per-key): NULL = the group's or the server's
+    for column in ["old_app_at", "clock_off_at", "wrap_at", "no_word_at", "no_id_at", "bind_devices"] {
         if !columns.iter().any(|existing| existing == column) {
             connection
                 .execute(&format!("ALTER TABLE passwords ADD COLUMN {column} INTEGER"), [])
@@ -2104,8 +2119,8 @@ fn write_database_snapshot(connection: &mut Connection, db: &Database) -> Result
     {
         let mut insert = transaction
             .prepare(
-                "INSERT INTO client_groups (id, name, routing_rule_id, admin_uuid, sub_uuid, workers, vk_token, vk_hashes, device_limit)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+                "INSERT INTO client_groups (id, name, routing_rule_id, admin_uuid, sub_uuid, workers, vk_token, vk_hashes, device_limit, bind_devices)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
                  ON CONFLICT(id) DO UPDATE SET
                     name = excluded.name,
                     routing_rule_id = excluded.routing_rule_id,
@@ -2114,7 +2129,8 @@ fn write_database_snapshot(connection: &mut Connection, db: &Database) -> Result
                     workers = excluded.workers,
                     vk_token = excluded.vk_token,
                     vk_hashes = excluded.vk_hashes,
-                    device_limit = excluded.device_limit",
+                    device_limit = excluded.device_limit,
+                    bind_devices = excluded.bind_devices",
             )
             .context("prepare client_groups insert")?;
         for group in db.groups.values() {
@@ -2129,6 +2145,7 @@ fn write_database_snapshot(connection: &mut Connection, db: &Database) -> Result
                     group.vk_token.as_deref(),
                     group.vk_hashes.as_deref(),
                     group.device_limit.map(i64::from),
+                    group.bind_devices.map(i64::from),
                 ])
                 .with_context(|| format!("write group {}", group.id))?;
         }
@@ -2238,8 +2255,8 @@ fn write_database_snapshot(connection: &mut Connection, db: &Database) -> Result
                     password, ip, expires_at, down_bytes, up_bytes,
                     vk_hash, ports, is_deactivated, name, vk_hashes, vk_token_enabled,
                     dtls_port, wg_port, local_port, group_id, routing_rule_id, sub_uuid, workers, device_limit,
-                    old_app_at, clock_off_at, wrap_at, extra_ips, no_word_at, no_id_at
-                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25)
+                    old_app_at, clock_off_at, wrap_at, extra_ips, no_word_at, no_id_at, bind_devices
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26)
                 ON CONFLICT(password) DO UPDATE SET
                     ip = excluded.ip,
                     expires_at = excluded.expires_at,
@@ -2264,7 +2281,8 @@ fn write_database_snapshot(connection: &mut Connection, db: &Database) -> Result
                     wrap_at = excluded.wrap_at,
                     extra_ips = excluded.extra_ips,
                     no_word_at = excluded.no_word_at,
-                    no_id_at = excluded.no_id_at",
+                    no_id_at = excluded.no_id_at,
+                    bind_devices = excluded.bind_devices",
             )
             .context("prepare passwords insert")?;
         for (password, entry) in &db.passwords {
@@ -2295,11 +2313,12 @@ fn write_database_snapshot(connection: &mut Connection, db: &Database) -> Result
                     entry.extra_ips.join(","),
                     entry.no_word_at,
                     entry.no_id_at,
+                    entry.bind_devices.map(i64::from),
                 ])
                 .with_context(|| format!("write password {}", secret_tag(password)))?;
         }
     }
-    // card p3-controls-server: the bindings are few and only while the switch is on: written anew, in the same transaction
+    // card p3-controls-server: the bindings are few and only of keys that are bound: written anew, in the same transaction
     transaction.execute("DELETE FROM bound_devices", []).context("clear bound devices")?;
     {
         let mut insert = transaction
@@ -2452,7 +2471,7 @@ fn read_database_snapshot(config_dir: &Path) -> Result<Database> {
                 "SELECT password, ip, expires_at, down_bytes, up_bytes,
                         vk_hash, ports, is_deactivated, name, vk_hashes, vk_token_enabled,
                         dtls_port, wg_port, local_port, group_id, routing_rule_id, sub_uuid, workers, device_limit,
-                        old_app_at, clock_off_at, wrap_at, extra_ips, no_word_at, no_id_at
+                        old_app_at, clock_off_at, wrap_at, extra_ips, no_word_at, no_id_at, bind_devices
                  FROM passwords",
             )
             .context("prepare passwords select")?;
@@ -2510,6 +2529,7 @@ fn read_database_snapshot(config_dir: &Path) -> Result<Database> {
                     .collect(),
                 no_word_at: row.get::<_, Option<i64>>(23).ok().flatten(),
                 no_id_at: row.get::<_, Option<i64>>(24).ok().flatten(),
+                bind_devices: row.get::<_, Option<i64>>(25).ok().flatten().map(|on| on != 0),
                 bound: Vec::new(),
             };
             db.passwords.insert(password, entry);
@@ -2556,7 +2576,7 @@ fn read_database_snapshot(config_dir: &Path) -> Result<Database> {
     }
     {
         let mut select = connection
-            .prepare("SELECT id, name, routing_rule_id, admin_uuid, sub_uuid, workers, vk_token, vk_hashes, device_limit FROM client_groups")
+            .prepare("SELECT id, name, routing_rule_id, admin_uuid, sub_uuid, workers, vk_token, vk_hashes, device_limit, bind_devices FROM client_groups")
             .context("prepare client_groups select")?;
         let mut rows = select.query([]).context("read client_groups")?;
         while let Some(row) = rows.next()? {
@@ -2586,6 +2606,7 @@ fn read_database_snapshot(config_dir: &Path) -> Result<Database> {
                     sub_uuid,
                     workers,
                     device_limit: device_limit_in_range(device_limit),
+                    bind_devices: row.get::<_, Option<i64>>(9).ok().flatten().map(|on| on != 0),
                     vk_token,
                     vk_hashes,
                 },
@@ -4153,6 +4174,7 @@ mod tests {
                 sub_uuid: "sub-uuid-789".to_string(),
                 workers: Some(99),
                 device_limit: Some(6),
+                bind_devices: Some(false),
                 vk_token: Some("vk1.a.group_custom_token".to_string()),
                 vk_hashes: Some("group_hash_1,group_hash_2".to_string()),
                 routing_rule_id: String::new(),
@@ -4166,7 +4188,7 @@ mod tests {
         assert_eq!(restored_group.name, "Test Group");
         assert_eq!(restored_group.admin_uuid, "admin-uuid-456");
         assert_eq!(restored_group.workers, Some(99));
-        assert_eq!(restored_group.device_limit, Some(6));
+        assert_eq!((restored_group.device_limit, restored_group.bind_devices), (Some(6), Some(false)));
         // M-169: a group's stored token is dropped at load; its hashes stay
         assert_eq!(restored_group.vk_token, None);
         assert_eq!(

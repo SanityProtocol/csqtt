@@ -1422,6 +1422,8 @@ async fn async_main() -> Result<()> {
     let started = now();
     ice_counting_starts(&mut db, started);
     db.read_stored_default_limits_once();
+    // card p3-bind-per-key: 2.6.1, run on the store in between, follows its own switch alone and binds a key that is off here
+    db.forget_unbound();
     // card p3-controls-server: since when the keys the owner's two switches would cut are noted
     if db.words_since == 0 {
         db.words_since = started;
@@ -1746,7 +1748,7 @@ struct SwgDesiredFile {
     #[serde(default)]
     dtls_only: Option<bool>,
     // card p3-controls-server: «only apps that follow the restrictions» and «bind to device», absent → off (off also forgets the
-    // bindings); the client settings the owner fixed, absent → none
+    // bindings of the passwords with no choice of their own); the client settings the owner fixed, absent → none
     #[serde(default)]
     strict_apps: Option<bool>,
     #[serde(default)]
@@ -1947,6 +1949,9 @@ struct SwgDesiredPw {
     workers: Option<u32>,
     #[serde(default)]
     device_limit: Option<u32>,
+    // card p3-bind-per-key: the password's own «bind to device», over the server's; absent → it follows the server's
+    #[serde(default)]
+    bind_devices: Option<bool>,
     // card p3-controls-server: the bindings to take away, each `<device id>@<bound_at>`. The panel repeats one until the node no
     // longer reports it; one the store does not hold changes nothing
     #[serde(default)]
@@ -2116,6 +2121,7 @@ async fn swgpanel_reconcile_desired(app: &Arc<App>, path: &std::path::Path) -> O
                         || entry.is_deactivated != d.is_deactivated
                         || entry.workers != workers
                         || entry.device_limit != device_limit
+                        || entry.bind_devices != d.bind_devices
                     {
                         if d.is_deactivated && !entry.is_deactivated {
                             cut.push((*pw).to_owned());
@@ -2127,6 +2133,7 @@ async fn swgpanel_reconcile_desired(app: &Arc<App>, path: &std::path::Path) -> O
                         entry.is_deactivated = d.is_deactivated;
                         entry.workers = workers;
                         entry.device_limit = device_limit;
+                        entry.bind_devices = d.bind_devices;
                         changed = true;
                     }
                 }
@@ -2146,6 +2153,7 @@ async fn swgpanel_reconcile_desired(app: &Arc<App>, path: &std::path::Path) -> O
                             is_deactivated: d.is_deactivated,
                             workers,
                             device_limit,
+                            bind_devices: d.bind_devices,
                             sub_uuid: model::random_uuid_v4(),
                             ..Default::default()
                         },
@@ -2724,7 +2732,7 @@ mod swg_app_routing_tests {
     }
 
     fn pw(p: &str, own: Option<SwgAppRouting>) -> SwgDesiredPw {
-        SwgDesiredPw { password: p.into(), expires_at: 0, vk_hash: String::new(), name: String::new(), is_deactivated: false, workers: None, device_limit: None, unbind: Vec::new(), nets: Default::default(), app_routing: own }
+        SwgDesiredPw { password: p.into(), expires_at: 0, vk_hash: String::new(), name: String::new(), is_deactivated: false, workers: None, device_limit: None, bind_devices: None, unbind: Vec::new(), nets: Default::default(), app_routing: own }
     }
 
     fn db_with(pws: &[&str]) -> model::Database {

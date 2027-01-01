@@ -6,7 +6,7 @@
 // switched on; with nothing set here every client is answered as before the card. The owner's main password has no row, and
 // neither switch reaches it: callers ask only for a key of `Database::passwords`.
 
-use crate::model::Database;
+use crate::model::{Database, PasswordEntry};
 use serde::{Deserialize, Serialize};
 
 /// The refusal every core before the card takes for a final one, whatever its version (2.5.3's knows no `device_limit`): it writes
@@ -116,6 +116,17 @@ pub fn parse_unbind(text: &str) -> Option<(u128, i64)> {
 }
 
 impl Database {
+    /// Card p3-bind-per-key: what was chosen for a key apart from the server's switch: its own choice, else its group's; none:
+    /// it follows the switch.
+    pub fn binds_by_choice(&self, entry: &PasswordEntry) -> Option<bool> {
+        entry.bind_devices.or_else(|| self.groups.get(&entry.group_id)?.bind_devices)
+    }
+
+    /// Card p3-bind-per-key: whether a key is bound to its devices. Everything that depends on it asks here.
+    pub fn binds(&self, entry: &PasswordEntry) -> bool {
+        self.binds_by_choice(entry).unwrap_or(self.bind_devices)
+    }
+
     /// Whether the owner's switches turn a client of `key` away, and the refusal it stops on. `device`: none for an app that sends
     /// no id. `follows`: it said `o1` — which also promises an id, so without one the word does not count. Asked before the key's
     /// limit is looked at, so that a device with no place never makes a bound one give way.
@@ -123,13 +134,13 @@ impl Database {
         if self.strict_apps && !(follows && device.is_some()) {
             return Some(DENIED_DEACTIVATED);
         }
-        if !self.bind_devices {
+        let entry = self.passwords.get(key)?;
+        if !self.binds(entry) {
             return None;
         }
         let Some(device) = device else {
             return Some(DENIED_DEACTIVATED);
         };
-        let entry = self.passwords.get(key)?;
         if entry.bound.iter().any(|bound| bound.device == device) {
             return None;
         }
@@ -160,7 +171,7 @@ impl Database {
     /// An admitted device takes its place, or keeps it: `connects` — a new run of it — is when it was last seen. Returns whether
     /// the store changed. The caller has asked [Self::turns_away] under the same lock.
     pub fn bind_device(&mut self, key: &str, device: u128, connects: bool, now: i64) -> bool {
-        if !self.bind_devices {
+        if !self.passwords.get(key).is_some_and(|entry| self.binds(entry)) {
             return false;
         }
         let Some(entry) = self.passwords.get_mut(key) else {
@@ -190,16 +201,23 @@ impl Database {
         true
     }
 
-    /// «Bind to device»: going off forgets every binding. Returns whether anything changed.
+    /// «Bind to device» of the server: going off forgets the bindings of the keys that follow it. Returns whether anything changed.
     pub fn set_bind_devices(&mut self, on: bool) -> bool {
-        let mut changed = self.bind_devices != on;
+        let changed = self.bind_devices != on;
         self.bind_devices = on;
-        if !on {
-            self.unbound_at.clear();
-            for entry in self.passwords.values_mut().filter(|entry| !entry.bound.is_empty()) {
-                entry.bound.clear();
-                changed = true;
-            }
+        self.forget_unbound() || changed
+    }
+
+    /// Card p3-bind-per-key: a key that is not bound holds no bindings. Called after every change that may have ended one — of the
+    /// server's switch, a key, a group, or which group a key is in — and at the start. Returns whether the store changed.
+    pub fn forget_unbound(&mut self) -> bool {
+        let free: std::collections::HashSet<String> =
+            self.passwords.iter().filter(|(_, entry)| !self.binds(entry)).map(|(key, _)| key.clone()).collect();
+        self.unbound_at.retain(|(key, _), _| !free.contains(key));
+        let mut changed = false;
+        for (_, entry) in self.passwords.iter_mut().filter(|(key, entry)| !entry.bound.is_empty() && free.contains(*key)) {
+            entry.bound.clear();
+            changed = true;
         }
         changed
     }

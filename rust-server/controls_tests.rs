@@ -506,3 +506,153 @@ async fn a_direct_request_for_logins_is_judged_by_the_switches_too() {
     let other = ask(DeviceKey::Id(0xb)).await;
     assert!(other != refusal::DEVICES && other != refusal::DENIED, "an id is judged at its GETCONF: {other}");
 }
+
+/// Card p3-bind-per-key: a key's own choice, else its group's, else the server's switch.
+#[test]
+fn a_keys_own_choice_counts_first_then_its_groups_then_the_servers() {
+    use crate::model::{ClientGroup, Database, PasswordEntry};
+    let any = [None, Some(true), Some(false)];
+    for server in [false, true] {
+        for group in [None, Some(None), Some(Some(true)), Some(Some(false))] {
+            for own in any {
+                let mut db = Database { bind_devices: server, ..Default::default() };
+                if let Some(bind_devices) = group {
+                    db.groups.insert("g".into(), ClientGroup { id: "g".into(), bind_devices, ..Default::default() });
+                }
+                // a key whose group is not there any more is a key without one
+                let entry = PasswordEntry { group_id: "g".into(), bind_devices: own, ..Default::default() };
+                let wanted = match (own, group.flatten()) {
+                    (Some(own), _) => own,
+                    (None, Some(group)) => group,
+                    (None, None) => server,
+                };
+                assert_eq!(db.binds(&entry), wanted, "key {own:?}, group {group:?}, server {server}");
+                db.passwords.insert("alice".into(), entry);
+                assert_eq!(db.bind_device("alice", 0xa, true, 1_000), wanted);
+                // what is asked at a connect, and what is kept
+                let stranger = db.passwords["alice"].bound.len() == 1;
+                db.passwords.get_mut("alice").unwrap().device_limit = Some(1);
+                assert_eq!(db.turns_away("alice", Some(0xb), true, 2_000), stranger.then_some(crate::owner_controls::DENIED_DEVICE_BOUND));
+                assert_eq!(db.turns_away("alice", None, false, 2_000), wanted.then_some(crate::owner_controls::DENIED_DEACTIVATED));
+                assert!(!db.forget_unbound() && db.passwords["alice"].bound.len() == usize::from(wanted));
+            }
+        }
+    }
+}
+
+/// The server's switch going off forgets the keys that follow it, and no other; the same rule where a group or a key changes.
+#[tokio::test]
+async fn a_switch_going_off_forgets_only_the_keys_it_decides() {
+    use crate::model::ClientGroup;
+    let keys = [("follows", ""), ("own-on", ""), ("group-on", "on"), ("own-on-in-off", "off"), ("own-off-in-on", "on")];
+    let server = Server::new(&keys.map(|(key, _)| (key, "10.66.67.3", Some(1))), false);
+    let places = async |server: &Server| {
+        let db = server.app.db.read().await;
+        keys.map(|(key, _)| (db.passwords[key].bound.len(), db.unbound_at.keys().filter(|(whose, _)| whose == key).count()))
+    };
+    {
+        let mut db = server.app.db.write().await;
+        for (id, bind_devices) in [("on", Some(true)), ("off", Some(false))] {
+            db.groups.insert(id.into(), ClientGroup { id: id.into(), bind_devices, ..Default::default() });
+        }
+        for (key, group) in keys {
+            db.passwords.get_mut(key).unwrap().group_id = group.into();
+        }
+        for (key, own) in [("own-on", true), ("own-on-in-off", true), ("own-off-in-on", false)] {
+            db.passwords.get_mut(key).unwrap().bind_devices = Some(own);
+        }
+        db.set_bind_devices(true);
+        for (key, _) in keys {
+            db.bind_device(key, 0xa, true, 1_000);
+            db.unbound_at.insert((key.into(), 0xb), 1_000);
+        }
+        db.forget_unbound();
+    }
+    assert_eq!(places(&server).await, [(1, 1), (1, 1), (1, 1), (1, 1), (0, 0)]);
+    assert!(server.app.db.write().await.set_bind_devices(false));
+    assert_eq!(places(&server).await, [(0, 0), (1, 1), (1, 1), (1, 1), (0, 0)]);
+    assert!(!server.app.db.write().await.set_bind_devices(false), "off again changes nothing");
+    // a bound key still turns a stranger away with the server's switch off; the one that follows it lets anybody in
+    let mut server = server;
+    server.says = FOLLOWS;
+    assert_eq!(server.connect("own-on", C, 1).await.line, "DENIED:device_bound");
+    assert!(server.connect("follows", C, 2).await.line.starts_with("TUNCONF:"));
+    // the group goes off: its keys, but for the one that set its own
+    {
+        let mut db = server.app.db.write().await;
+        db.groups.get_mut("on").unwrap().bind_devices = None;
+        assert!(db.forget_unbound());
+    }
+    assert_eq!(places(&server).await, [(0, 0), (1, 1), (0, 0), (1, 1), (0, 0)]);
+}
+
+/// Under swg-panel the password's own word stands over the server's, both ways; without it the password follows the server's.
+#[tokio::test]
+async fn a_desired_password_has_its_own_binding() {
+    let mut server = Server::new(&[("alice", "10.66.67.3", Some(1)), ("bob", "10.66.67.4", Some(1))], true);
+    let file = |server: bool, alice: Option<bool>| {
+        let mut file = serde_json::json!({"bind_devices": server, "passwords": [{"password": "alice", "device_limit": 1}, {"password": "bob", "device_limit": 1}]});
+        if let Some(own) = alice {
+            file["passwords"][0]["bind_devices"] = own.into();
+        }
+        file
+    };
+    server.says = FOLLOWS;
+    server.desired_file(file(false, Some(true))).await;
+    let a = server.connect("alice", A, 1).await;
+    server.connect("bob", A, 2).await;
+    assert_eq!((bound(&server, "alice").await.len(), bound(&server, "bob").await.len()), (1, 0));
+    assert_eq!(server.connect("alice", B, 3).await.line, "DENIED:device_bound");
+    // the server's switch on and off again: hers stays
+    server.desired_file(file(true, Some(true))).await;
+    server.desired_file(file(false, Some(true))).await;
+    assert_eq!(bound(&server, "alice").await.len(), 1);
+    // off for her alone: forgotten, nobody is cut
+    server.desired_file(file(true, Some(false))).await;
+    assert!(bound(&server, "alice").await.is_empty() && server.on(&a));
+    assert!(server.connect("alice", B, 4).await.line.starts_with("TUNCONF:"));
+    assert!(bound(&server, "alice").await.is_empty());
+    // a file that says nothing of it, as an older panel's: the server's switch
+    server.desired_file(file(true, None)).await;
+    server.connect("alice", C, 5).await;
+    assert_eq!(bound(&server, "alice").await.iter().map(|bound| bound.0).collect::<Vec<_>>(), [0xc]);
+    // a new password comes with it
+    server.desired_file(serde_json::json!({"passwords": [{"password": "carol", "bind_devices": true}]})).await;
+    assert_eq!(server.app.db.read().await.passwords["carol"].bind_devices, Some(true));
+}
+
+/// The choices are in the store, and a server of 2.6.1 that runs on it in between leaves them (it writes the columns it names).
+/// What it bound for a key that is off here goes at the start.
+#[test]
+fn a_store_keeps_the_choices_also_through_2_6_1() {
+    use crate::model::{ClientGroup, Database, PasswordEntry};
+    let dir = std::env::temp_dir().join(format!("csqtt-bind-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let choices = [("none", None), ("on", Some(true)), ("off", Some(false))];
+    let mut db = Database::default();
+    for (name, bind_devices) in choices {
+        db.passwords.insert(name.into(), PasswordEntry { bind_devices, ip: "10.66.67.3".into(), ..Default::default() });
+        db.groups.insert(name.into(), ClientGroup { id: name.into(), name: name.into(), bind_devices, ..Default::default() });
+    }
+    crate::model::save_database(&dir, &db).unwrap();
+    let store = rusqlite::Connection::open(dir.join("csqtt.db")).unwrap();
+    store
+        .execute_batch(
+            "INSERT INTO passwords (password, ip, expires_at, down_bytes, up_bytes, vk_hash, ports, is_deactivated, name, vk_hashes, vk_token_enabled)
+             VALUES ('off', '10.66.67.3', 0, 7, 7, '', '', 0, 'seen', '', 0) ON CONFLICT(password) DO UPDATE SET name = excluded.name;
+             INSERT INTO client_groups (id, name) VALUES ('on', 'seen') ON CONFLICT(id) DO UPDATE SET name = excluded.name;
+             INSERT INTO bound_devices (password, device, bound_at, last_at) VALUES
+                ('off', '0000000000000000000000000000000a', 5, 5), ('on', '0000000000000000000000000000000b', 5, 5);",
+        )
+        .unwrap();
+    drop(store);
+    let mut back = crate::model::load_database(&dir).unwrap();
+    assert!(back.passwords["off"].name == "seen" && back.groups["on"].name == "seen");
+    for (name, own) in choices {
+        assert_eq!((back.passwords[name].bind_devices, back.groups[name].bind_devices), (own, own));
+    }
+    assert!(back.forget_unbound());
+    assert_eq!((back.passwords["off"].bound.len(), back.passwords["on"].bound.len()), (0, 1));
+    let _ = std::fs::remove_dir_all(dir);
+}

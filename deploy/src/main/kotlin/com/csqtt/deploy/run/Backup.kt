@@ -20,6 +20,8 @@ object BackupSeal {
     /** The format's own words, the same for every reader. */
     const val PRODUCT = "csqttPanel"
     const val FORMAT = 1
+    /** The newest number a file may have (backup.rs `FORMAT`): 2 where a key or a group has a binding to a device of its own. */
+    const val NEWEST = 2
     private val AAD = "csqttPanel backup 1".toByteArray()
     private const val TAG_BITS = 128
     private const val KEY_BITS = 256

@@ -67,6 +67,14 @@ struct CreateClientRequest {
     /// then); absent: none (create) or the stored one kept (update)
     #[serde(default)]
     device_limit: Option<u32>,
+    /// Card p3-bind-per-key: the key's own «Привязка к устройству»: true, false, or null for none of its own; absent: as above
+    #[serde(default, deserialize_with = "given")]
+    bind_devices: Option<Option<bool>>,
+}
+
+/// A field that is there, null included: apart from one that is not (none).
+fn given<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Option<Option<bool>>, D::Error> {
+    Option::deserialize(deserializer).map(Some)
 }
 
 fn validate_workers(workers: Option<u32>) -> Result<Option<u32>, &'static str> {
@@ -401,7 +409,16 @@ struct ClientInfo {
     /// Card p3-limits-server: its own number; none: `device_limit` is its group's or the server's
     #[serde(default)]
     device_limit_own: Option<u32>,
-    /// Card p3-controls-server: the devices that hold its places, only while «bind to device» is on
+    /// Card p3-bind-per-key: whether it is bound to its devices; none for the owner's main password, which never is
+    #[serde(default)]
+    bind_devices: Option<bool>,
+    /// Its own choice; none: its group's or the server's
+    #[serde(default)]
+    bind_devices_own: Option<bool>,
+    /// when it last came with an app that sends no device id, which a bound key turns away
+    #[serde(skip_serializing_if = "Option::is_none")]
+    no_id_at: Option<i64>,
+    /// Card p3-controls-server: the devices that hold its places, only while it is bound
     #[serde(skip_serializing_if = "Option::is_none")]
     bound_devices: Option<Vec<BoundInfo>>,
     /// The owner's main password. The panel opens the owner's sheet for it: the server neither renames it, nor ends
@@ -631,7 +648,7 @@ struct BoundInfo {
 }
 
 fn bound_info(db: &model::Database, entry: &PasswordEntry) -> Option<Vec<BoundInfo>> {
-    db.bind_devices.then(|| {
+    db.binds(entry).then(|| {
         let bound = entry.bound.iter();
         bound.map(|b| BoundInfo { device: device_hex(b.device), bound_at: b.bound_at, last_at: b.last_at }).collect()
     })
@@ -1553,7 +1570,7 @@ async fn settings_get(State(state): State<WebState>) -> impl IntoResponse {
         "ice_lock": ice_lock_view(&db, &state.app, now()),
         // card p3-controls-server
         "strict_apps": switch_view(&db, db.strict_apps, |entry| entry.no_word_at, now()),
-        "bind_devices": switch_view(&db, db.bind_devices, |entry| entry.no_id_at, now()),
+        "bind_devices": bind_view(&db, now()),
         "client_set": &db.client_set,
         // card p3-dns-question: the switch, and what the server's own check found last (null: not looked yet, or off)
         "net_dns": {
@@ -1580,6 +1597,16 @@ fn switch_view(db: &model::Database, on: bool, seen: impl Fn(&PasswordEntry) -> 
         "keys": keys.iter().map(|(at, name)| serde_json::json!({ "name": name, "at": at })).collect::<Vec<_>>(),
         "since": db.words_since,
     })
+}
+
+/// Card p3-bind-per-key: «Привязка к устройству» of the server: the keys it turns away or, while it is off, would — not those
+/// whose own or group's choice decides otherwise — and how many groups and keys have a choice of their own.
+fn bind_view(db: &model::Database, now: i64) -> serde_json::Value {
+    let on = db.bind_devices;
+    let mut view = switch_view(db, on, |entry| entry.no_id_at.filter(|_| if on { db.binds(entry) } else { db.binds_by_choice(entry).is_none() }), now);
+    view["own_groups"] = db.groups.values().filter(|group| group.bind_devices.is_some()).count().into();
+    view["own_keys"] = db.passwords.values().filter(|entry| entry.bind_devices.is_some()).count().into();
+    view
 }
 
 /// Card p3-ice-in-channel (plan §3b.2): how far back the lock's list looks.
@@ -2186,6 +2213,9 @@ fn entry_client_info(
         workers: entry.workers,
         device_limit: Some(db.device_limit_of(entry, crate::swgpanel::run_by_swg())),
         device_limit_own: entry.device_limit,
+        bind_devices: Some(db.binds(entry)),
+        bind_devices_own: entry.bind_devices,
+        no_id_at: entry.no_id_at,
         bound_devices: bound_info(db, entry),
         is_owner: false,
     }
@@ -2227,6 +2257,9 @@ fn owner_client_info(
         workers: db.main_workers,
         device_limit: None,
         device_limit_own: None,
+        bind_devices: None,
+        bind_devices_own: None,
+        no_id_at: None,
         bound_devices: None,
         is_owner: true,
     }
@@ -2484,6 +2517,7 @@ async fn clients_create(
                 sub_uuid: sub_uuid.clone(),
                 workers: validated_workers,
                 device_limit,
+                bind_devices: request.bind_devices.flatten(),
                 ..Default::default()
             },
         );
@@ -2616,6 +2650,11 @@ async fn client_update(
             if request.device_limit.is_some() {
                 entry.device_limit = device_limit;
             }
+            if let Some(own) = request.bind_devices {
+                entry.bind_devices = own;
+            }
+            // its choice or its group may have ended the binding
+            db.forget_unbound();
             state.app.db_persistence.submit(db.clone())
         }
     };
@@ -3182,6 +3221,9 @@ struct ExportClientEntry {
     ip: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     device_limit: Option<u32>,
+    /// Card p3-bind-per-key: its own choice; a file of 2.6.1 or older has none
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    bind_devices: Option<bool>,
 }
 
 /// The store as an export carries it: `/api/export`, and what «Добавить к имеющимся» takes from a copy.
@@ -3208,6 +3250,7 @@ fn export_of(db: &model::Database, exported_at: i64) -> ServerExportData {
             workers: entry.workers,
             ip: entry.ip.clone(),
             device_limit: entry.device_limit,
+            bind_devices: entry.bind_devices,
         })
         .collect();
     ServerExportData {
@@ -3283,6 +3326,7 @@ fn imported_entry(c: ExportClientEntry, version: u32) -> PasswordEntry {
         sub_uuid: c.sub_uuid,
         workers: c.workers.filter(|&w| (3..=100).contains(&w)),
         device_limit: imported_device_limit(c.device_limit, version),
+        bind_devices: c.bind_devices,
         ..Default::default()
     }
 }
@@ -3422,6 +3466,8 @@ async fn api_import_post(
                 state.app.vk.teams_wake.notify_one();
             }
         }
+        // a group that came may be one a key here already names
+        db.forget_unbound();
         state.app.db_persistence.submit(db.clone())
     };
 
@@ -3465,6 +3511,8 @@ struct GroupInfo {
     workers: Option<u32>,
     /// The connections number of the group's keys that set none of their own; none: the server's
     device_limit: Option<u32>,
+    /// «Привязка к устройству» of the group's keys that set none of their own; none: the server's
+    bind_devices: Option<bool>,
 }
 
 fn group_info(group: &ClientGroup, member_count: usize, (up, down): (i64, i64), active_sessions: usize) -> GroupInfo {
@@ -3480,6 +3528,7 @@ fn group_info(group: &ClientGroup, member_count: usize, (up, down): (i64, i64), 
         active_sessions,
         workers: group.workers,
         device_limit: group.device_limit,
+        bind_devices: group.bind_devices,
     }
 }
 
@@ -3526,6 +3575,7 @@ async fn groups_create(
         sub_uuid: model::random_uuid_v4(),
         workers: None,
         device_limit: None,
+        bind_devices: None,
         vk_token: None,
         vk_hashes: None,
     };
@@ -3548,6 +3598,9 @@ struct UpdateGroupRequest {
     workers: Option<u32>,
     /// 0: the server's; 1–100: the connections number of the group's keys that set none of their own
     device_limit: Option<u32>,
+    /// true, false, or null for the server's (card p3-bind-per-key)
+    #[serde(default, deserialize_with = "given")]
+    bind_devices: Option<Option<bool>>,
 }
 
 /// What a request changes in a group. All of it is checked before any of it is taken: a refused value leaves the group
@@ -3583,6 +3636,9 @@ fn apply_group_update(group: &mut ClientGroup, request: UpdateGroupRequest) -> R
     if let Some(device_limit) = device_limit {
         group.device_limit = device_limit;
     }
+    if let Some(bind_devices) = request.bind_devices {
+        group.bind_devices = bind_devices;
+    }
     Ok(())
 }
 
@@ -3599,6 +3655,7 @@ async fn groups_update(
         if let Err(message) = apply_group_update(group, request) {
             return (StatusCode::BAD_REQUEST, message).into_response();
         }
+        db.forget_unbound();
         state.app.db_persistence.submit(db.clone())
     };
     if let Err(response) = wait_for_persistence(&state, revision).await {
@@ -4511,6 +4568,7 @@ async fn api_clients_batch_group(
             }
         }
         if moved > 0 {
+            db.forget_unbound();
             Some(state.app.db_persistence.submit(db.clone()))
         } else {
             None
@@ -4595,7 +4653,7 @@ async fn group_admin_data_get(
                 "link": link,
                 "link_plain": link_plain,
             });
-            // card p3-controls-server: only while «bind to device» is on
+            // card p3-controls-server: only while the key is bound
             if let Some(bound) = bound_info(&db, p_entry) {
                 client["bound_devices"] = serde_json::json!(bound);
             }
@@ -7946,7 +8004,7 @@ const GROUP_ADMIN_HTML: &str = concat!(
             } catch (e) { showToast('Ошибка сети', true); }
         }
 
-        // «Привязка к устройству», as in the panel: the server sends the devices only while its switch is on
+        // «Привязка к устройству», as in the panel: the server sends the devices only while the key is bound
         function renderBound() {
             const bound = activeClient.bound_devices;
             document.getElementById('editBound').style.display = bound ? '' : 'none';
@@ -8838,7 +8896,8 @@ const PANEL_HTML: &str = concat!(
                                 <span class="slider"></span>
                             </label>
                         </div>
-                        <span class="s">Ключ работает только на тех устройствах, где его включили первыми. Мест столько, сколько подключений одновременно; чтобы перейти на другое устройство, старое нужно отвязать.</span>
+                        <span class="s">Ключ работает только на тех устройствах, где его включили первыми. Мест столько, сколько подключений одновременно; чтобы перейти на другое устройство, старое нужно отвязать. Старые приложения не подключатся.</span>
+                        <span class="hint" id="bindOwnCounts"></span>
                         <div class="cells">
                             <div class="cell dense"><svg class="ic" aria-hidden="true"><use id="bindDevicesIcon" href="#i-check"></use></svg><span class="grow"><span class="t" id="bindDevicesLine"></span></span><button class="ib sm" type="button" title="Подробнее" aria-label="Подробнее" onclick="openOwnerSwitchDlg('bind')"><svg class="ic" aria-hidden="true"><use href="#i-help"></use></svg></button></div>
                         </div>
@@ -9146,7 +9205,7 @@ const PANEL_HTML: &str = concat!(
         </div>
         <div class="input-group" id="edit_group_group">
             <label for="edit_group">Группа</label>
-            <select id="edit_group" onchange="nameEmptyLimits('edit', this.value)">
+            <select id="edit_group" onchange="nameEmptyLimits('edit', this.value); sayBind('edit', this.value)">
                 <option value="">Без группы</option>
             </select>
         </div>
@@ -9174,6 +9233,20 @@ const PANEL_HTML: &str = concat!(
                 <input type="number" id="edit_device_limit" min="1" max="100" step="1" inputmode="numeric" placeholder="как у сервера: 3" oninput="limitValue(this.id)">
                 <span class="hint">устройств на этот ключ, <span class="nb">1–100</span></span>
             </div>
+        </div>
+        <div class="input-group" id="edit_bind_group">
+            <label for="edit_bind">Привязка к устройству</label>
+            <div class="seg" data-for="edit_bind" role="group" aria-label="Привязка к устройству">
+                <button type="button" data-value="">По умолчанию</button>
+                <button type="button" data-value="on">Включена</button>
+                <button type="button" data-value="off">Выключена</button>
+            </div>
+            <select id="edit_bind" onchange="sayBind('edit', document.getElementById('edit_group').value)" hidden>
+                <option value="">По умолчанию</option>
+                <option value="on">Включена</option>
+                <option value="off">Выключена</option>
+            </select>
+            <span class="hint" id="edit_bind_hint"></span>
         </div>
         <div id="edit_bound" class="bound" style="display: none;">
             <span class="sec" id="edit_bound_title"></span>
@@ -9302,6 +9375,20 @@ const PANEL_HTML: &str = concat!(
                 <input type="number" id="group_device_limit" min="1" max="100" step="1" inputmode="numeric" placeholder="как у сервера: 3" oninput="limitValue(this.id)">
                 <span class="hint">устройств на каждый ключ, <span class="nb">1–100</span></span>
             </div>
+        </div>
+        <div class="input-group" id="group_bind_group">
+            <label for="group_bind">Привязка к устройству</label>
+            <div class="seg" data-for="group_bind" role="group" aria-label="Привязка к устройству">
+                <button type="button" data-value="">По умолчанию</button>
+                <button type="button" data-value="on">Включена</button>
+                <button type="button" data-value="off">Выключена</button>
+            </div>
+            <select id="group_bind" onchange="sayBind('group')" hidden>
+                <option value="">По умолчанию</option>
+                <option value="on">Включена</option>
+                <option value="off">Выключена</option>
+            </select>
+            <span class="hint" id="group_bind_hint"></span>
         </div>
         <span class="hint">Ключ со своим значением сохраняет его.</span>
         <span class="sec" id="groupMembersTitle">Участники</span>
@@ -9770,6 +9857,7 @@ const PANEL_HTML: &str = concat!(
   "peer_port": 46000,             // опционально (UDP порт)
   "group_id": "group_id_here",     // опционально (привязка к группе)
   "vk_token": false,               // опционально: true — ключ получает ссылки VK сервера
+  "bind_devices": true,            // опционально: своя привязка к устройству; false — выключена, null — по умолчанию
   "hash": "hash1,hash2"            // опционально (ссылки VK)
 }</code></pre>
                     <div class="api-code-label" style="margin-top: 8px;">Пример curl:</div>
@@ -9788,7 +9876,7 @@ const PANEL_HTML: &str = concat!(
                 </div>
                 <div class="api-card-body">
                     <p style="font-size: 12px; color: var(--text-muted); margin-bottom: 6px;">
-                        Возвращает массив клиентов: расход трафика, статус активности, срок, <code>ip</code>, <code>sub_uuid</code> и <code>link</code>. У главного пароля владельца <code>is_owner</code> равно <code>true</code>. <code>device_limit</code> — действующее число подключений одновременно, <code>device_limit_own</code> — своё число ключа (<code>null</code> — от группы или сервера; при сохранении <code>device_limit</code>: <code>0</code> убирает своё).
+                        Возвращает массив клиентов: расход трафика, статус активности, срок, <code>ip</code>, <code>sub_uuid</code> и <code>link</code>. У главного пароля владельца <code>is_owner</code> равно <code>true</code>. <code>device_limit</code> — действующее число подключений одновременно, <code>device_limit_own</code> — своё число ключа (<code>null</code> — от группы или сервера; при сохранении <code>device_limit</code>: <code>0</code> убирает своё). <code>bind_devices</code> — действует ли привязка к устройству, <code>bind_devices_own</code> — своя настройка ключа (<code>null</code> — от группы или сервера; при сохранении <code>bind_devices</code>: <code>true</code>, <code>false</code> или <code>null</code>, без поля — без изменений). <code>no_id_at</code> — когда ключ последний раз приходил старым приложением, которое привязать нельзя.
                     </p>
                     <p style="font-size: 11px; color: var(--primary);">
                         Фильтры (Query): <code>?group_id={id|root}</code>, <code>?active=true|false</code>, <code>?search=текст</code>.
@@ -9859,7 +9947,7 @@ const PANEL_HTML: &str = concat!(
                 </div>
                 <div class="api-card-body">
                     <p style="font-size: 12px; color: var(--text-muted);">
-                        Сбрасывает эпоху пароля и активные сессии клиента, позволяя подключиться заново. С телом <code>{ "device": "…", "bound_at": … }</code> (из <code>bound_devices</code> ключа, пока включена привязка к устройству) отвязывает одно устройство: оно отключается и 10 минут не принимается. Ответ: <code>{ "ok": true, "unbound": true }</code>.
+                        Сбрасывает эпоху пароля и активные сессии клиента, позволяя подключиться заново. С телом <code>{ "device": "…", "bound_at": … }</code> (из <code>bound_devices</code> ключа, пока для него включена привязка к устройству) отвязывает одно устройство: оно отключается и 10 минут не принимается. Ответ: <code>{ "ok": true, "unbound": true }</code>.
                     </p>
                 </div>
             </div>
@@ -10005,7 +10093,7 @@ const PANEL_HTML: &str = concat!(
                 </div>
                 <div class="api-card-body">
                     <p style="font-size: 12px; color: var(--text-muted);">
-                        Возвращает все группы: <code>id</code>, <code>name</code>, привязанное правило <code>routing_rule_id</code>, потоки для ключей группы <code>workers</code> (<code>null</code> — без ограничения), подключения <code>device_limit</code> (<code>null</code> — как у сервера), постоянный <code>sub_uuid</code> групповой подписки, статус админ-панели и <code>admin_uuid</code>.
+                        Возвращает все группы: <code>id</code>, <code>name</code>, привязанное правило <code>routing_rule_id</code>, потоки для ключей группы <code>workers</code> (<code>null</code> — без ограничения), подключения <code>device_limit</code> (<code>null</code> — как у сервера), привязка к устройству <code>bind_devices</code> (<code>null</code> — как у сервера), постоянный <code>sub_uuid</code> групповой подписки, статус админ-панели и <code>admin_uuid</code>.
                     </p>
                 </div>
             </div>
@@ -10029,7 +10117,7 @@ const PANEL_HTML: &str = concat!(
                 </div>
                 <div class="api-card-body">
                     <pre class="api-code-block"><code>{ "name": "Новое Имя Группы", "routing_rule_id": "rule_id_here", "workers": 10 }</code></pre>
-                    <p style="font-size: 12px; color: var(--text-muted); margin-top: 6px;">Все поля необязательны. <code>workers</code>: <code>0</code> — без ограничения, <code>3</code>–<code>100</code> — потоки для ключей группы, у которых нет своего значения. <code>device_limit</code>: <code>0</code> — как у сервера, <code>1</code>–<code>100</code> — сколько подключений одновременно у ключей группы, у которых нет своего значения.</p>
+                    <p style="font-size: 12px; color: var(--text-muted); margin-top: 6px;">Все поля необязательны. <code>workers</code>: <code>0</code> — без ограничения, <code>3</code>–<code>100</code> — потоки для ключей группы, у которых нет своего значения. <code>device_limit</code>: <code>0</code> — как у сервера, <code>1</code>–<code>100</code> — сколько подключений одновременно у ключей группы, у которых нет своего значения. <code>bind_devices</code>: <code>true</code>, <code>false</code> или <code>null</code> (как у сервера) — привязка к устройству для ключей группы, у которых нет своей настройки; где она выключается, сервер забывает привязанные устройства.</p>
                 </div>
             </div>
 
@@ -10338,7 +10426,7 @@ const PANEL_HTML: &str = concat!(
                 </div>
                 <div class="api-card-body">
                     <p style="font-size: 12px; color: var(--text-muted);">
-                        Получение и сохранение настроек: главный пароль, DNS, интервал автоперезапуска, ссылки VK сервера (<code>vk_hashes</code>), звонки (<code>vk_calls</code>: own, hashes, server), провайдер (<code>prov</code>: vk, dion), защита от сканеров (<code>ice_lock</code> — проверка по DTLS, <code>dtls_only</code> — только DTLS), запасной путь через DNS (<code>net_dns</code>), подключений одновременно у ключей без своего значения (<code>device_limit</code>: 1–100), только новые приложения, которые соблюдают ограничения (<code>strict_apps</code>), привязка к устройству (<code>bind_devices</code>), настройки клиентов, заданные сервером (<code>client_set</code>: <code>{ "calls": true, "prov": true, "streams": 0, "dns": true, "lan": false }</code>, только заданные), название подключения (<code>link_title</code>: шаблон с <code>{client}</code>, <code>{group}</code>, <code>{server}</code>; <code>{client}</code> — имя клиента, по умолчанию; пустой — без названия). GET также отдаёт ссылки VK Teams и комнату Dion сервера. <code>POST /api/settings/link-title-preview</code> с <code>{"link_title": …}</code> возвращает пример названия, не сохраняя шаблон. <code>POST /api/settings/net-dns-look</code> проверяет запасной путь через DNS; что нашлось, через несколько секунд отдаёт GET.
+                        Получение и сохранение настроек: главный пароль, DNS, интервал автоперезапуска, ссылки VK сервера (<code>vk_hashes</code>), звонки (<code>vk_calls</code>: own, hashes, server), провайдер (<code>prov</code>: vk, dion), защита от сканеров (<code>ice_lock</code> — проверка по DTLS, <code>dtls_only</code> — только DTLS), запасной путь через DNS (<code>net_dns</code>), подключений одновременно у ключей без своего значения (<code>device_limit</code>: 1–100), только новые приложения, которые соблюдают ограничения (<code>strict_apps</code>), привязка к устройству для ключей и групп без своей настройки (<code>bind_devices</code>), настройки клиентов, заданные сервером (<code>client_set</code>: <code>{ "calls": true, "prov": true, "streams": 0, "dns": true, "lan": false }</code>, только заданные), название подключения (<code>link_title</code>: шаблон с <code>{client}</code>, <code>{group}</code>, <code>{server}</code>; <code>{client}</code> — имя клиента, по умолчанию; пустой — без названия). GET также отдаёт ссылки VK Teams и комнату Dion сервера. <code>POST /api/settings/link-title-preview</code> с <code>{"link_title": …}</code> возвращает пример названия, не сохраняя шаблон. <code>POST /api/settings/net-dns-look</code> проверяет запасной путь через DNS; что нашлось, через несколько секунд отдаёт GET.
                     </p>
                 </div>
             </div>
@@ -10570,6 +10658,44 @@ const PANEL_HTML: &str = concat!(
             // a red hint says the new meaning at once (the verify's V2)
             limitValue(dialog + '_workers');
             limitValue(dialog + '_device_limit');
+        }
+        // «Привязка к устройству» (card p3-bind-per-key): a key's own choice, else its group's, else the server's switch; '' is none
+        const BIND_VALUES = { '': null, on: true, off: false };
+        const ownBind = (dialog) => BIND_VALUES[document.getElementById(dialog + '_bind').value];
+        const groupOf = (groupId) => (groupId && (window.groupsData || []).find(g => g.id === groupId)) || null;
+        const bindDefault = (groupId) => groupOf(groupId)?.bind_devices ?? Boolean(ownerSwitches.bind?.on);
+        function setBind(dialog, own, groupId) {
+            document.getElementById(dialog + '_bind').value = own == null ? '' : own ? 'on' : 'off';
+            syncSegs();
+            sayBind(dialog, groupId);
+        }
+        // what the default is now and who set it, or that it does not count
+        function sayBind(dialog, groupId) {
+            const group = groupOf(groupId), byGroup = group && group.bind_devices != null;
+            document.getElementById(dialog + '_bind_hint').textContent = ownBind(dialog) !== null
+                ? `Только для ${dialog === 'group' ? 'ключей этой группы' : 'этого ключа'}. Настройка по умолчанию не действует.`
+                : `Сейчас по умолчанию ${bindDefault(groupId) ? 'включена' : 'выключена'}: так задано ${byGroup ? `в группе «${group.name}»` : 'в настройках сервера'}.`;
+        }
+        // before a save after which the binding of these clients is `on` (`one`: of the key being edited): what the owner would not
+        // expect is asked first
+        function askBind(clients, on, one, save) {
+            const bound = on ? [] : clients.filter(c => (c.bound_devices || []).length);
+            const old = on ? clients.filter(c => !c.bind_devices && c.no_id_at && Date.now() / 1000 - c.no_id_at < 7 * 86400) : [];
+            const names = (list) => list.slice(0, 10).map(c => c.name || 'Клиент').join(', ') + (list.length > 10 ? ` и ещё ${list.length - 10}` : '');
+            if (bound.length) {
+                showConfirm('Выключить привязку?', (one
+                    ? 'Сервер забудет привязанные устройства этого ключа: он заработает на любых.'
+                    : `Сервер забудет привязанные устройства: ${names(bound)}. Ключи заработают на любых.`)
+                    + ' Если включить её снова, места займут те, кто подключится первым.',
+                    'Выключить', 'btn-danger', save);
+            } else if (old.length) {
+                showConfirm('Включить привязку?', one
+                    ? 'Этот ключ подключался за последние 7 дней старым приложением. Оно не сообщает, что это за устройство, и не подключится, пока его не обновят.'
+                    : `За последние 7 дней старым приложением подключались: ${names(old)}. Оно не сообщает, что это за устройство, и не подключится, пока его не обновят.`,
+                    'Включить', 'btn-primary', save);
+            } else {
+                return save();
+            }
         }
         function togglePasswordReveal(id, btn) {
             const input = document.getElementById(id);
@@ -11449,6 +11575,7 @@ const PANEL_HTML: &str = concat!(
             setLimit('group_workers', openedGroup && openedGroup.workers);
             document.getElementById('group_device_limit').placeholder = `как у сервера: ${savedDeviceLimit}`;
             setLimit('group_device_limit', openedGroup && openedGroup.device_limit);
+            setBind('group', openedGroup && openedGroup.bind_devices);
             const inputEl = document.getElementById('groupDlgTitleInput');
             if (inputEl) {
                 inputEl.onkeydown = (e) => {
@@ -11464,7 +11591,7 @@ const PANEL_HTML: &str = concat!(
             if (!groupId) return;
             const workers = limitValue('group_workers'), device_limit = limitValue('group_device_limit');
             if (workers === null || device_limit === null) return;
-            const body = { workers, device_limit };
+            const body = { workers, device_limit, bind_devices: ownBind('group') };
             // a name being typed in the title is saved with the rest, not dropped
             if (isGroupInlineEditing) {
                 body.name = document.getElementById('groupDlgTitleInput').value.trim();
@@ -11473,6 +11600,12 @@ const PANEL_HTML: &str = concat!(
                     return;
                 }
             }
+            // the keys with a choice of their own keep it
+            const follow = (window.clientsData || []).filter(c => c.group_id === groupId && c.bind_devices_own == null);
+            await askBind(follow, body.bind_devices ?? bindDefault(), false, () => sendGroupSettings(groupId, body));
+        }
+
+        async function sendGroupSettings(groupId, body) {
             const btn = document.getElementById('groupSaveBtn');
             btn.disabled = true;
             try {
@@ -11487,12 +11620,14 @@ const PANEL_HTML: &str = concat!(
                     if (group) {
                         group.workers = body.workers || null;
                         group.device_limit = body.device_limit || null;
+                        group.bind_devices = body.bind_devices;
                         if (body.name) group.name = body.name;
                     }
                     showToast("Изменения сохранены");
                     document.getElementById('groupDlg').close();
                     renderMainClientsCards();
                     loadClients();
+                    loadSettings(); // how many groups and keys have their own binding
                 } else {
                     showToast(await r.text(), "error");
                 }
@@ -12410,6 +12545,7 @@ const PANEL_HTML: &str = concat!(
             show('edit_group_group', !owner);
             show('edit_days_group', !owner);
             show('edit_device_limit_group', !owner);
+            show('edit_bind_group', !owner);
             show('edit_owner_devices', owner, 'flex');
             document.getElementById('edit_limits').classList.toggle('one', owner);
 
@@ -12435,6 +12571,7 @@ const PANEL_HTML: &str = concat!(
             // the key's own number, not the one in force: saved back, that would become its own
             setLimit('edit_device_limit', c.device_limit_own);
             nameEmptyLimits('edit', c.group_id);
+            setBind('edit', c.bind_devices_own, c.group_id);
             renderBound();
 
             document.getElementById('edit_ip_info').textContent = c.ip || '—';
@@ -12467,7 +12604,7 @@ const PANEL_HTML: &str = concat!(
             }
         }
 
-        // «Привязка к устройству»: the devices that hold this key's places; the server sends them only while the switch is on
+        // «Привязка к устройству»: the devices that hold this key's places; the server sends them only while the key is bound
         function renderBound() {
             const bound = activeClient.bound_devices;
             document.getElementById('edit_bound').style.display = bound ? '' : 'none';
@@ -12524,39 +12661,48 @@ const PANEL_HTML: &str = concat!(
 
         async function saveClientChanges() {
             if (!activeClient) return;
+            const client = activeClient;
+            const workers = limitValue('edit_workers');
+            // the owner's main key has no device limit
+            const deviceLimit = client.is_owner ? 0 : limitValue('edit_device_limit');
+            if (workers === null || deviceLimit === null) return;
+            const targetGid = document.getElementById('edit_group') ? document.getElementById('edit_group').value : "";
+            let name = document.getElementById('edit_name').value.trim();
+            if (!name) {
+                const scopeClients = (window.clientsData || []).filter(c => (c.group_id || '') === targetGid && c.password !== client.password);
+                name = generateUniqueClientName(scopeClients.map(c => c.name));
+            }
+            const body = {
+                name: name,
+                group_id: targetGid,
+                days: +document.getElementById('edit_days').value,
+                hash: client.vk_hashes || client.vk_hash || "",
+                vk_token: Boolean(client.vk_token),
+                peer_port: client.peer_port || window.serverDefaultPeerPort || 46000,
+                local_port: client.local_port || 0,
+                workers,
+                device_limit: deviceLimit
+            };
+            if (client.is_owner) return sendClientChanges(client, body);
+            body.bind_devices = ownBind('edit');
+            await askBind([client], body.bind_devices ?? bindDefault(targetGid), true, () => sendClientChanges(client, body));
+        }
+
+        async function sendClientChanges(client, body) {
             const btn = document.getElementById('edit_saveBtn');
             btn.textContent = 'Сохранение...'; btn.disabled = true;
 
             try {
-                const workers = limitValue('edit_workers');
-                // the owner's main key has no device limit
-                const deviceLimit = activeClient.is_owner ? 0 : limitValue('edit_device_limit');
-                if (workers === null || deviceLimit === null) return;
-                const targetGid = document.getElementById('edit_group') ? document.getElementById('edit_group').value : "";
-                let name = document.getElementById('edit_name').value.trim();
-                if (!name) {
-                    const scopeClients = (window.clientsData || []).filter(c => (c.group_id || '') === targetGid && c.password !== activeClient.password);
-                    name = generateUniqueClientName(scopeClients.map(c => c.name));
-                }
-                let r = await api("/api/clients/" + encodeURIComponent(activeClient.password), {
+                let r = await api("/api/clients/" + encodeURIComponent(client.password), {
                     method: "POST",
-                    body: JSON.stringify({
-                        name: name,
-                        group_id: targetGid,
-                        days: +document.getElementById('edit_days').value,
-                        hash: activeClient.vk_hashes || activeClient.vk_hash || "",
-                        vk_token: Boolean(activeClient.vk_token),
-                        peer_port: activeClient.peer_port || window.serverDefaultPeerPort || 46000,
-                        local_port: activeClient.local_port || 0,
-                        workers,
-                        device_limit: deviceLimit
-                    })
+                    body: JSON.stringify(body)
                 });
 
                 if(!r.ok) { showToast(await r.text(), "error"); } else {
                     showToast("Изменения сохранены");
                     document.getElementById('editDlg').close();
                     loadClients();
+                    if (!client.is_owner) loadSettings(); // how many groups and keys have their own binding
                 }
             } finally { btn.textContent = 'Сохранить'; btn.disabled = false; }
         }
@@ -13925,6 +14071,9 @@ const PANEL_HTML: &str = concat!(
             serverDeviceLimitChanged();
             ownerSwitches = { strict: x.strict_apps, bind: x.bind_devices };
             for (const which of ['strict', 'bind']) renderOwnerSwitch(which);
+            const { own_groups: groups, own_keys: keys } = ownerSwitches.bind;
+            const own = [groups && `${groups} ${plural(groups, 'группы', 'групп', 'групп')}`, keys && `${keys} ${plural(keys, 'ключа', 'ключей', 'ключей')}`].filter(Boolean);
+            document.getElementById('bindOwnCounts').textContent = 'Это настройка по умолчанию.' + (own.length ? ` Своя настройка: у ${own.join(' и ')}.` : ' Свою можно задать в окне группы или ключа.');
             const since = document.getElementById('ownerSwitchSince');
             since.textContent = sinceText(ownerSwitches.strict.since);
             since.hidden = !since.textContent;
@@ -13974,7 +14123,10 @@ const PANEL_HTML: &str = concat!(
             }
             if (!on && which === 'bind') {
                 toggle.checked = true;
-                showConfirm('Выключить привязку?', 'Сервер забудет все привязки: ключи заработают на любых устройствах. Если включить её снова, места займут те, кто подключится первым.',
+                const { own_groups, own_keys } = ownerSwitches.bind;
+                showConfirm('Выключить привязку?', (own_groups || own_keys
+                    ? 'Сервер забудет привязки всех ключей, у которых нет своей настройки: они заработают на любых устройствах.'
+                    : 'Сервер забудет все привязки: ключи заработают на любых устройствах.') + ' Если включить её снова, места займут те, кто подключится первым.',
                     'Выключить', 'btn-danger', () => saveOwnerSwitch(which, false));
                 return;
             }
@@ -15975,7 +16127,7 @@ pub(crate) mod tests {
 
         // a segmented control offers the values of the select it sets, no other and no fewer
         let controls = attribute_values(PANEL_HTML, "data-for");
-        assert_eq!(controls, ["noticeTo", "noticeEditTo", "ruleMode", "ruleDomainsMode", "ruleIpMode"]);
+        assert_eq!(controls, ["noticeTo", "edit_bind", "noticeEditTo", "group_bind", "ruleMode", "ruleDomainsMode", "ruleIpMode"]);
         for id in controls {
             let control = &PANEL_HTML[PANEL_HTML.find(&format!(" data-for=\"{id}\"")).unwrap()..];
             let control = &control[..control.find("</div>").unwrap()];
@@ -16102,6 +16254,7 @@ pub(crate) mod tests {
                 "saveServerDeviceLimit",
                 "saveVkAccount",
                 "saveVkCalls",
+                "sayBind",
                 "selectAllRuleTargets",
                 "sendNotice",
                 "serverDeviceLimitChanged",
@@ -16569,6 +16722,127 @@ pub(crate) mod tests {
         let _ = std::fs::remove_dir_all(&app.config_dir);
     }
 
+    /// Card p3-bind-per-key: a key's and a group's own binding through the API, and what forgets a key's devices.
+    #[tokio::test]
+    async fn a_keys_and_a_groups_own_binding_through_the_api() {
+        use axum::extract::{Path, State};
+        use axum::{Json, response::IntoResponse};
+        let app = router_app("");
+        let state = || super::WebState { app: app.clone() };
+        let ok = axum::http::StatusCode::OK;
+        async fn body(response: axum::response::Response) -> serde_json::Value {
+            serde_json::from_slice(&axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap()).unwrap()
+        }
+        fn read<T: serde::de::DeserializeOwned>(value: serde_json::Value) -> Json<T> {
+            Json(serde_json::from_value(value).unwrap())
+        }
+        let now = crate::model::now();
+        let create = async |name: &str, more: serde_json::Value| {
+            let mut value = serde_json::json!({ "name": name, "days": 0, "password": format!("{name}-password-1") });
+            value.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+            assert_eq!(super::clients_create(State(state()), Default::default(), read(value)).await.status(), ok);
+            app.db.write().await.passwords.get_mut(&format!("{name}-password-1")).unwrap().no_id_at = Some(now - 30);
+        };
+        create("follows", serde_json::json!({})).await;
+        create("grouped", serde_json::json!({ "group_id": "g1" })).await;
+        create("own", serde_json::json!({ "bind_devices": true })).await;
+        let edit = async |name: &str, more: serde_json::Value| {
+            let mut value = serde_json::json!({ "name": name, "days": 0 });
+            value.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+            assert_eq!(super::client_update(State(state()), Path(format!("{name}-password-1")), read(value)).await.status(), ok);
+        };
+        let group = async |value: serde_json::Value| {
+            assert_eq!(super::groups_update(State(state()), Path("g1".to_owned()), read(value)).await.status(), ok);
+        };
+        let switch = async |on: bool| {
+            assert_eq!(super::settings_post(State(state()), read(serde_json::json!({ "bind_devices": on }))).await.status(), ok);
+        };
+        // every key a phone connects with takes a place where it is bound; then: in force, its own, how many places are taken
+        let connect = async || {
+            let mut db = app.db.write().await;
+            for name in ["follows", "grouped", "own"] {
+                db.bind_device(&format!("{name}-password-1"), 0xa, true, 1_000);
+            }
+        };
+        let shown = async |name: &str| {
+            let key = format!("{name}-password-1");
+            let db = app.db.read().await;
+            let value = serde_json::to_value(super::entry_client_info(&db, "203.0.113.5", 46000, 0, &key, &db.passwords[&key])).unwrap();
+            assert_eq!(value["no_id_at"], now - 30);
+            assert_eq!(value.get("bound_devices").is_some(), value["bind_devices"] == true);
+            (value["bind_devices"].as_bool().unwrap(), value["bind_devices_own"].as_bool(), db.passwords[&key].bound.len())
+        };
+        let settings = async || {
+            let value = body(super::settings_get(State(state())).await.into_response()).await["bind_devices"].clone();
+            let names: Vec<String> = value["keys"].as_array().unwrap().iter().map(|key| key["name"].as_str().unwrap().to_owned()).collect();
+            (value["on"].as_bool().unwrap(), value["own_groups"].as_u64().unwrap(), value["own_keys"].as_u64().unwrap(), names.join(" "))
+        };
+        connect().await;
+        assert_eq!((shown("follows").await, shown("grouped").await, shown("own").await), ((false, None, 0), (false, None, 0), (true, Some(true), 1)));
+        // while the switch is off the list names whom it would cut: not the key that is bound already
+        assert_eq!(settings().await, (false, 0, 1, "follows grouped".into()));
+
+        group(serde_json::json!({ "bind_devices": false })).await;
+        switch(true).await;
+        connect().await;
+        assert_eq!((shown("follows").await, shown("grouped").await), ((true, None, 1), (false, None, 0)));
+        assert_eq!(settings().await, (true, 1, 1, "follows own".into()), "a group that is off is cut by nothing");
+        // a save that does not name it changes nothing, for a key and for a group
+        edit("own", serde_json::json!({ "device_limit": 2 })).await;
+        group(serde_json::json!({ "workers": 9 })).await;
+        assert_eq!((shown("own").await, shown("grouped").await), ((true, Some(true), 1), (false, None, 0)));
+        assert_eq!(body(super::groups_get(State(state())).await).await[0]["bind_devices"], false);
+
+        // off for one key; and a key that goes into a group where it is off
+        edit("own", serde_json::json!({ "bind_devices": false })).await;
+        edit("follows", serde_json::json!({ "group_id": "g1" })).await;
+        assert_eq!((shown("own").await, shown("follows").await), ((false, Some(false), 0), (false, None, 0)));
+        // null is «По умолчанию» again
+        edit("own", serde_json::json!({ "bind_devices": null })).await;
+        group(serde_json::json!({ "bind_devices": null })).await;
+        connect().await;
+        for name in ["own", "follows", "grouped"] {
+            assert_eq!(shown(name).await, (true, None, 1), "{name}");
+        }
+        assert_eq!(settings().await, (true, 0, 0, "follows grouped own".into()));
+        // several moved at once
+        group(serde_json::json!({ "bind_devices": false })).await;
+        assert_eq!((shown("follows").await, shown("grouped").await, shown("own").await.2), ((false, None, 0), (false, None, 0), 1));
+        let moved = super::api_clients_batch_group(State(state()), read(serde_json::json!({ "passwords": ["own-password-1"], "group_id": "g1" }))).await;
+        assert_eq!(moved.status(), ok);
+        assert_eq!(shown("own").await, (false, None, 0));
+        // the owner's main password is never bound
+        let owner = serde_json::to_value(super::owner_client_info(&*app.db.read().await, "h", 1, "", (0, 0), 0)).unwrap();
+        assert!(owner["bind_devices"].is_null() && owner.get("bound_devices").is_none());
+
+        // an export has the choices, and another server takes them; a file of 2.6.1 has none
+        edit("own", serde_json::json!({ "bind_devices": true })).await;
+        let file = body(super::api_export_get(State(state())).await.into_response()).await;
+        let mut older = file.clone();
+        older["groups"]["g1"].as_object_mut().unwrap().remove("bind_devices");
+        older["clients"].as_array_mut().unwrap().iter_mut().for_each(|client| drop(client.as_object_mut().unwrap().remove("bind_devices")));
+        for (file, key, of_group) in [(file, Some(true), Some(false)), (older, None, None)] {
+            let other = router_app("");
+            {
+                // a key here that names a group the file brings
+                let mut db = other.db.write().await;
+                db.groups.clear();
+                db.bind_devices = true;
+                db.passwords.insert("here".into(), crate::model::PasswordEntry { group_id: "g1".into(), ..Default::default() });
+                assert!(db.bind_device("here", 0xa, true, 1_000));
+            }
+            let taken = super::api_import_post(State(super::WebState { app: other.clone() }), read(serde_json::json!({ "config": file, "import_settings": false }))).await;
+            assert_eq!(taken.status(), ok);
+            {
+                let db = other.db.read().await;
+                assert_eq!((db.passwords["own-password-1"].bind_devices, db.groups["g1"].bind_devices), (key, of_group));
+                assert_eq!(db.passwords["here"].bound.len(), usize::from(of_group.is_none()));
+            }
+            let _ = std::fs::remove_dir_all(&other.config_dir);
+        }
+        let _ = std::fs::remove_dir_all(&app.config_dir);
+    }
+
     /// Card p3-controls-server: the two switches, the client settings, the forced mark and an exact unbind through the API.
     #[tokio::test]
     async fn the_owners_controls_through_the_api() {
@@ -16609,7 +16883,7 @@ pub(crate) mod tests {
         }
         let first = shown().await;
         assert_eq!(first["strict_apps"], serde_json::json!({"on": false, "since": 5, "keys": [{"name": "Боб", "at": now - 30}, {"name": "Алиса", "at": now - 60}]}));
-        assert_eq!(first["bind_devices"], serde_json::json!({"on": false, "since": 5, "keys": [{"name": "Боб", "at": now - 30}]}));
+        assert_eq!(first["bind_devices"], serde_json::json!({"on": false, "since": 5, "keys": [{"name": "Боб", "at": now - 30}], "own_groups": 0, "own_keys": 0}));
         assert_eq!(first["client_set"], serde_json::json!({}));
         let key = || async {
             let db = app.db.read().await;

@@ -62,6 +62,7 @@ fn full() -> Database {
         sub_uuid: "sub-Анна".into(),
         workers: Some(15),
         device_limit: Some(2),
+        bind_devices: Some(true),
         extra_ips: vec!["10.66.67.41".into()],
         old_app_at: Some(31),
         clock_off_at: Some(32),
@@ -72,7 +73,7 @@ fn full() -> Database {
         ..Default::default()
     };
     db.passwords.insert("key-anna".into(), anna);
-    db.passwords.insert("key-boris".into(), PasswordEntry { is_deactivated: true, workers: Some(10), ..key("Борис") });
+    db.passwords.insert("key-boris".into(), PasswordEntry { is_deactivated: true, workers: Some(10), bind_devices: Some(false), ..key("Борис") });
     let group = ClientGroup {
         id: "g9".into(),
         name: "Друзья".into(),
@@ -81,6 +82,7 @@ fn full() -> Database {
         sub_uuid: "sub-group".into(),
         workers: Some(9),
         device_limit: Some(5),
+        bind_devices: Some(false),
         vk_token: None,
         vk_hashes: Some("https://vk.ru/call/join/group".into()),
     };
@@ -197,7 +199,7 @@ fn a_file_brings_back_everything_and_without_a_password_says_what_it_leaves_out(
         assert_eq!(json(&back.store), json(&store));
         assert_eq!(back.store.passwords["key-anna"].bound, store.passwords["key-anna"].bound, "the bindings too");
         let text = String::from_utf8(file).unwrap();
-        assert!(text.starts_with(r#"{"product":"csqttPanel","backup":1,"#), "{}", &text[..60]);
+        assert!(text.starts_with(r#"{"product":"csqttPanel","backup":2,"#), "{}", &text[..60]);
         assert!(!text.contains("remixsid") && !text.contains("SECRET"), "an account never lies open in a file");
         assert_eq!(back.secrets.is_some(), password.is_some());
         assert_eq!(back.left_out, if password.is_some() { vec![] } else { vec!["vk", "dion"] });
@@ -209,15 +211,43 @@ fn a_file_brings_back_everything_and_without_a_password_says_what_it_leaves_out(
     assert!(a.0 != b.0 && a.1 != b.1);
 }
 
-/// The file 2.6.1 writes, kept as it was written: whatever comes later must open it. (The keys in it are nobody's.)
+/// [full] with nobody's own binding, as every store before card p3-bind-per-key.
+fn none_has_its_own() -> Database {
+    let mut db = full();
+    db.passwords.values_mut().for_each(|entry| entry.bind_devices = None);
+    db.groups.values_mut().for_each(|group| group.bind_devices = None);
+    db
+}
+
+/// The files 2.6.1 and the version after it write, kept as they were written: whatever comes later must open them. (The keys in
+/// them are nobody's.)
 #[test]
-fn the_kept_files_of_this_version_still_open() {
-    for (file, password) in [(&include_bytes!("testdata/backup-1-open.json")[..], None), (&include_bytes!("testdata/backup-1-locked.json")[..], Some(PASSWORD))] {
+fn the_kept_files_still_open() {
+    // the first two are older than the switch of the way through DNS, which is on where a file says nothing of it
+    for (file, password, store) in [
+        (&include_bytes!("testdata/backup-1-open.json")[..], None, Database { net_dns_off: false, ..none_has_its_own() }),
+        (&include_bytes!("testdata/backup-1-locked.json")[..], Some(PASSWORD), Database { net_dns_off: false, ..none_has_its_own() }),
+        (&include_bytes!("testdata/backup-2-open.json")[..], None, full()),
+        (&include_bytes!("testdata/backup-2-locked.json")[..], Some(PASSWORD), full()),
+    ] {
         let back = opened(file, password);
         assert_eq!((back.store.passwords.len(), back.store.groups["g9"].name.as_str(), back.server.port), (2, "Друзья", 46000));
-        // older than the switch of the way through DNS, which is on where a file says nothing of it
-        assert_eq!(json(&back.store), json(&Database { net_dns_off: false, ..full() }));
+        assert_eq!(json(&back.store), json(&store));
         assert_eq!(back.secrets, password.and(with_accounts(full()).secrets));
+    }
+}
+
+/// 2.6.1 refuses a file with a number above 1, in words: one it would take and lose somebody's own binding from, unsaid, has 2.
+/// Every other file it can still take.
+#[test]
+fn a_file_is_numbered_2_only_where_somebody_has_a_binding_of_their_own() {
+    let number = |store: Database| serde_json::from_slice::<Envelope>(&pack(content(store), None).unwrap()).unwrap().backup;
+    assert_eq!(number(none_has_its_own()), 1);
+    for own in [true, false] {
+        let (mut key, mut group) = (none_has_its_own(), none_has_its_own());
+        key.passwords.get_mut("key-boris").unwrap().bind_devices = Some(own);
+        group.groups.get_mut("g9").unwrap().bind_devices = Some(own);
+        assert_eq!((number(key), number(group)), (2, 2));
     }
 }
 
@@ -250,7 +280,7 @@ fn a_file_that_is_not_whole_or_not_ours_is_refused_by_its_reason() {
     assert_eq!(refusal(&locked, Some("осень-7-синих-лодки")), Refusal::WrongPassword);
 
     let text = String::from_utf8(plain).unwrap();
-    let newer = text.replacen(r#""backup":1,"made_by":"2.6.1""#, r#""backup":2,"made_by":"2.9.0<b>""#, 1);
+    let newer = text.replacen(r#""backup":2,"made_by":"2.6.1""#, r#""backup":3,"made_by":"2.9.0<b>""#, 1);
     assert_eq!(refusal(newer.as_bytes(), None), Refusal::Newer("2.9.0b".into()));
     assert_eq!(refusal(newer.as_bytes(), None).text(), "Копия сделана в более новой версии (2.9.0b). Сначала обновите сервер. Ничего не изменилось.");
     for other in [r#"{"product":"swgPanel","backup":1,"data":"x"}"#, "{\"product\":\"swgPanel\",\"backup\":1}\nH4sIAAAA"] {
@@ -643,13 +673,14 @@ async fn a_file_of_2_5_or_2_6_0_restores_what_it_has_and_names_what_it_has_not()
     let plan_of = list_of(&app, &file).await;
     assert_eq!((plan_of.changes.gone.as_slice(), plan_of.changes.back.as_slice()), (&["Борис".to_owned()][..], &["Старый".to_owned()][..]));
     assert_eq!(plan_of.missing, ["звонки и провайдер", "название подключения", "подключений одновременно", "настройки клиентов", "«Только новые приложения»", "«Привязка к устройству»",
-        "запасной путь через DNS", "защита от сканеров", "локальный прокси", "сообщения", "логи", "настройки владельца", "входы VK и Dion", "сертификат панели"]);
+        "«Привязка к устройству» у групп и ключей", "запасной путь через DNS", "защита от сканеров", "локальный прокси", "сообщения", "логи", "настройки владельца", "входы VK и Dion", "сертификат панели"]);
     done(&app, &file).await;
     let now = load_database(&app.config_dir).unwrap();
     assert_eq!(now.passwords.keys().collect::<Vec<_>>(), ["key-anna", "key-old"]);
     assert_eq!((now.main_password.as_str(), now.dns_provider.as_str(), now.auto_restart_interval_hours()), ("old-main", "cloudflare", 12));
     // what it lacks stays: the bindings, the switches, the proxy, the messages; a 3 of version 1 is nobody's own number; no VK token
     assert_eq!((now.passwords["key-anna"].bound.len(), now.passwords["key-anna"].device_limit, now.passwords["key-old"].device_limit), (1, None, Some(7)));
+    assert_eq!((now.passwords["key-anna"].bind_devices, now.passwords["key-old"].bind_devices, now.groups["g9"].bind_devices), (Some(true), None, Some(false)));
     assert!(now.strict_apps && now.ice_lock_off && now.net_dns_off && now.notices.len() == 1 && now.local_proxy.active_profile().is_some());
     assert!(now.routing_rules.is_empty() && now.vk_access_token.is_empty() && now.groups["g9"].vk_token.is_none());
     assert_eq!(now.passwords["key-anna"].sub_uuid, "sub-Анна", "a subscription link goes on working");
@@ -661,6 +692,15 @@ async fn a_file_of_2_5_or_2_6_0_restores_what_it_has_and_names_what_it_has_not()
     (new.db.write().await.ice_lock_off, new.db.write().await.dtls_only_off) = (true, true);
     assert!(!warned(&new).await);
     gone(new);
+
+    // a file that names somebody's own binding says it for everybody
+    let mut told: serde_json::Value = serde_json::from_str(OLD_FILE).unwrap();
+    told["clients"][0]["bind_devices"] = false.into();
+    let file = open(told.to_string().as_bytes(), None).unwrap_or_else(|refusal| panic!("{refusal:?}"));
+    let plan_of = list_of(&app, &file).await;
+    assert!(!plan_of.missing.contains(&"«Привязка к устройству» у групп и ключей"));
+    assert_eq!((plan_of.next.passwords["key-anna"].bind_devices, plan_of.next.groups["g9"].bind_devices), (Some(false), None));
+    assert!(plan_of.next.passwords["key-anna"].bound.is_empty(), "off: its devices are forgotten");
 
     // the settings alone would remove every client: such a file can only be added
     let settings = r#"{"version":2,"exported_at":5,"dns":"9.9.9.9"}"#;

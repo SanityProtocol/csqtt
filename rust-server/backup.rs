@@ -18,7 +18,10 @@ use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 
 const PRODUCT: &str = "csqttPanel";
 /// Rises with every field a restore must understand: a file with a greater number is refused as newer.
-const FORMAT: u32 = 1;
+const FORMAT: u32 = 2;
+/// Card p3-bind-per-key: the number before a key or a group could have its own «Привязка к устройству». A file where none has is
+/// still written with it, so that 2.6.1 takes it; one where some has must not be taken by a server that would lose it unsaid.
+const FORMAT_BEFORE_OWN_BINDING: u32 = 1;
 const ITERATIONS: u32 = 600_000;
 const FILE_AAD: &[u8] = b"csqttPanel backup 1";
 const COPY_AAD: &[u8] = b"csqtt backup copy";
@@ -156,6 +159,11 @@ fn leave_out(content: &mut Content) {
     }
 }
 
+/// Whether any key or group has its own «Привязка к устройству».
+fn has_own_binding(keys: &std::collections::BTreeMap<String, PasswordEntry>, groups: &std::collections::BTreeMap<String, ClientGroup>) -> bool {
+    keys.values().any(|entry| entry.bind_devices.is_some()) || groups.values().any(|group| group.bind_devices.is_some())
+}
+
 /// The file of a content. Without a password its accounts and certificate are left out.
 fn pack(mut content: Content, password: Option<&str>) -> anyhow::Result<Vec<u8>> {
     if password.is_none() {
@@ -181,7 +189,8 @@ fn pack(mut content: Content, password: Option<&str>) -> anyhow::Result<Vec<u8>>
         }
     };
     let made_by = content.made_by;
-    let file = serde_json::to_vec(&Envelope { product: PRODUCT.to_owned(), backup: FORMAT, made_by, locked, sha256: hex_sha256(data.as_bytes()), data })?;
+    let backup = if has_own_binding(&content.store.passwords, &content.store.groups) { FORMAT } else { FORMAT_BEFORE_OWN_BINDING };
+    let file = serde_json::to_vec(&Envelope { product: PRODUCT.to_owned(), backup, made_by, locked, sha256: hex_sha256(data.as_bytes()), data })?;
     if file.len() > FILE_LIMIT_BYTES {
         anyhow::bail!(COPY_TOO_BIG);
     }
@@ -598,7 +607,7 @@ fn entry_changes(here: &PasswordEntry, next: &PasswordEntry) -> Vec<&'static str
         ((&here.vk_hash, &here.vk_hashes, here.vk_token_enabled) != (&next.vk_hash, &next.vk_hashes, next.vk_token_enabled), "ссылки VK"),
         ((&here.ports, here.dtls_port, here.local_port) != (&next.ports, next.dtls_port, next.local_port), "порты"),
         (here.sub_uuid != next.sub_uuid, "ссылка подписки"),
-        (bound(here) != bound(next), "привязка"),
+        (here.bind_devices != next.bind_devices || bound(here) != bound(next), "привязка"),
     ]
     .into_iter()
     .filter_map(|(differs, word)| differs.then_some(word))
@@ -722,11 +731,9 @@ fn notes(here: &Database, next: &Database, around: &Around<'_>) -> Vec<Note> {
             },
         );
     }
-    let binding_moves = |key: &String, entry: &PasswordEntry| match here.passwords.get(key) {
-        Some(old) => entry_changes(old, entry).contains(&"привязка"),
-        None => !entry.bound.is_empty(),
-    };
-    if !around.fresh && next.bind_devices && next.passwords.iter().any(|(key, entry)| binding_moves(key, entry)) {
+    let devices = |entry: &PasswordEntry| entry.bound.iter().map(|one| one.device).collect::<std::collections::BTreeSet<_>>();
+    let binding_moves = |key: &String, entry: &PasswordEntry| here.passwords.get(key).map(devices).unwrap_or_default() != devices(entry);
+    if !around.fresh && next.passwords.iter().any(|(key, entry)| next.binds(entry) && binding_moves(key, entry)) {
         note(
             "Привязки устройств станут как в копии",
             "Устройство, которое привязали после копии, может не подключиться. Лишнее отвяжите в окне клиента.".to_owned(),
@@ -812,7 +819,18 @@ fn old_next(here: &Database, file: &ServerExportData, vk_works: bool) -> (Databa
         })
         .collect();
     next.forget_vk_tokens();
+    // a file of 2.6.1 or older says nothing of anyone's own binding: whoever stays keeps the choice made here
+    let no_own_binding = !has_own_binding(&next.passwords, &next.groups) && has_own_binding(&here.passwords, &here.groups);
+    if no_own_binding {
+        for (key, entry) in &mut next.passwords {
+            entry.bind_devices = here.passwords.get(key).and_then(|old| old.bind_devices);
+        }
+        for (id, group) in &mut next.groups {
+            group.bind_devices = here.groups.get(id).and_then(|old| old.bind_devices);
+        }
+    }
     import_settings(&mut next, file, vk_works);
+    next.forget_unbound();
     if !next.main_routing_rule_id.is_empty() && !next.routing_rules.contains_key(&next.main_routing_rule_id) {
         next.main_routing_rule_id.clear();
     }
@@ -825,6 +843,7 @@ fn old_next(here: &Database, file: &ServerExportData, vk_works: bool) -> (Databa
         (file.client_set.is_none(), "настройки клиентов"),
         (file.strict_apps.is_none(), "«Только новые приложения»"),
         (file.bind_devices.is_none(), "«Привязка к устройству»"),
+        (no_own_binding, "«Привязка к устройству» у групп и ключей"),
         (file.net_dns.is_none(), "запасной путь через DNS"),
         (true, "защита от сканеров"),
         (true, "локальный прокси"),

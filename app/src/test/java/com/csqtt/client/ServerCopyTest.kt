@@ -37,6 +37,18 @@ class ServerCopyTest {
         }
     }
 
+    /** Number 2: a key or a group has a binding to a device of its own (backup.rs). */
+    @Test
+    fun `a file where somebody has a binding of their own is read as well`() {
+        val locked = ServerCopy.read(kept("backup-2-locked.json")) as ServerCopy.Read.Locked
+        for (copy in listOf(opened(ServerCopy.read(kept("backup-2-open.json"))), opened(locked.open(password)))) {
+            assertEquals("2 клиента, 1 группа, 1 правило", copy.inside)
+            val store = JSONObject(String(copy.content)).getJSONObject("store")
+            assertTrue(store.getJSONObject("passwords").getJSONObject("key-anna").getBoolean("bind_devices"))
+            assertFalse(store.getJSONObject("groups").getJSONObject("g9").getBoolean("bind_devices"))
+        }
+    }
+
     @Test
     fun `a copy's title says its day as the phone has it, and the year of another one`() {
         val copy = opened(ServerCopy.read(kept("backup-1-open.json")))
@@ -67,7 +79,7 @@ class ServerCopyTest {
         assertEquals("Это не копия csqttPanel.", refused("""{"version":3,"exported_at":5,"profiles":[]}"""))
         assertEquals("Это копия swgPanel. Её восстанавливают в swgPanel.", refused("{\"product\":\"swgPanel\",\"backup\":1}\nmore"))
         assertEquals("Копия сделана в более новой версии (2.9.0). Сначала обновите приложение.",
-            refused("""{"product":"csqttPanel","backup":2,"made_by":"2.9.0<b>"}""".replace("<b>", "")))
+            refused("""{"product":"csqttPanel","backup":3,"made_by":"2.9.0<b>"}""".replace("<b>", "")))
         assertEquals("В этой копии нет клиентов: новый сервер из неё не сделать.", refused("""{"version":2,"exported_at":5,"dns":"","clients":[]}"""))
         assertEquals("Файл больше 8 МБ: это не копия csqttPanel.", refused(ServerCopy.read(ByteArray(ServerCopy.FILE_LIMIT + 1))))
     }

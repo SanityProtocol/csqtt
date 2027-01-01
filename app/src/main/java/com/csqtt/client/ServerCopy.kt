@@ -102,7 +102,7 @@ internal class ServerCopy(
             if (product != BackupSeal.PRODUCT) return other(product)
             val number = shape.optInt("backup", 0)
             if (number < 1) return Read.Refused(DAMAGED)
-            if (number > BackupSeal.FORMAT) {
+            if (number > BackupSeal.NEWEST) {
                 val by = shape.optString("made_by").filter { it in '0'..'9' || it in 'a'..'z' || it in 'A'..'Z' || it == '.' || it == '-' }.take(20)
                 return newer(by)
             }
