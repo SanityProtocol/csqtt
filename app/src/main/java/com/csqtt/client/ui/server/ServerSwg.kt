@@ -1,7 +1,6 @@
 package com.csqtt.client.ui.server
 
 import android.content.Intent
-import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -28,11 +27,10 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import androidx.core.net.toUri
@@ -72,7 +70,6 @@ import com.csqtt.client.TunnelLook
 import com.csqtt.client.TunnelManager
 import com.csqtt.client.VpsEntry
 import com.csqtt.client.Work
-import com.csqtt.client.copySensitive
 import com.csqtt.client.ui.components.ActionsRow
 import com.csqtt.client.ui.components.Btn
 import com.csqtt.client.ui.components.BtnKind
@@ -205,8 +202,10 @@ internal object SwgDrafts {
     /** A master's password, in memory while the form is open (SecretDrafts), drawn once; kept by the run before it starts. */
     fun password(vps: Int): String = SecretDrafts.typed(key(vps)) ?: SwgInstall.password().also { SecretDrafts.type(key(vps), it) }
 
+    fun clear(vps: Int) = SecretDrafts.clear(key(vps))
+
     fun move(from: Int, to: Int) {
-        SecretDrafts.clear(key(to))
+        clear(to)
         SecretDrafts.move(key(from), key(to))
     }
 }
@@ -377,7 +376,7 @@ private fun SwgInstallBody(vps: Int, entry: VpsEntry, box: ServerBox, close: () 
                 if (ready) {
                     val spec = if (role == "master") SwgSpec(master = master) else SwgSpec(node = SwgNodeAsk(panelId, nodeName, docker, endpoint))
                     if (deploy.run(vps, RunRequest(Work.SwgInstall, swg = spec), swgPassword = password.takeIf { role == "master" && !kept })) {
-                        SecretDrafts.clear(SwgDrafts.key(vps))
+                        SwgDrafts.clear(vps)
                         deploy.picked.value = vps
                         close()
                     } else {
@@ -688,12 +687,12 @@ private fun SwgHead(host: SwgHost, url: String?, state: CardState, modifier: Mod
     Row(
         modifier.then(
             if (url == null) Modifier else Modifier.clickable(role = Role.Button, onClickLabel = open) { if (!context.openInBrowser(url)) messages.show(notOpened) },
-        ).padding(start = 16.dp, end = 8.dp, top = 14.dp, bottom = 14.dp),
+        ).semantics(mergeDescendants = true) {}.padding(start = 16.dp, end = 8.dp, top = 14.dp, bottom = 14.dp),
         horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically,
     ) {
         Box(Modifier.size(26.dp)) {
             Icon(Icons.layers, null, Modifier.size(24.dp), tint = Csq.colors.accentText)
-            StatusDot(state.dot, state.spoken, Modifier.align(Alignment.BottomEnd).border(1.5.dp, Csq.colors.surface, CircleShape))
+            StatusDot(state.dot, state.unwritten, Modifier.align(Alignment.BottomEnd).border(1.5.dp, Csq.colors.surface, CircleShape))
         }
         Column(Modifier.weight(1f)) {
             Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {

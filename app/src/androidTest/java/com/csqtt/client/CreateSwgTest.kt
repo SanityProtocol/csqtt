@@ -72,7 +72,7 @@ class CreateSwgTest {
             return lines.joinToString("\n", postfix = "\nCSQTT_END|${lines.size}\n")
         }
 
-        private val MASTER = "CSQTT_PRE|swg|panel=bare|panel_state=active|node=bare|node_state=active|version=1.8.12|domain=$HOST|port=443|base=|" +
+        internal val MASTER = "CSQTT_PRE|swg|panel=bare|panel_state=active|node=bare|node_state=active|version=1.8.12|domain=$HOST|port=443|base=|" +
             "panel_url=http://127.0.0.1:8088|node_key=$KEY|recovery=0"
 
         /** A Docker swgPanel master, as alb-onyx's (swg-panel, swg-node containers). */
@@ -476,7 +476,7 @@ class CreateSwgTest {
         compose.onAllNodes(hasText("Сервер")).onLast().performClick()
         compose.waitUntil(10_000) { shown("Проверить сервер") }
         compose.onNodeWithText("Проверить сервер").performScrollTo().performClick()
-        compose.waitUntil(15_000) { shown("csqtt0") && shown("swgPanel") }
+        compose.waitUntil(15_000) { shown("csqtt0", substring = true) && shown("swgPanel") }
     }
 
     /** No profile for it: the line says so; the tap's run is drawn in the row, makes no server, and starts the VPN at its end. */
@@ -587,7 +587,7 @@ class CreateSwgTest {
         val (profile, _) = checkNotNull(runBlocking { store.saveSwgProfile(link, null, "Тестовый csqtt0", vps, SwgRef("vps:$vps", "n1", "csqtt0")) })
         ActivityScenario.launch(MainActivity::class.java).use {
             swgRow()
-            compose.waitUntil(10_000) { shown("профиль устарел") && shown("На сервере UDP 56004, в профиле «Тестовый csqtt0» — 56002", substring = true) }
+            compose.waitUntil(10_000) { shown("профиль устарел", substring = true) && shown("На сервере UDP 56004, в профиле «Тестовый csqtt0» — 56002", substring = true) }
             // (a freshly booted emulator draws the row again just after the check: the tap is made again until it lands, and
             // a button that never comes back fails with the screen as it was)
             val tapped = runCatching {
@@ -763,6 +763,8 @@ class CreateSwgTest {
             compose.waitUntil(10_000) { shown("Этот сервер потеряют 5 устройств", substring = true) }
             assertTrue(shown("Удалить csqtt0?") && shown("понадобится новая ссылка", substring = true))
             assertTrue("nothing before the answer", "POST nodes/n1/csqtt/csqtt0/delete" !in server.calls)
+            // the connection on this phone goes too only when it is asked for
+            compose.onNode(hasText("Подключение «Тестовый csqtt0»", substring = true)).performClick()
             compose.onAllNodes(hasText("Удалить")).onLast().performClick()
             compose.waitUntil(20_000) { "POST nodes/n1/csqtt/csqtt0/delete" in server.calls }
             idle()
@@ -782,7 +784,7 @@ class CreateSwgTest {
             swgRow()
             compose.waitUntil(10_000) { shown("Подключиться") }
             assertTrue(deploy.run(vps, RunRequest(Work.SwgRemove, "csqtt0")))
-            compose.waitUntil(20_000) { shown("нет в панели") }
+            compose.waitUntil(20_000) { shown("нет в панели", substring = true) }
             assertTrue(shown("нода его ещё не убрала", substring = true))
             assertTrue(!shown("В панели") && !shown("Подключиться"))
         }

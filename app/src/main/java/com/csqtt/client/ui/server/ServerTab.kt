@@ -21,6 +21,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
@@ -33,6 +34,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
@@ -156,8 +158,10 @@ internal fun ServerTab() {
     val session by deploy.wide.collectAsStateWithLifecycle()
     val stored by store.allServers.collectAsStateWithLifecycle(initialValue = null)
     val all = serverTabAll(entries.orEmpty(), session, stored == true)
+    // (here, so that an access form opened from it and closed comes back to the same place)
+    val scroll = rememberLazyListState()
     if (ready && all && form == null) {
-        AllServers(entries.orEmpty(), states, profiles)
+        AllServers(entries.orEmpty(), states, profiles, scroll)
         return
     }
 
@@ -184,8 +188,9 @@ internal fun ServerTab() {
                     LookedAt(if (form == null) setOf(current.index) else emptySet())
                     VpsHead(current, state)
                     when {
-                        form == current.index.toString() -> AccessForm(current, canLeave = state !is VpsState.Unchecked)
-                        else -> VpsBody(current, state, profiles)
+                        form == current.index.toString() -> AccessForm(current, canLeave = all || state !is VpsState.Unchecked)
+                        // (another VPS is another body: a panel's address still being read opens nothing once it was left)
+                        else -> key(current.index) { VpsBody(current, state, profiles) }
                     }
                 }
             }
@@ -208,10 +213,9 @@ private fun LookedAt(vps: Set<Int>) {
  * own ⋮, its servers as on its own screen. Looked at, it starts nothing: a VPS not checked yet offers «Проверить».
  */
 @Composable
-private fun AllServers(list: List<VpsEntry>, states: Map<Int, VpsState>, profiles: List<ServerProfile>) {
+private fun AllServers(list: List<VpsEntry>, states: Map<Int, VpsState>, profiles: List<ServerProfile>, scroll: LazyListState) {
     val deploy = LocalOwners.current.deploy
     val nav = LocalNav.current
-    val scroll = rememberLazyListState()
     var placing by rememberSaveable { mutableStateOf(false) }
     val head = with(LocalDensity.current) { 48.dp.roundToPx() }
     val inSight by remember(head) {

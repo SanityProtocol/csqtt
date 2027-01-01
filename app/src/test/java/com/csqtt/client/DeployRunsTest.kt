@@ -563,6 +563,19 @@ class DeployRunsTest {
     }
 
     @Test
+    fun `the removal of an install that was cut off does not say that all of it goes, where its base stays unless asked`() {
+        fun asked(box: ServerBox, action: Action) = Confirmations.of(box, InstanceViews.of(box, 3, host, emptyList()).single(), action, 0, host)!!
+        val cut = asked(Reports.box(Reports.fixture("v253main-systemd-noble+B2")), Action.REMOVE)
+        assertEquals("Сервер на $host удалится.", cut.lead)
+        assertEquals("the box for its base, which goes only ticked", Work.RemoveWithStore, cut.withBase?.request?.work)
+        // what is left of a server goes whole, and says so; its clients' base with it is typed, files without one are not
+        fun left(files: String) = asked(Reports.box(Reports.report(more = listOf("CSQTT_INV|store|dir=/var/lib/sanityprotocol/csqtt/0a1b2c|files=$files|" +
+            "lock=none|schema=|env_keys=CSQTT_WEB_PASS|public_ip=|domain="))), Action.REMOVE_LEFTOVERS)
+        assertEquals("Всё, что осталось от сервера на $host, удалится." to "УДАЛИТЬ", left("csqtt.db,env,manifest.json").let { it.lead to it.phrase })
+        assertEquals("Всё, что осталось от сервера на $host, удалится." to null, left("env,manifest.json").let { it.lead to it.phrase })
+    }
+
+    @Test
     fun `a VPS the engine will put no new server on says why, where «Создать новый» would stand`() {
         // six servers of ours: the slots 2–7 are all taken
         val full = Reports.box(Reports.report(more = (2..7).flatMap { Reports.ours("0a1b2${it}", it) }))

@@ -244,7 +244,7 @@ class DeployResultSurvivesTest {
 
             // a second good end on the same VPS, its screen still open: said again, though the first one's line went
             menu("Перезапустить")
-            compose.waitUntil(5_000) { compose.onAllNodes(hasText("Перезапустить")).fetchSemanticsNodes().size == 2 }
+            compose.waitUntil(5_000) { shown("Отмена") && compose.onAllNodes(hasText("Перезапустить")).fetchSemanticsNodes().size == 1 }
             compose.onAllNodes(hasText("Перезапустить")).onLast().performClick()
             compose.waitUntil(15_000) { shown("Перезапущен") }
             compose.waitUntil(8_000) { !shown("Перезапущен") }
@@ -252,7 +252,7 @@ class DeployResultSurvivesTest {
             // a good end while its VPS is not on the screen: the app's short message where the user is, and nothing else
             server.gate = CountDownLatch(1)
             menu("Перезапустить")
-            compose.waitUntil(5_000) { compose.onAllNodes(hasText("Перезапустить")).fetchSemanticsNodes().size == 2 }
+            compose.waitUntil(5_000) { shown("Отмена") && compose.onAllNodes(hasText("Перезапустить")).fetchSemanticsNodes().size == 1 }
             compose.onAllNodes(hasText("Перезапустить")).onLast().performClick()
             compose.waitUntil(10_000) { shown("Идёт перезапуск") }
             tab("Главная")
@@ -268,7 +268,7 @@ class DeployResultSurvivesTest {
             server.fails = "restart"
             server.gate = CountDownLatch(1)
             menu("Перезапустить")
-            compose.waitUntil(5_000) { compose.onAllNodes(hasText("Перезапустить")).fetchSemanticsNodes().size == 2 }
+            compose.waitUntil(5_000) { shown("Отмена") && compose.onAllNodes(hasText("Перезапустить")).fetchSemanticsNodes().size == 1 }
             compose.onAllNodes(hasText("Перезапустить")).onLast().performClick()
             compose.waitUntil(10_000) { shown("Идёт перезапуск") }
             tab("Главная")

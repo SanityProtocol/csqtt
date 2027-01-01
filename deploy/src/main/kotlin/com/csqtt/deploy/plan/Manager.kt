@@ -104,8 +104,8 @@ object Manager {
     /** Typed where a clients' base goes, in any case (the operator, 2026-12-25: the server's name in it was too hard to type on a phone). */
     const val TYPED = "УДАЛИТЬ"
 
-    /** What is typed for the removal of what is left of [install]: its stores go with it; with none, or a link alone, nothing is. */
-    private fun typedForLeftovers(install: Installation) = TYPED.takeIf { install.stores.any { it.linkTarget.isEmpty() } }
+    /** What is typed for the removal of what is left of [install]: a clients' base in them goes too; with none, or a link alone, nothing is. */
+    private fun typedForLeftovers(install: Installation) = TYPED.takeIf { hasDatabase(install) && install.stores.any { it.linkTarget.isEmpty() } }
 
     private val STOCK = setOf(Owner.APP_STANDARD, Owner.APP_SIDE, Owner.SIDE_TOOL)
 

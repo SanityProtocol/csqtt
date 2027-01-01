@@ -464,7 +464,7 @@ internal fun CheckRow(title: String, checked: Boolean, onChange: (Boolean) -> Un
             }
         }
         if (boxFirst) box()
-        Column(Modifier.weight(1f).padding(vertical = if (sub != null) 8.dp else 0.dp)) {
+        Column(Modifier.weight(1f).padding(vertical = if (sub != null || boxFirst) 8.dp else 0.dp)) {
             Text(title, style = Type.body, color = colors.text)
             if (sub != null) Text(sub, style = Type.sub, color = colors.muted)
         }

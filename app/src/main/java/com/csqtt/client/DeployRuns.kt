@@ -1367,7 +1367,7 @@ internal object Confirmations {
         val serves = install.state == InstallState.RUNNING || install.state == InstallState.CRASH_LOOPING
         val lead = when {
             serves -> "Сервер на $vpsHost остановится, все подключённые отключатся."
-            install.state == InstallState.LEFTOVER -> "Всё, что осталось от сервера на $vpsHost, удалится."
+            work == Work.RemoveLeftovers -> "Всё, что осталось от сервера на $vpsHost, удалится."
             else -> "Сервер на $vpsHost удалится."
         }
         return Confirmation(

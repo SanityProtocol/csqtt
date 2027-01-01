@@ -60,6 +60,8 @@ class AllServersTest {
     private val store by lazy { SettingsStore(context) }
     private val deploy get() = (context.applicationContext as CsqttApplication).owners.deploy
     private lateinit var carriedBefore: () -> Version
+    /** What a check of the second VPS finds. */
+    @Volatile private var other = DeployResultSurvivesTest.reportWith(emptyList())
     private var first = -1
     private var second = -1
 
@@ -69,9 +71,8 @@ class AllServersTest {
         first = checkNotNull(store.saveVpsAccess(null, access("Хельсинки", FIRST)))
         second = checkNotNull(store.saveVpsAccess(null, access("Запасной", SECOND)))
         val taken = DeployResultSurvivesTest.reportWith(DeployResultSurvivesTest.ours("0a1b2c") + leftover("0d4e5f"))
-        val clean = DeployResultSurvivesTest.reportWith(emptyList())
         deploy.checker = Checker { access, pins, stage, opened ->
-            DeployChoiceSurvivesTest.answering(if (access.host == FIRST) taken else clean).check(access, pins, stage, opened)
+            DeployChoiceSurvivesTest.answering(if (access.host == FIRST) taken else other).check(access, pins, stage, opened)
         }
         carriedBefore = deploy.carried
         deploy.carried = { Version(2, 6, 0) }
@@ -186,6 +187,29 @@ class AllServersTest {
         }
     }
 
+    /** The review's F1: changed to a VPS with swgPanel the form goes to «На swgPanel»; «Отдельно» there is that VPS's, not the first one's. */
+    @Test
+    fun theOtherVpsWithSwgPanelTakesNoAddressOfTheFirst() {
+        other = CreateSwgTest.report(CreateSwgTest.MASTER)
+        ActivityScenario.launch(MainActivity::class.java).use {
+            server()
+            everyVps()
+            scrollTo("Создать новый")
+            compose.onNodeWithText("Создать новый").performClick()
+            compose.waitUntil(5_000) { shown("Где создать сервер?") }
+            compose.onAllNodes(hasText("Хельсинки")).onLast().performClick()
+            compose.waitUntil(15_000) { shown("Установить отдельно") && shown(FIRST) }
+            compose.onNode(hasContentDescription("VPS: Хельсинки")).performScrollTo().performClick()
+            compose.waitUntil(5_000) { shown("Где создать сервер?") }
+            compose.onAllNodes(hasText("Запасной")).onLast().performClick()
+            compose.waitUntil(15_000) { shown("Установлена: мастер-нода, версия 1.8.12") }
+            compose.onNodeWithText("Отдельно").performScrollTo().performClick()
+            compose.waitUntil(10_000) { shown("Установить отдельно") }
+            assertTrue("its own address, and not the other's", shown(SECOND) && !shown(FIRST))
+            shot("form-beside-swg")
+        }
+    }
+
     @Test
     fun whatIsLeftOfAServerIsHiddenAndShownAgain() {
         ActivityScenario.launch(MainActivity::class.java).use {
@@ -193,7 +217,8 @@ class AllServersTest {
             compose.waitUntil(10_000) { shown("Проверить сервер") }
             compose.onNodeWithText("Проверить сервер").performScrollTo().performClick()
             compose.waitUntil(10_000) { shown(LEFT) && shown("Восстановить") }
-            compose.onAllNodes(hasContentDescription("Ещё действия")).onLast().performScrollTo().performClick()
+            // (what is left of a server stands over the one that runs)
+            compose.onAllNodes(hasContentDescription("Ещё действия")).onFirst().performScrollTo().performClick()
             compose.waitUntil(5_000) { shown("Скрыть") && shown("Удалить остатки") }
             shot("leftover-menu")
             compose.onNodeWithText("Скрыть").performClick()

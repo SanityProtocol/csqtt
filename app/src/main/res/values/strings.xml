@@ -1677,7 +1677,6 @@
     <string name="swg_connect_panel_sub">нужен код из панели</string>
     <string name="swg_more">Ещё у панели</string>
     <string name="swg_access">Доступ к панели</string>
-    <string name="swg_access_sub">заданы при установке</string>
     <string name="swg_remove">Удалить с сервера</string>
     <string name="swg_remove_title">Удалить swgPanel с сервера?</string>
     <string name="swg_remove_stops">Панель и её серверы CSQTT остановятся, все подключённые отключатся.</string>
@@ -1691,8 +1690,6 @@
     <string name="swg_step2_text">swgPanel установлена. Осталось добавить сервер CSQTT: настройки уже подобраны.</string>
     <string name="swg_later">Позже</string>
     <string name="swg_go_on">Дальше</string>
-    <string name="swg_copy">Копировать</string>
-    <string name="swg_password_copied">Пароль скопирован</string>
     <string name="swg_account_given">id %1$s · передан через панель</string>
     <string name="swg_account_given_noid">Передан через панель</string>
     <string name="swg_account_in_panel">Что сервер ответил, видно в панели.</string>

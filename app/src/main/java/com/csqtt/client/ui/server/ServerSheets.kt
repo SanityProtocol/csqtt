@@ -195,6 +195,9 @@ internal fun VpsPickSheet(list: List<VpsEntry>, selected: Int?, onDismiss: () ->
     var waiting by rememberSaveable { mutableStateOf<Int?>(null) }
     val arrived = waiting?.takeIf { newServerOn(states[it] ?: VpsState.Unchecked).first == NewServerOn.Opens }
     LaunchedEffect(arrived) { if (arrived != null) onPick(arrived) }
+    // one with no password kept asks for it in its access form, on the tab under this
+    val form by deploy.form.collectAsStateWithLifecycle()
+    LaunchedEffect(form) { if (form != null) onDismiss() }
     Sheet(onDismiss = onDismiss, title = stringResource(R.string.server_pick_title)) {
         Card(flush = true, gap = 0.dp) {
             list.forEachIndexed { at, entry ->

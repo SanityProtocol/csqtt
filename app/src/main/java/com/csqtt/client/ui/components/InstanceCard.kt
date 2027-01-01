@@ -51,12 +51,15 @@ internal class InstanceAction(
 )
 
 /** What a card says of its server in its head: see [CardHead]. [word]: what is wrong, null where nothing is. */
-internal class CardState(val dot: ChipKind, val spoken: String, val word: Pair<String, ChipKind>? = null)
+internal class CardState(val dot: ChipKind, val spoken: String, val word: Pair<String, ChipKind>? = null) {
+    /** What the dot says to a screen reader: nothing where [word] is read beside it. */
+    val unwritten: String? get() = spoken.takeIf { word == null }
+}
 
-/** A server's state as a coloured dot, said in [spoken] by a screen reader (the operator, 2027-01-01: no «работает»). */
+/** A server's state as a coloured dot, said in [spoken] by a screen reader, null where a word beside it says it (the operator, 2027-01-01: no «работает»). */
 @Composable
-internal fun StatusDot(kind: ChipKind, spoken: String, modifier: Modifier = Modifier) {
-    Box(modifier.size(11.dp).background(kind.ink(), CircleShape).semantics { contentDescription = spoken })
+internal fun StatusDot(kind: ChipKind, spoken: String?, modifier: Modifier = Modifier) {
+    Box(modifier.size(11.dp).background(kind.ink(), CircleShape).then(if (spoken == null) Modifier else Modifier.semantics { contentDescription = spoken }))
 }
 
 @Composable
@@ -82,8 +85,9 @@ internal fun Tag(text: String, modifier: Modifier = Modifier) {
 @Composable
 internal fun CardHead(title: String, sub: String, tag: String?, state: CardState) {
     val colors = Csq.colors
-    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically) {
-        StatusDot(state.dot, state.spoken)
+    // (read by a screen reader in one: the state, the name, what is under it)
+    Row(Modifier.fillMaxWidth().semantics(mergeDescendants = true) {}, horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically) {
+        StatusDot(state.dot, state.unwritten)
         Column(Modifier.weight(1f)) {
             Text(title, style = Type.bodyStrong, color = colors.text)
             val word = state.word

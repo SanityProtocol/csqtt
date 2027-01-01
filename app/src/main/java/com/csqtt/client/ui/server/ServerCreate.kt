@@ -21,6 +21,8 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
+import androidx.compose.runtime.MutableState
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
@@ -209,7 +211,10 @@ internal fun CreateForm(arg: String, close: () -> Unit) {
         else -> null
     }?.also { kept[0] = it } ?: kept[0]
     val leave = {
-        vps?.let(CreateDrafts::clear)
+        vps?.let {
+            CreateDrafts.clear(it)
+            SwgDrafts.clear(it)
+        }
         close()
     }
     val list = entries
@@ -237,7 +242,8 @@ internal fun CreateForm(arg: String, close: () -> Unit) {
     // not end well, since its «Повторить» is that again (card p3-alone-stays: it led to the swgPanel form on alb-onyx)
     val first = rememberSaveable(at) { if (draft != null && (retry != null || box.swg?.role == null)) HOW_ALONE else HOW_SWG }
     var chosen by rememberSaveable { mutableStateOf<String?>(null) }
-    val how = chosen ?: first
+    // (never «Отдельно» over a VPS that takes none: the choice may have been made for another)
+    val how = if (draft == null) HOW_SWG else chosen ?: first
     val forms = rememberSaveableStateHolder()
     // one name for both ways of installing: typed once, it stays while the other is looked at
     val before = (state as? VpsState.Ended)?.end?.takeIf { !it.ok }?.request
@@ -280,6 +286,10 @@ private fun TitleField(title: String, onTitle: (String) -> Unit) = Field(
     placeholder = stringResource(R.string.server_title_placeholder), hint = stringResource(R.string.server_title_hint),
 )
 
+/** What the form proposes for one VPS alone, and how far it was asked there. */
+private class VpsFields(val connect: MutableState<String>, val udp: MutableState<String>, val subnet: MutableState<String>, val iface: MutableState<String>,
+    val panel: MutableState<String>, val web: MutableState<String>, val asked: MutableState<Boolean>, val folded: MutableState<Boolean>)
+
 /** «Отдельно»: the form of a server of our own on VPS [vps], from the check's proposal [draft] or the create that [failed]. */
 @Composable
 private fun AloneForm(vps: Int, entry: VpsEntry, box: ServerBox, draft: Proposal, failed: RunEnd?, how: String, choose: (String) -> Unit,
@@ -292,12 +302,22 @@ private fun AloneForm(vps: Int, entry: VpsEntry, box: ServerBox, draft: Proposal
     val retry = failed?.request?.create
     val own = remember(box, entry.host) { CreateRun.publicAddress(box.preflight, entry.host) }
     val start = retry ?: CreateSpec.of(draft)
-    var connect by rememberSaveable(vps) { mutableStateOf(start.connect ?: own) }
-    var udp by rememberSaveable(vps) { mutableStateOf(start.udpPort.toString()) }
-    var subnet by rememberSaveable(vps) { mutableStateOf(start.subnet) }
-    var iface by rememberSaveable(vps) { mutableStateOf(start.iface) }
-    var panel by rememberSaveable(vps) { mutableStateOf(start.panel ?: own) }
-    var web by rememberSaveable(vps) { mutableStateOf(start.webPort.toString()) }
+    // the VPS's own. By `key`, not by rememberSaveable's input: that one is not asked where the form comes back from «На swgPanel»
+    // (its state holder restores what was kept), and a server of this VPS would take the other's address (the review's F1)
+    val its = key(vps) {
+        VpsFields(
+            connect = rememberSaveable { mutableStateOf(start.connect ?: own) }, udp = rememberSaveable { mutableStateOf(start.udpPort.toString()) },
+            subnet = rememberSaveable { mutableStateOf(start.subnet) }, iface = rememberSaveable { mutableStateOf(start.iface) },
+            panel = rememberSaveable { mutableStateOf(start.panel ?: own) }, web = rememberSaveable { mutableStateOf(start.webPort.toString()) },
+            asked = rememberSaveable { mutableStateOf(false) }, folded = rememberSaveable { mutableStateOf(true) },
+        )
+    }
+    var connect by its.connect
+    var udp by its.udp
+    var subnet by its.subnet
+    var iface by its.iface
+    var panel by its.panel
+    var web by its.web
     // not the VPS's to decide: as it was set, whichever VPS the form goes on for
     var docker by rememberSaveable { mutableStateOf(start.docker) }
     var local by rememberSaveable { mutableStateOf(start.localPanel) }
@@ -306,10 +326,10 @@ private fun AloneForm(vps: Int, entry: VpsEntry, box: ServerBox, draft: Proposal
     var byFiles by rememberSaveable { mutableStateOf(start.files != null) }
     var chain by rememberSaveable { mutableStateOf(start.files?.chain.orEmpty()) }
     var certKey by rememberSaveable { mutableStateOf(start.files?.key.orEmpty()) }
-    var asked by rememberSaveable(vps) { mutableStateOf(false) }
+    var asked by its.asked
     // what the server refused, field by field (the run's «Не начато», card p3-alone-stays): shown until that field is changed
     var refused by remember(vps) { mutableStateOf(failed?.fields.orEmpty()) }
-    var folded by rememberSaveable(vps) { mutableStateOf(true) }
+    var folded by its.folded
     remember(vps) { CreateDrafts.ensure(vps) }
     val profileName by produceState("", vps, title) { value = store.newServerProfileName(vps, ServerTitle.clean(title)) }
     val dockerRefusal = DockerMode.refusal(box.preflight)
