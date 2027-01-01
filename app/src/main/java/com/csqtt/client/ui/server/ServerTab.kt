@@ -666,9 +666,7 @@ private fun Found(entry: VpsEntry, box: ServerBox, profiles: List<ServerProfile>
             runsOn = runsOn, look = look, reading = reading, said = said,
         )
         if (removingSwg) {
-            Sheet(onDismiss = { removingSwg = false }, title = stringResource(R.string.swg_remove_title)) {
-                SwgRemoveBody(entry.index, swgHost) { removingSwg = false }
-            }
+            SwgRemoveDialog(entry.index, swgHost) { removingSwg = false }
         }
     }
     for (view in views) {

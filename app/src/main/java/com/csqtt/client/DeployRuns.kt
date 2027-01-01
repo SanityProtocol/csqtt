@@ -486,7 +486,7 @@ internal object DeployPlans {
             }
             Work.RebuildManifest -> Planned(Maintenance.rebuildManifest(install, box.inventory), null, certificate = false, fresh = false, name = install.label)
             Work.Remove, Work.RemoveWithStore, Work.RemoveLeftovers -> {
-                // what is left of ours goes whole, as «Удалить вместе с базой» does: there is no server to keep a store for
+                // what is left of ours goes whole, as «Удалить» with the base does: there is no server to keep a store for
                 val purge = request.work != Work.Remove
                 val plan = if (ours) Maintenance.remove(install, purge) else {
                     val listing = ForeignRemoval.listing(install, box.classification, box.inventory, purge) ?: refuse("${install.name}: такую установку удалять не умеем")
@@ -1268,9 +1268,9 @@ internal fun RunEnd.saidOnce(heed: Boolean, listed: Boolean): Boolean = (ok || c
 /**
  * What is asked before a run: [will] and [unchanged] are the engine's «Будет» and «Не изменится»; [warning] what is
  * lost; [lead] a removal's first sentence — what happens to those connected; [facts] its list of what goes (false)
- * and what stays (true); [phrase] what is typed to confirm a loss of data;
- * [profiles] the profiles on that server — «Удалить и профили» is offered over them, ticked from the start where the
- * base goes too ([dropByDefault]). [onServer]: the profiles on the installation, whatever the work — «Приостановить
+ * and what stays (true), where the sentence does not say it; [phrase] what is typed to confirm the loss of a clients' base;
+ * [profiles] the profiles on that server — «Удалить также» offers them, never ticked from the start (the operator, 2027-01-01);
+ * [withBase] the same removal with the clients' base, its checkbox there where the engine can do both in one run. [onServer]: the profiles on the installation, whatever the work — «Приостановить
  * туннель» is offered while the tunnel runs on one of them (P3 B4b-2).
  */
 internal class Confirmation(
@@ -1284,12 +1284,12 @@ internal class Confirmation(
     val facts: List<Pair<Boolean, String>>,
     val phrase: String?,
     val profiles: List<ServerProfile>,
-    val dropByDefault: Boolean,
     val button: String,
     val danger: Boolean,
     val onServer: List<ServerProfile> = emptyList(),
     /** «Будет»'s first lines, in the warning colour: what the run turns on that cuts someone off ([ProtectionLines]). */
     val warn: List<String> = emptyList(),
+    val withBase: Confirmation? = null,
 )
 
 /**
@@ -1322,7 +1322,7 @@ internal object Confirmations {
         val problem = box.classification.problems.firstOrNull { it.code == code } ?: return null
         val fix = BoxRepair.plan(problem, box.inventory.dockerStopped) ?: return null
         return Confirmation(
-            RunRequest(Work.FixBox, code), "Исправить", problem.subject, fix.will, emptyList(), null, null, emptyList(), null, emptyList(), false, "Исправить", danger = false,
+            RunRequest(Work.FixBox, code), "Исправить", problem.subject, fix.will, emptyList(), null, null, emptyList(), null, emptyList(), "Исправить", danger = false,
         )
     }
 
@@ -1344,7 +1344,7 @@ internal object Confirmations {
         val ours = install.owner == Owner.OURS
         val move = plan.proposal != null
         val installed = install.build?.version?.takeIf { it.isNotBlank() }
-        val shown = InstanceViews.shownAction(offer, box.carried, ours, com.csqtt.deploy.plan.Manager.hasDatabase(install))
+        val shown = InstanceViews.shownAction(offer, box.carried)
         val request = RunRequest(work, install.name, seed, profile = view.recordProfile?.index, tunnelProfiles = view.profiles.map { it.index })
         val docker = dockerLines(box, work, install)
         val host = (if (move) plan.proposal?.let { CreateRun.hostChanges(box.preflight, it.copy(docker = docker.isNotEmpty())) }.orEmpty() else emptyList()) + docker
@@ -1354,32 +1354,26 @@ internal object Confirmations {
             return Confirmation(
                 request, shown.text + (if (work == Work.IntoDocker || work == Work.OutOfDocker) ": " else " ") + install.label,
                 under(install, if (move || work == Work.Update) installed?.let { "$it → ${box.carried}" } else null),
-                plan.will + host + listOfNotNull(if (puts) DeployPlans.coreWill(box.carried) else null), unchanged(plan.unchanged), offer.warning, null, emptyList(), null, emptyList(), false, shown.text, danger = false,
+                plan.will + host + listOfNotNull(if (puts) DeployPlans.coreWill(box.carried) else null), unchanged(plan.unchanged), offer.warning, null, emptyList(), null, emptyList(), shown.text, danger = false,
                 onServer = view.profiles, warn = if (puts) ProtectionLines.of(install.build) else emptyList(),
             )
         }
-        // a removal says what goes and what stays as a list; the engine's own listing for someone else's install
-        val keepsBase = work == Work.Remove && install.stores.isNotEmpty()
-        val facts = if (ours) listOfNotNull(
-            (install.state != InstallState.LEFTOVER).let { false to if (it) "Служба, правила файрвола и сертификат" else "Всё, что осталось от сервера" },
-            if (install.stores.isEmpty()) null else if (keepsBase) true to "База клиентов: «Восстановить» вернёт сервер с ними"
-            else false to "База клиентов: пароли и ссылки всех клиентов",
-        ) + // what the engine says stays beyond its first line: the ports its removal cannot find by name, for one whose manifest
-            // was lost or that the app did not make (P3 plan §0 item 26b D4; the card's verify 3, X1)
-            plan.will.drop(1).map { true to it }
-        else plan.will.map { line -> (line.startsWith("Останется") || line.contains("останется")) to line }
-        // a server that serves is cut from under its clients; with its base gone they do not come back
+        // a removal is one sentence and what may go too (the operator, 2027-01-01): beside them only what stays unasked — a base
+        // that no run of this installation takes, and what the engine says it leaves (ports it cannot find by name, shared rules)
+        val withBase = if (work == Work.Remove) of(box, view, Action.REMOVE_WITH_STORE, seed, vpsHost) else null
+        val stays = if (ours) plan.will.drop(1) else plan.will.filter { it.startsWith("Останется") || "останется (" in it }
+        val facts = listOfNotNull("База клиентов останется на сервере".takeIf { work == Work.Remove && withBase == null && install.stores.isNotEmpty() }) + stays
+        // a server that serves is cut from under its clients
         val serves = install.state == InstallState.RUNNING || install.state == InstallState.CRASH_LOOPING
-        val losesBase = !keepsBase && install.stores.isNotEmpty() && (ours || work == Work.RemoveLeftovers)
-        val lead = listOfNotNull(
-            if (serves) "Сервер на $vpsHost остановится" + (if (losesBase) ", его база клиентов удалится." else ".") +
-                " Все, кто подключён через него, отключатся" + (if (losesBase) ", и вернуть их будет нельзя." else ".") else null,
-            if (!serves && losesBase) "База клиентов удалится: вернуть её будет нельзя." else null,
-        ).firstOrNull()
+        val lead = when {
+            serves -> "Сервер на $vpsHost остановится, все подключённые отключатся."
+            install.state == InstallState.LEFTOVER -> "Всё, что осталось от сервера на $vpsHost, удалится."
+            else -> "Сервер на $vpsHost удалится."
+        }
         return Confirmation(
-            request, "Удалить ${install.label}" + (if (work == Work.RemoveWithStore) " вместе с базой" else "") + "?", under(install, null), emptyList(), emptyList(),
-            offer.warning, lead, facts, plan.confirm, view.profiles, dropByDefault = work != Work.Remove, button = "Удалить", danger = true,
-            onServer = view.profiles,
+            request, "Удалить ${install.label}?", under(install, null), emptyList(), emptyList(),
+            offer.warning, lead, facts.map { true to it }, plan.confirm, view.profiles, button = "Удалить", danger = true,
+            onServer = view.profiles, withBase = withBase,
         )
     }
 
@@ -1391,7 +1385,7 @@ internal object Confirmations {
     fun swgRestart(iface: String, mine: List<ServerProfile>, title: String = "") = Confirmation(
         RunRequest(Work.SwgRestart, iface, tunnelProfiles = mine.map { it.index }), "Перезапустить ${shownName(title, iface)}", iface.takeIf { title.isNotEmpty() },
         listOf("${shownName(title, iface)} будет перезапущен: клиенты переподключатся"), listOf("Настройки сервера, пользователи и их ссылки."), null, null, emptyList(), null,
-        emptyList(), false, "Перезапустить", danger = false, onServer = mine,
+        emptyList(), "Перезапустить", danger = false, onServer = mine,
     )
 
     /**
@@ -1413,7 +1407,7 @@ internal object Confirmations {
                 if (some) true to "Устройства, у которых есть другой сервер, останутся на нём" else null,
                 true to "Пользователи останутся в панели",
             ),
-            null, mine, dropByDefault = true, button = "Удалить", danger = true, onServer = mine,
+            null, mine, button = "Удалить", danger = true, onServer = mine,
         )
     }
 

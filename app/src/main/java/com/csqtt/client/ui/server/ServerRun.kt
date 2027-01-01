@@ -35,6 +35,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.heading
@@ -268,12 +269,10 @@ internal fun ResultCard(entry: VpsEntry, state: VpsState.Ended) {
     val context = LocalContext.current.applicationContext
     val end = state.end
     val close = { deploy.closeResult(entry.index) }
-    // «Удалить установленное» of a swgPanel install that did not finish: the removal sheet over the result (the review's U8)
+    // «Удалить установленное» of a swgPanel install that did not finish: the removal's question over the result (the review's U8)
     var removing by rememberSaveable(entry.index) { mutableStateOf(false) }
     if (removing) {
-        Sheet(onDismiss = { removing = false }, title = stringResource(R.string.swg_remove_title)) {
-            SwgRemoveBody(entry.index, state.box?.swg, node = end.request.swg?.node) { removing = false }
-        }
+        SwgRemoveDialog(entry.index, state.box?.swg, node = end.request.swg?.node) { removing = false }
     }
     if (end.kind == RunEnd.INTERRUPTED || end.kind == RunEnd.LOST) {
         NoteCard(
@@ -571,11 +570,14 @@ internal fun RunQuestion(vps: Int, confirmation: Confirmation, close: () -> Unit
         }
         return
     }
-    var withProfiles by rememberSaveable { mutableStateOf(confirmation.dropByDefault) }
+    var withBase by rememberSaveable { mutableStateOf(false) }
+    var withProfiles by rememberSaveable { mutableStateOf(false) }
     var typed by rememberSaveable { mutableStateOf("") }
-    val phrase = confirmation.phrase
+    val asked = confirmation.withBase?.takeIf { withBase } ?: confirmation
     val names = confirmation.profiles.joinToString(", ") { "«${it.name}»" }
     val running = modeText(R.string.profile_delete_running, R.string.proxy_profile_delete_running)
+    // the tunnel may run on a profile that would go with the server: it is not deleted from under its run
+    val inUse = rememberTunnelOn(confirmation.profiles) != null && withProfiles
     DialogFrame(
         title = confirmation.title,
         subtitle = confirmation.subtitle,
@@ -586,11 +588,11 @@ internal fun RunQuestion(vps: Int, confirmation: Confirmation, close: () -> Unit
                 confirmation.button,
                 {
                     val drop = if (withProfiles) confirmation.profiles.map { it.index } else emptyList()
-                    // the tunnel may run on a profile that would go with the server: it is not deleted from under its run
+                    // (asked again at the tap: the tunnel may have started a moment ago)
                     if (TunnelManager.connectionState.value.powerIsOn && TunnelManager.runTargetProfile() in drop) owners.messages.show(running)
-                    else start(confirmation.request.copy(dropProfiles = drop))
+                    else start(asked.request.copy(dropProfiles = drop))
                 },
-                kind = BtnKind.Destroy, enabled = waiting == null && (phrase == null || typed.trim().equals(phrase, ignoreCase = true)),
+                kind = BtnKind.Destroy, enabled = waiting == null && !inUse && wordTyped(asked.phrase, typed),
             )
         },
     ) {
@@ -600,28 +602,50 @@ internal fun RunQuestion(vps: Int, confirmation: Confirmation, close: () -> Unit
         }
         confirmation.lead?.let { Text(it, style = Type.body, color = Csq.colors.text) }
         confirmation.warning?.let { Text(it, style = Type.fact, color = Csq.colors.warn) }
-        Facts(
-            confirmation.facts.map { (kept, line) -> (if (kept) FactKind.Kept else FactKind.Gone) to line } + confirmation.profiles.map { profile ->
-                if (withProfiles) FactKind.Gone to stringResource(R.string.server_delete_gone_profile, profile.name)
-                else FactKind.Kept to stringResource(R.string.server_remove_kept_profile, profile.name)
-            },
+        if (confirmation.facts.isNotEmpty()) Facts(confirmation.facts.map { (kept, line) -> (if (kept) FactKind.Kept else FactKind.Gone) to line })
+        DeleteAlso(
+            listOfNotNull(
+                confirmation.withBase?.let {
+                    // a word typed for a base that is no longer to go is not kept for the next tick
+                    AlsoRow(stringResource(R.string.server_delete_base), withBase, { on -> withBase = on; typed = "" }, stringResource(R.string.server_delete_base_sub))
+                },
+                if (confirmation.profiles.isEmpty()) null else AlsoRow(
+                    pluralStringResource(R.plurals.server_delete_connections, confirmation.profiles.size, names), withProfiles, { withProfiles = it },
+                ),
+            ),
         )
-        if (confirmation.profiles.isNotEmpty()) {
-            ValueBox {
-                CheckRow(
-                    stringResource(R.string.server_delete_with_profiles), withProfiles, { withProfiles = it },
-                    Modifier.padding(horizontal = 14.dp), sub = stringResource(R.string.server_remove_with_profiles_sub, names),
-                )
-            }
-        }
+        if (inUse) Text(running, style = Type.fact, color = Csq.colors.warn)
         pauseRow()
-        if (phrase != null) {
-            Text(stringResource(R.string.server_confirm_type), style = Type.sub, color = Csq.colors.muted)
-            // in any case, spaces at the ends dropped
-            Text(phrase, style = Type.mono, color = Csq.colors.text)
-            Field(stringResource(R.string.server_confirm_typed), typed, { typed = it }, mono = true)
+        asked.phrase?.let { TypedWord(it, stringResource(R.string.server_delete_base_lost), typed) { value -> typed = value } }
+    }
+}
+
+/** One box of «Удалить также». */
+internal class AlsoRow(val title: String, val checked: Boolean, val onChange: (Boolean) -> Unit, val sub: String? = null)
+
+/**
+ * «Удалить также»: what a removal may take besides its server, each asked for and none ticked from the start (the operator,
+ * 2027-01-01: «don't ask the users what to keep»).
+ */
+@Composable
+internal fun DeleteAlso(rows: List<AlsoRow>) {
+    if (rows.isEmpty()) return
+    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        Text(stringResource(R.string.server_delete_also), style = Type.section, color = Csq.colors.muted, modifier = Modifier.padding(start = 4.dp).semantics { heading() })
+        ValueBox {
+            for (row in rows) CheckRow(row.title, row.checked, row.onChange, Modifier.padding(horizontal = 14.dp), sub = row.sub, boxFirst = true)
         }
     }
+}
+
+/** Whether [phrase] is typed: in any case, spaces at the ends dropped; nothing to type is typed. */
+internal fun wordTyped(phrase: String?, typed: String): Boolean = phrase == null || typed.trim().equals(phrase, ignoreCase = true)
+
+/** What is lost for good, in red, and the field for [phrase]. */
+@Composable
+internal fun TypedWord(phrase: String, lost: String, typed: String, onTyped: (String) -> Unit) {
+    Text(lost, style = Type.fact, color = Csq.colors.danger)
+    Field(stringResource(R.string.server_confirm_type, phrase), typed, onTyped, mono = true)
 }
 
 /** A log in a sheet: its lines in the terminal, «Копировать» for the whole of it. */

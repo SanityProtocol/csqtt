@@ -15,6 +15,7 @@ import com.csqtt.deploy.inspect.Inventory
 import com.csqtt.deploy.inspect.Owner
 import com.csqtt.deploy.inspect.ProtocolLine
 import com.csqtt.deploy.inspect.Runtime
+import com.csqtt.deploy.run.ForeignRemoval
 import kotlin.random.Random
 
 /** A server build's version, as its label or startup string names it: 2.5.3, 2.5.1-2 (swg's), 2.6.0. */
@@ -74,7 +75,7 @@ enum class Action {
     /** «Удалить»: the server goes, its store stays (M-110; APP-PLAN §6.10): ours comes back by «Восстановить». */
     REMOVE,
 
-    /** «Удалить вместе с базой»: ours and its store, typed (M-134). */
+    /** «Удалить» with «Базу клиентов» checked: the server and its store, typed (M-134); a stock install's too (card p3-server-screens). */
     REMOVE_WITH_STORE,
 
     /** «Восстановить»: our leftovers brought back under the same id, the store kept. */
@@ -84,7 +85,7 @@ enum class Action {
 
 /**
  * One action offered on an installation. [confirm] is what the user types to confirm a destructive choice (M-110–M-112),
- * set when one would lose clients or settings: [Manager.TYPED], or [Manager.TYPED_WITH_BASE] where the base goes too. The
+ * set exactly when a clients' base goes ([Manager.TYPED]; the operator, 2027-01-01: «otherwise nothing is typed»). The
  * question's title names the server. [warning] is said before it.
  */
 data class Offer(val action: Action, val recommended: Boolean = false, val folded: Boolean = false, val confirm: String? = null,
@@ -100,12 +101,11 @@ data class Entry(val installation: Installation, val compatibility: Compatibilit
 data class BoxIssue(val code: String, val detail: String, val repairable: Boolean, val subject: String = "")
 
 object Manager {
-    /** Typed for a removal, in any case (the operator, 2026-12-25: the server's name in it was too hard to type on a phone). */
+    /** Typed where a clients' base goes, in any case (the operator, 2026-12-25: the server's name in it was too hard to type on a phone). */
     const val TYPED = "УДАЛИТЬ"
-    const val TYPED_WITH_BASE = "УДАЛИТЬ С БАЗОЙ"
 
-    /** The words for the removal of what is left of [install]: its stores go with it. */
-    private fun typedForLeftovers(install: Installation) = if (install.stores.isEmpty()) TYPED else TYPED_WITH_BASE
+    /** What is typed for the removal of what is left of [install]: its stores go with it; with none, or a link alone, nothing is. */
+    private fun typedForLeftovers(install: Installation) = TYPED.takeIf { install.stores.any { it.linkTarget.isEmpty() } }
 
     private val STOCK = setOf(Owner.APP_STANDARD, Owner.APP_SIDE, Owner.SIDE_TOOL)
 
@@ -206,9 +206,9 @@ object Manager {
     }
 
     /** Another live server has this one's port or interface: nothing that would start this one again; removal, which B11
-     *  bounds to this installation's own objects, folded and typed. */
+     *  bounds to this installation's own objects, folded. */
     private fun held(install: Installation, compatibility: Compatibility, held: Held) = Entry(install, compatibility,
-        listOf(Offer(Action.REMOVE, folded = true, confirm = TYPED,
+        listOf(Offer(Action.REMOVE, folded = true,
             warning = "${held.what} занят ${held.by}: удаление его не тронет")),
         "${held.what.replaceFirstChar { it.uppercase() }} занят: ${held.by}")
 
@@ -233,9 +233,9 @@ object Manager {
         val newer = compatibility == Compatibility.NEWER_THAN_APP
         val installed = Version.parse(install.build?.version.orEmpty())
         val update = !newer && installed != null && carried > installed
-        val purge = Offer(Action.REMOVE_WITH_STORE, folded = true, confirm = TYPED_WITH_BASE)
+        val purge = Offer(Action.REMOVE_WITH_STORE, folded = true, confirm = TYPED)
         // a newer instance (another phone's app) is run, connected to and removed, never rebuilt from our older core (F4).
-        // No «Переустановить начисто» (the operator, 2026-12-02): «Удалить вместе с базой» and «Создать новый» do the same
+        // No «Переустановить начисто» (the operator, 2026-12-02): «Удалить» with the base and «Создать новый» do the same
         val offers = when (install.state) {
             InstallState.RUNNING -> listOfNotNull(
                 Offer(Action.CONNECT, recommended = !update),
@@ -262,7 +262,7 @@ object Manager {
                 listOfNotNull(
                     if (restorable) Offer(Action.RESTORE, recommended = true) else null,
                     Offer(Action.REMOVE_LEFTOVERS, recommended = !restorable && !newer, folded = newer,
-                        confirm = if (install.stores.isNotEmpty()) TYPED_WITH_BASE else null),
+                        confirm = typedForLeftovers(install)),
                 )
             }
         }.sortedByDescending { it.recommended }
@@ -285,15 +285,19 @@ object Manager {
             }
         }
         val database = hasDatabase(install)
-        // a leftover with nothing to repair is removed, its every object listed and typed (§1.3); B2's binary with no unit is
+        // a leftover with nothing to repair is removed, its every object listed (§1.3); B2's binary with no unit is
         // an install cut off, and gets the move (B6 review F2)
         if (install.state == InstallState.LEFTOVER && install.units.isEmpty() && install.containers.isEmpty() &&
             install.broken.none { it in MOVABLE }) {
             return Entry(install, compatibility, listOf(Offer(Action.REMOVE_LEFTOVERS, recommended = true, confirm = typedForLeftovers(install))), null)
         }
         // no «Подключиться» on a stock install (the operator, 2026-12-02: deferred): nothing here reads its connection back
-        // the server goes, the store stays (§6.10), typed: it is someone else's install
-        val remove = Offer(Action.REMOVE, folded = true, confirm = TYPED)
+        // the server goes, the store stays (§6.10)
+        val remove = Offer(Action.REMOVE, folded = true)
+        // or both in the one run, where the store is its own directory: of a link the run would take the link alone
+        val purge = Offer(Action.REMOVE_WITH_STORE, folded = true, confirm = TYPED).takeIf {
+            database && ForeignRemoval.listing(install, classification, inv, purge = true)?.let { it.store != null && it.storeLink.isEmpty() } == true
+        }
         val blocking = install.broken.filterNot { it in MOVABLE }
         val domain = install.stores.firstOrNull { it.domain.isNotEmpty() }?.domain
         val noMove = when {
@@ -313,11 +317,11 @@ object Manager {
         }
         return when (compatibility) {
             // never downgrade (M-150): a newer build than ours is removed, never «updated»
-            Compatibility.NEWER_THAN_APP -> Entry(install, compatibility, listOf(remove), "Обновить нельзя: установлена более новая версия")
-            Compatibility.UNKNOWN -> Entry(install, compatibility, listOf(remove), "Сборка не определена: обновлять её не будем")
+            Compatibility.NEWER_THAN_APP -> Entry(install, compatibility, listOfNotNull(remove, purge), "Обновить нельзя: установлена более новая версия")
+            Compatibility.UNKNOWN -> Entry(install, compatibility, listOfNotNull(remove, purge), "Сборка не определена: обновлять её не будем")
             Compatibility.OUTDATED_21 -> Entry(install, compatibility, listOfNotNull(
                 if (noMove == null) Offer(Action.UPDATE_FROM_21, recommended = true, warning = "Клиенты 2.1 перестанут подключаться") else null,
-                remove,
+                remove, purge,
             ), noMove)
             else -> {
                 val broken = install.state != InstallState.RUNNING || install.broken.isNotEmpty()
@@ -326,7 +330,7 @@ object Manager {
                     broken -> Offer(Action.REPAIR, recommended = true)
                     else -> Offer(Action.UPDATE, recommended = true)
                 }
-                Entry(install, compatibility, listOfNotNull(move, remove), noMove)
+                Entry(install, compatibility, listOfNotNull(move, remove, purge), noMove)
             }
         }
     }

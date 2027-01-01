@@ -440,9 +440,12 @@ internal fun RadioMark(selected: Boolean, modifier: Modifier = Modifier) {
     }
 }
 
-/** A choice that is ticked or not, said in a line: «Не напоминать»; [sub] says when it is for. The whole row is the control. */
+/**
+ * A choice that is ticked or not, said in a line: «Не напоминать»; [sub] says when it is for. The whole row is the control.
+ * [boxFirst]: the box before its words, where several stand one under the other (a removal's «Удалить также»).
+ */
 @Composable
-internal fun CheckRow(title: String, checked: Boolean, onChange: (Boolean) -> Unit, modifier: Modifier = Modifier, sub: String? = null) {
+internal fun CheckRow(title: String, checked: Boolean, onChange: (Boolean) -> Unit, modifier: Modifier = Modifier, sub: String? = null, boxFirst: Boolean = false) {
     val colors = Csq.colors
     Row(
         modifier.fillMaxWidth().defaultMinSize(minHeight = 44.dp)
@@ -450,17 +453,21 @@ internal fun CheckRow(title: String, checked: Boolean, onChange: (Boolean) -> Un
         horizontalArrangement = Arrangement.spacedBy(12.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
+        val box = @Composable {
+            Box(
+                Modifier.size(20.dp).clip(RoundedCornerShape(6.dp))
+                    .background(if (checked) colors.accent else Color.Transparent)
+                    .border(2.dp, if (checked) colors.accent else colors.track, RoundedCornerShape(6.dp)),
+                contentAlignment = Alignment.Center,
+            ) {
+                if (checked) Icon(Icons.check, contentDescription = null, modifier = Modifier.size(14.dp), tint = colors.onAccent)
+            }
+        }
+        if (boxFirst) box()
         Column(Modifier.weight(1f).padding(vertical = if (sub != null) 8.dp else 0.dp)) {
             Text(title, style = Type.body, color = colors.text)
             if (sub != null) Text(sub, style = Type.sub, color = colors.muted)
         }
-        Box(
-            Modifier.size(20.dp).clip(RoundedCornerShape(6.dp))
-                .background(if (checked) colors.accent else Color.Transparent)
-                .border(2.dp, if (checked) colors.accent else colors.track, RoundedCornerShape(6.dp)),
-            contentAlignment = Alignment.Center,
-        ) {
-            if (checked) Icon(Icons.check, contentDescription = null, modifier = Modifier.size(14.dp), tint = colors.onAccent)
-        }
+        if (!boxFirst) box()
     }
 }

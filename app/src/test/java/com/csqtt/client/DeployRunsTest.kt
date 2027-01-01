@@ -500,17 +500,17 @@ class DeployRunsTest {
         val view = InstanceViews.of(oursNow, 3, host, listOf(profile)).single()
         val remove = Confirmations.of(oursNow, view, Action.REMOVE, 0, host)!!
         assertEquals("Удалить $ours?", remove.title)
-        assertEquals("Сервер на $host остановится. Все, кто подключён через него, отключатся.", remove.lead)
-        assertEquals(listOf(false to "Служба, правила файрвола и сертификат", true to "База клиентов: «Восстановить» вернёт сервер с ними"), remove.facts)
+        assertEquals("Сервер на $host остановится, все подключённые отключатся.", remove.lead)
+        assertEquals("nothing stays unasked", emptyList<Any>(), remove.facts)
         assertNull("the base stays: nothing to type", remove.phrase)
-        assertEquals(listOf(profile) to false, remove.profiles to remove.dropByDefault)
+        assertEquals(listOf(profile), remove.profiles)
         assertEquals("the read-back, were there one, goes to the profile on that server", 6, remove.request.profile)
 
-        val purge = Confirmations.of(oursNow, view, Action.REMOVE_WITH_STORE, 0, host)!!
-        assertEquals("the title names the server, the typed words are short", "Удалить $ours вместе с базой?" to "УДАЛИТЬ С БАЗОЙ", purge.title to purge.phrase)
-        assertTrue(purge.dropByDefault)
-        purge.lead!!.let { lead -> assertTrue(lead, lead.contains("его база клиентов удалится") && lead.contains("вернуть их будет нельзя")) }
-        assertEquals(false to "База клиентов: пароли и ссылки всех клиентов", purge.facts.last())
+        // the same window's «Базу клиентов»: another run, one word to type
+        val purge = remove.withBase!!
+        assertEquals(Work.Remove to Work.RemoveWithStore, remove.request.work to purge.request.work)
+        assertEquals("Удалить $ours?" to "УДАЛИТЬ", purge.title to purge.phrase)
+        assertNull(purge.withBase)
         // what changes nothing asks nothing; nor is there a question for what the installation is not offered
         assertNull(Confirmations.of(oursNow, view, Action.UPDATE, 0, host))
         val restart = Confirmations.of(oursNow, view, Action.RESTART, 0, host)!!
@@ -543,25 +543,23 @@ class DeployRunsTest {
         // P3 plan §0 item 26b D4: its ports opened in firewalld's shared zone or by ufw rules under another comment stay open
         // (vkcard's «sqc-vkcard (…)» rules); the engine's line reaches the question (the card's verify 3, X1)
         val open = true to "Порты, открытые для него в общей зоне firewalld, правилами ufw с другим комментарием или правилами iptables и nftables, добавленными вручную, останутся открытыми"
-        val goes = false to "Служба, правила файрвола и сертификат"
-        val keepsBase = true to "База клиентов: «Восстановить» вернёт сервер с ними"
-        val losesBase = false to "База клиентов: пароли и ссылки всех клиентов"
+        val baseStays = true to "База клиентов останется на сервере"
         fun facts(box: ServerBox, action: Action) = Confirmations.of(box, InstanceViews.of(box, 3, host, emptyList()).single(), action, 0, host)!!.facts
-        // each whole list: the fixed lines, then the engine's line once (the card's verify 4, Y1)
+        // each whole list: the engine's line once (the card's verify 4, Y1)
         val tidied = Reports.box(Reports.report(more = Reports.ours("vkcard", 1)))
-        assertEquals(listOf(goes, keepsBase, open), facts(tidied, Action.REMOVE))
-        assertEquals(listOf(goes, losesBase, open), facts(tidied, Action.REMOVE_WITH_STORE))
+        assertEquals(listOf(open), facts(tidied, Action.REMOVE))
+        assertEquals(listOf(open), facts(tidied, Action.REMOVE_WITH_STORE))
         // a hand-made server's kept store («Удалить остатки»)
         val kept = Reports.box(Reports.report(more = listOf("CSQTT_INV|store|dir=/var/lib/sanityprotocol/csqtt/vkcard|files=csqtt.db,env,unit.saved,manifest.json|" +
             "lock=none|schema=table:client_groups|env_keys=CSQTT_WEB_PASS|public_ip=|domain=|kept_flags=--listen 0.0.0.0:41111 --web-port 41222 " +
             "--config-dir /var/lib/sanityprotocol/csqtt/vkcard --instance sqc-vkcard --iface sqc1 --instance-slot 1|kept_release=2.6.0-0a1b2c3d")))
-        assertEquals(listOf(false to "Всё, что осталось от сервера", losesBase, open), facts(kept, Action.REMOVE_LEFTOVERS))
+        assertEquals(listOf(open), facts(kept, Action.REMOVE_LEFTOVERS))
         // one the app made: said only while its manifest is lost
         val whole = Reports.box(Reports.report(more = Reports.ours("0a1b2c", 1)))
-        assertEquals(listOf(goes, keepsBase), facts(whole, Action.REMOVE))
-        assertEquals(listOf(goes, losesBase), facts(whole, Action.REMOVE_WITH_STORE))
+        assertEquals(emptyList<Any>(), facts(whole, Action.REMOVE))
+        assertEquals(emptyList<Any>(), facts(whole, Action.REMOVE_WITH_STORE))
         val lost = Reports.box(Reports.report(more = Reports.ours("0a1b2c", 1).map { it.replace("manifest.json", "env") }))
-        assertEquals(listOf(goes, keepsBase, open), facts(lost, Action.REMOVE))
+        assertEquals(listOf(baseStays, open), facts(lost, Action.REMOVE))
     }
 
     @Test

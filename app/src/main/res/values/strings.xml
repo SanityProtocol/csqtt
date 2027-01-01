@@ -1483,10 +1483,17 @@
     <string name="server_outside_text">Сервер работает, но с интернета до него не достучаться</string>
     <string name="server_confirm_will">Будет</string>
     <string name="server_confirm_unchanged">Не изменится</string>
-    <string name="server_confirm_type">Для подтверждения введите</string>
-    <string name="server_confirm_typed">Подтверждение</string>
-    <string name="server_remove_kept_profile">Профиль «%1$s» в приложении</string>
-    <string name="server_remove_with_profiles_sub">если сервер больше не нужен: %1$s</string>
+    <string name="server_confirm_type">Введите %1$s</string>
+    <string name="server_delete_also">Удалить также</string>
+    <string name="server_delete_base">Базу клиентов</string>
+    <string name="server_delete_base_sub">без неё сервер не восстановить</string>
+    <string name="server_delete_base_lost">Пароли и ссылки всех клиентов пропадут навсегда</string>
+    <plurals name="server_delete_connections">
+        <item quantity="one">Подключение %1$s на телефоне</item>
+        <item quantity="few">Подключения %1$s на телефоне</item>
+        <item quantity="many">Подключения %1$s на телефоне</item>
+        <item quantity="other">Подключения %1$s на телефоне</item>
+    </plurals>
     <string name="server_delete_running">На этом VPS идёт работа: дождитесь её конца</string>
     <string name="server_journal_title">Журнал</string>
     <string name="server_log_reading">Читаем журнал с сервера</string>
@@ -1660,10 +1667,11 @@
     <string name="swg_access_sub">заданы при установке</string>
     <string name="swg_remove">Удалить с сервера</string>
     <string name="swg_remove_title">Удалить swgPanel с сервера?</string>
-    <string name="swg_remove_goes">Уйдут swgPanel, её серверы CSQTT и их пароли; пакеты WireGuard и AmneziaWG, если их не использует чужой интерфейс</string>
-    <string name="swg_remove_keep">Оставить данные панели: пользователей, ноды и настройки</string>
-    <string name="swg_remove_keep_sub">для будущей установки</string>
-    <string name="swg_remove_profiles">Профили на телефоне останутся, но перестанут подключаться</string>
+    <string name="swg_remove_stops">Панель и её серверы CSQTT остановятся, все подключённые отключатся.</string>
+    <string name="swg_remove_stops_node">Серверы CSQTT этой ноды остановятся, все подключённые отключатся.</string>
+    <string name="swg_remove_data">Данные панели</string>
+    <string name="swg_remove_data_sub">пользователи, ноды и настройки</string>
+    <string name="swg_remove_data_lost">Пользователи, ноды и настройки панели пропадут навсегда</string>
     <string name="swg_remove_action">Удалить</string>
     <!-- «Шаг 2 из 2» after an install (F-NodeInstalled) -->
     <string name="swg_step2">Шаг 2 из 2 · Сервер CSQTT</string>

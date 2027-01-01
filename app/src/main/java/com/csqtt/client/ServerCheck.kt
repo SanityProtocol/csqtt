@@ -643,11 +643,10 @@ internal object InstanceViews {
         // the removal of a server is never one tap from the list: behind ⋮, with its question. Leftovers' own removal
         // («Удалить остатки») is in the row — it is what their card is for
         val row = shown.filter { it.action != Action.REMOVE && it.action != Action.REMOVE_WITH_STORE }.take(2)
-        val rest = entry.offers.filterNot { it in row }
+        // one «Удалить»: whether the base goes too is asked in its window
+        val rest = entry.offers.filterNot { it in row || it.action == Action.REMOVE_WITH_STORE }
         val connectable = entry.offers.any { it.action == Action.CONNECT }
-        val ours = install.owner == Owner.OURS
-        val base = Manager.hasDatabase(install)
-        val actions = row.map { shownAction(it, box.carried, ours, base) }.let { list ->
+        val actions = row.map { shownAction(it, box.carried) }.let { list ->
             // «Обновить с сервера» reads the connection back: first, in the place of «Подключиться» (one main button on a
             // card, §0 item 26), and the row keeps two
             if (stale == null) list
@@ -664,7 +663,7 @@ internal object InstanceViews {
             qualifier = qualifier(entry, stale),
             note = note(entry, box.carried, profiles, stale, connectable),
             actions = actions,
-            more = rest.map { shownAction(it, box.carried, ours, base) },
+            more = rest.map { shownAction(it, box.carried) },
             profiles = profiles,
             panelHolder = panelHolder,
             entry = entry,
@@ -773,7 +772,7 @@ internal object InstanceViews {
         else -> null
     }
 
-    internal fun shownAction(offer: Offer, carried: Version, ours: Boolean = true, base: Boolean = true): ShownAction {
+    internal fun shownAction(offer: Offer, carried: Version): ShownAction {
         val (text, sub) = when (offer.action) {
             Action.CREATE -> "Создать новый" to null
             Action.CONNECT -> "Подключиться" to null
@@ -786,13 +785,7 @@ internal object InstanceViews {
             Action.OUT_OF_DOCKER -> "Вынести из Docker" to "пользователи и ссылки сохранятся"
             Action.REPAIR, Action.REBUILD_MANIFEST -> "Починить" to null
             Action.JOURNAL -> "Журнал" to "на сервере ничего не меняется"
-            // only a server of ours comes back by «Восстановить»: what is left of another install is removed, no more
-            Action.REMOVE -> "Удалить" to when {
-                ours -> "база останется: «Восстановить» вернёт клиентов"
-                base -> "база клиентов останется на сервере"
-                else -> null
-            }
-            Action.REMOVE_WITH_STORE -> "Удалить вместе с базой" to "набранное подтверждение"
+            Action.REMOVE, Action.REMOVE_WITH_STORE -> "Удалить" to null
             Action.RESTORE -> "Восстановить" to null
             Action.REMOVE_LEFTOVERS -> "Удалить остатки" to null
         }

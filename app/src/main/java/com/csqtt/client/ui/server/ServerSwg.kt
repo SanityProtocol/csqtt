@@ -68,6 +68,7 @@ import com.csqtt.client.ui.components.Card
 import com.csqtt.client.ui.components.Cell
 import com.csqtt.client.ui.components.Chip
 import com.csqtt.client.ui.components.ChipKind
+import com.csqtt.client.ui.components.DialogFrame
 import com.csqtt.client.ui.components.Field
 import com.csqtt.client.ui.components.IconBtn
 import com.csqtt.client.ui.components.Loader
@@ -89,6 +90,7 @@ import com.csqtt.client.ui.shell.SecretDrafts
 import com.csqtt.client.ui.shell.connectTo
 import com.csqtt.deploy.inspect.ServerTitle
 import com.csqtt.deploy.inspect.SwgHost
+import com.csqtt.deploy.plan.Manager
 import com.csqtt.deploy.run.SwgInstall
 import com.csqtt.deploy.run.SwgMaster
 import kotlinx.coroutines.Dispatchers
@@ -725,22 +727,36 @@ internal object SwgHandOver {
 
 // ---- «Удалить с сервера» (plan K6; the operator's Q1 «In 2.6.0») -------------------------------------------------------
 
+/**
+ * «Удалить с сервера» of swgPanel (CREATE-NEW-PLAN §1.9): what stops, and its panel's own data under «Удалить также», typed
+ * for as a clients' base is (the operator, 2027-01-01: «stays unless checked»). [node]: a failed node install's own, whose
+ * removal also deletes its record the panel never heard from. A node has no panel's data: nothing is asked of it.
+ */
 @Composable
-internal fun SwgRemoveBody(vps: Int, host: SwgHost?, node: SwgNodeAsk? = null, close: () -> Unit) {
+internal fun SwgRemoveDialog(vps: Int, host: SwgHost?, node: SwgNodeAsk? = null, close: () -> Unit) {
     val owners = LocalOwners.current
     val context = LocalContext.current
-    var keep by rememberSaveable(vps) { mutableStateOf(false) }
-    Text(stringResource(R.string.swg_remove_goes), style = Type.sub, color = Csq.colors.text)
-    Text(stringResource(R.string.swg_remove_profiles), style = Type.sub, color = Csq.colors.muted)
-    // what swgPanel's own uninstaller leaves (the operator, 2026-12-16 «Leave it, say so»), where it is (the review's U9)
-    if (host?.acme == true) Text(stringResource(R.string.swg_remove_acme), style = Type.sub, color = Csq.colors.muted)
-    if (host?.panel != null) SwitchRow(stringResource(R.string.swg_remove_keep), keep, { keep = it }, sub = stringResource(R.string.swg_remove_keep_sub))
-    EndRow {
-        TextBtn(stringResource(R.string.action_cancel), close)
-        Btn(stringResource(R.string.swg_remove_action), {
-            // a failed node install's removal also deletes its record the panel never heard from (§1.9)
-            if (owners.deploy.run(vps, RunRequest(Work.SwgUninstall, swg = SwgSpec(node = node, keepData = keep && host?.panel != null)))) close()
-            else owners.messages.show(context.getString(R.string.server_run_wait))
-        }, kind = BtnKind.Danger)
+    val hasData = host?.panel != null
+    var data by rememberSaveable(vps) { mutableStateOf(false) }
+    var typed by rememberSaveable(vps) { mutableStateOf("") }
+    val phrase = Manager.TYPED.takeIf { data }
+    DialogFrame(
+        title = stringResource(R.string.swg_remove_title),
+        onDismiss = close,
+        actions = {
+            TextBtn(stringResource(R.string.action_cancel), close)
+            Btn(stringResource(R.string.swg_remove_action), {
+                if (owners.deploy.run(vps, RunRequest(Work.SwgUninstall, swg = SwgSpec(node = node, keepData = hasData && !data)))) close()
+                else owners.messages.show(context.getString(R.string.server_run_wait))
+            }, kind = BtnKind.Destroy, enabled = wordTyped(phrase, typed))
+        },
+    ) {
+        Text(stringResource(if (hasData) R.string.swg_remove_stops else R.string.swg_remove_stops_node), style = Type.body, color = Csq.colors.text)
+        // what swgPanel's own uninstaller leaves (the operator, 2026-12-16 «Leave it, say so»), where it is (the review's U9)
+        if (host?.acme == true) Text(stringResource(R.string.swg_remove_acme), style = Type.sub, color = Csq.colors.muted)
+        if (hasData) {
+            DeleteAlso(listOf(AlsoRow(stringResource(R.string.swg_remove_data), data, { on -> data = on; typed = "" }, stringResource(R.string.swg_remove_data_sub))))
+        }
+        phrase?.let { TypedWord(it, stringResource(R.string.swg_remove_data_lost), typed) { value -> typed = value } }
     }
 }

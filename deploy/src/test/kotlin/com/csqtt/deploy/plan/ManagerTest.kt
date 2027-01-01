@@ -40,19 +40,20 @@ class ManagerTest {
 
     @Test
     fun eachOwnerAndStateGetsItsActions() {
-        // a running stock 2.5: «Обновить» (the move), and removal folded, typed; no «Подключиться» (card p3-engine-addresses)
+        // a running stock 2.5: «Обновить» (the move), and removal folded, with its base typed for; no «Подключиться» (card p3-engine-addresses)
         offers("v253main-systemd-noble").let { (entry, actions) ->
             assertEquals(Compatibility.COMPATIBLE, entry.compatibility)
-            assertEquals(listOf(Action.UPDATE, Action.REMOVE), actions)
+            assertEquals(listOf(Action.UPDATE, Action.REMOVE, Action.REMOVE_WITH_STORE), actions)
             assertTrue(entry.offers.first().recommended)
-            val remove = entry.offers.last()
-            assertTrue(remove.folded)
-            assertEquals("the store stays", "УДАЛИТЬ", remove.confirm)
+            val (remove, purge) = entry.offers.drop(1)
+            assertTrue(remove.folded && purge.folded)
+            assertEquals("the store stays: nothing is typed", null, remove.confirm)
+            assertEquals("УДАЛИТЬ", purge.confirm)
         }
         // the 2.1 line: «Обновить до 2.6» with its warning, never the plain update
         offers("v219-systemd-noble").let { (entry, actions) ->
             assertEquals(Compatibility.OUTDATED_21, entry.compatibility)
-            assertEquals(listOf(Action.UPDATE_FROM_21, Action.REMOVE), actions)
+            assertEquals(listOf(Action.UPDATE_FROM_21, Action.REMOVE, Action.REMOVE_WITH_STORE), actions)
             assertEquals("Клиенты 2.1 перестанут подключаться", entry.offers.first().warning)
         }
         offers("v200-systemd-noble").let { (_, actions) -> assertEquals(Action.UPDATE_FROM_21, actions.first()) }
@@ -72,7 +73,7 @@ class ManagerTest {
         // the stock uninstall's leftovers: removal only, typed (its store holds the clients)
         offers("v253main-systemd-noble+B13").let { (entry, actions) ->
             assertEquals(listOf(Action.REMOVE_LEFTOVERS), actions)
-            assertEquals("УДАЛИТЬ С БАЗОЙ", entry.offers.single().confirm)
+            assertEquals("УДАЛИТЬ", entry.offers.single().confirm)
         }
     }
 
@@ -183,9 +184,9 @@ class ManagerTest {
         // the run finds the unit and the binary it was planned on, or fails cleaned and the engine inspects again
         assertEquals("csqtt.service", move.expect.unit)
         assertEquals(64, move.expect.binarySha?.length)
-        val remove = Proposer.offerPlan(entry, entry.offers.last(), c, inv, carried)
-        assertEquals("УДАЛИТЬ", remove.confirm)
-        // a stock install's removal lists every object it has before the typed confirmation (B11b)
+        val remove = Proposer.offerPlan(entry, entry.offers.single { it.action == Action.REMOVE }, c, inv, carried)
+        assertEquals("its base stays: nothing is typed", null, remove.confirm)
+        // a stock install's removal lists every object it has (B11b)
         assertTrue(remove.will.joinToString(), remove.will.first().startsWith("Будет удалено: csqtt.service, /usr/local/bin/csqtt"))
         assertTrue(remove.will.joinToString(), "База /etc/csqtt останется" in remove.will)
     }
@@ -220,7 +221,8 @@ class ManagerTest {
                 "flags=--listen 0.0.0.0:46000 --desired /x --config-dir /opt/swg-csqtt/csqtt1|pre=|pre_status=|env=")
         val stock = Manager.entries(c, carried, swgInv).single { it.installation.name == "csqtt.service" }
         assertEquals(listOf(Action.REMOVE), stock.offers.map { it.action })
-        assertTrue(stock.offers.single().folded && stock.offers.single().confirm != null)
+        // (its base stays: held by another, its server goes alone, and nothing is typed)
+        assertTrue(stock.offers.single().folded && stock.offers.single().confirm == null)
         assertEquals("UDP 46000 занят: swg-csqtt-csqtt1.service", stock.note)
     }
 
@@ -241,9 +243,8 @@ class ManagerTest {
         for (label in listOf("v2.7.0", "v2.10.0", "v3.0.0")) {
             val entry = box(*stockMain(label = label)).let { (c, i) -> Manager.entries(c, carried, i) }.single()
             assertEquals(label, Compatibility.NEWER_THAN_APP, entry.compatibility)
-            // (a stock build is not connected to: only its folded, typed removal is left)
-            assertEquals(label, listOf(Action.REMOVE), entry.offers.map { it.action })
-            assertTrue(label, entry.offers.single().folded && entry.offers.single().confirm != null)
+            // (a stock build is not connected to: only its folded removal is left)
+            assertTrue(label, entry.offers.isNotEmpty() && entry.offers.all { it.folded && it.action in setOf(Action.REMOVE, Action.REMOVE_WITH_STORE) })
         }
         // ours from another phone's newer app: run, read, removed; never repaired or reinstalled from our older core (F4)
         for ((state, sub) in listOf("activating" to "auto-restart", "active" to "running", "failed" to "failed")) {
@@ -277,7 +278,8 @@ class ManagerTest {
         // a stock build the app does not know keeps its folded removal alone, with the reason
         val unknown = box(*stockMain(label = "v1.9.0")).let { (c, i) -> Manager.entries(c, carried, i) }.single()
         assertEquals(Compatibility.UNKNOWN, unknown.compatibility)
-        assertEquals(listOf(Action.REMOVE), unknown.offers.map { it.action })
+        assertEquals(Action.REMOVE, unknown.offers.first().action)
+        assertTrue(unknown.offers.all { it.folded && it.action in setOf(Action.REMOVE, Action.REMOVE_WITH_STORE) })
         assertEquals("Сборка не определена: обновлять её не будем", unknown.note)
         // ours, running: connected to, restarted, its panel's certificate, removed; nothing else, and nothing named a clean reinstall
         val ours = box(*ours("0a1b2c", 2, "active")).let { (c, i) -> Manager.entries(c, carried, i) }.single()
@@ -321,7 +323,7 @@ class ManagerTest {
             // verify N2: its clients are the newer app's to bring back, so its removal is folded and typed, recommended to nobody
             val removal = newer.offers.single()
             assertTrue(removal.folded && !removal.recommended)
-            assertEquals("УДАЛИТЬ С БАЗОЙ", removal.confirm)
+            assertEquals("УДАЛИТЬ", removal.confirm)
             assertEquals("Восстановить можно приложением версии 2.6.1 или новее", newer.note)
         }
     }
@@ -333,7 +335,20 @@ class ManagerTest {
         val remove = entry.offers.single { it.action == Action.REMOVE }
         assertEquals(null, remove.confirm)
         assertTrue(Proposer.offerPlan(entry, remove, c, inv, carried).will.single().contains("«Восстановить» вернёт клиентов"))
-        assertEquals("УДАЛИТЬ С БАЗОЙ", entry.offers.single { it.action == Action.REMOVE_WITH_STORE }.confirm)
+        assertEquals("УДАЛИТЬ", entry.offers.single { it.action == Action.REMOVE_WITH_STORE }.confirm)
+    }
+
+    @Test
+    fun aStockInstallGoesWithItsBaseOnlyWhereOneRunTakesIt() {
+        fun of(lines: Array<String>) = box(*lines).let { (c, inv) -> Triple(c, inv, Manager.entries(c, carried, inv).single()) }
+        val (c, inv, whole) = of(stockMain())
+        fun will(action: Action) = Proposer.offerPlan(whole, whole.offers.single { it.action == action }, c, inv, carried).will
+        assertTrue("База /etc/csqtt будет удалена вместе с клиентами" in will(Action.REMOVE_WITH_STORE))
+        assertTrue("База /etc/csqtt останется" in will(Action.REMOVE))
+        // a store that is a link: the run would take the link alone, so the base is not offered
+        val linked = of(stockMain().map { if (it.startsWith("CSQTT_INV|store|")) "$it|link=/srv/csqtt" else it }.toTypedArray()).third
+        assertTrue(linked.offers.any { it.action == Action.REMOVE })
+        assertFalse(linked.offers.any { it.action == Action.REMOVE_WITH_STORE })
     }
 
     @Test

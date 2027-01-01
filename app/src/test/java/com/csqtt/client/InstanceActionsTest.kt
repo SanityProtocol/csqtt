@@ -34,10 +34,10 @@ class InstanceActionsTest {
         assertEquals(listOf("Подключиться", "Перезапустить"), view.row())
         assertTrue("the recommended one is the primary button", view.actions[0].primary)
         assertFalse(view.actions[1].primary)
-        assertEquals(listOf("Сертификат панели", "Удалить", "Удалить вместе с базой"), view.menu())
+        assertEquals(listOf("Сертификат панели", "Удалить"), view.menu())
         assertFalse(view.more[0].danger)
         assertTrue(view.more.drop(1).all { it.danger } && view.more.none { it.primary })
-        assertEquals("набранное подтверждение", view.more[2].sub)
+        assertNull("what goes with it is asked in its window", view.more[1].sub)
         assertEquals("Профиля на телефоне нет: «Подключиться» создаст его и включит VPN", view.note)
     }
 
@@ -147,14 +147,13 @@ class InstanceActionsTest {
     }
 
     @Test
-    fun `only a server of ours is promised back by «Восстановить»`() {
-        val ours = views(Reports.report(more = Reports.ours("0a1b2c", 1))).single()
-        assertEquals("база останется: «Восстановить» вернёт клиентов", ours.more.single { it.text == "Удалить" }.sub)
-        // a stock install's leftovers are removed and no more: its removal leaves the base, and promises nothing of it
-        val stock = views(Reports.fixture("v253main-systemd-noble")).single()
-        assertEquals("база клиентов останется на сервере", stock.more.single { it.text == "Удалить" }.sub)
-        // where no base was found, none is promised to stay
-        assertNull(InstanceViews.shownAction(com.csqtt.deploy.plan.Offer(Action.REMOVE), Reports.CARRIED, ours = false, base = false).sub)
+    fun `every server has one «Удалить», another app's too, and the base is a box in its window`() {
+        for (report in listOf(Reports.report(more = Reports.ours("0a1b2c", 1)), Reports.fixture("v253main-systemd-noble"))) {
+            val view = views(report).single()
+            assertEquals(1, view.more.count { it.danger })
+            assertNull(view.more.single { it.text == "Удалить" }.sub)
+            assertTrue(view.entry.offers.any { it.action == Action.REMOVE_WITH_STORE })
+        }
     }
 
     @Test

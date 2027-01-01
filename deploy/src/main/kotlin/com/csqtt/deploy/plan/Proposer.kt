@@ -172,9 +172,9 @@ object Proposer {
         val stockPorts = setOfNotNull(install.claims.udpPort, install.claims.webPort)
         val installed = Version.parse(install.build?.version.orEmpty())
         val db = install.stores.firstOrNull()?.dir
-        // a stock install's removal lists every object it has, what stays and why, before the typed confirmation (B11b)
-        val foreign = if (install.owner != Owner.OURS && offer.action in setOf(Action.REMOVE, Action.REMOVE_LEFTOVERS)) {
-            com.csqtt.deploy.run.ForeignRemoval.listing(install, classification, inv, purge = offer.action == Action.REMOVE_LEFTOVERS)
+        // a stock install's removal lists every object it has, what stays and why, before it is confirmed (B11b)
+        val foreign = if (install.owner != Owner.OURS && offer.action in setOf(Action.REMOVE, Action.REMOVE_WITH_STORE, Action.REMOVE_LEFTOVERS)) {
+            com.csqtt.deploy.run.ForeignRemoval.listing(install, classification, inv, purge = offer.action != Action.REMOVE)
         } else null
         val will = foreign?.will ?: when (offer.action) {
             Action.CONNECT -> listOf("Чтение настроек подключения ${install.label} (на сервере ничего не меняется)")

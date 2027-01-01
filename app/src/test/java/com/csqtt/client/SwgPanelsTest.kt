@@ -174,7 +174,7 @@ class SwgPanelsTest {
         val three = Confirmations.swgRemove("csqtt1", 3, mine)
         assertEquals("Удалить csqtt1?", three.title)
         assertTrue(three.lead!!.startsWith("Этот сервер потеряют 3 устройства") && "нельзя" in three.lead)
-        assertTrue(three.facts.any { "новая ссылка" in it.second } && three.danger && three.dropByDefault)
+        assertTrue(three.facts.any { "новая ссылка" in it.second } && three.danger && three.withBase == null && three.phrase == null)
         assertTrue(Confirmations.swgRemove("csqtt1", 1, mine).lead!!.startsWith("Этот сервер потеряет 1 устройство"))
         assertTrue(Confirmations.swgRemove("csqtt1", 0, mine).lead!!.startsWith("На сервере нет устройств"))
         assertEquals(listOf(4), three.request.tunnelProfiles)
