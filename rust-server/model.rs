@@ -239,7 +239,7 @@ pub struct PasswordEntry {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub clock_off_at: Option<i64>,
     /// Card p3-server-panel-fixes: the last time (Unix s) a WRAP-SRTP GETCONF of the key came — a session made, or refused
-    /// by «Только DTLS» — the key that switch cuts; written at most once an hour
+    /// by «Без WRAP» — the key that switch cuts; written at most once an hour
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wrap_at: Option<i64>,
     /// Card p3-controls-server: the last time (Unix s) a client of the key came without the word `o1`, and without a device id —
@@ -561,14 +561,14 @@ pub struct Database {
     /// (swgpanel_desired.rs `Asked`); written only under `--desired`
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub swg_made_link: String,
-    /// Card p3-ice-in-channel (plan §3b): «Проверка по DTLS» of «Защита от сканеров» — a DTLS hello is answered only from
+    /// Card p3-ice-in-channel (plan §3b): «Только приложения с проверкой» of «Защита от сканеров» — a DTLS hello is answered only from
     /// an address a fresh ICE check opened. Card p3-server-panel-fixes: ON unless switched off (the operator, 2026-12-13:
     /// «Everywhere, swg too») — so the field says «off», and a store, a legacy JSON or a `Database::default()` with nothing
     /// in it reads ON. Standalone the panel writes it (meta row `ice_lock`, "1" / "0", missing = on), under `--desired`
     /// desired.json's `ice_lock` (missing = on)
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub ice_lock_off: bool,
-    /// Card p3-server-panel-fixes: «Только DTLS» — a WRAP-SRTP GETCONF (no handshake behind it) makes no session and gets
+    /// Card p3-server-panel-fixes: «Без WRAP» — a WRAP-SRTP GETCONF (no handshake behind it) makes no session and gets
     /// no answer. ON unless switched off, as `ice_lock_off`: meta row `dtls_only`, desired.json's `dtls_only`
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub dtls_only_off: bool,

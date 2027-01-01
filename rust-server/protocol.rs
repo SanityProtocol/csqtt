@@ -2220,7 +2220,7 @@ struct ProtocolEngine {
     /// Card p3-ice-in-channel (plan §3b.2): the lock's switch, and its value as the last tick read it
     ice_lock: Arc<AtomicBool>,
     ice_locked: bool,
-    /// Card p3-server-panel-fixes: «Только DTLS», and its value as the last tick read it
+    /// Card p3-server-panel-fixes: «Без WRAP», and its value as the last tick read it
     dtls_only: Arc<AtomicBool>,
     wrap_refused: bool,
     /// addresses a valid opening check opened, and when (ms) — kept with the lock on or off
@@ -2258,7 +2258,7 @@ struct EngineShared {
     global_up: Arc<AtomicU64>,
     global_down: Arc<AtomicU64>,
     ended_traffic: Arc<EndedTraffic>,
-    /// Card p3-ice-in-channel: the lock's switch and the unknown count (App's); card p3-server-panel-fixes: «Только DTLS»
+    /// Card p3-ice-in-channel: the lock's switch and the unknown count (App's); card p3-server-panel-fixes: «Без WRAP»
     ice_lock: Arc<AtomicBool>,
     dtls_only: Arc<AtomicBool>,
     ice_unknown: Arc<AtomicU64>,
@@ -2794,7 +2794,7 @@ impl ProtocolEngine {
             self.report_unauthenticated_setup(peer, wire.len());
             return;
         };
-        // card p3-server-panel-fixes: a WRAP session — no handshake behind its keys — names its key for «Только DTLS»'s
+        // card p3-server-panel-fixes: a WRAP session — no handshake behind its keys — names its key for «Без WRAP»'s
         // list, and for the lock's too when its app sends no checks (it could not pass the lock on DTLS either); while the
         // switch is on it is not made and nothing answers (the operator, 2026-12-15: «Stay silent»: a recorded WRAP start
         // sent again must not show what this server is)
@@ -10028,7 +10028,7 @@ mod tests {
 
     /// §3b.2: the key of a DTLS session whose GETCONF says no `i1` — an app that sends no checks, which the lock would cut —
     /// goes to the control thread after the session's own events, on either way a DTLS session is made; one with `i1`
-    /// does not. A WRAP session names its key for «Только DTLS» (card p3-server-panel-fixes), and as an old app too when it
+    /// does not. A WRAP session names its key for «Без WRAP» (card p3-server-panel-fixes), and as an old app too when it
     /// says no `i1` (`a_wrap_start_names_its_key_and_only_dtls_refuses_it_in_silence`).
     #[test]
     fn a_dtls_session_without_i1_names_its_key_and_no_other_does() {
@@ -10066,7 +10066,7 @@ mod tests {
             let expected = if named { vec![("call-password".to_owned(), IceSeen::OldApp)] } else { vec![] };
             assert_eq!(ice_events(&mut events), expected, "{getconf}");
         }
-        // WRAP: no handshake — named for «Только DTLS» (the fixture's GETCONF says no `i1`: an old app too)
+        // WRAP: no handshake — named for «Без WRAP» (the fixture's GETCONF says no `i1`: an old app too)
         engine.handle_unknown_legacy(SocketAddr::from(([198, 51, 100, 94], 46000)), None, &fixture_wire());
         assert_eq!(engine.sessions.len(), 5);
         let named: Vec<IceSeen> = ice_events(&mut events).into_iter().map(|(_, seen)| seen).collect();
@@ -10074,7 +10074,7 @@ mod tests {
     }
 
     /// Card p3-server-panel-fixes: a WRAP start — a GETCONF under the password's own keys (an older WRAP client) or under
-    /// the keys derived from it (today's WRAP mode), no handshake behind either — names its key for «Только DTLS»'s list,
+    /// the keys derived from it (today's WRAP mode), no handshake behind either — names its key for «Без WRAP»'s list,
     /// and as an old app when it says no `i1`. With the switch on it makes no session and nothing answers it (the
     /// operator's «Stay silent»), sessions already running stay (their «Keep them until they reconnect»), a DTLS session is
     /// made as before, and a flood of refused starts sends at most ICE_KEY_EVENTS_PER_TICK names a tick.

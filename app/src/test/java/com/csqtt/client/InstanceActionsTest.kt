@@ -104,7 +104,7 @@ class InstanceActionsTest {
             views(Reports.report(base, edit = { if (it.startsWith("CSQTT_INV|exe|")) it + exe else it })).single()
         val cut = "старые приложения перестанут подключаться, пока в панели сервера включена «Защита от сканеров»"
         assertEquals("Переедет на 2.6.0 с клиентами и паролями; $cut", stock("v253main-systemd-noble").note)
-        assertEquals("card 6's lock alone: «Только DTLS» still turns on", "Переедет на 2.6.0 с клиентами и паролями; $cut",
+        assertEquals("card 6's lock alone: «Без WRAP» still turns on", "Переедет на 2.6.0 с клиентами и паролями; $cut",
             stock("v253main-systemd-noble", "|lock=1|dtls=0").note)
         assertEquals("Переедет на 2.6.0 с клиентами и паролями; клиенты подключатся как раньше",
             stock("v253main-systemd-noble", "|lock=1|dtls=1").note)

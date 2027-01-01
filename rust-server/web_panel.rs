@@ -130,10 +130,10 @@ struct SettingsRequest {
     /// «Провайдер» (card p3-dion, D37): `vk` | `dion` — the other is the reserve
     #[serde(default)]
     prov: Option<String>,
-    /// «Защита от сканеров»: «Проверка по DTLS» (card p3-ice-in-channel, plan §3b)
+    /// «Защита от сканеров»: «Только приложения с проверкой» (card p3-ice-in-channel, plan §3b)
     #[serde(default)]
     ice_lock: Option<bool>,
-    /// «Только DTLS» (card p3-server-panel-fixes)
+    /// «Без WRAP» (card p3-server-panel-fixes)
     #[serde(default)]
     dtls_only: Option<bool>,
     /// «Запасной путь через DNS» (card p3-dns-question)
@@ -2011,12 +2011,12 @@ async fn settings_post(
     // two posts that overlap end on what the store holds (the review's F4)
     if let Some(on) = request.ice_lock {
         state.app.ice_lock.store(!state.app.db.read().await.ice_lock_off, Ordering::Relaxed);
-        log_event(&state.app, "INFO", "ICE", if on { "Проверка по DTLS включена" } else { "Проверка по DTLS выключена" });
+        log_event(&state.app, "INFO", "ICE", if on { "«Только приложения с проверкой»: включено (проверка по DTLS)" } else { "«Только приложения с проверкой»: выключено (проверка по DTLS)" });
     }
-    // card p3-server-panel-fixes: «Только DTLS» the same way
+    // card p3-server-panel-fixes: «Без WRAP» the same way
     if let Some(on) = request.dtls_only {
         state.app.dtls_only.store(!state.app.db.read().await.dtls_only_off, Ordering::Relaxed);
-        log_event(&state.app, "INFO", "ICE", if on { "WRAP выключен: только DTLS" } else { "WRAP включён" });
+        log_event(&state.app, "INFO", "ICE", if on { "«Без WRAP»: включено (только DTLS)" } else { "«Без WRAP»: выключено (WRAP работает)" });
     }
     // card p3-controls-server: from the change of the store on no such client is let in; those that are in go now
     if let Some(on) = request.strict_apps {
@@ -9114,25 +9114,25 @@ const PANEL_HTML: &str = concat!(
                     <div class="card setting-card switch-card" id="iceLockCard">
                         <h3>Защита от сканеров</h3>
                         <div class="toggle-row">
-                            <label for="iceLockToggle">Проверка по DTLS</label>
+                            <label for="iceLockToggle">Только приложения с проверкой</label>
                             <label class="switch">
                                 <input type="checkbox" id="iceLockToggle" onchange="toggleIceSwitch('dtls')">
                                 <span class="slider"></span>
                             </label>
                         </div>
-                        <span class="s">По DTLS сервер ответит только новым приложениям csqtt. Сканеры и старые приложения не получат ответа.</span>
+                        <span class="s">Проверка по DTLS: по DTLS сервер ответит только приложениям с проверкой. Сканеры и старые приложения не получат ответа.</span>
                         <div class="cells">
                             <div class="cell dense"><svg class="ic" aria-hidden="true"><use id="iceLockIcon" href="#i-alert"></use></svg><span class="grow"><span class="t" id="iceLockLine"></span></span><button class="ib sm" type="button" title="Подробнее" aria-label="Подробнее" onclick="openIceLockDlg('dtls')"><svg class="ic" aria-hidden="true"><use href="#i-help"></use></svg></button></div>
                         </div>
                         <div class="hr"></div>
                         <div class="toggle-row">
-                            <label for="dtlsOnlyToggle">Только DTLS</label>
+                            <label for="dtlsOnlyToggle">Без WRAP</label>
                             <label class="switch">
                                 <input type="checkbox" id="dtlsOnlyToggle" onchange="toggleIceSwitch('wrap')">
                                 <span class="slider"></span>
                             </label>
                         </div>
-                        <span class="s">Подключения без DTLS (WRAP-SRTP) сервер не примет. По WRAP подключаются старые приложения и профили, где он выбран.</span>
+                        <span class="s">Только DTLS: подключения по WRAP-SRTP сервер не примет. По WRAP подключаются старые приложения и профили, где он выбран.</span>
                         <div class="cells">
                             <div class="cell dense"><svg class="ic" aria-hidden="true"><use id="dtlsOnlyIcon" href="#i-alert"></use></svg><span class="grow"><span class="t" id="dtlsOnlyLine"></span></span><button class="ib sm" type="button" title="Подробнее" aria-label="Подробнее" onclick="openIceLockDlg('wrap')"><svg class="ic" aria-hidden="true"><use href="#i-help"></use></svg></button></div>
                         </div>
@@ -9217,7 +9217,7 @@ const PANEL_HTML: &str = concat!(
     </dialog>
 
     <dialog id="iceLockConfirmDlg" class="w440">
-        <h2 id="iceLockConfirmTitle">Включить проверку по DTLS?</h2>
+        <h2 id="iceLockConfirmTitle">Включить «Только приложения с проверкой»?</h2>
         <p id="iceLockConfirmText"></p>
         <div class="cells scroll" id="iceLockConfirmKeys"></div>
         <div class="dlg-actions">
@@ -9546,6 +9546,12 @@ const PANEL_HTML: &str = concat!(
             <span class="hint" id="group_rule_hint"></span>
         </div>
         <span class="hint">Ключ со своим значением сохраняет его.</span>
+        <div class="input-group" id="group_new_sub" style="gap: 12px;" hidden>
+            <span class="sec">Если ссылка попала к чужим</span>
+            <div class="cells">
+                <div class="cell"><span class="grow"><span class="t">Новая ссылка подписки</span><span class="s">старая подписка перестанет обновляться, VPN не отключится</span></span><button class="btn btn-sm" type="button" onclick="askNewGroupSubLink()" aria-label="Сменить ссылку подписки группы">Сменить</button></div>
+            </div>
+        </div>
         <span class="sec" id="groupMembersTitle">Участники</span>
         <div class="search">
             <svg class="ic" aria-hidden="true"><use href="#i-search"></use></svg>
@@ -10613,7 +10619,7 @@ const PANEL_HTML: &str = concat!(
                 </div>
                 <div class="api-card-body">
                     <p style="font-size: 12px; color: var(--text-muted);">
-                        Получение и сохранение настроек: главный пароль, DNS, интервал автоперезапуска, ссылки VK сервера (<code>vk_hashes</code>), звонки (<code>vk_calls</code>: own, hashes, server), провайдер (<code>prov</code>: vk, dion), защита от сканеров (<code>ice_lock</code> — проверка по DTLS, <code>dtls_only</code> — только DTLS), запасной путь через DNS (<code>net_dns</code>), подключений одновременно у ключей без своего значения (<code>device_limit</code>: 1–100), только новые приложения, которые соблюдают ограничения (<code>strict_apps</code>), привязка к устройству для ключей и групп без своей настройки (<code>bind_devices</code>), настройки клиентов, заданные сервером (<code>client_set</code>: <code>{ "calls": true, "prov": true, "streams": 0, "dns": true, "lan": false }</code>, только заданные), название подключения (<code>link_title</code>: шаблон с <code>{client}</code>, <code>{group}</code>, <code>{server}</code>; <code>{client}</code> — имя клиента, по умолчанию; пустой — без названия), правило для ключей без своего и без правила группы (<code>routing_rule_id</code>, пусто — нет). GET также отдаёт ссылки VK Teams и комнату Dion сервера. <code>POST /api/settings/link-title-preview</code> с <code>{"link_title": …}</code> возвращает пример названия, не сохраняя шаблон. <code>POST /api/settings/net-dns-look</code> проверяет запасной путь через DNS; что нашлось, через несколько секунд отдаёт GET.
+                        Получение и сохранение настроек: главный пароль, DNS, интервал автоперезапуска, ссылки VK сервера (<code>vk_hashes</code>), звонки (<code>vk_calls</code>: own, hashes, server), провайдер (<code>prov</code>: vk, dion), защита от сканеров (<code>ice_lock</code> — «Только приложения с проверкой», <code>dtls_only</code> — «Без WRAP»), запасной путь через DNS (<code>net_dns</code>), подключений одновременно у ключей без своего значения (<code>device_limit</code>: 1–100), только новые приложения, которые соблюдают ограничения (<code>strict_apps</code>), привязка к устройству для ключей и групп без своей настройки (<code>bind_devices</code>), настройки клиентов, заданные сервером (<code>client_set</code>: <code>{ "calls": true, "prov": true, "streams": 0, "dns": true, "lan": false }</code>, только заданные), название подключения (<code>link_title</code>: шаблон с <code>{client}</code>, <code>{group}</code>, <code>{server}</code>; <code>{client}</code> — имя клиента, по умолчанию; пустой — без названия), правило для ключей без своего и без правила группы (<code>routing_rule_id</code>, пусто — нет). GET также отдаёт ссылки VK Teams и комнату Dion сервера. <code>POST /api/settings/link-title-preview</code> с <code>{"link_title": …}</code> возвращает пример названия, не сохраняя шаблон. <code>POST /api/settings/net-dns-look</code> проверяет запасной путь через DNS; что нашлось, через несколько секунд отдаёт GET.
                     </p>
                 </div>
             </div>
@@ -11815,6 +11821,7 @@ const PANEL_HTML: &str = concat!(
             }
             const adminBtn = document.getElementById('groupAdminLinkBtn');
             const deleteAdminBtn = document.getElementById('groupAdminDeleteBtn');
+            document.getElementById('group_new_sub').hidden = !group.sub_uuid;
             document.getElementById('groupAdminRenewBtn').style.display = group.admin_uuid ? 'inline-flex' : 'none';
             if (adminBtn) {
                 if (group.admin_uuid) {
@@ -12873,7 +12880,7 @@ const PANEL_HTML: &str = concat!(
             showConfirm(`Сменить пароль ключа «${client.name || 'Клиент'}»?`,
                 'Старый пароль, ссылка и ссылка подписки перестанут работать сразу, подключённые устройства отключатся. Привязанные устройства сервер забудет. '
                 + 'Имя, срок, группа, ограничения и трафик останутся. Отправьте клиенту новую ссылку.'
-                + (group && group.sub_uuid ? ' Ссылка подписки группы покажет новый ключ.' : ''),
+                + (group && group.sub_uuid ? ` Ссылка подписки группы «${group.name || 'Группа'}» покажет новый ключ; сменить её можно в окне группы.` : ''),
                 'Сменить пароль', 'btn-danger', async () => {
                     const r = await api("/api/clients/" + encodeURIComponent(client.password) + "/new-password", { method: "POST" });
                     if (!r.ok) { showToast('Не удалось сменить пароль', 'error'); return; }
@@ -12894,6 +12901,19 @@ const PANEL_HTML: &str = concat!(
                     if (!r.ok) { showToast('Не удалось сменить ссылку', 'error'); return; }
                     client.sub_uuid = (await r.json()).sub_uuid;
                     showToast('Ссылка подписки изменена');
+                    loadClients();
+                });
+        }
+        function askNewGroupSubLink() {
+            const group = groupOf(window.currentViewingGroupId);
+            if (!group) return;
+            showConfirm(`Сменить ссылку подписки группы «${group.name || 'Группа'}»?`,
+                'Старая ссылка подписки перестанет открываться и обновляться: новая понадобится всем в группе. Пароли не изменятся, VPN не отключится.',
+                'Сменить ссылку', 'btn-primary', async () => {
+                    const r = await api("/api/groups/" + encodeURIComponent(group.id) + "/sub-link/regenerate", { method: "POST" });
+                    if (!r.ok) { showToast('Не удалось сменить ссылку', 'error'); return; }
+                    group.sub_uuid = (await r.json()).sub_uuid;
+                    showToast('Ссылка подписки группы изменена');
                     loadClients();
                 });
         }
@@ -14270,7 +14290,7 @@ const PANEL_HTML: &str = concat!(
         }
 
         // card p3-ice-in-channel (plan §3b.3) and p3-server-panel-fixes (the operator, 2026-12-15: «A, card 6's row words»):
-        // «Защита от сканеров» — two switches, «Проверка по DTLS» (the lock) and «Только DTLS» (WRAP refused), each with its
+        // «Защита от сканеров» — two switches, «Только приложения с проверкой» (the lock, on DTLS) and «Без WRAP» (WRAP refused), each with its
         // line and its (?) — the keys it cuts (or would), and the unknown addresses under the lock's; the keys again in the
         // question before either is switched on
         let iceLock = { on: true, dtls_only: true, keys: [], unknown: 0, since: 0 };
@@ -14371,7 +14391,7 @@ const PANEL_HTML: &str = concat!(
                         : 'С запуска сервера. Не назвали ни одного ключа — скорее всего, сканеры.')
                     + '</span></span></div></div>';
             } else if (!on && rows.length) {
-                more = '<span class="hint">Пока WRAP работает, эти ключи подключаются. С «Только DTLS» — нет.</span>';
+                more = '<span class="hint">Пока WRAP работает, эти ключи подключаются. С «Без WRAP» — нет.</span>';
             }
             const since = iceSinceText();
             document.getElementById('iceLockDlgBody').innerHTML = `<div class="cells">${keys}</div>${more}`
@@ -14383,20 +14403,28 @@ const PANEL_HTML: &str = concat!(
             const toggle = document.getElementById(dtls ? 'iceLockToggle' : 'dtlsOnlyToggle');
             const on = toggle.checked;
             const rows = iceLockRows(which);
-            if (on && rows.length) {
+            const young = youngCount(iceLock.since);
+            if (on && (rows.length || young)) {
                 // the switch stays off until the owner says so in the question
                 toggle.checked = false;
                 const count = iceKeys(which).length;
                 const they = count === 1 ? 'он не подключится' : 'они не подключатся';
                 const came = plural(count, 'ключ подключался', 'ключа подключались', 'ключей подключались');
-                document.getElementById('iceLockConfirmTitle').textContent = dtls ? 'Включить проверку по DTLS?' : 'Выключить WRAP?';
-                document.getElementById('iceLockConfirmText').textContent = (dtls
+                document.getElementById('iceLockConfirmTitle').textContent = dtls ? 'Включить «Только приложения с проверкой»?' : 'Выключить WRAP?';
+                document.getElementById('iceLockConfirmText').textContent = (!rows.length
+                    ? youngText(iceLock.since) + (dtls
+                        ? ' Ключи со старым приложением не подключатся по DTLS, пока его не обновят.'
+                        : ' Ключи, которые подключаются по WRAP, не подключатся, пока в профиле не выберут DTLS-SRTP или не обновят приложение.')
+                    : dtls
                     ? `${count} ${came} за последние 7 дней старым приложением или со сбитыми часами. С проверкой ${they} по DTLS, пока это не исправят.`
                     : `${count} ${came} за последние 7 дней по WRAP. Без WRAP ${they}, пока в профиле не выберут DTLS-SRTP или не обновят приложение.`)
+                    + (rows.length && young ? ' ' + youngText(iceLock.since) : '')
+                    + (dtls && !iceLock.dtls_only ? ' По WRAP подключатся, пока он работает.' : '')
                     + ' Уже подключённые останутся до переподключения.';
                 document.getElementById('iceLockConfirmBtn').textContent = dtls ? 'Включить' : 'Выключить WRAP';
                 document.getElementById('iceLockConfirmBtn').onclick = confirmIceLock;
-                document.getElementById('iceLockConfirmKeys').innerHTML = rows.map((row) => iceRowCell(row, false)).join('');
+                document.getElementById('iceLockConfirmKeys').innerHTML = rows.map((row) => iceRowCell(row, false)).join('')
+                    || noneSince(iceLock.since, dtls ? 'старых приложений не было' : 'по WRAP никто не подключался');
                 iceConfirmWhich = which;
                 document.getElementById('iceLockConfirmDlg').showModal();
                 return;
@@ -14418,7 +14446,7 @@ const PANEL_HTML: &str = concat!(
                 showToast('Не удалось сохранить', 'error');
                 return;
             }
-            showToast(dtls ? (on ? 'Проверка по DTLS включена' : 'Проверка по DTLS выключена') : (on ? 'WRAP выключен' : 'WRAP включён'));
+            showToast(`${dtls ? '«Только приложения с проверкой»' : '«Без WRAP»'}: ${on ? 'включено' : 'выключено'}`);
             await loadSettings();
         }
 
@@ -14494,6 +14522,7 @@ const PANEL_HTML: &str = concat!(
         }
         // old apps are noted for less than 7 days: whoever has not come since is not among them, so the question is asked all the same
         const youngCount = (since) => since > 0 && Date.now() / 1000 - since < 7 * 86400;
+        const noneSince = (since, none) => `<div class="cell dense">${ic('check')}<span class="grow"><span class="t">С ${dayMonth(since)} ${none}</span></span></div>`;
         const youngText = (since) => `Счёт идёт только с ${dayMonth(since)}: кто не подключался с тех пор, в списке нет.`;
         function toggleOwnerSwitch(which) {
             const own = OWNER_SWITCHES[which], toggle = document.getElementById(own.id + 'Toggle');
@@ -14510,7 +14539,7 @@ const PANEL_HTML: &str = concat!(
                 btn.textContent = 'Включить';
                 btn.onclick = () => { document.getElementById('iceLockConfirmDlg').close(); saveOwnerSwitch(which, true); };
                 document.getElementById('iceLockConfirmKeys').innerHTML = rows.map((row) => iceRowCell(row, false)).join('')
-                    || `<div class="cell dense">${ic('check')}<span class="grow"><span class="t">С ${dayMonth(since)} старых приложений не было</span></span></div>`;
+                    || noneSince(since, 'старых приложений не было');
                 document.getElementById('iceLockConfirmDlg').showModal();
                 return;
             }
@@ -16291,6 +16320,7 @@ pub(crate) mod tests {
                 "/api/groups/{}",
                 "/api/groups/{}/admin-link",
                 "/api/groups/{}/admin-link/regenerate",
+                "/api/groups/{}/sub-link/regenerate",
                 "/api/local-proxy",
                 "/api/local-proxy/activate/{}",
                 "/api/local-proxy/deactivate",
@@ -16565,6 +16595,7 @@ pub(crate) mod tests {
                 "addRestore",
                 "applyHubDeviceLimitDirect",
                 "askDeleteExpired",
+                "askNewGroupSubLink",
                 "askNewPassword",
                 "askNewSubLink",
                 "extendKey",

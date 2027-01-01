@@ -432,10 +432,10 @@ pub struct App {
     pub logs: std::sync::Mutex<std::collections::VecDeque<String>>,
     pub logging_active: std::sync::atomic::AtomicBool,
     pub stream_debug_active: Arc<AtomicBool>,
-    /// Card p3-ice-in-channel (plan §3b.2): «Проверка по DTLS» as the dataplane reads it each tick — set from the store at
+    /// Card p3-ice-in-channel (plan §3b.2): «Только приложения с проверкой» as the dataplane reads it each tick — set from the store at
     /// start and by its one writer after the store has it (the panel standalone, desired.json under `--desired`)
     pub ice_lock: Arc<AtomicBool>,
-    /// Card p3-server-panel-fixes: «Только DTLS» (WRAP refused), the same way
+    /// Card p3-server-panel-fixes: «Без WRAP» (WRAP refused), the same way
     pub dtls_only: Arc<AtomicBool>,
     /// Card p3-ice-in-channel: addresses no key could be tied to since the server started (the dataplane counts them)
     pub ice_unknown: Arc<AtomicU64>,
@@ -1740,11 +1740,11 @@ struct SwgDesiredFile {
     // One routing rule for every password of this server (the panel's App routing). Absent → no rule.
     #[serde(default)]
     app_routing: Option<SwgAppRouting>,
-    // card p3-ice-in-channel (plan §3b.4): the panel's «Проверка по DTLS» for this instance; card p3-server-panel-fixes
+    // card p3-ice-in-channel (plan §3b.4): the panel's «Только приложения с проверкой» for this instance; card p3-server-panel-fixes
     // (the operator, 2026-12-13: «Everywhere, swg too»): absent → on, `false` → off
     #[serde(default)]
     ice_lock: Option<bool>,
-    // card p3-server-panel-fixes: «Только DTLS» (WRAP refused) the same way; absent → on
+    // card p3-server-panel-fixes: «Без WRAP» (WRAP refused) the same way; absent → on
     #[serde(default)]
     dtls_only: Option<bool>,
     // card p3-controls-server: «only apps that follow the restrictions» and «bind to device», absent → off (off also forgets the

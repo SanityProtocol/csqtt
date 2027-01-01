@@ -72,9 +72,9 @@ Signed in as root, you do not need `sudo`; if `curl` is missing, `apt install cu
 install the server from the app. It is the same server the app installs: the app finds, updates and removes it.
 
 **«Защита от сканеров»** (scanner protection): the server does not answer anyone who fails its check — scanners and
-older apps. On an «Отдельно» server both its switches, «Проверка по DTLS» (DTLS check) and «Только DTLS» (DTLS only),
-are on — on a new one and after an update from the app; to let older apps connect, switch both off in the server's web
-panel. On swgPanel they are on for new servers and are switched in swgPanel itself.
+older apps. On an «Отдельно» server both its switches, «Только приложения с проверкой» (only apps that pass the
+check) and «Без WRAP» (no WRAP), are on — on a new one and after an update from the app; to let older apps connect,
+switch both off in the server's web panel. On swgPanel they are on for new servers and are switched in swgPanel itself.
 
 The exception is port 53 (UDP). While «С сервера» (from the server) is chosen in «Настройка ссылок» (Link settings) and
 «Запасной путь через DNS» (backup way through DNS) is on, the server answers DNS requests about its own name there,

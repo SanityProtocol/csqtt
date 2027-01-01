@@ -745,7 +745,7 @@ internal object InstanceViews {
         }
         val first = entry.offers.firstOrNull { !it.folded }?.action
         // a move turns on what the build it replaces did not keep (the confirm's orange lines, ProtectionLines): a 2.5 store
-        // reads «Защита от сканеров» and «Только DTLS» as on, so the apps without the checks stop connecting — where the
+        // reads «Защита от сканеров» and «Без WRAP» as on, so the apps without the checks stop connecting — where the
         // installed build keeps both, its clients connect as before (card p3-prepublish)
         val moved = if (ProtectionLines.of(entry.installation.build).isEmpty()) "клиенты подключатся как раньше" else CUT_BY_MOVE
         return when {
@@ -803,8 +803,8 @@ internal object InstanceViews {
 
 /**
  * What a move of another install costs where it turns the protections on, and where they are switched off again (card
- * p3-prepublish; no product named). The server panel's «Защита от сканеров» holds both: «Проверка по DTLS» lets an old app
- * on DTLS back, «Только DTLS» one on WRAP — the card's name covers both (the operator, 2026-12-16: «A1»).
+ * p3-prepublish; no product named). The server panel's «Защита от сканеров» holds both: «Только приложения с проверкой» lets an old app
+ * on DTLS back, «Без WRAP» one on WRAP — the card's name covers both (the operator, 2026-12-16: «A1»).
  */
 internal const val CUT_BY_MOVE = "старые приложения перестанут подключаться, пока в панели сервера включена «Защита от сканеров»"
 
