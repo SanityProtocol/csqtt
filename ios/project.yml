@@ -46,7 +46,10 @@ targets:
   Tunnel:
     type: app-extension
     platform: iOS
-    sources: [Tunnel, Shared]
+    sources:
+      - Tunnel
+      - path: Shared
+        excludes: [Share.swift]  # a screen's: SwiftUI would count in the extension's memory
     info:
       path: build/Tunnel-Info.plist
       properties:

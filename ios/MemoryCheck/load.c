@@ -4,6 +4,7 @@
 #include <pthread.h>
 #include <stdbool.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <time.h>
 
@@ -32,7 +33,7 @@ typedef struct {
 
 typedef struct {
     int state, kind;
-    bool counted, peer_ended, again;
+    bool counted, peer_ended, again, unknown;
     uint16_t port;
     uint32_t first, una, next, top;  // what we sent: its start, the first byte not confirmed, the next one, the highest sent
     uint32_t peer_first, got;        // what came: its start, and the first byte missing
@@ -58,7 +59,8 @@ static csqtt_packet batch[BATCH];
 static size_t batched;
 static int used;
 static uint32_t here, there;
-static uint16_t there_port, next_port = FIRST_PORT, number;
+static uint16_t there_port, next_port, number;
+static unsigned seed;
 static load_result tally;
 static double began, ended;
 static bool sending, started;
@@ -142,6 +144,11 @@ static bool wants_fin(const connection *c) { return c->kind == LOAD_UP || c->pee
 static void speak(connection *c, double t) {
     if (c->state == OPENING) {
         if (t - c->began > OPEN_WAIT) return over(c, &tally.silent);
+        if (c->unknown) {  // what TCP answers; then asked again at once
+            packet(c, RST, c->una, 0);
+            c->unknown = false, c->sent_at = 0;
+            return;
+        }
         if (c->sent_at == 0 || t - c->sent_at > 1) packet(c, SYN, c->first, 0), c->sent_at = t;
         return;
     }
@@ -254,6 +261,7 @@ static void hear(const uint8_t *ip, size_t length) {
     double t = now();
     if (flags & RST) return over(c, &tally.refused);
     if (c->state == OPENING) {
+        if ((flags & ACK) && ack != c->first + 1) c->unknown = true, c->una = ack;  // of a connection we do not have
         if (!(flags & SYN) || !(flags & ACK) || ack != c->first + 1) return;
         for (size_t i = 20; i < head && tcp[i];) {
             if (tcp[i] == 1) { i++; continue; }
@@ -316,6 +324,11 @@ int32_t load_address(const char *address) {
     if (!started) {
         // touched now, so that it counts as the app's and not as the core's
         memset(out, 1, sizeof out), memset(all, 0, sizeof all);
+        // other ports than the app's last life had: the other end may still hold its connections
+        struct timespec t;
+        clock_gettime(CLOCK_REALTIME, &t);
+        seed = (unsigned)t.tv_nsec ^ (unsigned)t.tv_sec;
+        next_port = (uint16_t)(FIRST_PORT + rand_r(&seed) % PORTS);
         pthread_t thread;
         started = pthread_create(&thread, NULL, sender, NULL) == 0;
         if (started) pthread_detach(thread);
@@ -347,7 +360,7 @@ int32_t load_begin(const char *host, uint16_t port, int32_t kind, int32_t connec
             connection *c = &all[i];
             c->state = OPENING, c->kind = kind, c->segment = SEGMENT, c->flight = 10 * SEGMENT, c->calm = FLIGHT, c->port = next_port, c->began = began;
             next_port = next_port + 1 < FIRST_PORT + PORTS ? next_port + 1 : FIRST_PORT;
-            c->first = (uint32_t)(began * 250000) + (uint32_t)i * 7919;
+            c->first = (uint32_t)rand_r(&seed) * 2654435761u;
             if (kind == LOAD_UP) strcpy(c->words, "u");
             else snprintf(c->words, sizeof c->words, "d%llu\n", (unsigned long long)bytes_each);
             c->words_length = (uint32_t)strlen(c->words);

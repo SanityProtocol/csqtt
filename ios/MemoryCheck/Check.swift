@@ -25,7 +25,7 @@ final class Check: ObservableObject {
     @Published private(set) var rows: [String] = []
     @Published var place = UserDefaults.standard.string(forKey: "place") ?? "" { didSet { UserDefaults.standard.set(place, forKey: "place") } }
 
-    static let counts = [20, 6, 1]
+    static let counts = [20, 6, 3]  // 3: the fewest the core runs
     /// The runs begun so far: each opening of the app makes the next one.
     let turn = UserDefaults.standard.integer(forKey: "turn")
     var streams: Int { Check.counts[turn % Check.counts.count] }

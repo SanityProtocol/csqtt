@@ -53,6 +53,12 @@ struct Link {
         return true
     }
 
+    /// The core's words without what gives the way in: the journal is handed over.
+    func hidden(_ words: String) -> String {
+        (links + links.compactMap { $0.split(separator: "/").last.map(String.init) } + [password]).filter { $0.count > 3 }
+            .reduce(words) { $0.replacingOccurrences(of: $1, with: "…") }
+    }
+
     /// How the core is started, and the first line it waits for. nil: the trial has no way in, for no account is in it.
     func run(address: String, streams: Int, device: String, onlyChosen: [String]) -> (arguments: [String], settings: [String: String], first: String)? {
         let byServer = calls == "server"

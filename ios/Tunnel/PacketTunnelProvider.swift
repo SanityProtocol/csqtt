@@ -34,7 +34,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         let chosen = (given["chosen"] as? String ?? "").split(whereSeparator: { ", \n".contains($0) }).map(String.init)
         guard let run = link.run(address: address, streams: given["streams"] as? Int ?? 6, device: given["device"] as? String ?? "", onlyChosen: chosen)
         else { return fail("в ссылке нет звонка, в который входят без аккаунта") }
-        Core.onWords = { Journal.shared.write($0) }
+        Core.onWords = { Journal.shared.write(link.hidden($0)) }
         Core.onEvent = { kind, body in PacketTunnelProvider.here?.heard(kind, body) }
         let code = Core.start(run.arguments, settings: run.settings) { _, packets, count in
             guard let packets, let flow = PacketTunnelProvider.here?.packetFlow else { return }
@@ -70,10 +70,9 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             }
         case "EXIT":
             queue.async { self.ended(body["code"] as? Int ?? -1) }
-        // the server's calls and logins are nobody's to read in a journal that is handed over
-        case "TURN_LOGINS", "HASHES", "ROUTING", "NOTICES", "NETWORKS": say("событие \(kind)")
-        case "TRAFFIC", "STREAM", "PROBE": break
-        default: say("событие \(kind) \(body)")
+        case "READY", "DOWN", "WORKERS", "PROGRESS", "NETWORK_SUSPECT", "ACTIVE_ZERO": say("событие \(kind) \(body)")
+        // the rest by name alone: links, logins and the server's words are nobody's to read in a journal that is handed over
+        default: say("событие \(kind)")
         }
     }
 
