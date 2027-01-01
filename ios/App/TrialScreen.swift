@@ -19,7 +19,10 @@ struct TrialScreen: View {
                     } else if !tunnel.link.isEmpty {
                         Text("Ссылка не читается").foregroundStyle(.red)
                     }
-                    Picker("Потоки", selection: $tunnel.streams) { ForEach([3, 6, 20], id: \.self) { Text("\($0)") } }.pickerStyle(.segmented)
+                    LabeledContent("Потоки") {
+                        Picker("Потоки", selection: $tunnel.streams) { ForEach([3, 6, 20], id: \.self) { Text("\($0)") } }
+                            .pickerStyle(.segmented).fixedSize()
+                    }
                     Toggle("Через туннель — только выбранные домены", isOn: $tunnel.onlyChosen)
                     if tunnel.onlyChosen { TextField("домены через запятую", text: $tunnel.chosen).textInputAutocapitalization(.never).autocorrectionDisabled() }
                 } header: { Text("Подключение") }
