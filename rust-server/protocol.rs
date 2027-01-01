@@ -4,7 +4,7 @@ use crate::{
     lock_unpoison, log_event,
     model::{
         Database, TrafficCounters, TrafficSnapshot, cached_now, derive_wrap_key, get_next_ip,
-        is_expired, is_overdue, now, resolve_session_ip, secret_eq, secret_tag,
+        is_expired, now, resolve_session_ip, secret_eq, secret_tag,
     },
     packet::{PACKET_CAPACITY, PacketBuf, PacketBuffer},
     tokio_io::{IoCounters, PacketOutput},
@@ -6344,7 +6344,7 @@ fn device_tunnel_ip(
                 .passwords
                 .get(slot_key)
                 .is_some_and(|entry| !crate::model::ip_in_pool(&entry.ip));
-            let next_ip = if needs_ip { get_next_ip(db, &held) } else { None };
+            let next_ip = if needs_ip { db.take_ip(&held) } else { None };
             let Some(entry) = db.passwords.get_mut(slot_key) else {
                 return String::new();
             };
@@ -6370,7 +6370,7 @@ fn device_tunnel_ip(
         CredentialAccess::Slot(slot_key) => db.take_back_resting(slot_key, &held, now()),
         CredentialAccess::Main => None,
     };
-    let Some(ip) = resting.map(|ip| std::net::Ipv4Addr::from(ip).to_string()).or_else(|| get_next_ip(db, &held)) else {
+    let Some(ip) = resting.map(|ip| std::net::Ipv4Addr::from(ip).to_string()).or_else(|| db.take_ip(&held)) else {
         return String::new();
     };
     if let CredentialAccess::Slot(slot_key) = access
@@ -7442,40 +7442,8 @@ fn prune_public_sessions(app: &Arc<App>, current_wall: u64) {
     }
 }
 
-pub(crate) async fn run_password_janitor_cycle(app: &Arc<App>) {
-    let expired = {
-        let Ok(db) = db_read(app).await else {
-            return;
-        };
-        db.passwords
-            .iter()
-            .filter(|(_, entry)| is_overdue(entry, db.restored.as_ref()))
-            .map(|(password, _)| password.clone())
-            .collect::<Vec<String>>()
-    };
-    let mut credentials_changed = false;
-    for password in expired {
-        {
-            let Ok(mut db) = db_write(app).await else {
-                continue;
-            };
-            if !db.passwords.get(&password).is_some_and(|entry| is_overdue(entry, db.restored.as_ref())) {
-                continue;
-            }
-            db.passwords.remove(&password);
-            app.db_persistence.submit(db.clone());
-        }
-        app.derived_keys.remove(&password);
-        drop_password_sessions(app, &password);
-        credentials_changed = true;
-    }
-    if credentials_changed {
-        let _ = refresh_credentials(app).await;
-    }
-}
-
-/// Under --desired the panel owns the password set, so no janitor removes entries — but an expired password must not
-/// keep a live tunnel: GETCONF refuses its new sessions, this cuts the ones already up. The entries stay.
+/// A key whose term is over stays until its owner prolongs or deletes it (card p3-panel-controls-2; under --desired the panel owns
+/// the set), but it must not keep a live tunnel: GETCONF refuses its new sessions, this cuts the ones already up.
 pub async fn cut_expired_password_sessions(app: &Arc<App>) {
     let expired = {
         let Ok(db) = db_read(app).await else {
@@ -7492,11 +7460,12 @@ pub async fn cut_expired_password_sessions(app: &Arc<App>) {
     }
 }
 
-pub async fn password_janitor(app: Arc<App>) {
-    let mut timer = tokio::time::interval(Duration::from_secs(3600));
+/// Once a minute, as [swgpanel_desired_loop] does it under --desired.
+pub async fn expiry_watch(app: Arc<App>) {
+    let mut timer = tokio::time::interval(Duration::from_secs(60));
     loop {
         timer.tick().await;
-        run_password_janitor_cycle(&app).await;
+        cut_expired_password_sessions(&app).await;
     }
 }
 

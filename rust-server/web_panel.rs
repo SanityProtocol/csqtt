@@ -48,7 +48,9 @@ struct LoginRequest {
 #[derive(Deserialize)]
 struct CreateClientRequest {
     name: String,
-    days: i64,
+    /// days from now, 0: no end; absent: the term it has (update only)
+    #[serde(default)]
+    days: Option<i64>,
     #[serde(default)]
     workers: Option<u32>,
     #[serde(default)]
@@ -96,6 +98,7 @@ fn validate_device_limit(limit: Option<u32>) -> Result<Option<u32>, &'static str
 
 #[derive(Deserialize)]
 struct ExtendClientRequest {
+    /// added to the term, or counted from now where it is over; 0: no end
     days: i64,
 }
 
@@ -381,7 +384,11 @@ struct ClientInfo {
     up: i64,
     expires: i64,
     active: bool,
+    /// switched off by the owner; a key with neither this nor `active` is past its term
+    is_deactivated: bool,
     active_sessions: usize,
+    /// how many of its devices are connected (apps that send no device id count as one)
+    devices_on: usize,
     vk_hash: String,
     ports: String,
     ip: String,
@@ -2172,12 +2179,19 @@ fn count_active_sessions(
     count
 }
 
+/// What of a key is on now: its streams, and how many devices they are of.
+fn on_now(sessions: &dashmap::DashMap<u64, Arc<crate::protocol::Session>>, password: &str) -> (usize, usize) {
+    let devices: std::collections::HashSet<_> =
+        sessions.iter().filter(|session| session.password == password).map(|session| session.device).collect();
+    (count_active_sessions(sessions, password), devices.len())
+}
+
 /// A client's password as an entry of the client list.
 fn entry_client_info(
     db: &model::Database,
     host: &str,
     default_peer_port: u16,
-    active_sessions: usize,
+    (active_sessions, devices_on): (usize, usize),
     password: &str,
     entry: &PasswordEntry,
 ) -> ClientInfo {
@@ -2192,7 +2206,9 @@ fn entry_client_info(
         up: entry.up_bytes,
         expires: entry.expires_at,
         active: !entry.is_deactivated && !is_expired(entry),
+        is_deactivated: entry.is_deactivated,
         active_sessions,
+        devices_on,
         vk_hash: entry.vk_hash.clone(),
         ports: entry.ports.clone(),
         ip: if entry.ip.is_empty() {
@@ -2228,7 +2244,7 @@ fn owner_client_info(
     peer_port: u16,
     name: &str,
     (session_up, session_down): (i64, i64),
-    active_sessions: usize,
+    (active_sessions, devices_on): (usize, usize),
 ) -> ClientInfo {
     ClientInfo {
         password: db.main_password.clone(),
@@ -2236,7 +2252,9 @@ fn owner_client_info(
         up: db.main_up_bytes + session_up,
         expires: 0,
         active: true,
+        is_deactivated: false,
         active_sessions,
+        devices_on,
         vk_hash: String::new(),
         ports: String::new(),
         ip: crate::model::owner_tunnel_ip(),
@@ -2281,7 +2299,7 @@ async fn clients_get(
                 &db,
                 &host,
                 state.app.listen.port(),
-                count_active_sessions(&state.app.sessions, password),
+                on_now(&state.app.sessions, password),
                 password,
                 entry,
             )
@@ -2304,7 +2322,7 @@ async fn clients_get(
             state.app.listen.port(),
             "Владелец",
             (session_up, session_down),
-            count_active_sessions(&state.app.sessions, &db.main_password),
+            on_now(&state.app.sessions, &db.main_password),
         ));
     }
 
@@ -2354,7 +2372,7 @@ async fn group_clients_get(
                 &db,
                 &host,
                 state.app.listen.port(),
-                count_active_sessions(&state.app.sessions, password),
+                on_now(&state.app.sessions, password),
                 password,
                 entry,
             )
@@ -2404,6 +2422,11 @@ fn refuse_vk_token(token: Option<&str>) -> Option<Response> {
     }
 }
 
+/// The end of a term of so many days from now; 0: none.
+fn term_of(days: i64) -> i64 {
+    if days == 0 { 0 } else { now().saturating_add(days.saturating_mul(86400)) }
+}
+
 async fn clients_create(
     State(state): State<WebState>,
     headers: HeaderMap,
@@ -2412,9 +2435,12 @@ async fn clients_create(
     if let Err(message) = validate_client_name(&request.name) {
         return (StatusCode::BAD_REQUEST, message).into_response();
     }
-    if request.days < 0 || request.days > 3650 {
+    if request.days.is_some_and(|days| !(0..=3650).contains(&days)) {
         return (StatusCode::BAD_REQUEST, "days must be 0..3650").into_response();
     }
+    let Some(days) = request.days else {
+        return (StatusCode::BAD_REQUEST, "days is required").into_response();
+    };
     let vk_hashes = match normalize_client_vk_hashes(&request.hash) {
         Ok(value) => value,
         Err(message) => return (StatusCode::BAD_REQUEST, message).into_response(),
@@ -2444,9 +2470,6 @@ async fn clients_create(
         if request.vk_token && owner_hashes(&db, &group_id).trim().is_empty() {
             return (StatusCode::BAD_REQUEST, OWNER_HASHES_FIRST).into_response();
         }
-        let restored = db.restored.clone();
-        db.passwords.retain(|_, entry| !model::is_overdue(entry, restored.as_ref()));
-
         let client_name = if request.name.trim().is_empty() {
             model::generate_unique_client_name(model::existing_client_names_in_scope(
                 &db, &group_id, None,
@@ -2489,13 +2512,9 @@ async fn clients_create(
             p
         };
 
-        let expires = if request.days == 0 {
-            0
-        } else {
-            now().saturating_add(request.days.saturating_mul(86400))
-        };
+        let expires = term_of(days);
         let sub_uuid = model::random_uuid_v4();
-        let ip = model::get_next_ip(&db, &crate::protocol::held_addresses(&state.app)).unwrap_or_default();
+        let ip = db.take_ip(&crate::protocol::held_addresses(&state.app)).unwrap_or_default();
         db.passwords.insert(
             password.clone(),
             PasswordEntry {
@@ -2555,7 +2574,7 @@ async fn client_update(
     if let Err(message) = validate_client_name(&request.name) {
         return (StatusCode::BAD_REQUEST, message).into_response();
     }
-    if request.days < 0 || request.days > 3650 {
+    if request.days.is_some_and(|days| !(0..=3650).contains(&days)) {
         return (StatusCode::BAD_REQUEST, "days must be 0..3650").into_response();
     }
     let vk_hashes = match normalize_client_vk_hashes(&request.hash) {
@@ -2630,11 +2649,9 @@ async fn client_update(
             let local_port = request.local_port.unwrap_or(0);
 
             entry.name = client_name;
-            entry.expires_at = if request.days == 0 {
-                0
-            } else {
-                now().saturating_add(request.days.saturating_mul(86400))
-            };
+            if let Some(days) = request.days {
+                entry.expires_at = term_of(days);
+            }
             entry.vk_hash = vk_hashes.clone();
             entry.vk_hashes = vk_hashes;
             entry.vk_token_enabled = request.vk_token;
@@ -2734,11 +2751,9 @@ async fn client_get(
     if secret_eq(&password, &db.main_password) {
         let mut session_up = 0;
         let mut session_down = 0;
-        let mut active_sessions = 0;
         for entry in state.app.sessions.iter() {
             let sess = entry.value();
             if secret_eq(&sess.password, &db.main_password) {
-                active_sessions += 1;
                 session_up += sess.up_bytes.load(Ordering::Relaxed) as i64;
                 session_down += sess.down_bytes.load(Ordering::Relaxed) as i64;
             }
@@ -2750,7 +2765,7 @@ async fn client_get(
             state.app.listen.port(),
             "Главный пароль",
             (session_up, session_down),
-            active_sessions,
+            on_now(&state.app.sessions, &db.main_password),
         );
         return Json(info).into_response();
     }
@@ -2760,7 +2775,7 @@ async fn client_get(
             &db,
             &host,
             state.app.listen.port(),
-            count_active_sessions(&state.app.sessions, &password),
+            on_now(&state.app.sessions, &password),
             &password,
             entry,
         );
@@ -2808,8 +2823,8 @@ async fn client_extend(
     Path(password): Path<String>,
     Json(request): Json<ExtendClientRequest>,
 ) -> Response {
-    if request.days <= 0 || request.days > 3650 {
-        return (StatusCode::BAD_REQUEST, "days must be 1..3650").into_response();
+    if !(0..=3650).contains(&request.days) {
+        return (StatusCode::BAD_REQUEST, "days must be 0..3650").into_response();
     }
     let current = now();
     let result = {
@@ -2820,7 +2835,7 @@ async fn client_extend(
             } else {
                 current
             };
-            let new_expires = base.saturating_add(request.days.saturating_mul(86400));
+            let new_expires = if request.days == 0 { 0 } else { base.saturating_add(request.days.saturating_mul(86400)) };
             entry.expires_at = new_expires;
             let revision = state.app.db_persistence.submit(db.clone());
             Some((new_expires, revision))
@@ -3437,7 +3452,7 @@ async fn api_import_post(
                     if entry.sub_uuid.trim().is_empty() {
                         entry.sub_uuid = model::random_uuid_v4();
                     }
-                    entry.ip = model::import_ip(&db, &entry.ip, &held);
+                    entry.ip = model::import_ip(&mut db, &entry.ip, &held);
                     let group = entry.group_id.clone();
                     if entry.name.trim().is_empty()
                         || model::is_client_name_taken(model::existing_client_names_in_scope(&db, &group, None), &entry.name)
@@ -3994,7 +4009,7 @@ fn html_escape(input: &str) -> String {
         .replace('\'', "&#39;")
 }
 
-fn render_client_sub_html(client_name: &str, csqtt_link: &str, plain_link: Option<&str>) -> String {
+fn render_client_sub_html(client_name: &str, csqtt_link: &str, plain_link: Option<&str>, expired: bool) -> String {
     let name_esc = html_escape(client_name);
     let link_esc = html_escape(csqtt_link);
     // card p3-swg-server §4: the link for other apps and «Ссылка для CSQTT» over the first, only while the two differ. The
@@ -4002,6 +4017,7 @@ fn render_client_sub_html(client_name: &str, csqtt_link: &str, plain_link: Optio
     public_page(CLIENT_SUB_HTML)
         .replace("__CSQTT_LINK_PLAIN__", &html_escape(plain_link.unwrap_or_default()))
         .replace("__PLAIN_HIDDEN__", if plain_link.is_some() { "" } else { " hidden" })
+        .replace("__EXPIRED_HIDDEN__", if expired { "" } else { " hidden" })
         .replace("__CSQTT_LINK__", &link_esc)
         .replace("__CLIENT_NAME__", &name_esc)
 }
@@ -4044,7 +4060,7 @@ async fn client_sub_page(
         let main_peer_port = state.app.listen.port();
         let link = make_main_link(&host, main_peer_port, &db);
         let plain = make_main_link_plain(&host, main_peer_port, &db);
-        return Html(render_client_sub_html("Владелец", &link, plain.as_deref())).into_response();
+        return Html(render_client_sub_html("Владелец", &link, plain.as_deref(), false)).into_response();
     }
 
     let client_entry = db
@@ -4069,7 +4085,7 @@ async fn client_sub_page(
     } else {
         entry.name.clone()
     };
-    Html(render_client_sub_html(&client_name, &link, plain.as_deref())).into_response()
+    Html(render_client_sub_html(&client_name, &link, plain.as_deref(), is_expired(entry))).into_response()
 }
 
 async fn client_sub_json(
@@ -4151,6 +4167,9 @@ struct GroupSubClientItem {
     #[serde(skip_serializing_if = "Option::is_none")]
     link_plain: Option<String>,
     sub_uuid: String,
+    /// its term is over (the page's alone)
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    expired: bool,
 }
 
 async fn group_sub_page(
@@ -4200,6 +4219,7 @@ async fn group_sub_page(
                 link,
                 link_plain,
                 sub_uuid: entry.sub_uuid.clone(),
+                expired: is_expired(entry),
             });
         }
     }
@@ -4259,6 +4279,7 @@ async fn group_sub_json(
                 link,
                 link_plain: None,
                 sub_uuid: entry.sub_uuid.clone(),
+                expired: false,
             });
         }
     }
@@ -4473,6 +4494,14 @@ struct BatchPasswordsRequest {
     passwords: Vec<String>,
 }
 
+#[derive(Deserialize)]
+struct BatchDeleteRequest {
+    passwords: Vec<String>,
+    /// only those of them whose term is over at this moment: one prolonged since the list was read stays
+    #[serde(default)]
+    only_expired: bool,
+}
+
 async fn api_clients_batch_reset_traffic(
     State(state): State<WebState>,
     Json(req): Json<BatchPasswordsRequest>,
@@ -4511,11 +4540,14 @@ async fn api_clients_batch_reset_traffic(
 
 async fn api_clients_batch_delete(
     State(state): State<WebState>,
-    Json(req): Json<BatchPasswordsRequest>,
+    Json(mut req): Json<BatchDeleteRequest>,
 ) -> Response {
     let mut deleted = 0usize;
     let revision = {
         let mut db = state.app.db.write().await;
+        if req.only_expired {
+            req.passwords.retain(|key| db.passwords.get(key).is_some_and(is_expired));
+        }
         for pwd in &req.passwords {
             if db.passwords.remove(pwd).is_some() {
                 state.app.derived_keys.remove(pwd);
@@ -4784,7 +4816,7 @@ async fn group_admin_client_create(
         0
     };
     let sub_uuid = model::random_uuid_v4();
-    let ip = model::get_next_ip(&db, &crate::protocol::held_addresses(&state.app)).unwrap_or_default();
+    let ip = db.take_ip(&crate::protocol::held_addresses(&state.app)).unwrap_or_default();
     let entry = model::PasswordEntry {
         ip,
         expires_at,
@@ -7045,6 +7077,7 @@ const CLIENT_SUB_HTML: &str = r##"<!DOCTYPE html>
             </div>
         </div>
         <div style="display: flex; flex-direction: column; align-items: center; gap: 16px; margin: 16px 0;">
+            <p class="over"__EXPIRED_HIDDEN__ style="margin: 0; padding: 10px 14px; border-radius: 10px; background: rgba(251, 146, 60, 0.14); color: #fdba74; font-size: 14px; line-height: 20px;">Срок этого ключа истёк, VPN с ним не включится. Попросите владельца сервера продлить ключ: ссылка останется прежней.</p>
             <div id="qrCodeContainer" class="qr-box"></div>
             <div class="link-block">
                 <div class="row-label"__PLAIN_HIDDEN__>Ссылка для CSQTT</div>
@@ -7465,6 +7498,7 @@ const GROUP_SUB_HTML: &str = r##"<!DOCTYPE html>
                         <h2 class="client-name">${esc(c.name || 'Клиент')}</h2>
                     </div>
                     <hr class="divider">
+                    ${c.expired ? '<p style="margin: 0; padding: 10px 14px; border-radius: 10px; background: rgba(251, 146, 60, 0.14); color: #fdba74; font-size: 14px; line-height: 20px;">Срок этого ключа истёк, VPN с ним не включится. Попросите владельца сервера продлить ключ: ссылка останется прежней.</p>' : ''}
                     <div class="qr-box" id="qr-box-${idx}"></div>
                     ${c.link_plain ? '<div class="row-label">Ссылка для CSQTT</div>' : ''}
                     <div class="input-row">
@@ -7938,6 +7972,7 @@ const GROUP_ADMIN_HTML: &str = concat!(
             }
         }
 
+        let shownDays = '';
         function openEditModal(password) {
             const c = (currentData?.clients || []).find(x => x.password === password);
             if (!c) return;
@@ -7945,12 +7980,11 @@ const GROUP_ADMIN_HTML: &str = concat!(
             document.getElementById('editClientTitle').textContent = `Доступ «${c.name || 'Клиент'}»`;
             document.getElementById('editName').value = c.name || '';
             document.getElementById('editPass').value = c.password;
-            let remainingDays = 0;
-            if (c.expires) {
-                // 0 is «бессрочно»: whose term is over is not given that by a save
-                remainingDays = Math.max(1, Math.ceil((c.expires * 1000 - Date.now()) / 86400000));
-            }
-            document.getElementById('editDays').value = c.expires ? remainingDays : 0;
+            // 0 is «бессрочно»; whose term is over has an empty field, and an untouched one changes nothing
+            const left = c.expires ? Math.max(0, Math.ceil((c.expires * 1000 - Date.now()) / 86400000)) : 0;
+            shownDays = c.expires && !left ? '' : String(left);
+            document.getElementById('editDays').value = shownDays;
+            document.getElementById('editDays').placeholder = shownDays ? '' : 'срок истёк';
             document.getElementById('editDaysHint').textContent = (c.expires ? termText(c) + ' · ' : '') + '0 — бессрочно · до 365';
             document.getElementById('editIp').textContent = c.ip || '—';
             document.getElementById('editTraffic').textContent = `↑ ${size(c.up)} / ↓ ${size(c.down)}`;
@@ -8076,7 +8110,8 @@ const GROUP_ADMIN_HTML: &str = concat!(
                 const existing = (currentData?.clients || []).filter(c => c.password !== activeClient.password).map(c => c.name);
                 name = generateUniqueClientName(existing);
             }
-            const days = parseInt(document.getElementById('editDays').value, 10);
+            const typed = document.getElementById('editDays').value.trim();
+            const days = typed === '' || typed === shownDays ? undefined : parseInt(typed, 10);
             const workers = activeClient.workers || 0;
             try {
                 const r = await fetch('/' + encodeURIComponent(adminUuid) + '/api' + '/clients/' + encodeURIComponent(activeClient.password), {
@@ -8726,6 +8761,12 @@ const PANEL_HTML: &str = concat!(
                     <button class="btn" onclick="openNewGroupDlg()"><svg class="ic" aria-hidden="true"><use href="#i-users"></use></svg>Создать группу</button>
                     <button class="btn btn-primary" onclick="openNewClientDlg()"><svg class="ic" aria-hidden="true"><use href="#i-plus"></use></svg>Создать доступ</button>
                 </div>
+                <div class="seg" id="clientsFilter" role="group" aria-label="Показать">
+                    <button type="button" data-filter="" onclick="filterClients(this.dataset.filter)"></button>
+                    <button type="button" data-filter="on" onclick="filterClients(this.dataset.filter)"></button>
+                    <button type="button" data-filter="expired" onclick="filterClients(this.dataset.filter)"></button>
+                </div>
+                <div class="note" id="clientsExpiredNote" hidden><svg class="ic" aria-hidden="true"><use href="#i-clock"></use></svg><span class="grow"><span class="t b" id="clientsExpiredCount"></span><span class="s">Они не подключаются, но остаются здесь, пока вы их не продлите или не удалите.</span></span><button class="btn btn-sm danger" type="button" onclick="askDeleteExpired()">Удалить все</button></div>
                 <div id="clientsCards" class="client-cards-grid"></div>
             </div>
         </div>
@@ -9198,6 +9239,13 @@ const PANEL_HTML: &str = concat!(
             <h2 id="editDlgTitle">Доступ</h2>
             <button class="close-btn" onclick="document.getElementById('editDlg').close()" aria-label="Закрыть"><svg class="ic" aria-hidden="true"><use href="#i-x"></use></svg></button>
         </div>
+        <div class="note" id="edit_expired" hidden><svg class="ic" aria-hidden="true"><use href="#i-clock"></use></svg><span class="grow"><span class="t b" id="edit_expired_title"></span><span class="s">Ключ не подключается. Он останется здесь, пока вы его не продлите или не удалите.</span>
+            <span class="btns">
+                <button class="btn btn-sm" type="button" onclick="extendKey(7)">+7 дней</button>
+                <button class="btn btn-sm" type="button" onclick="extendKey(30)">+30 дней</button>
+                <button class="btn btn-sm" type="button" onclick="extendKey(90)">+90 дней</button>
+                <button class="btn btn-sm" type="button" onclick="extendKey(0)">Бессрочно</button>
+            </span></span></div>
         <p id="edit_owner_note" style="display: none;">Главный пароль сервера. Он не удаляется и не выключается; меняется в «Настройках».</p>
         <div class="input-group" id="edit_name_group">
             <label for="edit_name">Имя клиента</label>
@@ -9876,7 +9924,7 @@ const PANEL_HTML: &str = concat!(
                 </div>
                 <div class="api-card-body">
                     <p style="font-size: 12px; color: var(--text-muted); margin-bottom: 6px;">
-                        Возвращает массив клиентов: расход трафика, статус активности, срок, <code>ip</code>, <code>sub_uuid</code> и <code>link</code>. У главного пароля владельца <code>is_owner</code> равно <code>true</code>. <code>device_limit</code> — действующее число подключений одновременно, <code>device_limit_own</code> — своё число ключа (<code>null</code> — от группы или сервера; при сохранении <code>device_limit</code>: <code>0</code> убирает своё). <code>bind_devices</code> — действует ли привязка к устройству, <code>bind_devices_own</code> — своя настройка ключа (<code>null</code> — от группы или сервера; при сохранении <code>bind_devices</code>: <code>true</code>, <code>false</code> или <code>null</code>, без поля — без изменений). <code>no_id_at</code> — когда ключ последний раз приходил старым приложением, которое привязать нельзя.
+                        Возвращает массив клиентов: расход трафика, статус активности, срок, <code>ip</code>, <code>sub_uuid</code> и <code>link</code>. У главного пароля владельца <code>is_owner</code> равно <code>true</code>. <code>device_limit</code> — действующее число подключений одновременно, <code>device_limit_own</code> — своё число ключа (<code>null</code> — от группы или сервера; при сохранении <code>device_limit</code>: <code>0</code> убирает своё). <code>bind_devices</code> — действует ли привязка к устройству, <code>bind_devices_own</code> — своя настройка ключа (<code>null</code> — от группы или сервера; при сохранении <code>bind_devices</code>: <code>true</code>, <code>false</code> или <code>null</code>, без поля — без изменений). <code>no_id_at</code> — когда ключ последний раз приходил старым приложением, которое привязать нельзя. Ключ с истёкшим сроком остаётся в списке: <code>active</code> и <code>is_deactivated</code> у него <code>false</code>. <code>devices_on</code> — сколько его устройств подключено сейчас.
                     </p>
                     <p style="font-size: 11px; color: var(--primary);">
                         Фильтры (Query): <code>?group_id={id|root}</code>, <code>?active=true|false</code>, <code>?search=текст</code>.
@@ -9905,7 +9953,7 @@ const PANEL_HTML: &str = concat!(
                 </div>
                 <div class="api-card-body">
                     <p style="font-size: 12px; color: var(--text-muted); margin-bottom: 8px;">
-                        Изменение имени, срока, пароля, UDP-порта, группы или VK параметров:
+                        Изменение имени, срока, UDP-порта, группы или VK параметров. Без <code>days</code> срок остаётся прежним:
                     </p>
                     <pre class="api-code-block"><code>{ "name": "Новое Имя", "days": 60, "peer_port": 46000, "group_id": "" }</code></pre>
                 </div>
@@ -9919,7 +9967,7 @@ const PANEL_HTML: &str = concat!(
                 </div>
                 <div class="api-card-body">
                     <p style="font-size: 12px; color: var(--text-muted); margin-bottom: 8px;">
-                        Продлевает ключ на указанное число дней. Если ключ истёк — отсчет от текущего момента; если активен — дни прибавляются к дате окончания:
+                        Продлевает ключ на указанное число дней. Если ключ истёк — отсчет от текущего момента; если активен — дни прибавляются к дате окончания; <code>0</code> — бессрочно:
                     </p>
                     <pre class="api-code-block"><code>{ "days": 30 }</code></pre>
                     <div class="api-code-label" style="margin-top: 8px;">Ответ: <code>{ "ok": true, "expires": 1791600000 }</code></div>
@@ -10067,6 +10115,9 @@ const PANEL_HTML: &str = concat!(
                     <span class="api-desc">Массовое удаление клиентов</span>
                 </div>
                 <div class="api-card-body">
+                    <p style="font-size: 12px; color: var(--text-muted); margin-bottom: 8px;">
+                        С <code>"only_expired": true</code> удаляет из перечисленных только те, у которых срок уже истёк.
+                    </p>
                     <pre class="api-code-block"><code>{ "passwords": ["p1", "p2"] }</code></pre>
                 </div>
             </div>
@@ -11166,11 +11217,12 @@ const PANEL_HTML: &str = concat!(
 
         const shortDate = seconds => new Date(seconds * 1000)
             .toLocaleDateString('ru-RU', { day: 'numeric', month: 'short', year: 'numeric' }).replace(/\.| г\./g, '');
+        const termOver = (x) => Boolean(x.expires) && x.expires * 1000 <= Date.now();
         // what a key is, in one word: the owner's, working, switched off, or past its term
         function clientState(x) {
             if (x.is_owner) return ['acc', 'владелец'];
             if (x.active) return ['ok', 'активен'];
-            if (x.expires && x.expires * 1000 <= Date.now()) return ['warn', 'срок истёк'];
+            if (termOver(x)) return ['warn', 'срок истёк'];
             return ['', 'выключен'];
         }
         function stateChip(x) {
@@ -11179,7 +11231,7 @@ const PANEL_HTML: &str = concat!(
         }
         function termText(x) {
             if (!x.expires) return 'бессрочно';
-            return (x.expires * 1000 <= Date.now() ? 'истёк ' : 'до ') + shortDate(x.expires);
+            return (termOver(x) ? 'истёк ' : 'до ') + shortDate(x.expires);
         }
 
         function renderClientCard(x) {
@@ -11224,7 +11276,7 @@ const PANEL_HTML: &str = concat!(
                     <span class="chip acc">группа</span>
                 </div>
                 <div class="kv">
-                    <span>Участники</span><span><b>${stats.count}</b></span>
+                    <span>Участники</span><span><b>${stats.count}</b>${stats.expired ? ` · срок истёк у ${stats.expired}` : ''}</span>
                     <span>Потоки</span><span><b>${stats.active_sessions}</b></span>
                     <span>Трафик</span><span class="mono">↑ ${size(stats.up)} · ↓ ${size(stats.down)}</span>
                 </div>
@@ -11278,6 +11330,62 @@ const PANEL_HTML: &str = concat!(
             }
         }
 
+        // «Все» is the page as it always was; «Подключены» and «Срок истёк» list the keys themselves, those of a group too
+        const CLIENT_FILTERS = {
+            on: { has: (x) => x.active_sessions > 0, none: 'Сейчас никто не подключён.' },
+            expired: { has: termOver, none: 'Ключей с истёкшим сроком нет.' }
+        };
+        let clientsFilter = '';
+        function filterClients(which) {
+            clientsFilter = which;
+            renderMainClientsCards();
+        }
+        // a key that is on now: one row
+        function renderOnlineRow(x) {
+            const group = groupOf(x.group_id), n = x.devices_on || 0;
+            const devices = x.device_limit == null ? countText(n, 'устройство', 'устройства', 'устройств') : `${n} из ${countText(x.device_limit, 'устройства', 'устройств', 'устройств')}`;
+            return `<button type="button" class="cell" onclick="openEditClientDlgByPassword('${esc(x.password)}')">
+                <span class="grow"><span class="t">${esc(x.name || 'Клиент')}</span><span class="s">${group ? esc(group.name) + ' · ' : ''}${devices} · потоки ${x.active_sessions} · <span class="nb">↑ ${size(x.up)} · ↓ ${size(x.down)}</span></span></span>
+                ${ic('chevron-right')}
+            </button>`;
+        }
+        // returns whether the list below is this one's
+        function renderFilteredClients(container, query) {
+            const all = window.clientsData || [], over = all.filter(termOver);
+            const counts = { '': ['Все', all.length], on: ['Подключены', all.filter(CLIENT_FILTERS.on.has).length], expired: ['Срок истёк', over.length] };
+            document.querySelectorAll('#clientsFilter button').forEach(b => {
+                const [name, n] = counts[b.dataset.filter], on = b.dataset.filter === clientsFilter;
+                b.textContent = `${name} · ${n}`;
+                b.classList.toggle('on', on);
+                b.classList.toggle('warn', b.dataset.filter === 'expired' && n > 0);
+                b.setAttribute('aria-pressed', on);
+            });
+            document.getElementById('clientsExpiredNote').hidden = clientsFilter !== 'expired' || !over.length;
+            document.getElementById('clientsExpiredCount').textContent = 'Срок истёк у ' + countText(over.length, 'ключа', 'ключей', 'ключей');
+            container.classList.toggle('list', clientsFilter === 'on');
+            if (!clientsFilter) return false;
+            const { has, none } = CLIENT_FILTERS[clientsFilter];
+            const found = all.filter(has).filter(x => !query || calcMatchScore(x.name, query) > 0)
+                .sort((a, b) => (a.name || '').localeCompare(b.name || '', 'ru'));
+            container.innerHTML = !found.length
+                ? `<div class="empty-state" style="grid-column: 1/-1;">${query ? `По запросу «<b>${esc(query)}</b>» ничего не найдено.` : none}</div>`
+                : clientsFilter === 'on' ? `<div class="cells">${found.map(renderOnlineRow).join('')}</div>` : found.map(renderClientCard).join('');
+            return true;
+        }
+        function askDeleteExpired() {
+            const over = (window.clientsData || []).filter(termOver), n = over.length;
+            if (!n) return;
+            const names = over.slice(0, 10).map(x => x.name || 'Клиент').join(', ') + (n > 10 ? ` и ещё ${n - 10}` : '');
+            showConfirm(`Удалить ${countText(n, 'ключ', 'ключа', 'ключей')} с истёкшим сроком?`,
+                `${names}. Вернуть их будет нельзя. Если какой-то из них только что продлили, он останется.`,
+                'Удалить', 'btn-danger', async () => {
+                    const r = await api("/api/clients/batch-delete", { method: "POST", body: JSON.stringify({ passwords: over.map(x => x.password), only_expired: true }) });
+                    if (r.ok) showToast('Удалено ключей: ' + (await r.json()).deleted);
+                    else showToast('Не удалось удалить', 'error');
+                    loadClients();
+                });
+        }
+
         function renderMainClientsCards() {
             const container = document.getElementById('clientsCards');
             if (!container) return;
@@ -11291,12 +11399,13 @@ const PANEL_HTML: &str = concat!(
 
             const groupStats = {};
             for (const g of (window.groupsData || [])) {
-                groupStats[g.id] = { count: 0, up: 0, down: 0, active_sessions: 0, clients: [] };
+                groupStats[g.id] = { count: 0, expired: 0, up: 0, down: 0, active_sessions: 0, clients: [] };
             }
             const standaloneClients = [];
             for (const c of (window.clientsData || [])) {
                 if (c.group_id && groupStats[c.group_id]) {
                     groupStats[c.group_id].count++;
+                    if (termOver(c)) groupStats[c.group_id].expired++;
                     groupStats[c.group_id].up += (c.up || 0);
                     groupStats[c.group_id].down += (c.down || 0);
                     groupStats[c.group_id].active_sessions += (c.active_sessions || 0);
@@ -11307,6 +11416,7 @@ const PANEL_HTML: &str = concat!(
             }
 
             const query = (document.getElementById('mainSearchInput')?.value || '').trim();
+            if (renderFilteredClients(container, query)) return;
 
             if (!query) {
                 const groupsHtml = (window.groupsData || []).map(g => renderGroupCard(g, groupStats[g.id])).join('');
@@ -12536,6 +12646,32 @@ const PANEL_HTML: &str = concat!(
 
         let activeClient = null;
 
+        // the term in the key's window, and what follows from it
+        let shownDays = '';
+        function showTerm(c) {
+            // 0 is «бессрочно»; whose term is over has an empty field, and an untouched one changes nothing
+            const over = termOver(c), left = c.expires ? Math.ceil((c.expires * 1000 - Date.now()) / 86400000) : 0;
+            shownDays = over ? '' : String(left);
+            document.getElementById('edit_days').value = shownDays;
+            document.getElementById('edit_days').placeholder = over ? 'срок истёк' : '';
+            document.getElementById('edit_days_hint').textContent = (c.expires ? termText(c) + ' · ' : '') + '0 — бессрочно · до 365';
+            document.getElementById('edit_expired').hidden = !over;
+            if (over) document.getElementById('edit_expired_title').textContent = 'Срок истёк ' + dayMonth(c.expires);
+            document.getElementById('edit_statusBtn').textContent = c.is_deactivated ? 'Включить' : 'Выключить';
+            document.getElementById('edit_statusBtn').style.display = c.is_owner || (over && !c.is_deactivated) ? 'none' : '';
+        }
+        // at once; what is typed in the window stays. 0: no end
+        async function extendKey(days) {
+            const client = activeClient;
+            const r = await api("/api/clients/" + encodeURIComponent(client.password) + "/extend", { method: "POST", body: JSON.stringify({ days }) });
+            if (!r.ok) { showToast('Не удалось продлить', 'error'); return; }
+            client.expires = (await r.json()).expires;
+            client.active = !client.is_deactivated;
+            showToast(days ? `Срок продлён на ${countText(days, 'день', 'дня', 'дней')}` : 'Ключ теперь бессрочный');
+            if (activeClient === client) showTerm(client);
+            loadClients();
+        }
+
         function openEditClientDlg(c) {
             activeClient = c;
             // the owner's main key: the server neither renames, deletes nor switches it off (404), and it has no term
@@ -12562,13 +12698,7 @@ const PANEL_HTML: &str = concat!(
             }
             document.getElementById('edit_pass').value = c.password || '';
 
-            let remainingDays = 0;
-            if (c.expires) {
-                // 0 is «бессрочно»: whose term is over is not given that by a save
-                remainingDays = Math.max(1, Math.ceil((c.expires * 1000 - Date.now()) / 86400000));
-            }
-            document.getElementById('edit_days').value = c.expires ? remainingDays : 0;
-            document.getElementById('edit_days_hint').textContent = (c.expires ? termText(c) + ' · ' : '') + '0 — бессрочно · до 365';
+            showTerm(c);
 
             setLimit('edit_workers', c.workers);
             // the key's own number, not the one in force: saved back, that would become its own
@@ -12580,8 +12710,6 @@ const PANEL_HTML: &str = concat!(
             document.getElementById('edit_ip_info').textContent = c.ip || '—';
             document.getElementById('edit_traffic_info').textContent = `↑ ${size(c.up)} / ↓ ${size(c.down)}`;
 
-            document.getElementById('edit_statusBtn').textContent = c.active ? 'Выключить' : 'Включить';
-            show('edit_statusBtn', !owner);
             show('edit_deleteBtn', !owner);
             show('edit_closeBtn', owner);
 
@@ -12662,6 +12790,10 @@ const PANEL_HTML: &str = concat!(
             loadClients().catch(() => {});
         }
 
+        const termTyped = () => {
+            const typed = document.getElementById('edit_days').value.trim();
+            return typed === '' || typed === shownDays ? undefined : +typed;
+        };
         async function saveClientChanges() {
             if (!activeClient) return;
             const client = activeClient;
@@ -12678,7 +12810,7 @@ const PANEL_HTML: &str = concat!(
             const body = {
                 name: name,
                 group_id: targetGid,
-                days: +document.getElementById('edit_days').value,
+                days: termTyped(),
                 hash: client.vk_hashes || client.vk_hash || "",
                 vk_token: Boolean(client.vk_token),
                 peer_port: client.peer_port || window.serverDefaultPeerPort || 46000,
@@ -14830,6 +14962,10 @@ const PANEL_HTML: &str = concat!(
 );
 
 #[cfg(test)]
+#[path = "keys_tests.rs"]
+mod keys_tests;
+
+#[cfg(test)]
 pub(crate) mod tests {
     #[test]
     fn login_limit_behind_a_local_proxy_is_per_visitor() {
@@ -15197,11 +15333,11 @@ pub(crate) mod tests {
             assert_eq!(serde_json::to_value(&info).unwrap()["link_plain"], other.as_str(), "{case}: the clients list says it");
         }
         // the pages: the second link and «Ссылка для CSQTT» only while there is one
-        let page = super::render_client_sub_html("Маша", "csqtt://full", Some("csqtt://plain"));
+        let page = super::render_client_sub_html("Маша", "csqtt://full", Some("csqtt://plain"), false);
         assert!(page.contains(r#"<input id="qrDlgLink" readonly="" value="csqtt://full""#) && page.contains(r#"<input id="qrDlgLinkPlain" readonly="" value="csqtt://plain""#));
         assert!(page.contains(r#"<div class="row-label">Ссылка для CSQTT</div>"#));
         assert!(!page.contains("__PLAIN_HIDDEN__") && !page.contains("__CSQTT_LINK_PLAIN__"));
-        let page = super::render_client_sub_html("Маша", "csqtt://full", None);
+        let page = super::render_client_sub_html("Маша", "csqtt://full", None, false);
         assert!(page.contains(r#"<div class="row-label" hidden>Ссылка для CSQTT</div>"#) && page.contains(r#"<div class="link-block" hidden>"#));
         let item = super::GroupSubClientItem { name: "Маша".into(), link: "csqtt://full".into(), link_plain: None, sub_uuid: "s".into() };
         assert!(serde_json::to_value(&item).unwrap().get("link_plain").is_none(), "the feed's item carries one link");
@@ -16687,7 +16823,7 @@ pub(crate) mod tests {
         let shown = || async {
             let db = app.db.read().await;
             ["with-own-number-1", "with-none-of-its-1"].map(|password| {
-                let info = super::entry_client_info(&db, "203.0.113.5", 46000, 0, password, &db.passwords[password]);
+                let info = super::entry_client_info(&db, "203.0.113.5", 46000, (0, 0), password, &db.passwords[password]);
                 (info.device_limit.unwrap(), info.device_limit_own)
             })
         };
@@ -17319,10 +17455,10 @@ pub(crate) mod tests {
             assert!(!page.contains("__PWA_ICON__") && !page.contains("__QRCODE_JS__") && !page.contains("og:image"));
         }
         // the templates' own names go in after the page's parts: a name that reads like a part stays a name
-        let page = super::render_client_sub_html("__QRCODE_JS__", "csqtt://x", None);
+        let page = super::render_client_sub_html("__QRCODE_JS__", "csqtt://x", None, false);
         assert!(page.contains("<title>Подписка: __QRCODE_JS__</title>"));
         // card p3-swg-server: the link parts too
-        let page = super::render_client_sub_html("__PLAIN_HIDDEN__ __CSQTT_LINK__", "csqtt://x", None);
+        let page = super::render_client_sub_html("__PLAIN_HIDDEN__ __CSQTT_LINK__", "csqtt://x", None, false);
         assert!(page.contains("<title>Подписка: __PLAIN_HIDDEN__ __CSQTT_LINK__</title>"));
         let _ = std::fs::remove_dir_all(&app.config_dir);
     }

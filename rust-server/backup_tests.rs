@@ -342,7 +342,7 @@ fn the_list_says_what_goes_comes_and_changes_by_name() {
     // at another IP address no old link leads here, so neither the port nor the certificate is worth a word
     assert_eq!(titles(&list.notes), ["У этого сервера другой адрес", "В копии включён прокси «Дом»", "Входа VK в копии нет", "Главный пароль останется прежним", "Срок уже вышел"]);
     assert!(list.notes[1].text.contains("127.0.0.1:1080") && list.notes[1].text.contains("без интернета"));
-    assert!(list.notes[4].text.starts_with("Борис. Сутки они останутся"), "{}", list.notes[4].text);
+    assert!(list.notes[4].text.starts_with("Борис. Они не смогут подключиться"), "{}", list.notes[4].text);
 
     // a domain is pointed at the new server, and there the ports and the certificate matter; an old file names one port
     let around = |file, bring, old_apps_cut| Around { here: &facts, file, accounts_missing: vec![], bring, old_apps_cut, main_password_stays: false, fresh: false, old: false, own: "", panel: "", now: 0 };
@@ -534,30 +534,6 @@ async fn the_links_after_a_restore_name_this_servers_port() {
     let head = serde_json::json!({ "clients": true, "settings": false });
     assert_eq!(ask(&app, "POST", "/api/restore/add", true, sent(head, &pack(file, None).unwrap())).await.0, StatusCode::OK);
     assert_eq!(ports(&app).await, wanted);
-    gone(app);
-}
-
-/// The clean-up runs at the start a restore ends with: whose term was over by then stays a day, to be prolonged.
-#[tokio::test]
-async fn who_came_back_with_the_term_over_stays_a_day() {
-    let app = router_app("");
-    let left = async |at: i64| {
-        {
-            let mut db = app.db.write().await;
-            db.restored = Some(Restored { at, ..Default::default() });
-            db.passwords.clear();
-            for (name, expires_at) in [("before", at - 50), ("after", at + 1), ("never", 0)] {
-                db.passwords.insert(name.into(), PasswordEntry { expires_at, ..key(name) });
-            }
-        }
-        crate::protocol::run_password_janitor_cycle(&app).await;
-        app.db.read().await.passwords.keys().cloned().collect::<Vec<_>>()
-    };
-    assert_eq!(left(now() - 100).await, ["before", "never"]);
-    // adding a client cleans up too
-    assert_eq!(ask(&app, "POST", "/api/clients", true, br#"{"name":"new","days":0}"#.to_vec()).await.0, StatusCode::OK);
-    assert!(app.db.read().await.passwords.contains_key("before"));
-    assert_eq!(left(now() - DAY - 1).await, ["never"]);
     gone(app);
 }
 

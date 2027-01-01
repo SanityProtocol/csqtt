@@ -1639,12 +1639,12 @@ async fn async_main() -> Result<()> {
     tokio::spawn(protocol::turn_logins_sweep(app.clone()));
     tokio::spawn(teams_links::keeper(app.clone()));
     tokio::spawn(dns_listener::keeper(app.clone()));
-    // swg-panel: under --desired the panel owns expiry (it rewrites desired.json), so csqtt's own expiry
-    // janitor is disabled to avoid two writers pruning the same set. Without --desired it runs as stock.
+    // swg-panel: under --desired the panel owns expiry (it rewrites desired.json), and the loop below ends the sessions of a key
+    // whose term is over; without --desired a watch of its own does
     if let Some(desired) = swgpanel::desired_path().cloned() {
         tokio::spawn(swgpanel_desired_loop(app.clone(), desired));
     } else {
-        tokio::spawn(protocol::password_janitor(app.clone()));
+        tokio::spawn(protocol::expiry_watch(app.clone()));
         tokio::spawn(web_panel::backup::copies_loop(app.clone()));
     }
     tokio::spawn(password_epoch_sweeper(app.clone()));

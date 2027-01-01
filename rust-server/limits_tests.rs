@@ -195,6 +195,57 @@ pub(super) fn pool(last: u8) -> String {
     format!("10.66.67.{last}")
 }
 
+/// Card p3-panel-controls-2: nobody is put out of the list any more, so a full pool has expired keys in it. The one expired
+/// longest gives its address up, only when none is free, never one a phone is on, never under swg-panel; and it is served a
+/// new one when it is prolonged.
+#[tokio::test]
+async fn only_with_no_address_left_an_expired_key_gives_up_its_own() {
+    let day = 86_400;
+    for by_swg in [false, true] {
+        let full = |expired: &[(u8, i64)]| {
+            let mut db = Database::default();
+            for last in 3..=250u8 {
+                let ends = expired.iter().find(|(whose, _)| *whose == last).map_or(0, |(_, days)| now() - days * day);
+                db.passwords.insert(format!("k{last}"), PasswordEntry { ip: pool(last), expires_at: ends, ..Default::default() });
+            }
+            db
+        };
+        let mut server = Server::with(full(&[(7, 2), (9, 40), (11, 50)]), by_swg);
+        let held = std::collections::HashSet::from([[10, 66, 67, 11]]);
+        let given = server.app.db.write().await.take_ip(&held);
+        if by_swg {
+            assert_eq!(given, None);
+            continue;
+        }
+        assert_eq!(given, Some(pool(9)));
+        {
+            let mut db = server.app.db.write().await;
+            assert_eq!(db.passwords["k9"].ip, "");
+            db.passwords.insert("new".into(), PasswordEntry { ip: pool(9), ..Default::default() });
+            db.passwords.get_mut("k9").unwrap().expires_at = now() + day;
+        }
+        assert_eq!(server.connect("k9", A, 1).await.ip(), pool(11), "the next expired longest");
+        server.every_address_is_one_devices().await;
+        let mut free = full(&[(9, 40)]);
+        free.passwords.remove("k200");
+        assert_eq!((free.take_ip(&held), free.passwords["k9"].ip.clone()), (Some(pool(200)), pool(9)));
+    }
+}
+
+/// The watch ends what an expired key has open, whoever keeps the list, and takes no key away.
+#[tokio::test]
+async fn a_key_whose_term_ends_is_cut_and_kept() {
+    for by_swg in [false, true] {
+        let mut server = Server::new(&[("alice", "10.66.67.3", Some(2)), ("bob", "10.66.67.4", Some(2))], by_swg);
+        let (alice, bob) = (server.connect("alice", A, 1).await, server.connect("bob", B, 2).await);
+        server.app.db.write().await.passwords.get_mut("alice").unwrap().expires_at = now() - 1;
+        cut_expired_password_sessions(&server.app).await;
+        assert!(!server.on(&alice) && server.on(&bob));
+        assert_eq!(server.connect("alice", A, 3).await.line, "DENIED:expired");
+        assert_eq!(server.app.db.read().await.passwords["alice"].ip, pool(3), "with its address");
+    }
+}
+
 #[tokio::test]
 async fn two_devices_of_one_key_are_on_at_once_each_on_its_own_address() {
     for by_swg in [false, true] {

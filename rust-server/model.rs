@@ -1371,12 +1371,6 @@ pub fn is_expired(entry: &PasswordEntry) -> bool {
     entry.expires_at != 0 && now() > entry.expires_at
 }
 
-/// Whether the server removes a client: its term is over. One a restore brought back with its term already over stays a day, so that
-/// the owner can prolong it (card p3-backup); it cannot connect meanwhile.
-pub fn is_overdue(entry: &PasswordEntry, restored: Option<&Restored>) -> bool {
-    is_expired(entry) && !restored.is_some_and(|restored| entry.expires_at <= restored.at && now() < restored.at.saturating_add(86_400))
-}
-
 /// S9 (card p3-b8-notices): a message's text, at most this many characters (code points)
 pub const NOTICE_TEXT_MAX: usize = 1000;
 /// S9: at most this many live messages a server; a password gets at most these
@@ -1559,14 +1553,14 @@ pub fn ip_in_pool(ip: &str) -> bool {
 // tunnel address, and each broke the other's traffic. Clients are inserted one by one, so earlier ones in the same
 // import count as taken. `held`: the addresses live sessions hold (B6: the owner's further devices hold pool addresses no
 // row records).
-pub fn import_ip(db: &Database, ip: &str, held: &std::collections::HashSet<[u8; 4]>) -> String {
+pub fn import_ip(db: &mut Database, ip: &str, held: &std::collections::HashSet<[u8; 4]>) -> String {
     if ip_in_pool(ip)
         && crate::tun_device::parse_ipv4(ip)
             .is_some_and(|addr| !held.contains(&addr) && !db.address_rests(&addr, now()) && !db.passwords.values().any(|entry| entry.addresses().any(|taken| taken == addr)))
     {
         return ip.to_owned();
     }
-    get_next_ip(db, held).unwrap_or_default()
+    db.take_ip(held).unwrap_or_default()
 }
 
 /// The addresses keys get: .3–.250 of this server's /24 (swg-panel: the instance's --tun-addr; stock: 10.66.67).
@@ -1583,6 +1577,30 @@ pub fn get_next_ip(db: &Database, held: &std::collections::HashSet<[u8; 4]>) -> 
     pool_addresses()
         .find(|address| !held.contains(address) && !recorded.contains(address) && !db.address_rests(address, now))
         .map(|address| std::net::Ipv4Addr::from(address).to_string())
+}
+
+impl Database {
+    /// Card p3-panel-controls-2: an address for a key. Keys whose term is over stay, and each keeps its address; only with none left
+    /// does the one expired longest give its own up (none a session holds). It gets another when it connects again.
+    pub fn take_ip(&mut self, held: &std::collections::HashSet<[u8; 4]>) -> Option<String> {
+        if let Some(free) = get_next_ip(self, held) {
+            return Some(free);
+        }
+        // swg-panel routes by address and hears of a change later
+        if crate::swgpanel::run_by_swg() {
+            return None;
+        }
+        let gives = self
+            .passwords
+            .iter()
+            .filter(|(_, entry)| is_expired(entry) && entry.addresses().next().is_some() && !entry.addresses().any(|address| held.contains(&address)))
+            .min_by_key(|(_, entry)| entry.expires_at)
+            .map(|(key, _)| key.clone())?;
+        let entry = self.passwords.get_mut(&gives)?;
+        entry.ip.clear();
+        entry.extra_ips.clear();
+        get_next_ip(self, held)
+    }
 }
 
 pub fn resolve_session_ip(db: &Database, session_password: &str) -> Option<String> {
@@ -3114,16 +3132,16 @@ mod tests {
         db.passwords.insert("existing".into(), entry("10.66.67.3"));
         let none = std::collections::HashSet::new();
         // a free in-pool address is kept
-        assert_eq!(super::import_ip(&db, "10.66.67.40", &none), "10.66.67.40");
+        assert_eq!(super::import_ip(&mut db, "10.66.67.40", &none), "10.66.67.40");
         // a taken one, or one from another subnet, gets the next free address
-        assert_eq!(super::import_ip(&db, "10.66.67.3", &none), "10.66.67.4");
-        assert_eq!(super::import_ip(&db, "10.66.68.9", &none), "10.66.67.4");
+        assert_eq!(super::import_ip(&mut db, "10.66.67.3", &none), "10.66.67.4");
+        assert_eq!(super::import_ip(&mut db, "10.66.68.9", &none), "10.66.67.4");
         // an earlier client of the same import counts as taken
         db.passwords.insert("imported-1".into(), entry("10.66.67.4"));
-        assert_eq!(super::import_ip(&db, "10.66.67.4", &none), "10.66.67.5");
+        assert_eq!(super::import_ip(&mut db, "10.66.67.4", &none), "10.66.67.5");
         // B6: so does an address a live session holds — a password's second device holds one no row records
         let held = std::collections::HashSet::from([[10, 66, 67, 5], [10, 66, 67, 40]]);
-        assert_eq!(super::import_ip(&db, "10.66.67.40", &held), "10.66.67.6");
+        assert_eq!(super::import_ip(&mut db, "10.66.67.40", &held), "10.66.67.6");
         assert_eq!(super::get_next_ip(&db, &held).as_deref(), Some("10.66.67.6"));
         assert_eq!(super::get_next_ip(&db, &none).as_deref(), Some("10.66.67.5"));
     }

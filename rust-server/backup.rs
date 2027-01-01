@@ -761,7 +761,7 @@ fn notes(here: &Database, next: &Database, around: &Around<'_>) -> Vec<Note> {
         ended.sort_by_key(|name| name.to_lowercase());
         let more = if ended.len() > 10 { format!(" и ещё {}", ended.len() - 10) } else { String::new() };
         ended.truncate(10);
-        note("Срок уже вышел", format!("{}{more}. Сутки они останутся в разделе {clients}: продлите тех, кто нужен, остальных сервер уберёт.", ended.join(", ")));
+        note("Срок уже вышел", format!("{}{more}. Они не смогут подключиться. В разделе {clients} продлите тех, кто нужен, остальных удалите.", ended.join(", ")));
     }
     notes
 }
