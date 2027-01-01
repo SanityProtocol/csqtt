@@ -214,6 +214,8 @@ pub struct SessionRuntime {
     pub cancel: CancellationToken,
     pub shutdown: Arc<ShutdownCoordinator>,
     pub ready_tx: Option<oneshot::Sender<()>>,
+    /// card p3-relay-later: each session of the allocation, those after a wait too, where `ready_tx` says the first
+    pub answered: Arc<tokio::sync::Notify>,
     pub allocation_started: Option<oneshot::Sender<()>>,
     pub allocation_ready: Option<oneshot::Sender<()>>,
     pub scale_notify: Option<Arc<tokio::sync::Notify>>,
@@ -1760,20 +1762,24 @@ async fn run_allocated_session(
     // then the stream keeps its allocation, waits, and makes its next session on it. `opened`: the channel's opening
     // check is fresh (the first session, right after prepare_channel)
     let mut opened = true;
-    let relay = crate::server_watch::relay_mark(&config.password, relay_host(&turn_path));
+    let relay_name = Arc::new(crate::server_watch::RelayName {
+        host: relay_host(&turn_path).to_owned(),
+        mark: crate::server_watch::relay_mark(&config.password, relay_host(&turn_path)),
+    });
+    let relay = relay_name.mark.as_str();
     loop {
         let mut ticket = None;
         if crate::server_watch::waiting() {
             opened = false;
             let turn = tokio::select! {
-                turn = crate::server_watch::turn(&runtime.dispatcher.demand, &runtime.cancel, config.login, relays) => turn,
+                turn = crate::server_watch::turn(&runtime.dispatcher.demand, &runtime.cancel, config.login, relays, &relay_name.host) => turn,
                 _ = scaled_out(&config, &runtime) => return Ok(false),
             };
             match turn {
                 crate::server_watch::Turn::Stop => return Ok(false),
                 crate::server_watch::Turn::Back => {}
                 crate::server_watch::Turn::Change(number) => {
-                    return Err(anyhow::Error::new(crate::server_watch::Renewal { logins: Some(number) }));
+                    return Err(anyhow::Error::new(crate::server_watch::Renewal { logins: Some(number), silent_relay: false }));
                 }
                 // the try asks for the configuration: the app hears the server's TUNCONF and its rule again
                 crate::server_watch::Turn::Try(held) => {
@@ -1813,13 +1819,16 @@ async fn run_allocated_session(
         {
             Ok(handshake) => handshake,
             Err(error) => {
-                waits_for_server(error.context("инициализация SRTP"), ticket, &runtime.stats, &relay)?;
+                waits_for_server(error.context("инициализация SRTP"), ticket, &runtime.stats, relay)?;
                 continue;
             }
         };
         if let Some(attempt) = &attempt {
             attempt.stage("getconf");
         }
+        // card p3-relay-later: a stream left out with its silent relay has a way again, and the server is about to hold its
+        // session: no word may drop it
+        let returning = crate::stream_demand::returning(config.id);
         let incarnation_id = NEXT_INCARNATION_ID.fetch_add(1, Ordering::Relaxed).max(1);
         let config_tx = config.get_config.then(|| runtime.config_tx.clone());
         let mut routing_reassembler = ControlReassembler::new();
@@ -1850,12 +1859,14 @@ async fn run_allocated_session(
                 if let Some(state) = runtime.config_delivery.take() {
                     state.complete(false);
                 }
-                waits_for_server(error, ticket, &runtime.stats, &relay)?;
+                // the server may have taken this GETCONF and hold a route to it
+                drop(returning);
+                waits_for_server(error, ticket, &runtime.stats, relay)?;
                 continue;
             }
         };
         // card p3-server-gone: the server answered — a run that waited has it back
-        crate::server_watch::heard(handshake_started, &relay);
+        crate::server_watch::heard(handshake_started, relay);
         drop(ticket);
         if let Some(target) = &runtime.target_workers
             && config.id > target.load(Ordering::Acquire)
@@ -1873,6 +1884,7 @@ async fn run_allocated_session(
             write_state: writer_transport.write_state.clone(),
             counters: counters.clone(),
             heard: heard.clone(),
+            relay: relay_name.clone(),
         };
         let (writer_command_tx, writer_command_rx) = mpsc::channel(WRITER_COMMAND_CAPACITY);
         let shutdown_registration = runtime
@@ -1891,6 +1903,8 @@ async fn run_allocated_session(
             attempt.ready();
         }
         config.repair.mark_ready(config.id);
+        runtime.answered.notify_one();
+        returning.there();
         crate::stream_demand::registered(config.id);
         let _active = ActiveConnection::new(runtime.stats.clone(), runtime.events.clone(), config.id);
         let mut writer = tokio::spawn(writer_loop(
@@ -1944,8 +1958,9 @@ async fn run_allocated_session(
                 (Err(anyhow!("TARGET_REPAIR")), 0)
             }
             // card p3-silent-path: the stream's way is dead, a new connection passes
-            _ = crate::server_watch::renewed(incarnation_id) => {
-                (Err(anyhow::Error::new(crate::server_watch::Renewal { logins: None })), 0)
+            // (card p3-relay-later: or its relay is silent)
+            silent_relay = crate::server_watch::renewed(incarnation_id) => {
+                (Err(anyhow::Error::new(crate::server_watch::Renewal { logins: None, silent_relay })), 0)
             }
             // card p3-server-gone: the run waits for its server
             _ = crate::server_watch::gone_now() => {
@@ -1988,7 +2003,7 @@ fn waits_for_server(
 ) -> Result<()> {
     if let Some(ticket) = ticket {
         if ticket.failed() {
-            return Err(anyhow::Error::new(crate::server_watch::Renewal { logins: None }));
+            return Err(anyhow::Error::new(crate::server_watch::Renewal { logins: None, silent_relay: false }));
         }
         return Ok(());
     }

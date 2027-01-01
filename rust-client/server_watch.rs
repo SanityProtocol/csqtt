@@ -26,6 +26,11 @@
 //!   them, the others go on trying as before, and what it got is tried first, once on each of its relays. A run that had a
 //!   session waits on its own logins. A group that stays silent while another has its session takes other logins on
 //!   [`group_gap`]'s gaps (card p3-one-group, `worker::GroupCredentials::replace_silent`).
+//! - **A bad relay** (card p3-relay-later): one relay may stop passing the server's packets while another goes on, and the run's
+//!   roll call, answered through the other, calls the server alive. So each relay the run's streams go through is watched in
+//!   the same tick ([`Relays`]): silent for [`QUIET`] while data goes and another relay hears the server, its streams are asked,
+//!   and with no answer they end for new allocations, and the server is told to keep the others ([`crate::stream_demand`]).
+//!   With every relay silent the run waits; one that had a session takes other logins [`LATER_CHANGE_AFTER`] into it.
 //! - **The run's word** `waiting` goes to the app in every STATS line.
 //!
 //! One core, one run: the words are the process's, as `call_traffic`'s.
@@ -66,6 +71,16 @@ pub const CHANGE_AFTER: Duration = Duration::from_secs(9);
 const CHANGE_GAPS: [Duration; 4] =
     [Duration::from_secs(30), Duration::from_secs(60), Duration::from_secs(120), Duration::from_secs(300)];
 const CHANGE_GAP_LATER: Duration = Duration::from_secs(600);
+/// Card p3-relay-later: the same in a run that had a session: a restart, an update and a reboot are over by then, and a server
+/// that is down costs two in its first hour.
+const LATER_CHANGE_AFTER: Duration = Duration::from_secs(300);
+const LATER_CHANGE_GAPS: [Duration; 2] = [Duration::from_secs(300), Duration::from_secs(3_600)];
+/// A run at rest grows at this failed try of a wait: its other logins' streams try too.
+const GROW_AT: u32 = 2;
+/// How long after a wait the run's streams have for their sessions before the server is told to drop the old ones of the rest.
+const BACK_WITHIN: Duration = Duration::from_secs(2);
+/// How much later than the others' a stream may take the next try when the last one failed on its relay.
+const SAME_RELAY_LATER: Duration = Duration::from_millis(300);
 /// How long the next try waits for the new logins that were asked for: a try of the old ones runs 4 s, and they would wait
 /// it out. Past it the old ones go on.
 const HEAD_START: Duration = Duration::from_secs(3);
@@ -102,6 +117,8 @@ pub enum Cause {
 pub struct Renewal {
     /// card p3-silent-start: new logins first — the number of the change of them this stream is to make
     pub logins: Option<u32>,
+    /// card p3-relay-later: the stream's relay went silent while the run's others hear the server
+    pub silent_relay: bool,
 }
 
 impl std::fmt::Display for Renewal {
@@ -119,6 +136,11 @@ pub fn is_renewal(error: &anyhow::Error) -> bool {
 /// The change of logins the renewal asks for first.
 pub fn wants_logins(error: &anyhow::Error) -> Option<u32> {
     error.downcast_ref::<Renewal>().and_then(|renewal| renewal.logins)
+}
+
+/// Card p3-relay-later: whether the session ended because its relay went silent.
+pub fn left_a_silent_relay(error: &anyhow::Error) -> bool {
+    error.downcast_ref::<Renewal>().is_some_and(|renewal| renewal.silent_relay)
 }
 
 #[derive(Default)]
@@ -139,6 +161,16 @@ struct Wait {
     newest: u32,
     first_tries: u32,
     newest_waiting: usize,
+    /// card p3-relay-later: the changes of logins this wait made, and the relay its last try failed on
+    changes: u32,
+    failed_on: String,
+}
+
+/// A session that is to end for a new allocation, and whether for its relay's silence.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Ending {
+    incarnation: u64,
+    silent_relay: bool,
 }
 
 struct Run {
@@ -147,7 +179,7 @@ struct Run {
     /// a try ended, or the wait began or ended
     changed: Arc<Notify>,
     /// the sessions (their incarnations) that end for a new allocation: the last word of the watcher's
-    renew: watch::Sender<Vec<u64>>,
+    renew: watch::Sender<Vec<Ending>>,
     /// the run's pause, given by the watcher's start (tests have none: never paused)
     paused: OnceLock<Arc<PauseGate>>,
     /// card p3-silent-start: whether the run's calls have other logins to give (main's word), whether any stream ever had a
@@ -155,6 +187,8 @@ struct Run {
     has_others: AtomicBool,
     had_session: AtomicBool,
     changes: AtomicU32,
+    /// card p3-relay-later: the waits that began without the server's notice
+    losses: AtomicU32,
     /// tests: the roll calls the watcher started (M1's count)
     #[cfg(test)]
     roll_calls: std::sync::atomic::AtomicU64,
@@ -171,6 +205,7 @@ impl Run {
             has_others: AtomicBool::new(false),
             had_session: AtomicBool::new(false),
             changes: AtomicU32::new(0),
+            losses: AtomicU32::new(0),
             #[cfg(test)]
             roll_calls: std::sync::atomic::AtomicU64::new(0),
         }
@@ -229,6 +264,12 @@ pub fn set_has_others(has: bool) {
     with_run(|run| run.has_others.store(has, Ordering::Release));
 }
 
+/// Card p3-relay-later: how often the run lost its server without the server's notice. Logins answered before the last time are
+/// unproven again: their relay may be what the run lost.
+pub fn losses() -> u32 {
+    with_run(|run| run.losses.load(Ordering::Acquire))
+}
+
 /// The run's server is gone (or going): every stream ends its session and waits. Said once a wait. `relay`: the relay of
 /// the stream that says so, as «Логи» names it.
 pub fn gone(cause: Cause, relay: &str) {
@@ -243,12 +284,20 @@ pub fn gone(cause: Cause, relay: &str) {
             began: Some(crate::clock::Instant::now()),
             notice: cause == Cause::Notice,
             next_try: Some(now + first),
-            next_change: (cause == Cause::StartSilent
-                && run.has_others.load(Ordering::Acquire)
-                && !run.had_session.load(Ordering::Acquire))
-            .then(|| now + CHANGE_AFTER),
+            next_change: match (cause, run.had_session.load(Ordering::Acquire)) {
+                _ if !run.has_others.load(Ordering::Acquire) => None,
+                (Cause::Notice, _) => None,
+                (_, true) => Some(now + LATER_CHANGE_AFTER),
+                (Cause::StartSilent, false) => Some(now + CHANGE_AFTER),
+                (Cause::Silent, false) => None,
+            },
+            // only logins that come in this wait are its newest
+            newest: run.changes.load(Ordering::Acquire),
             ..Wait::default()
         };
+        if cause != Cause::Notice {
+            run.losses.fetch_add(1, Ordering::AcqRel);
+        }
         run.waiting.send_replace(true);
         run.changed.notify_waiters();
         true
@@ -301,6 +350,7 @@ pub fn reset() {
         run.has_others.store(false, Ordering::Release);
         run.had_session.store(false, Ordering::Release);
         run.changes.store(0, Ordering::Release);
+        run.losses.store(0, Ordering::Release);
         run.roll_calls.store(0, Ordering::Relaxed);
     });
 }
@@ -325,11 +375,16 @@ pub async fn gone_now() {
 }
 
 /// Card p3-silent-path: resolves when the watcher tells this session to end for a new allocation.
-pub async fn renewed(incarnation: u64) {
+/// True when for its relay's silence (card p3-relay-later).
+pub async fn renewed(incarnation: u64) -> bool {
     let mut renew = with_run(|run| run.renew.subscribe());
-    if renew.wait_for(|sessions| sessions.contains(&incarnation)).await.is_err() {
-        std::future::pending::<()>().await;
+    let ending = |sessions: &[Ending]| sessions.iter().find(|ending| ending.incarnation == incarnation).copied();
+    if let Ok(sessions) = renew.wait_for(|sessions| ending(sessions).is_some()).await
+        && let Some(ending) = ending(&sessions)
+    {
+        return ending.silent_relay;
     }
+    std::future::pending().await
 }
 
 /// What a stream of a waiting run does next.
@@ -349,6 +404,7 @@ pub struct TryTicket {
     settled: bool,
     /// new logins with a relay not tried yet: the stream goes to it at once
     more: bool,
+    relay: String,
 }
 
 impl TryTicket {
@@ -356,9 +412,11 @@ impl TryTicket {
     /// again (every [`RENEW_EVERY`]th failed try in a row).
     pub fn failed(mut self) -> bool {
         self.settled = true;
-        let (failed, renew, next) = with_run(|run| {
+        let (failed, renew, next, grow) = with_run(|run| {
             let mut wait = run.lock();
             wait.failed = wait.failed.saturating_add(1);
+            wait.failed_on.clone_from(&self.relay);
+            let grow = wait.failed == GROW_AT && !wait.notice && run.had_session.load(Ordering::Acquire);
             let now = Instant::now();
             // new logins that came meanwhile go next, at once
             let next = if wait.first_tries > 0 && wait.newest_waiting > 0 { Duration::ZERO } else { gap(wait.since, now) };
@@ -366,8 +424,12 @@ impl TryTicket {
             let failed = wait.failed;
             drop(wait);
             run.changed.notify_waiters();
-            (failed, self.more || failed.is_multiple_of(RENEW_EVERY), next)
+            (failed, self.more || failed.is_multiple_of(RENEW_EVERY), next, grow)
         });
+        if grow {
+            // card p3-relay-later: a run at rest is on one relay; the logins it holds for its other streams may name a good one
+            crate::stream_demand::grow();
+        }
         // «Логи» keeps 500 records: the first tries and then every tenth
         if failed <= 3 || failed.is_multiple_of(10) {
             crate::log_error!(
@@ -405,7 +467,7 @@ enum Claim {
     Later(Option<Instant>),
 }
 
-fn claim(now: Instant, login: u32) -> Claim {
+fn claim(now: Instant, login: u32, relay: &str) -> Claim {
     with_run(|run| {
         if !*run.waiting.borrow() {
             return Claim::Back;
@@ -418,9 +480,18 @@ fn claim(now: Instant, login: u32) -> Claim {
                     // a stream with the new logins is about to take it
                     return Claim::Later(None);
                 }
+                if !first && !relay.is_empty() && wait.failed_on == relay && now < at + SAME_RELAY_LATER {
+                    return Claim::Later(Some(at + SAME_RELAY_LATER));
+                }
                 if !first && wait.next_change.is_some_and(|at| at <= now) {
                     let made = run.changes.fetch_add(1, Ordering::AcqRel) + 1;
-                    wait.next_change = Some(now + change_gap(made));
+                    wait.changes += 1;
+                    let gap = if run.had_session.load(Ordering::Acquire) {
+                        LATER_CHANGE_GAPS[(wait.changes as usize - 1).min(LATER_CHANGE_GAPS.len() - 1)]
+                    } else {
+                        change_gap(made)
+                    };
+                    wait.next_change = Some(now + gap);
                     wait.next_try = Some(now + HEAD_START);
                     return Claim::Change(made);
                 }
@@ -497,8 +568,8 @@ impl Drop for NewestWaits {
 
 /// A waiting stream's next step: back when another stream heard the server, its try when the run's one try is due and
 /// free, nothing while the tunnel is not wanted or the run is paused (then a try at once when it is). `login`: the number
-/// of the change that brought its logins (0: none did); `relays`: how many relays they name.
-pub async fn turn(demand: &DemandGate, cancel: &CancellationToken, login: u32, relays: u32) -> Turn {
+/// of the change that brought its logins (0: none did); `relays`: how many relays they name; `relay`: the stream's own.
+pub async fn turn(demand: &DemandGate, cancel: &CancellationToken, login: u32, relays: u32, relay: &str) -> Turn {
     let mut waiting = subscribe();
     let changed = with_run(|run| run.changed.clone());
     let _newest = NewestWaits::new(login, relays);
@@ -528,9 +599,9 @@ pub async fn turn(demand: &DemandGate, cancel: &CancellationToken, login: u32, r
         let notified = changed.notified();
         tokio::pin!(notified);
         notified.as_mut().enable();
-        match claim(Instant::now(), login) {
+        match claim(Instant::now(), login, relay) {
             Claim::Back => return Turn::Back,
-            Claim::Mine(more) => return Turn::Try(TryTicket { settled: false, more }),
+            Claim::Mine(more) => return Turn::Try(TryTicket { settled: false, more, relay: relay.to_owned() }),
             Claim::Change(number) => return Turn::Change(number),
             Claim::Later(at) => {
                 tokio::select! {
@@ -648,8 +719,194 @@ impl Renewals {
     }
 }
 
-fn renew(sessions: Vec<u64>) {
+fn renew(sessions: Vec<Ending>) {
     with_run(|run| run.renew.send_replace(sessions));
+}
+
+/// A stream's relay: its host, by which the watcher tells relays apart, and its name in «Логи».
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct RelayName {
+    pub host: String,
+    pub mark: String,
+}
+
+/// Card p3-relay-later: a relay is asked in at least this many rounds, one a tick, and with at least this many questions: a few
+/// streams' lost packets are no bad relay.
+const ROUNDS: u32 = 3;
+const QUESTIONS: usize = 9;
+/// The first round goes on this many streams at most: most relays that are only quiet answer it.
+const FIRST_ROUND: usize = 3;
+/// The last round's answer is waited this long.
+const LAST_ANSWER: Duration = Duration::from_millis(1_900);
+/// A relay that went this long without a verdict is judged as if it never had one.
+const VERDICT_FORGOTTEN: Duration = Duration::from_secs(600);
+
+struct Relay {
+    name: Arc<RelayName>,
+    streams: Vec<Heard>,
+    /// when one of its streams last heard the server, and whether the phone sent data since
+    heard: Instant,
+    data: bool,
+    /// the questions since: rounds, questions, the last round's time
+    asked: Option<(u32, usize, Instant)>,
+    /// the verdicts so far, the last one's time
+    bad: u32,
+    bad_at: Option<Instant>,
+}
+
+impl Relay {
+    fn may_be_judged(&self, now: Instant) -> bool {
+        self.bad_at.is_none_or(|at| now.saturating_duration_since(at) >= group_gap(self.bad))
+    }
+}
+
+/// Card p3-relay-later: each relay the run's streams go through, and when it last passed something of the server's.
+#[derive(Default)]
+struct Relays(Vec<Relay>);
+
+/// What a tick of [`Relays`] asks of the watcher.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct Look {
+    /// the sessions to ask the server on
+    ask: Vec<u64>,
+    bad: Vec<Bad>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct Bad {
+    mark: String,
+    silent: Duration,
+    streams: Vec<Heard>,
+}
+
+impl Relays {
+    /// Nothing is expected of the server now: every relay's silence starts anew.
+    fn rest(&mut self, now: Instant) {
+        for relay in &mut self.0 {
+            relay.heard = now;
+            relay.data = false;
+            relay.asked = None;
+        }
+    }
+
+    fn look(&mut self, now: Instant, streams: &[(Arc<RelayName>, Heard)], data: bool) -> Look {
+        for (name, _) in streams {
+            if !self.0.iter().any(|relay| relay.name.host == name.host) {
+                let (name, streams) = (name.clone(), Vec::new());
+                self.0.push(Relay { name, streams, heard: now, data: false, asked: None, bad: 0, bad_at: None });
+            }
+        }
+        for relay in &mut self.0 {
+            let current: Vec<Heard> =
+                streams.iter().filter(|(name, _)| name.host == relay.name.host).map(|(_, heard)| *heard).collect();
+            // as `Seen`: a count that moved, or a session made since
+            if current.iter().any(|stream| !relay.streams.contains(stream)) {
+                relay.heard = now;
+                relay.data = false;
+                relay.asked = None;
+            } else {
+                relay.data |= data;
+            }
+            relay.streams = current;
+            if relay.bad_at.is_some_and(|at| now.saturating_duration_since(at) >= group_gap(relay.bad) + VERDICT_FORGOTTEN) {
+                relay.bad = 0;
+                relay.bad_at = None;
+            }
+        }
+        self.0.retain(|relay| !relay.streams.is_empty() || relay.bad_at.is_some());
+        let mut look = Look::default();
+        for index in 0..self.0.len() {
+            // the relay that heard the server last, of the others: asked beside this one, to be heard after its questions
+            let other = self
+                .0
+                .iter()
+                .enumerate()
+                .filter(|(at, relay)| *at != index && !relay.streams.is_empty())
+                .max_by_key(|(_, relay)| relay.heard)
+                .and_then(|(_, relay)| Some((relay.heard, relay.streams.iter().min()?.1)));
+            let relay = &mut self.0[index];
+            let Some((other_heard, beside)) = other.filter(|_| !relay.streams.is_empty()) else {
+                relay.asked = None;
+                continue;
+            };
+            let (rounds, questions) = match relay.asked {
+                None => {
+                    if now.saturating_duration_since(relay.heard) < QUIET
+                        || !relay.data
+                        || now.saturating_duration_since(other_heard) >= QUIET
+                        || !relay.may_be_judged(now)
+                    {
+                        continue;
+                    }
+                    (0, 0)
+                }
+                Some((rounds, questions, last)) if rounds >= ROUNDS && questions >= QUESTIONS => {
+                    if now.saturating_duration_since(last) < LAST_ANSWER {
+                        continue;
+                    }
+                    relay.asked = None;
+                    if other_heard > last {
+                        relay.bad += 1;
+                        relay.bad_at = Some(now);
+                        let silent = now.saturating_duration_since(relay.heard);
+                        look.bad.push(Bad { mark: relay.name.mark.clone(), silent, streams: relay.streams.clone() });
+                    }
+                    continue;
+                }
+                Some((rounds, questions, _)) => (rounds, questions),
+            };
+            let most = if rounds == 0 { FIRST_ROUND } else { usize::MAX };
+            let asked = look.ask.len();
+            look.ask.extend(relay.streams.iter().take(most).map(|(_, incarnation, _)| *incarnation));
+            relay.asked = Some((rounds + 1, questions + look.ask.len() - asked, now));
+            if !look.ask.contains(&beside) {
+                look.ask.push(beside);
+            }
+        }
+        look
+    }
+}
+
+/// Card p3-relay-later: after a wait, the time the run's streams have for their sessions before the server is told to drop those
+/// of the rest ([`crate::stream_demand::leave_out_all_but`]).
+#[derive(Default)]
+struct AfterWait {
+    waited: bool,
+    since: Option<Instant>,
+}
+
+impl AfterWait {
+    fn waits(&mut self) {
+        *self = Self { waited: true, since: None };
+    }
+
+    /// Asked once a tick of a run that does not wait; `up`: whether it has a stream. True once a wait.
+    fn is_over(&mut self, now: Instant, up: bool) -> bool {
+        let over = self.waited && up && now.saturating_duration_since(*self.since.get_or_insert(now)) >= BACK_WITHIN;
+        if over {
+            *self = Self::default();
+        }
+        over
+    }
+}
+
+/// Stream numbers as «Логи» says them: «поток 3 переподключается», «потоки 1–3, 7 переподключаются».
+fn streams_reconnect(streams: &[Heard]) -> String {
+    let mut ids: Vec<usize> = streams.iter().map(|(id, _, _)| *id).collect();
+    ids.sort_unstable();
+    if let [id] = ids[..] {
+        return format!("поток {id} переподключается");
+    }
+    let mut runs: Vec<(usize, usize)> = Vec::new();
+    for id in ids {
+        match runs.last_mut() {
+            Some((_, last)) if *last + 1 == id => *last = id,
+            _ => runs.push((id, id)),
+        }
+    }
+    let said: Vec<String> =
+        runs.iter().map(|(first, last)| if first == last { first.to_string() } else { format!("{first}–{last}") }).collect();
+    format!("потоки {} переподключаются", said.join(", "))
 }
 
 /// Card p3-server-gone: the run's watcher. Parks on its words while it has nothing to watch — the server takes no call
@@ -667,6 +924,8 @@ pub async fn watch(dispatcher: Arc<Dispatcher>, stats: Arc<Stats>, paused: Arc<P
     let mut expected: Option<Instant> = None;
     let mut data_unanswered = false;
     let mut renewals = Renewals::default();
+    let mut relays = Relays::default();
+    let mut after_wait = AfterWait::default();
     loop {
         let server = *words.server.borrow_and_update();
         let wanted = demand.is_wanted();
@@ -674,6 +933,7 @@ pub async fn watch(dispatcher: Arc<Dispatcher>, stats: Arc<Stats>, paused: Arc<P
         if is_waiting {
             // every stream ends its session for the wait, which renews by its own rule
             renewals.first = None;
+            after_wait.waits();
         }
         if !server || !wanted || is_waiting {
             expected = None;
@@ -688,6 +948,7 @@ pub async fn watch(dispatcher: Arc<Dispatcher>, stats: Arc<Stats>, paused: Arc<P
             }
             seen = Seen::of(&dispatcher.streams());
             up = stats.total_bytes_up.load(Ordering::Relaxed);
+            relays.rest(Instant::now());
             continue;
         }
         tokio::select! {
@@ -699,14 +960,40 @@ pub async fn watch(dispatcher: Arc<Dispatcher>, stats: Arc<Stats>, paused: Arc<P
             _ = waiting.changed() => continue,
         }
         let streams = dispatcher.streams();
+        // the sessions this tick ends, said in one word: a second word would take the first's place
+        let mut ending: Vec<Ending> = Vec::new();
         if renewals.first.is_some() {
             let rest = renewals.follow(&counts(&streams).collect::<Vec<_>>());
-            if !rest.is_empty() {
-                renew(rest);
-            }
+            ending.extend(rest.into_iter().map(|incarnation| Ending { incarnation, silent_relay: false }));
         }
         let now_up = stats.total_bytes_up.load(Ordering::Relaxed);
         let up_moved = std::mem::replace(&mut up, now_up) != now_up;
+        crate::stream_demand::say_again();
+        if after_wait.is_over(Instant::now(), !streams.is_empty()) {
+            crate::stream_demand::leave_out_all_but(&streams.iter().map(|stream| stream.channels.id).collect::<Vec<_>>());
+        }
+        if paused.is_paused() {
+            relays.rest(Instant::now());
+        } else {
+            let names = streams.iter().map(|stream| stream.channels.relay.clone());
+            let look = relays.look(Instant::now(), &names.zip(counts(&streams)).collect::<Vec<_>>(), up_moved);
+            for bad in &look.bad {
+                crate::log_error!(
+                    "[СЕРВЕР] Узел {}: сервер не слышен {} с, через другие узлы слышен — {}",
+                    bad.mark,
+                    bad.silent.as_secs(),
+                    streams_reconnect(&bad.streams)
+                );
+                crate::stream_demand::leave_out(&bad.streams.iter().map(|(id, _, _)| *id).collect::<Vec<_>>());
+                ending.extend(bad.streams.iter().map(|(_, incarnation, _)| Ending { incarnation: *incarnation, silent_relay: true }));
+            }
+            for stream in streams.iter().filter(|stream| look.ask.contains(&stream.channels.incarnation_id)) {
+                dispatcher.probe(stream).await;
+            }
+        }
+        if !ending.is_empty() {
+            renew(ending);
+        }
         let moved = seen.moved(&streams);
         seen = Seen::of(&streams);
         if moved || streams.is_empty() || paused.is_paused() {
@@ -739,7 +1026,7 @@ pub async fn watch(dispatcher: Arc<Dispatcher>, stats: Arc<Stats>, paused: Arc<P
             Verdict::DeadWay => {
                 if let Some(first) = renewals.begin(Instant::now(), counts(&dispatcher.streams()).collect()) {
                     crate::log_error!("[СЕРВЕР] Прежние подключения к VK молчат, новое проходит: потоки переподключаются");
-                    renew(vec![first]);
+                    renew(vec![Ending { incarnation: first, silent_relay: false }]);
                 }
             }
             Verdict::Dropped => {}
@@ -898,32 +1185,32 @@ mod tests {
     async fn the_runs_one_try_and_its_schedule() {
         reset();
         gone(Cause::Silent, "");
-        assert!(matches!(claim(Instant::now(), 0), Claim::Later(Some(_))), "not due yet");
+        assert!(matches!(claim(Instant::now(), 0, ""), Claim::Later(Some(_))), "not due yet");
         tokio::time::advance(FIRST_TRY).await;
-        assert!(matches!(claim(Instant::now(), 0), Claim::Mine(_)));
-        assert!(matches!(claim(Instant::now(), 0), Claim::Later(None)), "the other streams wait while one tries");
+        assert!(matches!(claim(Instant::now(), 0, ""), Claim::Mine(_)));
+        assert!(matches!(claim(Instant::now(), 0, ""), Claim::Later(None)), "the other streams wait while one tries");
         let mut renewals = Vec::new();
         for _ in 0..6 {
-            let ticket = TryTicket { settled: false, more: false };
+            let ticket = TryTicket { settled: false, more: false, relay: String::new() };
             let failed_at = Instant::now();
             renewals.push(ticket.failed());
             let next = next_try().unwrap() - failed_at;
             assert!(next >= TRY_GAP && next < TRY_GAP + Duration::from_millis(500), "{next:?}");
             tokio::time::advance(next).await;
-            assert!(matches!(claim(Instant::now(), 0), Claim::Mine(_)));
+            assert!(matches!(claim(Instant::now(), 0, ""), Claim::Mine(_)));
         }
         assert_eq!(renewals, [false, false, true, false, false, true]);
         tokio::time::advance(QUICK).await;
         let failed_at = Instant::now();
-        assert!(!TryTicket { settled: false, more: false }.failed());
+        assert!(!TryTicket { settled: false, more: false, relay: String::new() }.failed());
         let next = next_try().unwrap() - failed_at;
         assert!(next >= TRY_GAP_LATER && next < TRY_GAP_LATER + Duration::from_millis(500), "{next:?}");
         tokio::time::advance(next).await;
-        assert!(matches!(claim(Instant::now(), 0), Claim::Mine(_)));
-        drop(TryTicket { settled: false, more: false });
-        assert!(matches!(claim(Instant::now(), 0), Claim::Mine(_)), "a dropped try frees the turn at once");
+        assert!(matches!(claim(Instant::now(), 0, ""), Claim::Mine(_)));
+        drop(TryTicket { settled: false, more: false, relay: String::new() });
+        assert!(matches!(claim(Instant::now(), 0, ""), Claim::Mine(_)), "a dropped try frees the turn at once");
         heard(Instant::now(), "");
-        assert!(matches!(claim(Instant::now(), 0), Claim::Back));
+        assert!(matches!(claim(Instant::now(), 0, ""), Claim::Back));
     }
 
     /// A waiting stream's turn: none while the tunnel is not wanted, even past the try's time; the try at once when it is
@@ -935,11 +1222,11 @@ mod tests {
         let cancel = CancellationToken::new();
         gone(Cause::Silent, "");
         with_run(|run| run.lock().next_try = None);
-        assert!(!TryTicket { settled: false, more: false }.failed());
+        assert!(!TryTicket { settled: false, more: false, relay: String::new() }.failed());
         // the next try is 4 s off; the phone sleeps (nothing wants the tunnel): no try for a minute, its time long past
         demand.slept(Duration::from_secs(600));
         assert!(!demand.is_wanted());
-        let waiter = turn(&demand, &cancel, 0, 1);
+        let waiter = turn(&demand, &cancel, 0, 1, "");
         tokio::pin!(waiter);
         assert!(tokio::time::timeout(Duration::from_secs(60), &mut waiter).await.is_err(), "no try while unwanted");
         demand.want("трафик");
@@ -949,7 +1236,7 @@ mod tests {
         }
         // failed again: the next 4 s off; the phone sleeps again and is wanted 1 s on — the try then, not 3 s later
         demand.slept(Duration::from_secs(600));
-        let waiter = turn(&demand, &cancel, 0, 1);
+        let waiter = turn(&demand, &cancel, 0, 1, "");
         tokio::pin!(waiter);
         assert!(tokio::time::timeout(Duration::from_secs(1), &mut waiter).await.is_err(), "no try while unwanted");
         demand.want("трафик");
@@ -961,10 +1248,10 @@ mod tests {
         assert_eq!(started.elapsed(), Duration::ZERO, "at once, not at the schedule's time");
         // another stream got its TUNCONF: this one's turn is back
         heard(Instant::now(), "");
-        assert!(matches!(turn(&demand, &cancel, 0, 1).await, Turn::Back));
+        assert!(matches!(turn(&demand, &cancel, 0, 1, "").await, Turn::Back));
         gone(Cause::Silent, "");
         cancel.cancel();
-        assert!(matches!(turn(&demand, &cancel, 0, 1).await, Turn::Stop));
+        assert!(matches!(turn(&demand, &cancel, 0, 1, "").await, Turn::Stop));
         heard(Instant::now(), "");
     }
 
@@ -1001,7 +1288,7 @@ mod tests {
         });
         gone(Cause::Silent, "");
         gate.set_paused(true);
-        let waiter = turn(&demand, &cancel, 0, 1);
+        let waiter = turn(&demand, &cancel, 0, 1, "");
         tokio::pin!(waiter);
         assert!(tokio::time::timeout(Duration::from_secs(60), &mut waiter).await.is_err(), "no try while paused");
         gate.set_paused(false);
@@ -1011,7 +1298,7 @@ mod tests {
         }
         // failed: the next 4 s off; paused again and resumed 1 s on — the try then, not 3 s later
         gate.set_paused(true);
-        let waiter = turn(&demand, &cancel, 0, 1);
+        let waiter = turn(&demand, &cancel, 0, 1, "");
         tokio::pin!(waiter);
         assert!(tokio::time::timeout(Duration::from_secs(1), &mut waiter).await.is_err(), "no try while paused");
         gate.set_paused(false);
@@ -1043,7 +1330,7 @@ mod tests {
         let began = Instant::now();
         let (mut changes_at, mut tries, mut login) = (Vec::new(), 0, 0);
         gone(Cause::StartSilent, "");
-        while let Ok(step) = tokio::time::timeout_at(began + total, turn(&demand, &cancel, login, relays)).await {
+        while let Ok(step) = tokio::time::timeout_at(began + total, turn(&demand, &cancel, login, relays, "")).await {
             match step {
                 Turn::Try(ticket) => {
                     tries += 1;
@@ -1082,31 +1369,217 @@ mod tests {
         reset();
     }
 
-    /// None where the run's calls have no others, none once a stream of the run had a session, none after a roll call or a
-    /// notice, none while the tunnel is not wanted.
+    /// None where the run's calls have no others, none after the server's notice, none while the tunnel is not wanted.
     #[tokio::test(start_paused = true)]
-    async fn only_a_wanted_start_that_never_had_a_session_takes_new_logins() {
+    async fn only_a_wanted_run_whose_server_did_not_say_it_stops_takes_new_logins() {
         let hour = Duration::from_secs(3_600);
         reset();
         assert!(silent_start(hour, 1, true).await.0.is_empty(), "a run with no other calls");
-        reset();
-        set_has_others(true);
-        heard(Instant::now(), "");
-        assert!(silent_start(hour, 1, true).await.0.is_empty(), "a run that had a session");
-        for cause in [Cause::Silent, Cause::Notice] {
+        for had_session in [true, false] {
             reset();
             set_has_others(true);
-            gone(cause, "");
-            assert!(with_run(|run| run.lock().next_change).is_none(), "{cause:?}");
+            if had_session {
+                heard(Instant::now(), "");
+            }
+            gone(Cause::Notice, "");
+            assert!(with_run(|run| run.lock().next_change).is_none(), "after the notice");
         }
         reset();
         set_has_others(true);
         gone(Cause::StartSilent, "");
         let (demand, cancel) = (DemandGate::new(), CancellationToken::new());
         demand.slept(Duration::from_secs(600));
-        assert!(tokio::time::timeout(hour, turn(&demand, &cancel, 0, 1)).await.is_err(), "nobody wants the tunnel");
+        assert!(tokio::time::timeout(hour, turn(&demand, &cancel, 0, 1, "")).await.is_err(), "nobody wants the tunnel");
         assert_eq!(with_run(|run| run.changes.load(Ordering::Acquire)), 0);
         reset();
+    }
+
+    /// Card p3-relay-later: a run that had a session waits 5 minutes before it takes other logins — a restart, an update and a
+    /// reboot cost none — then 5 more, then an hour: two in the first hour of a server that is down. Each wait counts anew.
+    #[tokio::test(start_paused = true)]
+    async fn a_run_that_had_a_session_takes_other_logins_late_and_rarely() {
+        reset();
+        set_has_others(true);
+        heard(Instant::now(), "");
+        for _ in 0..2 {
+            let (at, _) = silent_start(Duration::from_secs(3_600), 2, true).await;
+            assert_eq!(at.len(), 2, "{at:?}");
+            // with the next try, and those come every 30 s by then
+            let late = |at: u64, from: u64| (from..=from + 35).contains(&at);
+            assert!(late(at[0], 300) && late(at[1], at[0] + 300), "{at:?}");
+            heard(Instant::now(), "");
+        }
+        gone(Cause::Silent, "");
+        assert_eq!(with_run(|run| run.lock().next_change), Some(Instant::now() + LATER_CHANGE_AFTER));
+        reset();
+    }
+
+    /// Card p3-relay-later: after a failed try the streams of its relay leave the next one to another relay's for a moment.
+    #[tokio::test(start_paused = true)]
+    async fn the_next_try_goes_to_another_relay() {
+        reset();
+        gone(Cause::Silent, "");
+        tokio::time::advance(FIRST_TRY).await;
+        assert!(matches!(claim(Instant::now(), 0, "a"), Claim::Mine(_)), "no relay failed yet");
+        TryTicket { settled: false, more: false, relay: "a".to_owned() }.failed();
+        let at = next_try().unwrap();
+        tokio::time::advance(at - Instant::now()).await;
+        assert!(matches!(claim(Instant::now(), 0, "a"), Claim::Later(Some(later)) if later == at + SAME_RELAY_LATER));
+        assert!(matches!(claim(Instant::now(), 0, "b"), Claim::Mine(_)));
+        TryTicket { settled: false, more: false, relay: "b".to_owned() }.failed();
+        // the only relay's own stream takes it a moment later
+        tokio::time::advance(next_try().unwrap() + SAME_RELAY_LATER - Instant::now()).await;
+        assert!(matches!(claim(Instant::now(), 0, "b"), Claim::Mine(_)));
+        reset();
+    }
+
+    /// A run of streams on named relays, seen once a second.
+    struct Seconds {
+        relays: Relays,
+        now: Instant,
+        streams: Vec<(Arc<RelayName>, Heard)>,
+    }
+
+    impl Seconds {
+        /// `relays`: each relay's name and its number of streams.
+        fn new(relays: &[(&str, usize)]) -> Self {
+            let mut streams = Vec::new();
+            for (name, count) in relays {
+                let name = Arc::new(RelayName { host: (*name).to_owned(), mark: name.to_uppercase() });
+                for _ in 0..*count {
+                    let id = streams.len() + 1;
+                    streams.push((name.clone(), (id, 100 + id as u64, 0)));
+                }
+            }
+            let mut run = Self { relays: Relays::default(), now: Instant::now(), streams };
+            run.relays.look(run.now, &run.streams, false);
+            run
+        }
+
+        /// A second on: one packet heard on a stream of each of `heard`.
+        fn second(&mut self, heard: &[&str], data: bool) -> Look {
+            self.now += Duration::from_secs(1);
+            for relay in heard {
+                let stream = self.streams.iter_mut().find(|(name, _)| name.host == *relay).unwrap();
+                stream.1.2 += 1;
+            }
+            self.relays.look(self.now, &self.streams, data)
+        }
+
+        /// The seconds until a verdict, `heard` going on; how many questions went on `silent`'s streams.
+        fn until_bad(&mut self, heard: &[&str], most: u32) -> Option<(u32, Bad)> {
+            (1..=most).find_map(|second| self.second(heard, true).bad.pop().map(|bad| (second, bad)))
+        }
+    }
+
+    /// Card p3-relay-later: a relay that passes nothing while another does is bad after about 9 s, and its streams are named. A
+    /// lone stream is asked as often as ten are, so it takes longer.
+    #[test]
+    fn a_relay_silent_beside_another_is_bad() {
+        let mut run = Seconds::new(&[("a", 10), ("b", 10)]);
+        let (at, bad) = run.until_bad(&["b"], 60).expect("no verdict");
+        assert_eq!((at, bad.silent, bad.mark.as_str()), (9, Duration::from_secs(9), "A"));
+        assert_eq!(bad.streams.iter().map(|(id, _, _)| *id).collect::<Vec<_>>(), (1..=10).collect::<Vec<_>>());
+        let mut run = Seconds::new(&[("a", 1), ("b", 2)]);
+        assert_eq!(run.until_bad(&["b"], 60).expect("no verdict").0, 15);
+        let mut run = Seconds::new(&[("a", 10), ("b", 10), ("c", 10)]);
+        let mut said = Vec::new();
+        for _ in 0..12 {
+            said.extend(run.second(&["c"], true).bad.into_iter().map(|bad| bad.mark));
+        }
+        assert_eq!(said, ["A", "B"], "two bad relays of three");
+    }
+
+    /// The questions: first on three of the relay's streams, then on all, each round beside one of the relay that is heard.
+    #[test]
+    fn a_silent_relays_streams_are_asked_beside_one_that_is_heard() {
+        let mut run = Seconds::new(&[("a", 10), ("b", 10)]);
+        let asked: Vec<Vec<u64>> = (0..9).map(|_| run.second(&["b"], true).ask).collect();
+        let all = (101..=110).chain([111]).collect::<Vec<u64>>();
+        assert!(asked[..4].iter().all(Vec::is_empty), "asked within {QUIET:?}: {asked:?}");
+        assert_eq!(asked[4..], [vec![101, 102, 103, 111], all.clone(), all, vec![], vec![]]);
+    }
+
+    /// No verdict where anything else may be the cause: nothing was sent, no other relay hears either, the relay is the only
+    /// one, one answer came, or nothing was heard elsewhere after the last questions.
+    #[test]
+    fn a_relay_is_not_bad_for_any_other_silence() {
+        let mut run = Seconds::new(&[("a", 10), ("b", 10)]);
+        for _ in 0..60 {
+            assert_eq!(run.second(&["b"], false), Look::default(), "the phone sent nothing");
+        }
+        let mut run = Seconds::new(&[("a", 10), ("b", 10)]);
+        for _ in 0..60 {
+            assert_eq!(run.second(&[], true), Look::default(), "asked while nothing is heard: the roll call does that");
+        }
+        let mut run = Seconds::new(&[("a", 10), ("b", 10)]);
+        assert!(run.until_bad(&[], 60).is_none(), "the whole run is silent: the roll call's");
+        let mut run = Seconds::new(&[("a", 10)]);
+        assert!(run.until_bad(&[], 60).is_none(), "the only relay");
+        // the first question's answer, every time
+        let mut run = Seconds::new(&[("a", 10), ("b", 10)]);
+        let mut answer = false;
+        for _ in 0..300 {
+            let look = run.second(if answer { &["a", "b"] } else { &["b"] }, true);
+            answer = look.ask.contains(&101);
+            assert!(look.bad.is_empty(), "a relay that answers was called bad");
+        }
+        // the other relay falls silent with it at the last questions: the network
+        let mut run = Seconds::new(&[("a", 10), ("b", 10)]);
+        assert!(run.until_bad(&["b"], 7).is_none());
+        assert!(run.until_bad(&[], 30).is_none(), "the network went during the questions");
+        // a pause in between starts the silence anew
+        let mut run = Seconds::new(&[("a", 10), ("b", 10)]);
+        assert!(run.until_bad(&["b"], 8).is_none());
+        run.relays.rest(run.now);
+        assert_eq!(run.until_bad(&["b"], 60).expect("no verdict").0, 9);
+    }
+
+    /// A relay that stays bad, or comes and goes, is judged again on growing gaps; ten quiet minutes past them start it over.
+    #[test]
+    fn a_relay_is_judged_again_on_growing_gaps() {
+        let mut run = Seconds::new(&[("a", 10), ("b", 10)]);
+        let began = run.now;
+        let mut at = Vec::new();
+        while run.now - began < Duration::from_secs(3_600) {
+            if !run.second(&["b"], true).bad.is_empty() {
+                at.push((run.now - began).as_secs());
+            }
+        }
+        assert_eq!(at.len(), 5, "{at:?}");
+        for (pair, gap) in at.windows(2).zip([30, 60, 120, 300]) {
+            assert!((gap..gap + 10).contains(&(pair[1] - pair[0])), "{at:?}");
+        }
+        let mut run = Seconds::new(&[("a", 10), ("b", 10)]);
+        run.until_bad(&["b"], 20).expect("no verdict");
+        for _ in 0..31 + VERDICT_FORGOTTEN.as_secs() {
+            run.second(&["a", "b"], true);
+        }
+        assert_eq!(run.relays.0[0].bad, 0, "a verdict is never forgotten");
+    }
+
+    /// The streams have 2 s after a wait, from the first look that finds one up; a second wait starts them anew; said once.
+    #[test]
+    fn the_streams_have_a_moment_to_return_after_a_wait() {
+        let mut after = AfterWait::default();
+        let now = Instant::now();
+        assert!(!after.is_over(now, true) && !after.is_over(now + BACK_WITHIN, true), "no wait yet");
+        after.waits();
+        assert!(!after.is_over(now, true));
+        after.waits();
+        let now = now + BACK_WITHIN;
+        assert!(!after.is_over(now, false) && !after.is_over(now + BACK_WITHIN, false), "none is up");
+        assert!(!after.is_over(now + BACK_WITHIN, true));
+        assert!(after.is_over(now + 2 * BACK_WITHIN, true));
+        assert!(!after.is_over(now + 3 * BACK_WITHIN, true), "said twice");
+    }
+
+    #[test]
+    fn the_streams_of_a_bad_relay_are_named() {
+        let of = |ids: &[usize]| streams_reconnect(&ids.iter().map(|id| (*id, 0, 0)).collect::<Vec<_>>());
+        assert_eq!(of(&[3]), "поток 3 переподключается");
+        assert_eq!(of(&[12, 11, 13]), "потоки 11–13 переподключаются");
+        assert_eq!(of(&[2, 4, 5, 9]), "потоки 2, 4–5, 9 переподключаются");
     }
 
     /// New logins are tried at once, before any other stream's and once on each of their relays; then every stream has its
@@ -1117,32 +1590,32 @@ mod tests {
         set_has_others(true);
         gone(Cause::StartSilent, "");
         tokio::time::advance(CHANGE_AFTER).await;
-        assert!(matches!(claim(Instant::now(), 0), Claim::Change(1)));
-        assert!(matches!(claim(Instant::now(), 0), Claim::Later(Some(_))), "an old stream's try runs ahead of the new logins");
+        assert!(matches!(claim(Instant::now(), 0, ""), Claim::Change(1)));
+        assert!(matches!(claim(Instant::now(), 0, ""), Claim::Later(Some(_))), "an old stream's try runs ahead of the new logins");
         tokio::time::advance(HEAD_START).await;
-        assert!(matches!(claim(Instant::now(), 0), Claim::Mine(false)), "the old logins go on when the new ones are late");
+        assert!(matches!(claim(Instant::now(), 0, ""), Claim::Mine(false)), "the old logins go on when the new ones are late");
         // the new logins come while another stream tries: they go at once when it fails
         let newest = NewestWaits::new(1, 2);
-        assert!(matches!(claim(Instant::now(), 1), Claim::Later(None)));
-        TryTicket { settled: false, more: false }.failed();
-        assert!(matches!(claim(Instant::now(), 0), Claim::Later(None)), "an old stream went before the new logins");
-        assert!(matches!(claim(Instant::now(), 1), Claim::Mine(true)), "a second relay is left");
+        assert!(matches!(claim(Instant::now(), 1, ""), Claim::Later(None)));
+        TryTicket { settled: false, more: false, relay: String::new() }.failed();
+        assert!(matches!(claim(Instant::now(), 0, ""), Claim::Later(None)), "an old stream went before the new logins");
+        assert!(matches!(claim(Instant::now(), 1, ""), Claim::Mine(true)), "a second relay is left");
         drop(newest);
-        assert!(TryTicket { settled: false, more: true }.failed(), "the stream takes a new allocation for the second relay");
+        assert!(TryTicket { settled: false, more: true, relay: String::new() }.failed(), "the stream takes a new allocation for the second relay");
         let newest = NewestWaits::new(1, 2);
-        assert!(matches!(claim(Instant::now(), 1), Claim::Mine(false)));
+        assert!(matches!(claim(Instant::now(), 1, ""), Claim::Mine(false)));
         drop(newest);
-        TryTicket { settled: false, more: false }.failed();
+        TryTicket { settled: false, more: false, relay: String::new() }.failed();
         // both relays tried: the usual gap, anybody's turn
-        assert!(matches!(claim(Instant::now(), 0), Claim::Later(Some(_))));
+        assert!(matches!(claim(Instant::now(), 0, ""), Claim::Later(Some(_))));
         tokio::time::advance(TRY_GAP + Duration::from_millis(500)).await;
-        assert!(matches!(claim(Instant::now(), 0), Claim::Mine(false)));
-        TryTicket { settled: false, more: false }.failed();
+        assert!(matches!(claim(Instant::now(), 0, ""), Claim::Mine(false)));
+        TryTicket { settled: false, more: false, relay: String::new() }.failed();
         // the next ones come and their stream ends before its try
         let newest = NewestWaits::new(2, 2);
-        assert!(matches!(claim(Instant::now(), 0), Claim::Later(None)), "they wait for the next try's time");
+        assert!(matches!(claim(Instant::now(), 0, ""), Claim::Later(None)), "they wait for the next try's time");
         drop(newest);
-        assert!(matches!(claim(Instant::now(), 0), Claim::Mine(false)), "a stream that is gone held the others up");
+        assert!(matches!(claim(Instant::now(), 0, ""), Claim::Mine(false)), "a stream that is gone held the others up");
         reset();
     }
 

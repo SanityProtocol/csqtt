@@ -20,9 +20,9 @@
 //! stream registers while the run is quiet (the start, a wake, a server restart). A server says it can in its connect line (`keep-v1`);
 //! with one that does not, the run holds its top from its first connect line on ([`server_keeps`]), as a fixed count does.
 //!
-//! A run without `-dynamic-workers` installs nothing here and keeps the fixed count's path unchanged — but for one thing:
-//! on «По ссылкам» a fixed count installs the fixed form ([`StreamDemand::fixed`], card p3-dynamic-backlog), whose only
-//! use is the word after a dead link moved a group ([`links`]): the numbers let go of keep no server route.
+//! A run without `-dynamic-workers` installs the fixed form ([`StreamDemand::fixed`]) and keeps the fixed count's path
+//! unchanged: its only use is the word, after a dead link moved a group on «По ссылкам» ([`links`], card p3-dynamic-backlog)
+//! and after a relay went silent ([`leave_out`], card p3-relay-later): the streams let go of keep no server route.
 
 use crate::clock::Instant;
 use std::sync::atomic::{AtomicU8, AtomicU32, AtomicUsize, Ordering};
@@ -65,10 +65,50 @@ pub struct StreamDemand {
     /// `word` the server answered
     word: AtomicU32,
     acked: AtomicU32,
+    /// card p3-relay-later: the streams of a relay that went silent, by number as in the mask: not kept until each has a new
+    /// session
+    left_out: Mutex<LeftOut>,
     /// the senders of that word (session.rs `keep_sender`)
     keep_notify: Notify,
     state: Mutex<State>,
 }
+
+/// Streams by number, as in the mask. One in both is kept: the server may hold its new session already. It stays left out until
+/// it has that session, so one whose return fails is not kept again.
+#[derive(Default)]
+struct LeftOut {
+    out: u128,
+    /// those asking for their session now ([`Returning`])
+    returning: u128,
+    /// when the streams kept are said again, [`SAID_AGAIN`] after the last one left out came back
+    say_at: Option<Instant>,
+}
+
+/// A stream asking for its session ([`returning`]).
+pub struct Returning {
+    demand: Option<Arc<StreamDemand>>,
+    id: usize,
+}
+
+impl Returning {
+    /// The stream has its session.
+    pub fn there(self) {
+        if let Some(demand) = &self.demand {
+            demand.returned(self.id, true);
+        }
+    }
+}
+
+impl Drop for Returning {
+    fn drop(&mut self) {
+        if let Some(demand) = &self.demand {
+            demand.returned(self.id, false);
+        }
+    }
+}
+
+/// Card p3-relay-later: how long after a left-out stream's return the server is told the streams kept once more.
+const SAID_AGAIN: Duration = Duration::from_secs(5);
 
 const UNKNOWN: u8 = 0;
 const KEEPS: u8 = 1;
@@ -101,6 +141,7 @@ impl StreamDemand {
             keeps: AtomicU8::new(UNKNOWN),
             word: AtomicU32::new(0),
             acked: AtomicU32::new(0),
+            left_out: Mutex::default(),
             keep_notify: Notify::new(),
             state: Mutex::new(State { server, bytes: 0, busy_at: None }),
         });
@@ -108,9 +149,9 @@ impl StreamDemand {
         demand
     }
 
-    /// A fixed count on «По ссылкам» (card p3-dynamic-backlog): the demand is its count for good and the target stays the
-    /// server's number, as with nothing installed; only a dead link's handover moves the word ([`links`]), so the
-    /// numbers let go of are dropped on a server that says `keep-v1`.
+    /// A fixed count (card p3-dynamic-backlog, on «По ссылкам»; card p3-relay-later, any): the demand is its count for good and
+    /// the target stays the server's number, as with nothing installed; only a dead link's handover ([`links`]) and a silent
+    /// relay ([`leave_out`]) move the word, so the streams let go of are dropped on a server that says `keep-v1`.
     pub fn fixed(top: usize, target: Arc<AtomicUsize>, notify: Arc<Notify>) -> Arc<Self> {
         Arc::new(Self {
             dynamic: false,
@@ -124,6 +165,7 @@ impl StreamDemand {
             keeps: AtomicU8::new(UNKNOWN),
             word: AtomicU32::new(0),
             acked: AtomicU32::new(0),
+            left_out: Mutex::default(),
             keep_notify: Notify::new(),
             state: Mutex::new(State { server: top, bytes: 0, busy_at: None }),
         })
@@ -206,10 +248,94 @@ impl StreamDemand {
         self.keep_notify.notify_waiters();
     }
 
-    /// The streams the run keeps now: ids 1..=demand, none above the numbers it can hold. Bit *i* is worker id *i*.
+    /// The streams the run keeps now: ids 1..=demand, none above the numbers it can hold, none left out with a silent relay.
+    /// Bit *i* is worker id *i*.
     fn kept_mask(&self) -> u128 {
-        let top = self.demand().min(self.cap()).min(127) as u32;
-        (u128::MAX >> (127 - top)) & !1
+        let held = self.held();
+        let left_out = self.left_out();
+        held & !(left_out.out & !left_out.returning)
+    }
+
+    /// The streams the run is to hold: ids 1..=demand, none above the numbers it can.
+    fn held(&self) -> u128 {
+        up_to(self.demand().min(self.cap()))
+    }
+
+    fn left_out(&self) -> std::sync::MutexGuard<'_, LeftOut> {
+        self.left_out.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Card p3-relay-later: these streams' relay went silent: the server is told to drop them.
+    fn leave_out(&self, ids: &[usize]) {
+        self.left_out().out |= ids.iter().fold(0, |mask, id| mask | bit(*id));
+        self.mark();
+    }
+
+    /// Card p3-relay-later: a wait is over, and these streams are up: the server still holds the old sessions of the others the
+    /// run keeps, and what it sends into one whose relay went silent is lost.
+    fn leave_out_all_but(&self, up: &[usize]) {
+        let missing = self.held() & !up.iter().fold(0, |mask, id| mask | bit(*id));
+        if missing != 0 {
+            self.left_out().out |= missing;
+            self.mark();
+        }
+    }
+
+    fn returning(self: &Arc<Self>, id: usize) -> Returning {
+        self.left_out().returning |= bit(id);
+        Returning { demand: Some(self.clone()), id }
+    }
+
+    /// Stream `id` has its session, or its try ended without. Of one left out, the second is said: the server may hold what it
+    /// asked for on a way that is silent. The first is said [`SAID_AGAIN`] later: a word from before it, late on a slow path, may
+    /// have dropped it. Said at once it would do that to the next one coming back. One coming back just as it is said may still be
+    /// dropped: the word after its own return puts the server's list right, and the server asks for it.
+    fn returned(&self, id: usize, there: bool) {
+        let say = {
+            let mut left_out = self.left_out();
+            left_out.returning &= !bit(id);
+            let was_out = left_out.out & bit(id) != 0;
+            if there && was_out {
+                left_out.out &= !bit(id);
+                left_out.say_at = Some(Instant::now() + SAID_AGAIN);
+            }
+            was_out && !there
+        };
+        if say {
+            self.mark();
+        }
+    }
+
+    /// Once a second: whether the streams kept are due to be said again.
+    fn say_again(&self) {
+        let due = {
+            let mut left_out = self.left_out();
+            let due = left_out.say_at.is_some_and(|at| Instant::now() >= at);
+            if due {
+                left_out.say_at = None;
+            }
+            due
+        };
+        if due {
+            self.mark();
+        }
+    }
+
+    /// Card p3-relay-later: a run at rest that hears nothing grows once, as at a load, so its other logins' streams try too;
+    /// with no load it is back at rest after the hold.
+    fn grow(&self) {
+        if !self.dynamic || self.holds_top() {
+            return;
+        }
+        let mut state = self.lock();
+        state.busy_at = Some(Instant::now());
+        if self.demand.swap(self.top, Ordering::AcqRel) != self.top {
+            self.write(&state, true);
+        }
+    }
+
+    pub fn is_dynamic(&self) -> bool {
+        self.dynamic
     }
 
     /// The `gen` stream `id` sends now: while the server has not answered the last word and `id` is a stream the run
@@ -287,6 +413,10 @@ impl StreamDemand {
         if demand < self.demand() && !self.server_keeps() {
             return;
         }
+        // nor while a stream it would rest on is left out with its silent relay
+        if demand < self.demand() && self.left_out().out & up_to(demand) != 0 {
+            return;
+        }
         if self.demand.swap(demand, Ordering::AcqRel) == demand {
             return;
         }
@@ -313,6 +443,16 @@ impl StreamDemand {
             self.notify.notify_waiters();
         }
     }
+}
+
+/// A stream's bit; none past the mask.
+fn bit(id: usize) -> u128 {
+    if id < 128 { 1 << id } else { 0 }
+}
+
+/// The mask of stream numbers 1..=`top`.
+fn up_to(top: usize) -> u128 {
+    (u128::MAX >> (127 - top.min(127) as u32)) & !1
 }
 
 /// Makes `demand` the run's: its target is written here from now on. Once a process.
@@ -395,6 +535,42 @@ pub fn registered(id: usize) {
     }
 }
 
+/// Card p3-relay-later (server_watch.rs): these streams' relay went silent while another hears the server.
+pub fn leave_out(ids: &[usize]) {
+    if let Some(demand) = ACTIVE.get() {
+        demand.leave_out(ids);
+    }
+}
+
+/// The watcher's tick ([`StreamDemand::say_again`]).
+pub fn say_again() {
+    if let Some(demand) = ACTIVE.get() {
+        demand.say_again();
+    }
+}
+
+/// A wait is over, and these streams are up ([`StreamDemand::leave_out_all_but`]).
+pub fn leave_out_all_but(up: &[usize]) {
+    if let Some(demand) = ACTIVE.get() {
+        demand.leave_out_all_but(up);
+    }
+}
+
+/// Stream `id` is about to ask for its session (session.rs), to be held until it has it or fails: no word drops it meanwhile.
+pub fn returning(id: usize) -> Returning {
+    match ACTIVE.get() {
+        Some(demand) => demand.returning(id),
+        None => Returning { demand: None, id },
+    }
+}
+
+/// A run that waits for its server and had a session: a «Динамически» one at rest grows once.
+pub fn grow() {
+    if let Some(demand) = ACTIVE.get() {
+        demand.grow();
+    }
+}
+
 /// «По ссылкам» (worker.rs `run_groups`): the stream numbers the run can hold after a dead link's group moved (K10).
 pub fn links(cap: usize) {
     if let Some(demand) = ACTIVE.get() {
@@ -468,6 +644,122 @@ mod tests {
         set_target_in(None, 10, &target, None);
         assert_eq!(at(&target), 10);
         assert_eq!(kept_in(None, 20), 20);
+    }
+
+    /// Card p3-relay-later: the streams of a silent relay are not kept until each is back; the word moves at once; a grow and a
+    /// shrink in between leave them out; a run does not come to rest on them.
+    #[test]
+    fn a_silent_relays_streams_are_left_out_until_each_is_back() {
+        let (demand, _) = keeping(20);
+        demand.tick(BUSY_BYTES);
+        let word = demand.word.load(Ordering::Acquire);
+        demand.leave_out(&(1..=10).collect::<Vec<_>>());
+        assert_eq!(demand.word.load(Ordering::Acquire), word + 1);
+        assert_eq!(demand.kept_mask(), 0x1F_F800, "11 to 20");
+        assert!(demand.keep_due(1).is_none() && demand.keep_due(11).is_some(), "said by a stream that is left out");
+        crate::clock::tests::sleep(HOLD);
+        demand.tick(BUSY_BYTES);
+        assert_eq!(demand.demand(), 20, "at rest on the silent relay's streams");
+        demand.returning(1).there();
+        demand.returning(2).there();
+        demand.tick(BUSY_BYTES);
+        assert_eq!(demand.demand(), 20, "stream 3 is still out");
+        demand.returning(3).there();
+        demand.tick(BUSY_BYTES);
+        assert_eq!((demand.demand(), demand.kept_mask()), (3, 0b1110));
+        demand.tick(2 * BUSY_BYTES);
+        assert_eq!(demand.kept_mask(), 0x1F_F80E, "a grow took 4 to 10 back");
+    }
+
+    /// The same under a fixed count.
+    #[test]
+    fn a_fixed_count_leaves_a_silent_relays_streams_out() {
+        let demand = StreamDemand::fixed(20, Arc::new(AtomicUsize::new(20)), Arc::new(Notify::new()));
+        demand.leave_out(&[20]);
+        assert_eq!(demand.keep_due(1), None, "a server that knows no KEEP was told");
+        demand.server_says_it_keeps(true);
+        assert_eq!((demand.keep_due(1), demand.kept_mask()), (Some(1), 0xF_FFFE));
+        demand.returning(20).there();
+        assert_eq!(demand.kept_mask(), 0x1F_FFFE);
+    }
+
+    /// A stream asking for its session is kept meanwhile, whoever leaves it out and when; it stays left out until it has the
+    /// session, and one that gets none is not kept again. That is said at once, a return 5 s after the last; of one never left out, nothing.
+    #[test]
+    fn a_stream_asking_for_its_session_is_kept_meanwhile() {
+        let (demand, _) = keeping(4);
+        demand.tick(BUSY_BYTES);
+        let said = |kept: u128, moved: u32, what: &str| {
+            assert_eq!((demand.kept_mask(), demand.word.swap(0, Ordering::AcqRel)), (kept, moved), "{what}");
+        };
+        demand.word.store(0, Ordering::Release);
+        demand.returning(3).there();
+        drop(demand.returning(3));
+        said(0b11110, 0, "3 was never left out");
+        for wait in [false, true] {
+            let back = demand.returning(2);
+            if wait {
+                demand.leave_out_all_but(&[3, 4]);
+            } else {
+                demand.leave_out(&[1, 2]);
+            }
+            said(0b11100, 1, "2 is asking");
+            drop(back);
+            said(0b11000, 1, "2 got none");
+            let back = demand.returning(2);
+            said(0b11100, 0, "2 asks again");
+            back.there();
+            said(0b11100, 0, "2 is there");
+            demand.returning(1).there();
+            said(0b11110, 0, "1 is there");
+        }
+        demand.leave_out_all_but(&[1, 2, 3, 4]);
+        said(0b11110, 0, "all are up");
+        // the returns, 5 s after the last one, once, whoever is still out
+        demand.leave_out(&[1, 2, 4]);
+        demand.returning(1).there();
+        crate::clock::tests::sleep(SAID_AGAIN / 2);
+        demand.returning(2).there();
+        said(0b01110, 1, "1 and 2 are there, 4 is out");
+        crate::clock::tests::sleep(SAID_AGAIN / 2);
+        demand.say_again();
+        said(0b01110, 0, "not 5 s since 2's return");
+        crate::clock::tests::sleep(SAID_AGAIN / 2);
+        demand.say_again();
+        demand.say_again();
+        said(0b01110, 1, "said again");
+    }
+
+    /// A stream of a silent relay that only asks for its session does not let the run go to rest on it.
+    #[test]
+    fn a_stream_asking_for_its_session_does_not_bring_the_rest() {
+        let (demand, _) = keeping(20);
+        demand.tick(BUSY_BYTES);
+        demand.leave_out(&[1, 2, 3]);
+        let back = [1, 2, 3].map(|id| demand.returning(id));
+        crate::clock::tests::sleep(HOLD);
+        demand.tick(BUSY_BYTES);
+        assert_eq!(demand.demand(), 20);
+        back.map(Returning::there);
+        demand.tick(BUSY_BYTES);
+        assert_eq!(demand.demand(), 3);
+    }
+
+    /// A run at rest whose server is silent grows for one hold; a fixed count and one that holds its top do nothing.
+    #[test]
+    fn a_run_at_rest_grows_once_for_its_silent_server() {
+        let (demand, target) = keeping(20);
+        demand.grow();
+        assert_eq!((at(&target), demand.is_busy()), (20, true));
+        crate::clock::tests::sleep(HOLD - Duration::from_secs(1));
+        demand.tick(0);
+        assert_eq!(at(&target), 20);
+        crate::clock::tests::sleep(Duration::from_secs(1));
+        demand.tick(0);
+        assert_eq!(at(&target), 3);
+        let fixed = StreamDemand::fixed(10, Arc::new(AtomicUsize::new(10)), Arc::new(Notify::new()));
+        fixed.grow();
+        assert!(fixed.lock().busy_at.is_none());
     }
 
     #[test]

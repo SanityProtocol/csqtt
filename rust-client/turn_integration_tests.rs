@@ -2858,6 +2858,7 @@ async fn windows_client_reaches_wsl_server_through_a_real_turn_channel_and_dispa
             cancel: cancel.clone(),
             shutdown: Arc::new(ShutdownCoordinator::new()),
             ready_tx: Some(ready_tx),
+            answered: Default::default(),
             allocation_started: None,
             allocation_ready: None,
             scale_notify: None,
@@ -3044,6 +3045,7 @@ async fn windows_client_reaches_wsl_server_over_dtls_srtp() {
             cancel: cancel.clone(),
             shutdown: Arc::new(ShutdownCoordinator::new()),
             ready_tx: Some(ready_tx),
+            answered: Default::default(),
             allocation_started: None,
             allocation_ready: None,
             scale_notify: None,
@@ -3224,6 +3226,7 @@ async fn e2e_session(
             cancel: cancel.clone(),
             shutdown: Arc::new(ShutdownCoordinator::new()),
             ready_tx: None,
+            answered: Default::default(),
             allocation_started: None,
             allocation_ready: None,
             scale_notify: None,
@@ -3435,6 +3438,7 @@ async fn getconf_timeout_recovers_without_terminating_the_tunnel() {
             cancel: cancel.clone(),
             shutdown: Arc::new(ShutdownCoordinator::new()),
             ready_tx: None,
+            answered: Default::default(),
             allocation_started: None,
             allocation_ready: None,
             scale_notify: None,
@@ -3514,6 +3518,7 @@ async fn getconf_timeout_recovers_without_terminating_the_tunnel() {
             cancel: cancel.clone(),
             shutdown: Arc::new(ShutdownCoordinator::new()),
             ready_tx: Some(ready_tx),
+            answered: Default::default(),
             allocation_started: None,
             allocation_ready: None,
             scale_notify: None,
@@ -3633,6 +3638,7 @@ async fn running_client_receives_hot_dns_configuration_without_reconnect() {
             cancel: cancel.clone(),
             shutdown: Arc::new(ShutdownCoordinator::new()),
             ready_tx: Some(ready_tx),
+            answered: Default::default(),
             allocation_started: None,
             allocation_ready: None,
             scale_notify: None,
@@ -3830,6 +3836,7 @@ async fn owner_hashes_arrive_after_tunconf() {
             cancel: cancel.clone(),
             shutdown: Arc::new(ShutdownCoordinator::new()),
             ready_tx: Some(ready_tx),
+            answered: Default::default(),
             allocation_started: None,
             allocation_ready: None,
             scale_notify: None,
@@ -3986,6 +3993,7 @@ async fn nine_windows_workers_register_with_a_wsl_server_without_missing_or_dupl
                 cancel: cancel.clone(),
                 shutdown: shutdown.clone(),
                 ready_tx: Some(ready_tx),
+                answered: Default::default(),
                 allocation_started: None,
                 allocation_ready: None,
                 scale_notify: None,
@@ -4448,6 +4456,7 @@ async fn linux_workers_hold_per_stream_rate_through_server_dataplane() {
                 cancel: cancel.clone(),
                 shutdown: shutdown.clone(),
                 ready_tx: Some(ready_tx),
+                answered: Default::default(),
                 allocation_started: None,
                 allocation_ready: None,
                 scale_notify: None,
@@ -4726,6 +4735,7 @@ async fn assert_session_refused(
             cancel: cancel.clone(),
             shutdown: Arc::new(ShutdownCoordinator::new()),
             ready_tx: Some(ready_tx),
+            answered: Default::default(),
             allocation_started: None,
             allocation_ready: None,
             scale_notify: None,
@@ -4896,6 +4906,7 @@ async fn streams_partial_death_keeps_tunnel_and_dataplane_alive() {
                 cancel: cancel.clone(),
                 shutdown: shutdown.clone(),
                 ready_tx: Some(ready_tx),
+                answered: Default::default(),
                 allocation_started: None,
                 allocation_ready: None,
                 scale_notify: None,
@@ -5128,6 +5139,7 @@ async fn test_artificial_turn_36_streams_coturn_limits_and_jitter() {
             write_state: Arc::new(ObfsState::new()),
             counters: None,
             heard: Default::default(),
+            relay: Default::default(),
         };
         dispatcher.register(channels);
     }
@@ -5398,6 +5410,7 @@ async fn start_fifty_stream_rig() -> FiftyStreamRig {
             write_state: Arc::new(ObfsState::new()),
             counters: None,
             heard: Default::default(),
+            relay: Default::default(),
         });
     }
 
@@ -5928,6 +5941,7 @@ async fn repair_round_under_load_restores_missing_workers() {
                 cancel: cancel.clone(),
                 shutdown: shutdown.clone(),
                 ready_tx: Some(ready_tx),
+                answered: Default::default(),
                 allocation_started: None,
                 allocation_ready: None,
                 scale_notify: None,
@@ -6208,6 +6222,7 @@ impl E2eDevice {
                 cancel: cancel.clone(),
                 shutdown: Arc::new(ShutdownCoordinator::new()),
                 ready_tx: Some(ready_tx),
+                answered: Default::default(),
                 allocation_started: None,
                 allocation_ready: None,
                 scale_notify: None,
@@ -6746,6 +6761,8 @@ struct GoneRun {
     cancel: CancellationToken,
     relay_stop: CancellationToken,
     session: tokio::task::JoinHandle<anyhow::Result<bool>>,
+    /// said at each session of the allocation
+    answered: Arc<tokio::sync::Notify>,
 }
 
 async fn a_gone_run(peer: SocketAddr, generation: u64, cut_from_start: bool) -> GoneRun {
@@ -6753,6 +6770,7 @@ async fn a_gone_run(peer: SocketAddr, generation: u64, cut_from_start: bool) -> 
 }
 
 async fn a_gone_run_in(peer: SocketAddr, generation: u64, cut_from_start: bool, srtp_mode: SrtpMode) -> GoneRun {
+    let answered = Arc::new(tokio::sync::Notify::new());
     let relay = Arc::new(UdpSocket::bind("0.0.0.0:0").await.unwrap());
     let endpoint = format!("turn:127.0.0.1:{}?transport=udp", relay.local_addr().unwrap().port());
     let cut = Arc::new(RelayCut::default());
@@ -6819,6 +6837,7 @@ async fn a_gone_run_in(peer: SocketAddr, generation: u64, cut_from_start: bool, 
             cancel: cancel.clone(),
             shutdown: Arc::new(ShutdownCoordinator::new()),
             ready_tx: None,
+            answered: answered.clone(),
             allocation_started: None,
             allocation_ready: None,
             scale_notify: None,
@@ -6826,7 +6845,7 @@ async fn a_gone_run_in(peer: SocketAddr, generation: u64, cut_from_start: bool, 
             configured_workers: 0,
         },
     ));
-    GoneRun { cut, relay, stats: watched, config_rx, dispatcher, cancel, relay_stop, session }
+    GoneRun { cut, relay, stats: watched, config_rx, dispatcher, cancel, relay_stop, session, answered }
 }
 
 impl GoneRun {
@@ -6867,6 +6886,7 @@ async fn a_server_cut_off_mid_run_is_waited_for_on_the_kept_allocation() {
     // the screen-on silent audio runs and is answered: no wait
     tokio::time::sleep(Duration::from_secs(8)).await;
     assert!(!crate::server_watch::waiting(), "a live server read as gone");
+    tokio::time::timeout(Duration::from_secs(1), run.answered.notified()).await.expect("the first session was not said");
     run.cut.data.store(true, Ordering::Release);
     let noticed = run
         .until(Duration::from_secs(16), "the run waits for its server", crate::server_watch::waiting)
@@ -6881,6 +6901,8 @@ async fn a_server_cut_off_mid_run_is_waited_for_on_the_kept_allocation() {
     run.until(Duration::from_secs(15), "back after the next try", || !crate::server_watch::waiting()).await;
     assert!(run.tunconf_within(Duration::from_secs(5)).await.starts_with("TUNCONF:"), "the try asks for the configuration");
     run.until(Duration::from_secs(5), "the stream registers again", || run.dispatcher.active_count() == 1).await;
+    // card p3-relay-later: the logins are proven again by the kept allocation's next session
+    tokio::time::timeout(Duration::from_secs(1), run.answered.notified()).await.expect("the session after the wait was not said");
     assert_eq!(run.cut.allocates.load(Ordering::Acquire), 1, "back on the same allocation");
     run.end().await;
 }

@@ -521,6 +521,8 @@ pub struct WorkerChannels {
     pub counters: Option<Arc<crate::diag::WorkerCounters>>,
     /// Card p3-server-gone: the authenticated packets the stream's reader took (its one writer), for the server watcher
     pub heard: Arc<std::sync::atomic::AtomicU64>,
+    /// Card p3-relay-later: the relay the stream goes through, for the same
+    pub relay: Arc<crate::server_watch::RelayName>,
 }
 
 #[derive(Clone, Debug, Default)]

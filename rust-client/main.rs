@@ -790,8 +790,9 @@ async fn run(arguments: Arguments) -> Result<i32> {
             "[ПОТОКИ] Динамически: в простое {}, при загрузке до {configured_workers}",
             params_workers.load(Ordering::Acquire)
         );
-    } else if account_entry {
-        // card p3-dynamic-backlog: a fixed count on «По ссылкам» says the numbers a dead link's handover lets go of
+    } else {
+        // a fixed count says the numbers it lets go of: with a dead link's handover on «По ссылкам» (card p3-dynamic-backlog),
+        // with a relay that went silent (card p3-relay-later)
         stream_demand::install(stream_demand::StreamDemand::fixed(
             configured_workers,
             params_workers.clone(),
@@ -891,8 +892,8 @@ async fn run(arguments: Arguments) -> Result<i32> {
     });
     // «Динамически» starts quiet: the creator waits for the groups that start, a later group joins the call a bot holds
     let required_ready_bots = required_js_ready_bots(match stream_demand::active() {
-        Some(_) => context.params.workers.load(Ordering::Acquire).div_ceil(group_size),
-        None => groups,
+        Some(demand) if demand.is_dynamic() => context.params.workers.load(Ordering::Acquire).div_ceil(group_size),
+        _ => groups,
     });
     if js_auth_mode && js_calls.is_some() {
         crate::log_error!("[VK JS] Создатель удерживает звонок");

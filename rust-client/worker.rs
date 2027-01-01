@@ -34,6 +34,8 @@ pub const GROUPS_PER_CREDENTIAL: usize = 1;
 pub const WORKERS_PER_CREDENTIAL: usize = WORKERS_PER_GROUP * GROUPS_PER_CREDENTIAL;
 /// Card p3-one-group: a lone stream's lost packets are no bad relay; a group of 10 has these at once.
 const SILENT_HANDSHAKES: usize = 2;
+/// Card p3-relay-later: the mark of logins that worked until their relay went silent, where the number of the run's losses stands.
+const UNPROVEN: u32 = u32::MAX;
 const _: () = assert!(WORKERS_PER_CREDENTIAL == 10);
 /// The mean gap between two streams' starts; each gap is drawn from half of it to one and a half, so the streams do not
 /// open on a 100.0-ms beat no client has, and the relays see the same rate on the whole.
@@ -708,8 +710,9 @@ struct CachedCredentials {
     generation: u64,
     /// card p3-silent-start: the change that brought them (0: none did)
     login: u32,
-    /// card p3-one-group: whether any stream had a session through them, and the handshakes nobody answered until then
-    answered: bool,
+    /// card p3-one-group: whether any stream had a session through them (card p3-relay-later: how often
+    /// the run had lost its server by then), and the handshakes nobody answered until then
+    answered: Option<u32>,
     silent: usize,
     allocation_attempts: usize,
     allocation_mismatches: usize,
@@ -788,7 +791,7 @@ impl CredentialCache {
             value: credentials,
             generation: self.next_generation,
             login: 0,
-            answered: false,
+            answered: None,
             silent: 0,
             allocation_attempts: 0,
             allocation_mismatches: 0,
@@ -815,9 +818,24 @@ impl CredentialCache {
         }
     }
 
-    /// Card p3-one-group: the lease's logins, while they are the group's still and never gave a stream a session.
+    /// Card p3-one-group: the lease's logins, while they are the group's still and never gave a stream a session — or gave one
+    /// before the run last lost its server (card p3-relay-later): this relay may be what it lost.
     fn never_answered(&mut self, lease: &CredentialLease) -> Option<&mut CachedCredentials> {
-        self.current.as_mut().filter(|cached| cached.generation == lease.generation && !cached.answered)
+        let losses = crate::server_watch::losses();
+        self.current.as_mut().filter(|cached| cached.generation == lease.generation && cached.answered != Some(losses))
+    }
+
+    /// Card p3-relay-later: the lease's relay went silent: its logins count as never answered until they are again.
+    fn relay_went_silent(&mut self, lease: &CredentialLease) {
+        if let Some(cached) = self.current.as_mut().filter(|cached| cached.generation == lease.generation) {
+            cached.answered = Some(UNPROVEN);
+            cached.silent = 0;
+        }
+    }
+
+    /// Whether the lease's logins worked and are unproven since: their relay may be silent to the phone too.
+    fn worked_before(&mut self, lease: &CredentialLease) -> bool {
+        self.never_answered(lease).is_some_and(|cached| cached.answered.is_some())
     }
 
     fn release(&mut self, lease: &CredentialLease) {
@@ -1049,7 +1067,8 @@ impl GroupCredentials {
     /// from the first gap.
     async fn answered(&self, lease: &CredentialLease) {
         if let Some(cached) = self.state.lock().await.never_answered(lease) {
-            cached.answered = true;
+            cached.answered = Some(crate::server_watch::losses());
+            cached.silent = 0;
             *self.replacing.lock().unwrap_or_else(|error| error.into_inner()) = Replacing::default();
         }
     }
@@ -1280,6 +1299,7 @@ async fn worker_loop(
             configured_workers: context.params.configured_workers,
         };
         let (ready_tx, mut ready_rx) = oneshot::channel();
+        let answered = Arc::new(Notify::new());
         let (allocation_started_tx, mut allocation_started_rx) = oneshot::channel();
         let (allocation_tx, mut allocation_rx) = oneshot::channel();
         let session_cancel = worker_cancel.child_token();
@@ -1300,6 +1320,7 @@ async fn worker_loop(
                 cancel: session_cancel.clone(),
                 shutdown: context.shutdown.clone(),
                 ready_tx: Some(ready_tx),
+                answered: answered.clone(),
                 allocation_started: Some(allocation_started_tx),
                 allocation_ready: Some(allocation_tx),
                 scale_notify: Some(context.scale_notify.clone()),
@@ -1323,12 +1344,12 @@ async fn worker_loop(
                     ready_observed = true;
                     if ready.is_ok() {
                         was_ready = true;
-                        group_creds.answered(&credential_lease).await;
                         if let Some(sender) = &context.ready_credential_tx {
                             let _ = sender.send(group_creds.credential_id);
                         }
                     }
                 }
+                _ = answered.notified() => group_creds.answered(&credential_lease).await,
                 _started = &mut allocation_started_rx, if !allocation_started_observed => {
                     allocation_started_observed = true;
                 }
@@ -1377,6 +1398,9 @@ async fn worker_loop(
         // which is no failure of its own and no fault of the TURN host's
         if result.as_ref().err().is_some_and(crate::server_watch::is_renewal) {
             attempt = 0;
+            if result.as_ref().err().is_some_and(crate::server_watch::left_a_silent_relay) {
+                group_creds.state.lock().await.relay_went_silent(&credential_lease);
+            }
             if let Some(number) = result.as_ref().err().and_then(crate::server_watch::wants_logins) {
                 tokio::select! {
                     _ = worker_cancel.cancelled() => return,
@@ -1390,8 +1414,13 @@ async fn worker_loop(
             }
             continue;
         }
-        // card p3-one-group: no answer, while the run has its session through another stream
-        if result.as_ref().err().is_some_and(|error| error.downcast_ref::<crate::session::ServerSilent>().is_some()) {
+        // card p3-one-group: no answer, while the run has its session through another stream; card p3-relay-later: nor one of
+        // the relay itself, where these logins worked before
+        let relay_silent = !was_ready
+            && result.as_ref().err().is_some_and(|error| is_transport_timeout(&error.to_string().to_ascii_lowercase()))
+            && !context.dispatcher.streams().is_empty()
+            && group_creds.state.lock().await.worked_before(&credential_lease);
+        if relay_silent || result.as_ref().err().is_some_and(|error| error.downcast_ref::<crate::session::ServerSilent>().is_some()) {
             tokio::select! {
                 _ = worker_cancel.cancelled() => return,
                 _ = group_creds.replace_silent(&credential_lease) => {}
@@ -3157,6 +3186,51 @@ mod tests {
         }
         assert_eq!((username(&group).await, guests_of(&teams)), (answered, 3));
         crate::server_watch::reset();
+    }
+
+    /// Card p3-relay-later: logins that worked are replaced after all once their relay went silent and two handshakes stay
+    /// unanswered; a stream answered first — through the login's other relay — keeps them.
+    #[tokio::test(start_paused = true)]
+    async fn a_group_whose_relay_went_silent_takes_other_logins_unless_it_is_answered() {
+        let (teams, _events, _cancel, _context, group, lease) = a_silent_group().await;
+        crate::server_watch::heard(tokio::time::Instant::now(), "");
+        group.answered(&lease).await;
+        group.state.lock().await.relay_went_silent(&lease);
+        group.replace_silent(&lease).await;
+        group.answered(&lease).await;
+        for _ in 0..5 {
+            group.replace_silent(&lease).await;
+        }
+        assert_eq!(guests_of(&teams), 1, "answered logins were replaced");
+        group.state.lock().await.relay_went_silent(&lease);
+        group.replace_silent(&lease).await;
+        assert_eq!(guests_of(&teams), 1, "asked at the first unanswered handshake");
+        group.replace_silent(&lease).await;
+        assert_eq!(guests_of(&teams), 2);
+        crate::server_watch::reset();
+    }
+
+    /// Card p3-relay-later: the run lost its server and is back through another group: logins answered before that are replaced
+    /// when they stay silent. After the server's own notice they are not.
+    #[tokio::test(start_paused = true)]
+    async fn logins_answered_before_the_run_lost_its_server_are_unproven() {
+        use crate::server_watch::{Cause, gone, heard};
+        for (cause, asked) in [(Cause::Notice, 0), (Cause::Silent, 1)] {
+            let (teams, _events, _cancel, _context, group, lease) = a_silent_group().await;
+            assert!(!group.state.lock().await.worked_before(&lease), "logins that never worked");
+            heard(tokio::time::Instant::now(), "");
+            group.answered(&lease).await;
+            assert!(!group.state.lock().await.worked_before(&lease), "proven logins");
+            gone(cause, "");
+            tokio::time::advance(Duration::from_secs(5)).await;
+            heard(tokio::time::Instant::now(), "");
+            assert_eq!(group.state.lock().await.worked_before(&lease), asked == 1);
+            for _ in 0..2 {
+                group.replace_silent(&lease).await;
+            }
+            assert_eq!(guests_of(&teams), 1 + asked, "{cause:?}");
+            crate::server_watch::reset();
+        }
     }
 
     /// A handshake that ends while the tunnel is not wanted or the run is paused spends no gap; an answer starts them over.
