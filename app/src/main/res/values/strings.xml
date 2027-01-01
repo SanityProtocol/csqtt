@@ -1359,7 +1359,6 @@
     <string name="server_stop_core">Обновить или починить установленное тоже не выйдет, пока это не исправлено.</string>
     <string name="server_issue_fix">Исправить</string>
     <string name="server_create">Создать новый</string>
-    <string name="server_create_note">Новый сервер встанет рядом на свободных портах, ничего существующего не тронет</string>
     <!-- «Создать новый»'s form (F-CreateNewP3; P3 B4b-2) -->
     <string name="server_create_sub_empty">на этом VPS серверов CSQTT нет</string>
     <string name="server_create_sub_beside">рядом с тем, что уже есть</string>
@@ -1545,6 +1544,8 @@
     <string name="server_panel_local">Панель открыта только на самом сервере — для вашего прокси или SSH-туннеля.</string>
     <string name="server_panel_copy_local">Копировать адрес</string>
     <string name="server_panel_title">Доступ к панели</string>
+    <string name="server_card_panel">Панель</string>
+    <string name="server_panel_unknown">Адрес панели не найден</string>
     <string name="server_panel_reading">Читаем доступ к панели с сервера</string>
     <string name="server_panel_open">Открыть панель</string>
     <string name="server_panel_copied">Ссылка скопирована</string>
@@ -1641,16 +1642,17 @@
     <string name="swg_port_busy">занят на сервере</string>
     <string name="swg_address_bad">IP или домен</string>
     <!-- the list: the panel card (F-ServerNode) -->
-    <string name="swg_card_kind">Панель</string>
-    <string name="swg_card_title">swgPanel %1$s · %2$s</string>
-    <string name="swg_card_master">мастер-нода</string>
-    <string name="swg_card_node">нода</string>
-    <string name="swg_card_host">панель без ноды</string>
-    <string name="swg_card_sub">панель %1$s · %2$s</string>
-    <string name="swg_server_title">CSQTT · %1$s</string>
-    <string name="swg_server_sub">UDP %1$s · %2$s</string>
     <string name="swg_server_stopped">остановлен</string>
     <string name="swg_connect">Подключиться</string>
+    <string name="swg_name">swgPanel</string>
+    <string name="swg_server_plain">CSQTT</string>
+    <string name="swg_detail_role">Роль</string>
+    <string name="swg_detail_version">Версия</string>
+    <string name="swg_detail_install">Установка</string>
+    <string name="swg_detail_address">Адрес панели</string>
+    <string name="swg_detail_state">Состояние</string>
+    <string name="swg_detail_iface">Интерфейс</string>
+    <string name="swg_detail_port">Порт</string>
     <string name="swg_in_panel">В панели</string>
     <string name="swg_add_server">Добавить сервер CSQTT в панель</string>
     <string name="swg_add_server_more">Ещё один CSQTT в панель</string>

@@ -141,9 +141,7 @@ class SwgPanelsTest {
         // a port the box does not show (a stopped server) is never a moved one
         assertEquals(ConnectSlot.Connect, SwgRows.slot(mine, null, null))
         // the line: a standalone card's words
-        assertEquals("Профиля на телефоне нет: «Подключиться» создаст его и включит VPN", SwgRows.note(emptyList(), 56002))
-        assertEquals("Профиль на телефоне: «Albania 2»", SwgRows.note(listOf(p1), 56002))
-        assertEquals("Профили на телефоне: «Albania 2», «Albania 3»", SwgRows.note(mine, 56002))
+        assertEquals("what the phone holds is no line of its own", listOf(null, null, null), listOf(emptyList(), listOf(p1), mine).map { SwgRows.note(it, 56002) })
         assertEquals("На сервере UDP 56004, в профиле «Albania 2» — 56002. «Обновить с сервера» прочитает данные из панели", SwgRows.note(mine, 56004))
     }
 

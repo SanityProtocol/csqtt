@@ -41,7 +41,9 @@ import com.csqtt.client.DeployOwner
 import com.csqtt.client.InstanceViews
 import com.csqtt.client.PanelAccess
 import com.csqtt.client.PanelRead
+import com.csqtt.client.InstanceView
 import com.csqtt.client.R
+import com.csqtt.client.ServerBox
 import com.csqtt.client.SwgRows
 import com.csqtt.client.TunnelManager
 import com.csqtt.client.VpsAccess
@@ -96,7 +98,7 @@ internal fun rememberVps(arg: String, close: () -> Unit): VpsEntry? {
 private const val LONG_VALUE = 24
 
 @Composable
-private fun DetailRow(label: String, value: String, divided: Boolean) {
+internal fun DetailRow(label: String, value: String, divided: Boolean) {
     if (value.length <= LONG_VALUE) {
         ValueRow(label, value, mono = true, divided = divided)
         return
@@ -504,25 +506,18 @@ internal fun SshKeysSheet(target: String, close: () -> Unit) {
     }
 }
 
-/**
- * «Подробнее» (F-InstanceDetails): what the inspection read of one installation, and how its panel is opened: the link,
- * the login and the password (the operator, 2026-12-01: «Показать доступ») — as a profile of this phone holds them, else,
- * for a server of ours, read over SSH while the sheet is open, with no profile made and nothing kept (item 21 of 2.6.1;
- * the operator, 2026-12-22: «open panel of any server they want without having to connect to it first»). Nothing here
- * changes the server.
- */
+/** The VPS, the list and the card a sheet of one installation ([arg]: «vps|key») was opened over; [close]d where they are gone. */
 @Composable
-internal fun InstanceDetailsSheet(arg: String, close: () -> Unit) {
+private fun rememberInstance(arg: String, close: () -> Unit): Triple<VpsEntry, ServerBox, InstanceView>? {
     val store = LocalStore.current
     val deploy = LocalOwners.current.deploy
-    val messages = LocalOwners.current.messages
     val ready by deploy.ready.collectAsStateWithLifecycle()
     val states by deploy.states.collectAsStateWithLifecycle()
     val entries by store.vpsEntries.collectAsStateWithLifecycle(initialValue = null)
     val profiles by store.serverProfiles.collectAsStateWithLifecycle(initialValue = null)
-    if (!ready) return
-    val list = entries ?: return
-    val phone = profiles ?: return
+    if (!ready) return null
+    val list = entries ?: return null
+    val phone = profiles ?: return null
     val index = arg.substringBefore('|').toIntOrNull()
     val entry = list.firstOrNull { it.index == index }
     // the list it was opened from: a check's, or the one under a run's result
@@ -535,31 +530,57 @@ internal fun InstanceDetailsSheet(arg: String, close: () -> Unit) {
         InstanceViews.of(box, entry.index, entry.host, phone).firstOrNull { it.key == arg.substringAfter('|') }
     }
     // the list it was opened from is gone (a new check, the VPS deleted): so is what it showed
-    if (entry == null || view == null) {
+    if (entry == null || box == null || view == null) {
         LaunchedEffect(Unit) { close() }
-        return
+        return null
     }
+    return Triple(entry, box, view)
+}
+
+/** «Подробнее» (F-InstanceDetails): what the inspection read of one installation. Nothing here changes the server. */
+@Composable
+internal fun InstanceDetailsSheet(arg: String, close: () -> Unit) {
+    val messages = LocalOwners.current.messages
+    val (_, box, view) = rememberInstance(arg, close) ?: return
+    Sheet(onDismiss = close, title = view.title, messages = messages) {
+        ValueBox {
+            instanceDetails(view.entry.installation, box.checkedAt, ::clockText).forEachIndexed { at, (label, value) -> DetailRow(label, value, divided = at > 0) }
+        }
+        EndRow { Btn(stringResource(R.string.action_close), close, modifier = Modifier.widthIn(min = 140.dp)) }
+    }
+}
+
+/**
+ * «Доступ к панели» of a server: the link, the login and the password (the operator, 2026-12-01: «Показать доступ») — as a
+ * profile of this phone holds them, else read over SSH while the sheet is open, with no profile made and nothing kept (item
+ * 21 of 2.6.1; the operator, 2026-12-22: «open panel of any server they want without having to connect to it first»).
+ */
+@Composable
+internal fun PanelAccessSheet(arg: String, close: () -> Unit) {
+    val store = LocalStore.current
+    val deploy = LocalOwners.current.deploy
+    val messages = LocalOwners.current.messages
+    val (entry, _, view) = rememberInstance(arg, close) ?: return
     val holder = view.panelHolder?.index
     val readId = view.panelReadId
     val name = view.label
     val local = view.entry.installation.claims.panelLocal
+    val unknown = stringResource(R.string.server_panel_unknown)
     var attempt by remember { mutableIntStateOf(0) }
-    val panel by produceState<PanelRead?>(null, holder, readId, attempt) {
+    val panel by produceState<PanelRead>(PanelRead.Reading, holder, readId, attempt) {
         val held = holder?.let { store.panelAccess(it) }
-        if (held != null || readId == null) {
-            value = held?.let { PanelRead.Read(it, local) }
-        } else {
-            value = PanelRead.Reading
-            value = deploy.readPanel(entry.index, name, readId)
+        value = when {
+            held != null -> PanelRead.Read(held, local)
+            readId == null -> PanelRead.Failed(unknown)
+            else -> {
+                value = PanelRead.Reading
+                deploy.readPanel(entry.index, name, readId)
+            }
         }
     }
-    Sheet(onDismiss = close, title = view.title, subtitle = view.name, messages = messages) {
-        ValueBox {
-            instanceDetails(view.entry.installation, box?.checkedAt ?: 0L, ::clockText).forEachIndexed { at, (label, value) -> DetailRow(label, value, divided = at > 0) }
-        }
+    Sheet(onDismiss = close, title = stringResource(R.string.server_panel_title), subtitle = view.title, messages = messages) {
         when (val read = panel) {
-            null -> {}
-            is PanelRead.Read -> ValueBox { PanelAccessRows(read.access, local = read.local) }
+            is PanelRead.Read -> ValueBox { PanelAccessRows(read.access, local = read.local, titled = false) }
             else -> ValueBox { PanelReadRows((read as? PanelRead.Failed)?.reason) { attempt++ } }
         }
         EndRow { Btn(stringResource(R.string.action_close), close, modifier = Modifier.widthIn(min = 140.dp)) }
@@ -570,7 +591,6 @@ internal fun InstanceDetailsSheet(arg: String, close: () -> Unit) {
 @Composable
 private fun PanelReadRows(failure: String?, retry: () -> Unit) {
     Column(Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        Text(stringResource(R.string.server_panel_title), style = Type.cardTitle, color = Csq.colors.text)
         if (failure == null) {
             Row(horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically) {
                 Loader(18.dp, Csq.colors.accentText)
@@ -585,20 +605,21 @@ private fun PanelReadRows(failure: String?, retry: () -> Unit) {
 
 /**
  * How a server's panel is opened, as a profile holds it or its server gave it: the link — whole —, «Открыть» and
- * «Копировать», the login and the password behind «Показать». In «Подробнее», and under a result that wrote the profile.
+ * «Копировать», the login and the password behind «Показать». In «Доступ к панели», and under a result that wrote the profile,
+ * where the block says what it is ([titled]).
  * [local] (card p3-phone-2, D11; the operator, 2026-12-15 point 6): the panel listens on the server alone (`--web-bind
  * 127.0.0.1`, «Панель только для своего прокси»), so no outside link opens it — said, with the address on the server to
  * copy for the user's proxy or SSH tunnel.
  */
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-internal fun PanelAccessRows(access: PanelAccess, local: Boolean = false) {
+internal fun PanelAccessRows(access: PanelAccess, local: Boolean = false, titled: Boolean = true) {
     val context = LocalContext.current
     val messages = LocalOwners.current.messages
     // shown until the screen is made again, and no longer: as a password's field does
     var shown by remember { mutableStateOf(false) }
     Column(Modifier.padding(horizontal = 14.dp, vertical = 12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        Text(stringResource(R.string.server_panel_title), style = Type.cardTitle, color = Csq.colors.text)
+        if (titled) Text(stringResource(R.string.server_panel_title), style = Type.cardTitle, color = Csq.colors.text)
         if (local) {
             Text(stringResource(R.string.server_panel_local), style = Type.sub, color = Csq.colors.text)
             val address = access.localUrl()
@@ -606,7 +627,7 @@ internal fun PanelAccessRows(access: PanelAccess, local: Boolean = false) {
             val copied = stringResource(R.string.server_panel_copied)
             // the address carries the panel's secret path: copied as a password is
             Btn(stringResource(R.string.server_panel_copy_local), { if (context.copySensitive("panel", address)) messages.show(copied) }, small = true, icon = Icons.copy)
-        } else {
+        } else if (access.url.isNotEmpty()) {
         // whole: it is the address the user types or checks against the browser's
         Text(access.url, style = Type.mono, color = Csq.colors.accentText)
         // side by side where they fit, one under the other on a narrow screen: a word is never cut
@@ -614,11 +635,7 @@ internal fun PanelAccessRows(access: PanelAccess, local: Boolean = false) {
             val notOpened = stringResource(R.string.link_not_opened)
             Btn(
                 stringResource(R.string.server_panel_open),
-                {
-                    runCatching {
-                        context.startActivity(Intent(Intent.ACTION_VIEW, access.url.toUri()).apply { addCategory(Intent.CATEGORY_BROWSABLE) })
-                    }.onFailure { messages.show(notOpened) }
-                },
+                { if (!context.openInBrowser(access.url)) messages.show(notOpened) },
                 small = true,
             )
             val copied = stringResource(R.string.server_panel_copied)

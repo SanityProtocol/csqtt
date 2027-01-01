@@ -25,28 +25,31 @@ class InstanceActionsTest {
     @Test
     fun `a running server of ours is connected to and restarted, and removed only from its menu`() {
         val view = views(Reports.report(more = Reports.ours("0a1b2c", 1))).single()
-        assertEquals("CSQTT 2.6.0 · сборка SanityProtocol", view.title)
-        assertEquals("systemd · работает · UDP 41111 · панель 41222", view.sub)
+        assertEquals(Triple("CSQTT 2.6.0", "", "bare-metal"), Triple(view.title, view.sub, view.tag))
         assertEquals("sanity-csqtt-0a1b2c.service", view.name)
         assertEquals("работает" to Tone.Ok, view.state)
         assertTrue(view.live)
-        assertNull(view.qualifier)
-        assertEquals(listOf("Подключиться", "Перезапустить"), view.row())
+        assertNull("a server that works says no word", view.word)
+        assertEquals(Tone.Ok, view.dot)
+        assertEquals(listOf("Подключиться"), view.row())
+        assertNull(view.update)
         assertTrue("the recommended one is the primary button", view.actions[0].primary)
-        assertFalse(view.actions[1].primary)
-        assertEquals(listOf("Сертификат панели", "Удалить"), view.menu())
-        assertFalse(view.more[0].danger)
-        assertTrue(view.more.drop(1).all { it.danger } && view.more.none { it.primary })
-        assertNull("what goes with it is asked in its window", view.more[1].sub)
-        assertEquals("Профиля на телефоне нет: «Подключиться» создаст его и включит VPN", view.note)
+        assertEquals(listOf("Перезапустить", "Сертификат панели", "Удалить"), view.menu())
+        assertEquals("what takes away is last", listOf(false, false, true), view.more.map { it.danger })
+        assertTrue(view.more.none { it.primary })
+        assertNull("what goes with it is asked in its window", view.more.last().sub)
+        assertNull(view.note)
+        assertTrue("its panel's address is read from the server", view.opensPanel && view.hasPanel)
     }
 
     @Test
-    fun `an older server of ours offers the update first`() {
+    fun `an older server of ours has its update in a line, in no button's place`() {
         val view = views(Reports.report(more = Reports.ours("0a1b2c", 1, version = "2.5.9"))).single()
-        assertEquals(listOf("Обновить", "Подключиться"), view.row())
-        assertEquals(Action.UPDATE, view.actions[0].action)
+        assertEquals(listOf("Подключиться"), view.row())
         assertTrue(view.actions[0].primary)
+        assertEquals(Triple(Action.UPDATE, "Обновить", "Есть новая версия: 2.6.0"), view.update!!.let { Triple(it.action, it.text, it.sub) })
+        assertFalse("Обновить" in view.menu())
+        assertNull("it works: no word for it", view.word)
         assertTrue("Перезапустить" in view.menu())
     }
 
@@ -55,15 +58,12 @@ class InstanceActionsTest {
         val view = views(Reports.report(more = Reports.ours("0a1b2c", 1, state = "activating"))).single()
         assertEquals("перезапускается" to Tone.Danger, view.state)
         assertFalse(view.live)
-        assertTrue(view.sub, view.sub.startsWith("systemd · 7 перезапусков"))
+        assertEquals("the card says the word", view.state, view.word)
+        assertEquals("перезапускается · 7 перезапусков", InstanceViews.stateLine(view.entry.installation))
+        assertFalse("a panel that does not run is not opened", view.opensPanel)
         assertEquals(listOf("Починить", "Журнал"), view.row())
-        assertEquals("«Починить» ставит тот же выпуск заново, база клиентов остаётся", view.note)
-        // ours on an older build: the repair puts on the build the app carries (Proposer's REPAIR of ours), and says what that
-        // build turns on, as a stock server's move does (card p3-swg-connect; p3-prepublish's finding)
-        val older = views(Reports.report(more = Reports.ours("0a1b2c", 1, state = "activating", version = "2.5.9"))).single()
-        assertEquals(listOf("Починить", "Журнал"), older.row())
-        assertEquals("«Починить» поставит сборку 2.6.0 вместо 2.5.9, база клиентов остаётся; старые приложения перестанут подключаться, " +
-            "пока в панели сервера включена «Защита от сканеров»", older.note)
+        // what the repair does is its question's to say, not the card's
+        assertNull(view.note)
     }
 
     @Test
@@ -73,62 +73,40 @@ class InstanceActionsTest {
         val systemd = Reports.ours("0a1b2c", 1, state = "activating").map { it.replace("sub=dead", "sub=auto-restart").replace("restarts=7", "restarts=0") }
         val view = views(Reports.report(more = systemd)).single()
         assertEquals("перезапускается" to Tone.Danger, view.state)
-        assertEquals("systemd · UDP 41111 · панель 41222", view.sub)
-        // a count there is said as before
+        assertEquals("перезапускается", InstanceViews.stateLine(view.entry.installation).substringBefore(" · "))
+        assertFalse(InstanceViews.stateLine(view.entry.installation), "0 перезап" in InstanceViews.stateLine(view.entry.installation))
+        // a count there is said, in «Подробнее»
         val counted = views(Reports.report(more = systemd.map { it.replace("restarts=0", "restarts=1") })).single()
-        assertTrue(counted.sub, counted.sub.startsWith("systemd · 1 перезапуск · "))
+        assertEquals("перезапускается · 1 перезапуск", instanceDetails(counted.entry.installation).toMap()["Состояние"])
     }
 
     @Test
     fun `a 2_5_3 user's own server is found with «Обновить», and no warning about 2_1 clients`() {
         val view = views(Reports.fixture("v253main-systemd-noble")).single()
-        assertEquals("CSQTT 2.5.3 · сборка SanityProtocol", view.title)
+        assertEquals("CSQTT 2.5.3" to "сборка SanityProtocol", view.title to view.sub)
         assertEquals("csqtt.service", view.name)
         // no «Подключиться» on a stock server (card p3-engine-addresses: deferred): its profile comes with the move
         assertEquals(listOf("Обновить"), view.row())
         assertEquals(listOf("Удалить"), view.menu())
         assertNull(view.qualifier)
-        assertEquals("Переедет на 2.6.0 с клиентами и паролями; старые приложения перестанут подключаться, пока в панели сервера " +
-            "включена «Защита от сканеров»", view.note)
-        assertTrue(view.sub, view.sub.contains("UDP 46000 · панель 46002"))
-    }
-
-    /**
-     * Card p3-prepublish: «клиенты 2.5 подключатся как раньше» was false — the move turns on «Защита от сканеров» and «Только
-     * DTLS» where the installed build did not keep them (its 2.5 store reads both as on), as the confirm says in orange. The
-     * note says so for an update and a repair of someone else's install alike, and «как раньше» only where the build keeps both.
-     */
-    @Test
-    fun `a stock server's move says the old apps stop connecting, unless its build keeps both protections`() {
-        fun stock(base: String, exe: String = "") =
-            views(Reports.report(base, edit = { if (it.startsWith("CSQTT_INV|exe|")) it + exe else it })).single()
-        val cut = "старые приложения перестанут подключаться, пока в панели сервера включена «Защита от сканеров»"
-        assertEquals("Переедет на 2.6.0 с клиентами и паролями; $cut", stock("v253main-systemd-noble").note)
-        assertEquals("card 6's lock alone: «Без WRAP» still turns on", "Переедет на 2.6.0 с клиентами и паролями; $cut",
-            stock("v253main-systemd-noble", "|lock=1|dtls=0").note)
-        assertEquals("Переедет на 2.6.0 с клиентами и паролями; клиенты подключатся как раньше",
-            stock("v253main-systemd-noble", "|lock=1|dtls=1").note)
-        val broken = stock("v253main-systemd-noble+B2")
-        assertEquals(listOf("Починить"), broken.row())
-        assertEquals("«Починить» перенесёт сервер на 2.6.0 с клиентами и паролями; $cut", broken.note)
-        // the words name no product (the operator, 2026-12-15)
-        assertFalse(cut, listOf("iPhone", "csq-socks", "MRTT", "Rawline", "2.5").any { it in cut })
+        assertNull(view.note)
+        assertFalse("another app's panel is not opened from here", view.hasPanel || view.opensPanel)
     }
 
     @Test
-    fun `a 2_1 server is updated to this line, and its card says what that costs`() {
+    fun `a 2_1 server is updated to this line, and its question says what that costs`() {
         val view = views(Reports.fixture("v219-systemd-noble")).single()
-        assertEquals("2.1 — устарел" to Tone.Warn, view.qualifier)
+        assertEquals("устарел" to Tone.Warn, view.word)
         assertEquals(listOf("Обновить до 2.6"), view.row())
-        assertEquals("После обновления клиенты 2.1 перестанут подключаться: им нужна новая ссылка", view.note)
+        assertEquals("Клиенты 2.1 перестанут подключаться", view.entry.offers.first { it.action == Action.UPDATE_FROM_21 }.warning)
     }
 
     @Test
     fun `another protocol's server is named and never acted on`() {
         val view = views(Reports.fixture("mrtt-systemd-noble")).first { it.title.startsWith("MRTT") }
-        assertEquals("a build without a version read is named without one", "MRTT · ttrroyy", view.title)
+        assertEquals("a build without a version read is named without one", "MRTT", view.title)
         assertEquals("другой протокол" to Tone.Warn, view.qualifier)
-        assertTrue(view.actions.isEmpty() && view.more.isEmpty())
+        assertTrue(view.actions.isEmpty() && view.more.isEmpty() && view.update == null)
         assertEquals("Другой протокол (MRTT)", view.note)
     }
 
@@ -140,8 +118,9 @@ class InstanceActionsTest {
         val elsewhere = ServerProfile(2, "Чужой", "198.51.100.9", 41111, null)
         val (first, second) = views(report, listOf(linked, byAddress, elsewhere))
         assertEquals(listOf(linked), first.profiles)
-        // what the phone holds for it, never «подключён»: that word is the VPN's alone (§0 item 26, R1)
-        assertEquals("Профиль на телефоне: «Хельсинки»", first.note)
+        assertNull(first.note)
+        // the two would read the same: their ports tell them apart
+        assertEquals(listOf("порт 41111", "порт 42111"), listOf(first.sub, second.sub))
         assertEquals(listOf(byAddress), second.profiles)
         assertNull(first.qualifier)
     }
@@ -157,10 +136,21 @@ class InstanceActionsTest {
     }
 
     @Test
+    fun `a removed server of ours is brought back from its row, and removed for good from its menu`() {
+        val kept = Reports.report(more = listOf("CSQTT_INV|store|dir=/var/lib/sanityprotocol/csqtt/0a1b2c|files=csqtt.db,env,unit.saved,manifest.json|" +
+            "lock=none|schema=table:client_groups|env_keys=CSQTT_WEB_PASS|public_ip=|domain=|kept_flags=--listen 0.0.0.0:41111 --web-port 41222 " +
+            "--config-dir /var/lib/sanityprotocol/csqtt/0a1b2c --instance sqc-0a1b2c --iface sqc1 --instance-slot 1|kept_release=2.6.0-0a1b2c3d"))
+        val view = views(kept).single()
+        assertEquals("удалён" to "база клиентов осталась", view.word?.first to view.sub)
+        assertEquals(listOf("Восстановить") to listOf("Удалить остатки"), view.row() to view.menu())
+        assertFalse(view.hasPanel)
+    }
+
+    @Test
     fun `nothing is on leftovers, and a profile that dials nothing is on no server`() {
         // what is left of the user's 2.5.3 server still claims its port: the profile that dialled it is not «подключён»
         val left = views(Reports.fixture("v253main-systemd-noble+B13"), listOf(ServerProfile(0, "Мой", host, 46000, vps))).single()
-        assertEquals("остатки" to Tone.Muted, left.state)
+        assertEquals(Triple("удалён" to Tone.Muted, "база клиентов осталась", null), Triple(left.word, left.sub, left.tag))
         assertTrue(left.profiles.isEmpty())
         assertEquals(listOf("Удалить остатки"), left.row())
         assertTrue("its own removal is its card's button, in the colour of what takes away", left.actions.single().danger)
@@ -185,7 +175,7 @@ class InstanceActionsTest {
         // its removal is the engine's second offer, and still not a button of the row: behind ⋮, with its question
         assertEquals(listOf("Запустить"), stopped.row())
         assertTrue("Удалить" in stopped.menu())
-        assertEquals("Профиль на телефоне: «Хельсинки»", stopped.note)
+        assertNull(stopped.note)
     }
 
     @Test
@@ -195,9 +185,8 @@ class InstanceActionsTest {
         val view = views(one, listOf(stale)).single()
         assertEquals("профиль устарел" to Tone.Warn, view.qualifier)
         // one main button on a card (§0 item 26): «Обновить с сервера» in the place of «Подключиться», not beside it
-        assertEquals(listOf("Обновить с сервера", "Перезапустить"), view.row())
+        assertEquals(listOf("Обновить с сервера"), view.row())
         assertTrue(view.actions[0].primary)
-        assertFalse(view.actions[1].primary)
         assertEquals("На сервере UDP 41111, в профиле «Хельсинки» — 55645. «Обновить с сервера» прочитает данные с сервера", view.note)
 
         // two servers without a profile: which of them the profile was for is not known, and nothing is claimed
@@ -220,7 +209,7 @@ class InstanceActionsTest {
      * §0 item 26, change 1 (the operator, 2026-12-09: «If I am connected - why do I see "connect" buttons again?»): a
      * card's «Подключиться» by the phone's state for that server, one at most — none on the phone: the read-back and then
      * the VPN; its profile there: the pick and the start; the VPN on it: the green state; a profile proved out of date:
-     * «Обновить с сервера», whatever the tunnel does; an update offered: «Обновить» first, then the slot.
+     * «Обновить с сервера», whatever the tunnel does; an update offered: a line of its own, the slot as without one.
      */
     @Test
     fun `a card's «Подключиться» follows the phone's state for its server`() {
@@ -237,9 +226,9 @@ class InstanceActionsTest {
         // out of date, by proof: «Обновить с сервера» outranks the rest, the tunnel on the stale profile or not
         val stale = mine.copy(port = 55645)
         assertEquals(ConnectSlot.Refresh, views(one, listOf(stale)).single().connectSlot(runsOn = 6))
-        // an update offered: «Обновить» first, the slot second — the green state in its place while the VPN is on it
+        // an update offered takes no button's place: the slot is the row's, the green state in it while the VPN is on it
         val older = views(Reports.report(more = Reports.ours("0a1b2c", 1, version = "2.5.9")), listOf(mine)).single()
-        assertEquals(listOf(Action.UPDATE, Action.CONNECT), older.actions.map { it.action })
+        assertEquals(Action.UPDATE to listOf(Action.CONNECT), older.update?.action to older.actions.map { it.action })
         assertEquals(ConnectSlot.On, older.connectSlot(runsOn = 6))
         // a server that does not run offers no CONNECT: no slot
         assertNull(views(Reports.report(more = Reports.ours("0a1b2c", 1, state = "inactive")), listOf(mine)).single().connectSlot(runsOn = null))

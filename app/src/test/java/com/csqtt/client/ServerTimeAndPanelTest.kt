@@ -7,14 +7,8 @@ import org.junit.Test
 /** Card p3-phone-2: a server's running time from its check (D9, point 7) and a local-only panel's address (D11, point 6). */
 class ServerTimeAndPanelTest {
     @Test
-    fun `the age is counted on from the check, never frozen at it`() {
+    fun `a server's start is a moment, which never goes stale`() {
         val checkedAt = 1_795_501_700L
-        // read as 30 s at the check, looked at two days later: «2 дня», not «меньше минуты»
-        assertEquals(30L + 2 * 86_400L, ServerTexts.ageNow(30L, checkedAt, checkedAt + 2 * 86_400L))
-        assertEquals("2 дня", ServerTexts.uptime(ServerTexts.ageNow(30L, checkedAt, checkedAt + 2 * 86_400L)!!))
-        assertEquals("a clock behind the check takes nothing off", 30L, ServerTexts.ageNow(30L, checkedAt, checkedAt - 600))
-        assertEquals("no check time: the age as read", 30L, ServerTexts.ageNow(30L, 0L, checkedAt))
-        assertNull(ServerTexts.ageNow(null, checkedAt, checkedAt))
         assertEquals(checkedAt - 30L, ServerTexts.startedAt(30L, checkedAt))
         assertNull(ServerTexts.startedAt(30L, 0L))
     }

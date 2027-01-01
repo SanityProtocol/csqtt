@@ -38,6 +38,7 @@ import com.csqtt.client.ui.settings.WifiAddDialog
 import com.csqtt.client.ui.settings.WifiRulesSheet
 import com.csqtt.client.ui.server.HostKeyDialog
 import com.csqtt.client.ui.server.InstanceDetailsSheet
+import com.csqtt.client.ui.server.PanelAccessSheet
 import com.csqtt.client.ui.server.ServerCertSheet
 import com.csqtt.client.ui.server.JournalSheet
 import com.csqtt.client.ui.server.LoginKeyDialog
@@ -115,6 +116,7 @@ internal object Routes {
     const val SSH_KEYS = "ssh-keys"
     const val HOST_KEY = "host-key"
     const val INSTANCE_DETAILS = "instance-details"
+    const val PANEL_ACCESS = "panel-access"
     const val RUN_CONFIRM = "run-confirm"
     const val CREATE_SECRETS = "create-secrets"
     const val LOGIN_KEY = "login-key"
@@ -247,6 +249,9 @@ internal object Routes {
     /** «Подробнее» of the installation [key] names in the list of VPS [vps]. */
     fun instanceDetails(vps: Int, key: String) = Dest(INSTANCE_DETAILS, Layer.Sheet, "$vps|$key")
 
+    /** «Доступ к панели» of a server: its address, login and password. */
+    fun panelAccess(vps: Int, key: String) = Dest(PANEL_ACCESS, Layer.Sheet, "$vps|$key")
+
     /**
      * The question before a run on VPS [vps] (B4b-1): [kind] is the engine's action by its name, or [CONFIRM_CREATE],
      * or [CONFIRM_FIX]; [target] the installation's key in the list (the problem's code for a fix); [seed] the draw of
@@ -345,6 +350,7 @@ internal object Routes {
         SSH_KEYS to { dest, close -> SshKeysSheet(dest.arg, close) },
         HOST_KEY to { dest, close -> HostKeyDialog(dest.arg, close) },
         INSTANCE_DETAILS to { dest, close -> InstanceDetailsSheet(dest.arg, close) },
+        PANEL_ACCESS to { dest, close -> PanelAccessSheet(dest.arg, close) },
         RUN_CONFIRM to { dest, close -> RunConfirm(dest.arg, close) },
         CREATE_SECRETS to { dest, close -> CreateSecretsSheet(dest.arg, close) },
         LOGIN_KEY to { dest, close -> LoginKeyDialog(dest.arg, close) },

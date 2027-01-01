@@ -26,17 +26,16 @@ class ServerTitleTest {
     @Test
     fun `a named server's card is called by its name and its service is in the questions`() {
         val (plainBox, plain) = view("")
-        assertEquals("CSQTT 2.6.0 · сборка SanityProtocol", plain.title)
-        assertTrue(plain.sub, plain.sub.startsWith("systemd · работает") && plain.sub.endsWith("UDP 41111 · панель 41222"))
+        assertEquals(Triple("CSQTT 2.6.0", "", "bare-metal"), Triple(plain.title, plain.sub, plain.tag))
         val (box, named) = view(odd)
         assertEquals(odd, named.title)
-        assertEquals("CSQTT 2.6.0 · " + plain.sub, named.sub)
+        assertEquals("CSQTT 2.6.0" to "bare-metal", named.sub to named.tag)
         assertEquals(plain.key to plain.name, named.key to named.name)
         assertTrue(plain.renames && named.renames)
 
         fun ask(on: ServerBox, view: InstanceView, action: Action) = Confirmations.of(on, view, action, 0, host)!!.let { it.title to it.subtitle }
-        assertEquals("Удалить $unit?" to null, ask(plainBox, plain, Action.REMOVE))
-        assertEquals("Удалить «$odd»?" to unit, ask(box, named, Action.REMOVE))
+        assertEquals("as its card reads", "Удалить CSQTT 2.6.0?" to null, ask(plainBox, plain, Action.REMOVE))
+        assertEquals("Удалить «$odd»?" to "CSQTT 2.6.0", ask(box, named, Action.REMOVE))
         assertEquals("Перезапустить $unit" to null, ask(plainBox, plain, Action.RESTART))
         assertEquals("Перезапустить «$odd»" to unit, ask(box, named, Action.RESTART))
         val restart = Confirmations.of(box, named, Action.RESTART, 0, host)!!

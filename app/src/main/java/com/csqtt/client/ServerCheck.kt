@@ -259,14 +259,6 @@ internal object ServerTexts {
         }
     }
 
-    /**
-     * How long an installation runs by [nowSeconds] (card p3-phone-2, D9; the operator, 2026-12-15 point 7, 2026-12-16 «A»):
-     * its age at the check ([uptime], read on the box) and the time since the check ([checkedAt]) — not the age frozen at
-     * the check. A server restarted since reads wrong until the next check, as before. Null with no age read.
-     */
-    fun ageNow(uptime: Long?, checkedAt: Long, nowSeconds: Long): Long? =
-        uptime?.let { if (checkedAt <= 0L) it else it + (nowSeconds - checkedAt).coerceAtLeast(0L) }
-
     /** When an installation started (epoch seconds): the check's time less its age then; null with no age or no check time. */
     fun startedAt(uptime: Long?, checkedAt: Long): Long? = uptime?.takeIf { checkedAt > 0L }?.let { checkedAt - it }
 
@@ -469,7 +461,7 @@ internal fun checkAsksForAccess(progress: CheckProgress): Boolean = progress.ssh
 internal enum class Tone { Ok, Warn, Danger, Accent, Muted }
 
 /** One action of a card or of its «Ещё»: what it is called, and in the menu what it does to the server. */
-internal class ShownAction(val action: Action, val text: String, val sub: String?, val primary: Boolean, val danger: Boolean)
+internal data class ShownAction(val action: Action, val text: String, val sub: String?, val primary: Boolean, val danger: Boolean)
 
 /**
  * A profile of the phone as «Сервер» needs it: where it connects ([host] empty: it dials nothing itself), the VPS
@@ -486,10 +478,12 @@ internal data class ServerProfile(
 )
 
 /** One installation as its card says it. [key] names it within its report. */
-internal class InstanceView(
+internal data class InstanceView(
     val key: String,
     val title: String,
     val sub: String,
+    /** «Docker» or «bare-metal»; null where it is not known. */
+    val tag: String?,
     val name: String,
     val state: Pair<String, Tone>,
     val live: Boolean,
@@ -497,7 +491,9 @@ internal class InstanceView(
     val note: String?,
     /** In the card's row, the recommended first: two at most, the row never wraps. */
     val actions: List<ShownAction>,
-    /** Behind ⋮. */
+    /** «Обновить» of a running server of ours: a line over the row, in no button's place. */
+    val update: ShownAction?,
+    /** Behind ⋮, what takes away last. */
     val more: List<ShownAction>,
     /** The profiles that connect to it. */
     val profiles: List<ServerProfile>,
@@ -510,6 +506,21 @@ internal class InstanceView(
     /** The profile the check proved out of date against this server («профиль устарел»), if one. */
     val stale: ServerProfile? = null,
 ) {
+    /** What is wrong with it, in a word; null where nothing is: a server that works is a green dot, and no word (the operator, 2027-01-01). */
+    val word: Pair<String, Tone>? get() = if (live) qualifier else state
+
+    /** The dot's colour; its word for a screen reader is [word]'s, else [state]'s. */
+    val dot: Tone get() = word?.second ?: state.second
+
+    /**
+     * «Панель»: a server of ours that runs, whose panel opens from outside, at an address the phone holds or can read from the
+     * server. What listens on the server alone is «Доступ к панели»'s to tell.
+     */
+    val opensPanel: Boolean get() = hasPanel && live && !entry.installation.claims.panelLocal
+
+    /** «Доступ к панели»: how its panel is opened is known to the phone, or can be read from the server. */
+    val hasPanel: Boolean get() = entry.installation.owner == Owner.OURS && (panelHolder != null || panelReadId != null)
+
     /** The name its owner gave it; "" for none. With one the card is called by it, and [name] is «Подробнее»'s to show. */
     val ownTitle: String get() = entry.installation.title
 
@@ -584,11 +595,19 @@ internal data class TunnelLook(val label: String, val tone: Tone, val busy: Bool
 
 internal object InstanceViews {
     /** The cards of [box] on VPS [vps] at [vpsHost], with the phone's [profiles] put on the servers they connect to. */
-    fun of(box: ServerBox, vps: Int, vpsHost: String, profiles: List<ServerProfile>, nowSeconds: Long = System.currentTimeMillis() / 1000): List<InstanceView> {
+    fun of(box: ServerBox, vps: Int, vpsHost: String, profiles: List<ServerProfile>): List<InstanceView> {
         val on = profilesOn(box, vps, vpsHost, profiles)
         val drift = drift(box, vps, profiles, on)
         return box.entries.map { entry ->
-            view(entry, box, on[entry.installation.name].orEmpty(), drift?.takeIf { it.first === entry }?.second, panelHolder(entry, vps, vpsHost, profiles), nowSeconds)
+            view(entry, box, on[entry.installation.name].orEmpty(), drift?.takeIf { it.first === entry }?.second, panelHolder(entry, vps, vpsHost, profiles))
+        }.let { views ->
+            // two that would read the same are told apart by their ports, and only they (the operator, 2027-01-01)
+            val alike = views.groupingBy { Triple(it.title, it.sub, it.tag) }.eachCount()
+            views.map { view ->
+                val port = view.entry.installation.claims.udpPort
+                if (port == null || alike.getValue(Triple(view.title, view.sub, view.tag)) == 1) view
+                else view.copy(sub = listOf(view.sub, "порт $port").filter { it.isNotEmpty() }.joinToString(" · "))
+            }
         }
     }
 
@@ -637,33 +656,38 @@ internal object InstanceViews {
         return if (stale.size == 1 && readable != null) readable to stale.single() else null
     }
 
-    private fun view(entry: Entry, box: ServerBox, profiles: List<ServerProfile>, stale: ServerProfile?, panelHolder: ServerProfile?, nowSeconds: Long): InstanceView {
+    private fun view(entry: Entry, box: ServerBox, profiles: List<ServerProfile>, stale: ServerProfile?, panelHolder: ServerProfile?): InstanceView {
         val install = entry.installation
         val shown = entry.offers.filterNot { it.folded }
-        // the removal of a server is never one tap from the list: behind ⋮, with its question. Leftovers' own removal
-        // («Удалить остатки») is in the row — it is what their card is for
-        val row = shown.filter { it.action != Action.REMOVE && it.action != Action.REMOVE_WITH_STORE }.take(2)
+        fun offered(action: Action) = shown.any { it.action == action }
+        // a running server's new version is a line over its buttons and takes the place of none (the operator, 2027-01-01); a
+        // server with no «Подключиться» (another app's) has «Обновить» as its button
+        val update = shown.firstOrNull { it.action == Action.UPDATE && offered(Action.CONNECT) }
+        // the row is what the server is for: the connection, the start or the repair, a broken one's log. What is left of one
+        // has its removal there only where nothing brings it back
+        val row = shown.filter {
+            it !== update && it.action !in IN_MENU && !(it.action == Action.REMOVE_LEFTOVERS && offered(Action.RESTORE))
+        }.take(2)
         // one «Удалить»: whether the base goes too is asked in its window
-        val rest = entry.offers.filterNot { it in row || it.action == Action.REMOVE_WITH_STORE }
-        val connectable = entry.offers.any { it.action == Action.CONNECT }
-        val actions = row.map { shownAction(it, box.carried) }.let { list ->
-            // «Обновить с сервера» reads the connection back: first, in the place of «Подключиться» (one main button on a
-            // card, §0 item 26), and the row keeps two
+        val rest = entry.offers.filterNot { it in row || it === update || it.action == Action.REMOVE_WITH_STORE }
+        val actions = row.map { shownAction(it, box.carried).let { a -> if (update != null && a.action == Action.CONNECT) a.copy(primary = true) else a } }.let { list ->
+            // «Обновить с сервера» reads the connection back: in the place of «Подключиться» (one main button on a card, §0 item 26)
             if (stale == null) list
-            else (listOf(ShownAction(Action.CONNECT, "Обновить с сервера", null, primary = true, danger = false)) +
-                list.filter { it.action != Action.CONNECT }.map { ShownAction(it.action, it.text, it.sub, primary = false, danger = it.danger) }).take(2)
+            else listOf(ShownAction(Action.CONNECT, "Обновить с сервера", null, primary = true, danger = false)) + list.filter { it.action != Action.CONNECT }
         }
         return InstanceView(
             key = install.name,
-            title = install.title.ifEmpty { title(install) },
-            sub = sub(install, ServerTexts.ageNow(install.uptimeSeconds, box.checkedAt, nowSeconds)),
+            title = install.title.ifEmpty { product(install) },
+            sub = sub(install),
+            tag = tag(install),
             name = install.name,
-            state = state(install.state),
+            state = state(install),
             live = install.state == InstallState.RUNNING,
             qualifier = qualifier(entry, stale),
-            note = note(entry, box.carried, profiles, stale, connectable),
+            note = note(entry, stale),
             actions = actions,
-            more = rest.map { shownAction(it, box.carried) },
+            update = update?.let { shownAction(it, box.carried).copy(sub = "Есть новая версия: ${box.carried}") },
+            more = rest.map { shownAction(it, box.carried) }.sortedBy { it.danger },
             profiles = profiles,
             panelHolder = panelHolder,
             entry = entry,
@@ -671,105 +695,75 @@ internal object InstanceViews {
         )
     }
 
-    private fun title(install: Installation): String {
-        if (install.state == InstallState.LEFTOVER) {
-            return if (install.owner == Owner.OURS) "CSQTT · остатки нашей установки" else "Остатки прежней установки csqtt"
-        }
+    private val IN_MENU = setOf(
+        Action.RESTART, Action.CERTIFICATE, Action.INTO_DOCKER, Action.OUT_OF_DOCKER, Action.REMOVE, Action.REMOVE_WITH_STORE,
+    )
+
+    /** «CSQTT 2.6.1»; a build whose version the inspection could not read is named without one. */
+    private fun product(install: Installation): String {
         val mrtt = install.owner == Owner.MRTT || install.owner == Owner.MRTT_BETA || install.build?.line == ProtocolLine.MRTT
-        // a build whose version the inspection could not read is named without one
         val version = install.build?.version?.takeIf { it.isNotBlank() }?.let { Version.parse(it)?.toString() ?: it }
-        val product = listOfNotNull(if (mrtt) "MRTT" else "CSQTT", version).joinToString(" ")
-        val whose = when (install.owner) {
-            Owner.OURS -> "сборка SanityProtocol"
-            Owner.SWG_BARE, Owner.SWG_DOCKER -> install.claims.iface ?: "swgPanel"
-            Owner.APP_STANDARD, Owner.APP_SIDE, Owner.SIDE_TOOL -> if (install.build?.sanityBuild == true) "сборка SanityProtocol" else "amurcanov"
-            Owner.MRTT, Owner.MRTT_BETA -> "ttrroyy"
-            Owner.HANDMADE, Owner.UNKNOWN -> "установлен вручную"
-        }
-        return "$product · $whose"
+        return listOfNotNull(if (mrtt) "MRTT" else "CSQTT", version).joinToString(" ")
     }
 
-    /** [age]: how long the installation runs by now ([ServerTexts.ageNow]); null where the inspection read no age. */
-    private fun sub(install: Installation, age: Long?): String {
-        // a named server's first line is its name: what it is comes before how it runs
-        val named = install.title.isNotEmpty()
-        if (install.state == InstallState.LEFTOVER) {
-            return (if (named) title(install) + " · " else "") + if (Manager.hasDatabase(install)) "служба удалена · база клиентов сохранена"
-            else "файлы в ${install.stores.firstOrNull()?.dir ?: install.name} · службы нет"
+    /**
+     * The line under a card's title: what a named server is, and whose it is where that is not the app's. Its service, ports and
+     * running time are «Подробнее»'s (the operator, 2027-01-01).
+     */
+    private fun sub(install: Installation): String {
+        if (install.dockerUnseen) return ""
+        if (install.state == InstallState.LEFTOVER) return if (Manager.hasDatabase(install)) "база клиентов осталась" else "остались файлы"
+        val whose = when (install.owner) {
+            Owner.OURS, Owner.MRTT, Owner.MRTT_BETA -> null
+            Owner.SWG_BARE, Owner.SWG_DOCKER -> listOfNotNull("на swgPanel", install.claims.iface).joinToString(" · ")
+            Owner.APP_STANDARD, Owner.APP_SIDE, Owner.SIDE_TOOL -> if (install.build?.sanityBuild == true) "сборка SanityProtocol" else "другое приложение"
+            Owner.HANDMADE, Owner.UNKNOWN -> "установлен вручную"
         }
-        val runs = when (install.runtime) {
-            Runtime.SYSTEMD -> "systemd"
-            Runtime.DOCKER -> "Docker"
-            Runtime.PROCESS -> "процесс без службы"
-            Runtime.NONE -> null
-        }
+        return listOfNotNull(product(install).takeIf { install.title.isNotEmpty() }, whose).joinToString(" · ")
+    }
+
+    /** What runs it, in a grey tag; null where that is not known, and for what is left of a server. */
+    private fun tag(install: Installation): String? = when (install.runtime) {
+        Runtime.SYSTEMD -> TAG_BARE
+        Runtime.DOCKER -> TAG_DOCKER
+        Runtime.PROCESS, Runtime.NONE -> null
+    }
+
+    /** How it runs, for «Подробнее»: its state's word, a restart loop's count, a failure's reason. */
+    internal fun stateLine(install: Installation): String {
         // a count of 0 is none yet: systemd counts a restart only once its RestartSec is over (3 s in the app's units), so a
         // server whose start just failed reads «перезапускается» alone (card p3-server-envpass)
         val restarts = Regex("(\\d+) restarts").find(install.detail)?.groupValues?.get(1)?.toIntOrNull()?.takeIf { it > 0 }
         val how = when (install.state) {
-            InstallState.RUNNING -> "работает" + (age?.let { " " + ServerTexts.uptime(it) } ?: "")
+            InstallState.RUNNING, InstallState.LEFTOVER -> null
             InstallState.CRASH_LOOPING ->
                 restarts?.let { "$it ${ServerTexts.plural(it, "перезапуск", "перезапуска", "перезапусков")}" } ?: ServerTexts.stateNote(install.detail)
             else -> ServerTexts.stateNote(install.detail)
         }
-        val swg = "на swgPanel".takeIf { install.owner == Owner.SWG_BARE || install.owner == Owner.SWG_DOCKER }
-        return listOfNotNull(
-            title(install).substringBefore(" · ").takeIf { named }, swg, runs, how, install.claims.udpPort?.let { "UDP $it" }, install.claims.webPort?.let { "панель $it" },
-        ).joinToString(" · ")
+        return listOfNotNull(state(install).first, how?.takeIf { it.isNotEmpty() }).distinct().joinToString(" · ")
     }
 
-    private fun state(state: InstallState): Pair<String, Tone> = when (state) {
+    private fun state(install: Installation): Pair<String, Tone> = when (install.state) {
         InstallState.RUNNING -> "работает" to Tone.Ok
         InstallState.CRASH_LOOPING -> "перезапускается" to Tone.Danger
         InstallState.FAILED -> "не запускается" to Tone.Danger
         InstallState.STOPPED -> "остановлен" to Tone.Muted
         InstallState.DORMANT -> "выключен" to Tone.Muted
-        InstallState.LEFTOVER -> "остатки" to Tone.Muted
+        // (Docker, which may run it, was stopped and not asked: nothing says that it is gone)
+        InstallState.LEFTOVER -> (if (install.dockerUnseen) "Docker остановлен" else "удалён") to Tone.Muted
     }
 
     private fun qualifier(entry: Entry, stale: ServerProfile?): Pair<String, Tone>? = when {
-        entry.compatibility == Compatibility.OUTDATED_21 -> "2.1 — устарел" to Tone.Warn
+        entry.compatibility == Compatibility.OUTDATED_21 -> "устарел" to Tone.Warn
         entry.compatibility == Compatibility.OTHER_PROTOCOL -> "другой протокол" to Tone.Warn
         entry.compatibility == Compatibility.NEWER_THAN_APP -> "новее приложения" to Tone.Warn
         stale != null -> "профиль устарел" to Tone.Warn
-        entry.installation.owner == Owner.SWG_BARE || entry.installation.owner == Owner.SWG_DOCKER -> "swgPanel" to Tone.Accent
         else -> null
     }
 
-    private fun note(entry: Entry, carried: Version, profiles: List<ServerProfile>, stale: ServerProfile?, connectable: Boolean): String? {
-        entry.note?.let { return it }
-        if (stale != null) {
-            return "На сервере UDP ${entry.installation.claims.udpPort}, в профиле «${stale.name}» — ${stale.port}. " +
-                "«Обновить с сервера» прочитает данные с сервера"
-        }
-        val first = entry.offers.firstOrNull { !it.folded }?.action
-        // a move turns on what the build it replaces did not keep (the confirm's orange lines, ProtectionLines): a 2.5 store
-        // reads «Защита от сканеров» and «Без WRAP» as on, so the apps without the checks stop connecting — where the
-        // installed build keeps both, its clients connect as before (card p3-prepublish)
-        val moved = if (ProtectionLines.of(entry.installation.build).isEmpty()) "клиенты подключатся как раньше" else CUT_BY_MOVE
-        return when {
-            first == Action.UPDATE_FROM_21 -> "После обновления клиенты 2.1 перестанут подключаться: им нужна новая ссылка"
-            // ours on an older build: the repair puts on the build the app carries, as the plan does (Proposer's UPDATE/REPAIR of
-            // ours), and with it what that build keeps on (the planning session's p3-prepublish finding, its A1 words)
-            first == Action.REPAIR && entry.installation.owner == Owner.OURS -> Version.parse(entry.installation.build?.version.orEmpty())
-                ?.takeIf { carried > it }?.let { installed -> "«Починить» поставит сборку $carried вместо $installed, база клиентов остаётся; $moved" }
-                ?: "«Починить» ставит тот же выпуск заново, база клиентов остаётся"
-            first == Action.REPAIR -> "«Починить» перенесёт сервер на $carried с клиентами и паролями; $moved"
-            first == Action.RESTORE -> "«Восстановить» вернёт сервер под тем же именем, с паролями клиентов"
-            first == Action.UPDATE && entry.installation.owner != Owner.OURS -> "Переедет на $carried с клиентами и паролями; $moved"
-            else -> phoneProfiles(profiles, connectable)
-        }
-    }
-
-    /**
-     * What the phone holds for a server, never «подключён»: that word is the VPN's alone (§0 item 26, R1); a swgPanel server's
-     * row says it in the same words (card p3-swg-connect).
-     */
-    internal fun phoneProfiles(profiles: List<ServerProfile>, connectable: Boolean): String? = when {
-        profiles.size == 1 -> "Профиль на телефоне: «${profiles.single().name}»"
-        profiles.size > 1 -> "Профили на телефоне: " + profiles.joinToString(", ") { "«${it.name}»" }
-        connectable -> "Профиля на телефоне нет: «Подключиться» создаст его и включит VPN"
-        else -> null
+    /** Why nothing can be done with it, or what is out of date: what an action does is its question's to say (the operator, 2027-01-01). */
+    private fun note(entry: Entry, stale: ServerProfile?): String? = entry.note ?: stale?.let {
+        "На сервере UDP ${entry.installation.claims.udpPort}, в профиле «${it.name}» — ${it.port}. «Обновить с сервера» прочитает данные с сервера"
     }
 
     internal fun shownAction(offer: Offer, carried: Version): ShownAction {
@@ -794,12 +788,9 @@ internal object InstanceViews {
     }
 }
 
-/**
- * What a move of another install costs where it turns the protections on, and where they are switched off again (card
- * p3-prepublish; no product named). The server panel's «Защита от сканеров» holds both: «Только приложения с проверкой» lets an old app
- * on DTLS back, «Без WRAP» one on WRAP — the card's name covers both (the operator, 2026-12-16: «A1»).
- */
-internal const val CUT_BY_MOVE = "старые приложения перестанут подключаться, пока в панели сервера включена «Защита от сканеров»"
+/** How a server is installed, as its card's tag says it. */
+internal const val TAG_BARE = "bare-metal"
+internal const val TAG_DOCKER = "Docker"
 
 /** The check's notice under its VPS's name in the header (card p3-notices-look). */
 internal const val SERVER_CHECK_READY = "Проверка готова"
@@ -866,6 +857,7 @@ internal fun instanceDetails(install: Installation, checkedAt: Long = 0L, time: 
     val base = store?.files?.firstOrNull { it == "csqtt.db" || it == "passwords.json" }
     val restarts = unit?.restarts ?: install.containers.firstOrNull()?.restarts
     return listOfNotNull(
+        "Состояние" to InstanceViews.stateLine(install),
         unit?.let { "Служба" to it.id },
         install.containers.firstOrNull()?.let { "Контейнер" to it.name },
         (unit?.exec?.takeIf { it.isNotEmpty() } ?: proc?.exe)?.let { "Бинарник" to it },

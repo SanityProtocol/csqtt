@@ -499,7 +499,7 @@ class DeployRunsTest {
         val profile = ServerProfile(6, "Хельсинки", host, 41111, 3)
         val view = InstanceViews.of(oursNow, 3, host, listOf(profile)).single()
         val remove = Confirmations.of(oursNow, view, Action.REMOVE, 0, host)!!
-        assertEquals("Удалить $ours?", remove.title)
+        assertEquals("Удалить CSQTT 2.6.0?" to null, remove.title to remove.subtitle)
         assertEquals("Сервер на $host остановится, все подключённые отключатся.", remove.lead)
         assertEquals("nothing stays unasked", emptyList<Any>(), remove.facts)
         assertNull("the base stays: nothing to type", remove.phrase)
@@ -509,7 +509,7 @@ class DeployRunsTest {
         // the same window's «Базу клиентов»: another run, one word to type
         val purge = remove.withBase!!
         assertEquals(Work.Remove to Work.RemoveWithStore, remove.request.work to purge.request.work)
-        assertEquals("Удалить $ours?" to "УДАЛИТЬ", purge.title to purge.phrase)
+        assertEquals("Удалить CSQTT 2.6.0?" to "УДАЛИТЬ", purge.title to purge.phrase)
         assertNull(purge.withBase)
         // what changes nothing asks nothing; nor is there a question for what the installation is not offered
         assertNull(Confirmations.of(oursNow, view, Action.UPDATE, 0, host))

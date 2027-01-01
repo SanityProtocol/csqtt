@@ -365,10 +365,10 @@ internal object SwgRows {
         return if (node == null) url else url.trimEnd('/') + "/#/node/${SwgApi.seg(node.id)}/${SwgApi.seg(iface)}"
     }
 
-    /** The row's line: the standalone card's words for the phone's profiles; a moved port's, as a standalone card says it. */
+    /** The row's line where its port moved, as a standalone card says it. */
     fun note(mine: List<ServerProfile>, port: Int?): String? = stale(mine, port)?.let {
         "На сервере UDP $port, в профиле «${it.name}» — ${it.port}. «Обновить с сервера» прочитает данные из панели"
-    } ?: InstanceViews.phoneProfiles(mine, connectable = true)
+    }
 }
 
 private fun sha256Hex(bytes: ByteArray): String = MessageDigest.getInstance("SHA-256").digest(bytes).joinToString("") { "%02x".format(it) }

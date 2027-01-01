@@ -1371,7 +1371,8 @@ internal object Confirmations {
             else -> "Сервер на $vpsHost удалится."
         }
         return Confirmation(
-            request, "Удалить ${install.label}?", under(install, null), emptyList(), emptyList(),
+            // (called and told apart as its card is: two servers may have one name)
+            request, "Удалить ${if (view.ownTitle.isEmpty()) view.title else "«${view.title}»"}?", view.sub.ifEmpty { null }, emptyList(), emptyList(),
             offer.warning, lead, facts.map { true to it }, plan.confirm, view.profiles, button = "Удалить", danger = true,
             onServer = view.profiles, withBase = withBase,
         )

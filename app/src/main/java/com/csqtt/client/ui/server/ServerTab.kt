@@ -32,6 +32,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -50,10 +51,8 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import androidx.lifecycle.Lifecycle
-import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
-import androidx.lifecycle.repeatOnLifecycle
+import androidx.core.net.toUri
 import com.csqtt.client.CheckProgress
 import com.csqtt.client.ConnectSlot
 import com.csqtt.client.DeployOwner
@@ -72,6 +71,7 @@ import androidx.lifecycle.compose.LifecycleResumeEffect
 import kotlin.random.Random
 import com.csqtt.client.InstanceView
 import com.csqtt.client.InstanceViews
+import com.csqtt.client.PanelRead
 import com.csqtt.client.R
 import com.csqtt.client.RowState
 import com.csqtt.client.ServerBox
@@ -91,6 +91,7 @@ import com.csqtt.client.ui.components.Btn
 import com.csqtt.client.ui.components.Sheet
 import com.csqtt.client.ui.components.BtnKind
 import com.csqtt.client.ui.components.Card
+import com.csqtt.client.ui.components.CardState
 import com.csqtt.client.ui.components.ChipKind
 import com.csqtt.client.ui.components.Field
 import com.csqtt.client.ui.components.IconBtn
@@ -113,10 +114,13 @@ import com.csqtt.client.ui.shell.LocalVpnStart
 import com.csqtt.client.ui.shell.Routes
 import com.csqtt.client.ui.shell.connectTo
 import com.csqtt.client.ui.shell.SecretDrafts
+import com.csqtt.client.ui.tunnel.Hairline
 import com.csqtt.client.vpsLine
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import android.content.Context
+import android.content.Intent
 import java.time.Instant
 import java.time.LocalDate
 import java.time.ZoneId
@@ -623,18 +627,7 @@ private fun Found(entry: VpsEntry, box: ServerBox, profiles: List<ServerProfile>
     val store = LocalStore.current
     val vpn = LocalVpnStart.current
     val context = LocalContext.current.applicationContext
-    // the clock the cards' «работает …» is read on (card p3-phone-2, D9; the card review's F6): a minute's step while the app
-    // is on the screen, and anew when it comes back — the tab may have stayed composed for days meanwhile
-    val lifecycle = LocalLifecycleOwner.current.lifecycle
-    val nowSeconds by produceState(System.currentTimeMillis() / 1000, lifecycle) {
-        lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
-            while (true) {
-                value = System.currentTimeMillis() / 1000
-                delay(60_000)
-            }
-        }
-    }
-    val views = remember(box, entry, profiles, nowSeconds) { InstanceViews.of(box, entry.index, entry.host, profiles, nowSeconds) }
+    val views = remember(box, entry, profiles) { InstanceViews.of(box, entry.index, entry.host, profiles) }
     // the tunnel as the cards say it: its state's word, and the connection it runs on — never its speeds, and outside the
     // views above, so a change of the state draws the cards' rows again and nothing else (the plan review's round 5)
     val tunnel = TunnelManager.connectionState.collectAsStateWithLifecycle()
@@ -673,7 +666,7 @@ private fun Found(entry: VpsEntry, box: ServerBox, profiles: List<ServerProfile>
         if (swgHost != null && box.swgOwned(view.entry)) continue
         val slot = view.connectSlot(runsOn)
         Instance(
-            view, slot, look, reading?.takeIf { it.request.work == Work.Connect && it.request.target == view.key },
+            entry.index, view, slot, look, reading?.takeIf { it.request.work == Work.Connect && it.request.target == view.key },
             said?.takeIf { it.connects && it.end.request.work == Work.Connect && it.end.request.target == view.key },
             onAction = { shown ->
                 when (shown.action) {
@@ -699,7 +692,6 @@ private fun Found(entry: VpsEntry, box: ServerBox, profiles: List<ServerProfile>
                     else -> nav.open(Routes.runConfirm(entry.index, shown.action.name, view.key, Random.nextLong()))
                 }
             },
-            onDetails = { nav.open(Routes.instanceDetails(entry.index, view.key)) },
             onRename = if (view.renames) ({ nav.open(Routes.serverRename(entry.index, view.key)) }) else null,
         )
     }
@@ -707,10 +699,6 @@ private fun Found(entry: VpsEntry, box: ServerBox, profiles: List<ServerProfile>
         Btn(
             stringResource(R.string.server_create), { nav.open(Routes.runConfirm(entry.index, Routes.CONFIRM_CREATE)) }, Modifier.fillMaxWidth(),
             kind = BtnKind.Tonal, icon = Icons.plus,
-        )
-        Text(
-            stringResource(R.string.server_create_note), style = Type.sub, color = Csq.colors.muted, textAlign = TextAlign.Center,
-            modifier = Modifier.fillMaxWidth(),
         )
     } else if (box.stops.isEmpty()) {
         // why no new server can be put here, in the engine's own words (a seventh of ours, no free subnet)
@@ -732,41 +720,43 @@ internal fun Tone.chip(): ChipKind = when (this) {
 }
 
 /**
- * One server's card. Its «Подключиться» is [slot]'s (§0 item 26, change 1): the read-back under way in it ([reading]) —
- * the button busy and its rows over the actions, which go on with «Включаем VPN» while its end is said ([started]); the
- * VPN on its profile — Home's word for the tunnel ([look]) in the button's place; else the button.
+ * One server's card on VPS [vps]. Its «Подключиться» is [slot]'s (§0 item 26, change 1): the read-back under way in it
+ * ([reading]) — the button busy and its rows over the actions, which go on with «Включаем VPN» while its end is said
+ * ([started]); the VPN on its profile — Home's word for the tunnel ([look]) in the button's place; else the button.
  */
 @Composable
 private fun Instance(
-    view: InstanceView, slot: ConnectSlot?, look: TunnelLook, reading: RunProgress?, started: GoodEnd?, onAction: (ShownAction) -> Unit, onDetails: () -> Unit,
+    vps: Int, view: InstanceView, slot: ConnectSlot?, look: TunnelLook, reading: RunProgress?, started: GoodEnd?, onAction: (ShownAction) -> Unit,
     onRename: (() -> Unit)?,
 ) {
+    val nav = LocalNav.current
     var menu by rememberSaveable(view.key) { mutableStateOf(false) }
+    val panel = rememberPanelOpener(vps, view)
     val connecting = stringResource(R.string.server_card_connecting)
     val refreshing = stringResource(R.string.server_card_refreshing)
+    val toPanel = stringResource(R.string.server_card_panel)
+    val buttons = view.actions.map { action ->
+        when {
+            action.action != Action.CONNECT -> InstanceAction(action.text, action.primary, action.danger) { onAction(action) }
+            reading != null -> InstanceAction(if (reading.connects) connecting else refreshing, primary = true, busy = true) {}
+            // read back, the VPN being started (Android's questions may be over the card): still the one tap's, busy,
+            // until the tunnel runs on it or the end is no longer said (the review's F4)
+            started != null && slot != ConnectSlot.On -> InstanceAction(connecting, primary = true, busy = true) {}
+            slot == ConnectSlot.On -> InstanceAction(look.label, busy = look.busy, status = look.tone.chip()) {}
+            else -> InstanceAction(action.text, action.primary, action.danger) { onAction(action) }
+        }
+    }
     Box {
         InstanceCard(
             title = view.title,
             sub = view.sub,
-            state = view.state.first to view.state.second.chip(),
-            // a named server's service is «Подробнее»'s and the questions' to show (the operator, 2026-12-25)
-            name = view.name.takeIf { view.ownTitle.isEmpty() },
-            stateLive = view.live,
-            qualifier = view.qualifier?.let { it.first to it.second.chip() },
+            tag = view.tag,
+            state = CardState(view.dot.chip(), view.word?.first ?: view.state.first, view.word?.let { it.first to it.second.chip() }),
             note = view.note,
-            actions = view.actions.map { action ->
-                when {
-                    action.action != Action.CONNECT -> InstanceAction(action.text, action.primary, action.danger) { onAction(action) }
-                    reading != null -> InstanceAction(if (reading.connects) connecting else refreshing, primary = true, busy = true) {}
-                    // read back, the VPN being started (Android's questions may be over the card): still the one tap's, busy,
-                    // until the tunnel runs on it or the end is no longer said (the review's F4)
-                    started != null && slot != ConnectSlot.On -> InstanceAction(connecting, primary = true, busy = true) {}
-                    slot == ConnectSlot.On -> InstanceAction(look.label, busy = look.busy, status = look.tone.chip()) {}
-                    else -> InstanceAction(action.text, action.primary, action.danger) { onAction(action) }
-                }
-            },
-            onMore = if (view.more.isEmpty() && onRename == null) null else ({ menu = true }),
-            onDetails = onDetails,
+            actions = if (view.opensPanel) buttons + InstanceAction(toPanel, busy = panel.opening, onClick = panel.open) else buttons,
+            onMore = { menu = true },
+            update = view.update?.let { Triple(it.sub.orEmpty(), it.text) { onAction(it) } },
+            failure = panel.failure,
             progress = when {
                 reading != null -> ({ Steps(RunTexts.connectRows(reading.written, reading.connects).map { it.step() }) })
                 started != null -> {
@@ -778,22 +768,78 @@ private fun Instance(
             },
         )
         // the menu opens at the card's own ⋮, at its right edge
-        Box(Modifier.align(Alignment.BottomEnd).padding(end = 16.dp, bottom = 56.dp)) {
+        Box(Modifier.align(Alignment.BottomEnd).padding(end = 16.dp, bottom = 14.dp)) {
             Menu(menu, { menu = false }) {
-                if (onRename != null) MenuRow(null, stringResource(R.string.server_title_rename), null) {
+                @Composable
+                fun row(icon: ImageVector, text: String, sub: String? = null, danger: Boolean = false, run: () -> Unit) = MenuRow(icon, text, sub, danger = danger) {
                     menu = false
-                    onRename()
+                    run()
                 }
+                row(Icons.info, stringResource(R.string.instance_details)) { nav.open(Routes.instanceDetails(vps, view.key)) }
+                if (view.hasPanel) row(Icons.key, stringResource(R.string.server_panel_title)) { nav.open(Routes.panelAccess(vps, view.key)) }
+                if (onRename != null) row(Icons.pencil, stringResource(R.string.server_title_rename), run = onRename)
                 for (action in view.more) {
-                    MenuRow(null, action.text, action.sub, danger = action.danger) {
-                        menu = false
-                        onAction(action)
-                    }
+                    if (action.danger) Hairline()
+                    row(action.action.icon(), action.text, action.sub, action.danger) { onAction(action) }
                 }
             }
         }
     }
 }
+
+private fun Action.icon(): ImageVector = when (this) {
+    Action.RESTART -> Icons.refresh
+    Action.CERTIFICATE -> Icons.shield
+    Action.INTO_DOCKER, Action.OUT_OF_DOCKER -> Icons.layers
+    Action.JOURNAL -> Icons.list
+    Action.REMOVE, Action.REMOVE_WITH_STORE, Action.REMOVE_LEFTOVERS -> Icons.trash
+    else -> Icons.server
+}
+
+/** «Панель» of a card: [open] it, [opening] while its address is read from the server, [failure] why it did not open. */
+private class PanelOpener(val opening: Boolean, val failure: String?, val open: () -> Unit)
+
+/**
+ * Opens [view]'s panel in the browser: at the address this phone's profile holds, else read over SSH, seconds of work the
+ * button shows; kept nowhere. Left meanwhile, it opens nothing.
+ */
+@Composable
+private fun rememberPanelOpener(vps: Int, view: InstanceView): PanelOpener {
+    val store = LocalStore.current
+    val deploy = LocalOwners.current.deploy
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    var opening by remember(view.key) { mutableStateOf(false) }
+    var failure by remember(view.key) { mutableStateOf<String?>(null) }
+    val notOpened = stringResource(R.string.link_not_opened)
+    val onlyThere = stringResource(R.string.server_panel_local)
+    val unknown = stringResource(R.string.server_panel_unknown)
+    return PanelOpener(opening, failure) {
+        if (!opening) scope.launch {
+            opening = true
+            failure = null
+            try {
+                val held = view.panelHolder?.let { store.panelAccess(it.index) }
+                val read = when {
+                    held != null -> PanelRead.Read(held, local = false)
+                    else -> view.panelReadId?.let { deploy.readPanel(vps, view.label, it) }
+                }
+                failure = when (read) {
+                    is PanelRead.Read -> if (read.local) onlyThere else notOpened.takeUnless { context.openInBrowser(read.access.url) }
+                    is PanelRead.Failed -> read.reason
+                    else -> unknown
+                }
+            } finally {
+                opening = false
+            }
+        }
+    }
+}
+
+/** [url] in the browser; false where no app opens it. */
+internal fun Context.openInBrowser(url: String): Boolean = runCatching {
+    startActivity(Intent(Intent.ACTION_VIEW, url.toUri()).apply { addCategory(Intent.CATEGORY_BROWSABLE) })
+}.isSuccess
 
 /** «0:04»: how long a check has run, or ran. */
 internal fun durationText(ms: Long): String = (ms / 1000).let { "${it / 60}:${(it % 60).toString().padStart(2, '0')}" }

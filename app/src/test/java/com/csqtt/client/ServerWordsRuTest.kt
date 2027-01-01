@@ -8,7 +8,7 @@ import org.junit.Test
 
 /**
  * The rest of «Сервер»'s English in the app's own Russian (P3 plan §0 item 26c's b1 and b2; the operator, 2026-12-10: «Yes, a
- * small next card»): what a running card waits for, and the note on an installation's card about its state.
+ * small next card»): what a running card waits for, and why an installation is in its state, in its «Подробнее».
  */
 class ServerWordsRuTest {
     private val names = listOf("systemd", "Docker", "UDP", "unattended-upgr")
@@ -16,16 +16,16 @@ class ServerWordsRuTest {
     private fun latin(text: String): String = names.fold(text) { rest, name -> rest.replace(name, " ") }.filter { it in 'a'..'z' || it in 'A'..'Z' }
 
     /** Our server on the box, its unit's fields as [fields] set them (`key=value` replacing the stock line's own). */
-    private fun sub(vararg fields: Pair<String, String>): String {
+    private fun stateLine(vararg fields: Pair<String, String>): String {
         val lines = Reports.ours("0a1b2c", 1).map { line ->
             if (!line.startsWith("CSQTT_INV|unit|")) line
             else fields.fold(line) { now, (key, value) -> now.replace(Regex("\\|$key=[^|]*"), "|$key=$value") }
         }
-        return InstanceViews.of(Reports.box(Reports.report(more = lines)), 3, "203.0.113.5", emptyList()).single().sub
+        return InstanceViews.of(Reports.box(Reports.report(more = lines)), 3, "203.0.113.5", emptyList()).single().let { InstanceViews.stateLine(it.entry.installation) }
     }
 
     @Test
-    fun `a server that stopped or failed says why on its card in Russian`() {
+    fun `a server that stopped or failed says why in «Подробнее», in Russian`() {
         for ((fields, said) in listOf(
             listOf("active" to "failed", "sub" to "failed", "result" to "exit-code", "status" to "1") to "завершился с ошибкой (код 1)",
             listOf("active" to "failed", "sub" to "failed", "result" to "signal", "status" to "9") to "остановлен сигналом 9",
@@ -36,7 +36,7 @@ class ServerWordsRuTest {
             listOf("active" to "failed", "sub" to "failed", "result" to "start-limit-hit", "status" to "0") to "слишком много перезапусков подряд",
             listOf("active" to "inactive", "sub" to "dead", "file_state" to "disabled") to "не запускается при загрузке",
         )) {
-            val line = sub(*fields.toTypedArray())
+            val line = stateLine(*fields.toTypedArray())
             assertTrue("$fields: $line", line.contains(said))
             assertEquals(line, "", latin(line))
         }
