@@ -366,12 +366,20 @@ object ShareHelper {
          * the network until the hotspot is off; when both are gone, so is the network.
          */
         private inner class Shared(val tun: ParcelFileDescriptor) : ConnectivityManager.NetworkCallback() {
-            private var network: Network? = null
+            /** Android told to make it: it is there, or comes. */
+            @Volatile
+            var asked = false
+            private val network = ArrayBlockingQueue<Network>(1)
 
-            override fun onAvailable(network: Network) { this.network = network }
+            override fun onAvailable(network: Network) { this.network.offer(network) }
 
+            /**
+             * Android names the network some milliseconds after it was made, and only by its name is it taken down: one let go sooner
+             * stood on by csqtt's own request, and the next was waited for in vain.
+             */
             fun end() {
-                network?.let { attempt("teardown") { tests.hidden("teardownTestNetwork", Network::class.java).invoke(tests, it) } }
+                val named = if (asked) network.poll(NAMED_MS, TimeUnit.MILLISECONDS) else null
+                named?.let { attempt("teardown") { tests.hidden("teardownTestNetwork", Network::class.java).invoke(tests, it) } }
                 attempt("request") { connectivity.unregisterNetworkCallback(this) }
                 attempt("descriptor") { tun.close() }
             }
@@ -411,6 +419,7 @@ object ShareHelper {
                     properties.hidden("setLinkAddresses", Collection::class.java).invoke(properties, listOf(address))
                     // before the network: one nobody asks for is taken down after 5 s
                     ask(name, next)
+                    next.asked = true
                     tests.hidden("setupTestNetwork", LinkProperties::class.java, Boolean::class.java, IBinder::class.java)
                         .invoke(tests, properties, false, service("activity"))
                     prefer(true)
@@ -629,6 +638,7 @@ object ShareHelper {
     /** An interface a cable is shared on. */
     val CABLE_NAMES = listOf("usb", "rndis", "ncm")
     private const val CABLE_ON_S = 10L
+    private const val NAMED_MS = 1_000L
     private const val TRANSPORT_TEST = 7
     private const val BAND_2GHZ = 1
     private const val UID_OBSERVER_ACTIVE = 1 shl 3
