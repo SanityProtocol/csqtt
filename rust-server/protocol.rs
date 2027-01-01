@@ -887,11 +887,17 @@ impl EndedTraffic {
 
 /// The password's counters were set to zero: what was carried and not saved yet goes with them.
 pub fn zero_unsaved_traffic(app: &App, password: &str) {
-    lock_unpoison(&app.ended_traffic.0).remove(password);
+    take_unsaved_traffic(app, password);
+}
+
+/// What a password carried since the last [flush_traffic], up and down; the next flush does not count it again.
+pub fn take_unsaved_traffic(app: &App, password: &str) -> (u64, u64) {
+    let (mut up, mut down) = lock_unpoison(&app.ended_traffic.0).remove(password).unwrap_or_default();
     for session in app.sessions.iter().filter(|session| session.password == password) {
-        session.up_bytes.store(0, Ordering::Relaxed);
-        session.down_bytes.store(0, Ordering::Relaxed);
+        up = up.saturating_add(session.up_bytes.swap(0, Ordering::Relaxed));
+        down = down.saturating_add(session.down_bytes.swap(0, Ordering::Relaxed));
     }
+    (up, down)
 }
 
 pub struct Session {

@@ -4339,6 +4339,39 @@ async fn universal_sub_json(
     stealth_abort_response()
 }
 
+/// A new password for a key that got into wrong hands (card p3-panel-controls-2): [model::Database::renew_password].
+async fn client_new_password(State(state): State<WebState>, Path(old): Path<String>) -> Response {
+    if crate::swgpanel::run_by_swg() {
+        return (StatusCode::CONFLICT, "Ключами этого сервера управляет swgPanel").into_response();
+    }
+    let (revision, password, sub_uuid) = {
+        let mut db = state.app.db.write().await;
+        let Some((password, confirmed)) = db.renew_password(&old) else {
+            return StatusCode::NOT_FOUND.into_response();
+        };
+        let (up, down) = crate::protocol::take_unsaved_traffic(&state.app, &old);
+        let entry = db.passwords.get_mut(&password).expect("put there just now");
+        entry.up_bytes = entry.up_bytes.saturating_add(up as i64);
+        entry.down_bytes = entry.down_bytes.saturating_add(down as i64);
+        let sub_uuid = entry.sub_uuid.clone();
+        state.app.derived_keys.remove(&old);
+        let revision = state.app.db_persistence.submit(db.clone());
+        state.app.db_persistence.submit_notice_acks(confirmed);
+        (revision, password, sub_uuid)
+    };
+    // the old one ends whether or not the disk took the new one: it is not in the memory any more
+    crate::protocol::drop_password_sessions(&state.app, &old);
+    let reload = refresh_credentials_report(&state).await;
+    if let Err(response) = wait_for_persistence(&state, revision).await {
+        return response;
+    }
+    let answer = Json(serde_json::json!({ "ok": true, "password": password, "sub_uuid": sub_uuid }));
+    match reload {
+        Ok(_) => answer.into_response(),
+        Err(message) => ([("x-csqtt-reload-error", format!("saved but reload failed: {message}"))], answer).into_response(),
+    }
+}
+
 async fn client_sub_link_regenerate(
     State(state): State<WebState>,
     Path(password): Path<String>,
@@ -6531,6 +6564,7 @@ fn web_router(app: &Arc<App>) -> Router {
             post(client_reset_traffic),
         )
         .route("/api/clients/{password}/extend", post(client_extend))
+        .route("/api/clients/{password}/new-password", post(client_new_password))
         .route(
             "/api/clients/{password}/sub-link/regenerate",
             post(client_sub_link_regenerate),
@@ -9301,6 +9335,11 @@ const PANEL_HTML: &str = concat!(
             <div class="cells" id="edit_bound_list"></div>
             <span class="hint">Переустановленное приложение считается новым устройством.</span>
         </div>
+        <span class="sec">Если ключ или ссылка попали к чужим</span>
+        <div class="cells">
+            <div class="cell" id="edit_new_password"><span class="grow"><span class="t">Новый пароль</span><span class="s">старые ссылка и подписка перестанут работать, устройства отключатся</span></span><button class="btn btn-sm" type="button" onclick="askNewPassword()" aria-label="Сменить пароль">Сменить</button></div>
+            <div class="cell"><span class="grow"><span class="t">Новая ссылка подписки</span><span class="s">старая подписка перестанет обновляться, VPN не отключится</span></span><button class="btn btn-sm" type="button" onclick="askNewSubLink()" aria-label="Сменить ссылку подписки">Сменить</button></div>
+        </div>
         <div class="facts">
             <div id="edit_owner_devices" style="display: none;"><svg class="ic" aria-hidden="true"><use href="#i-info"></use></svg><span>Подключений одновременно: без ограничения</span></div>
             <div><svg class="ic" aria-hidden="true"><use href="#i-info"></use></svg><span>IP <span id="edit_ip_info">—</span> · трафик <span id="edit_traffic_info">↑ 0 B / ↓ 0 B</span></span></div>
@@ -9408,8 +9447,9 @@ const PANEL_HTML: &str = concat!(
         </div>
         <div class="btns">
             <button class="btn btn-primary grow" onclick="createClientInCurrentGroup()"><svg class="ic" aria-hidden="true"><use href="#i-plus"></use></svg>Создать доступ</button>
-            <button id="groupAdminLinkBtn" class="btn grow" onclick="createOrCopyGroupAdminLink()">Создать админа</button>
-            <button id="groupAdminDeleteBtn" class="ib danger" style="display: none;" onclick="deleteGroupAdminLink()" title="Удалить ссылку админа" aria-label="Удалить ссылку админа"><svg class="ic" aria-hidden="true"><use href="#i-trash"></use></svg></button>
+            <span class="btns grow" style="flex-wrap: nowrap;"><button id="groupAdminLinkBtn" class="btn grow" onclick="createOrCopyGroupAdminLink()">Создать админа</button>
+            <button id="groupAdminRenewBtn" class="ib" type="button" style="display: none;" onclick="regenerateGroupAdminLink()" title="Новая ссылка админа" aria-label="Новая ссылка админа"><svg class="ic" aria-hidden="true"><use href="#i-refresh"></use></svg></button>
+            <button id="groupAdminDeleteBtn" class="ib danger" style="display: none;" onclick="deleteGroupAdminLink()" title="Удалить ссылку админа" aria-label="Удалить ссылку админа"><svg class="ic" aria-hidden="true"><use href="#i-trash"></use></svg></button></span>
         </div>
         <span class="sec">Для всех ключей группы</span>
         <div class="grid2">
@@ -10010,6 +10050,20 @@ const PANEL_HTML: &str = concat!(
                     <p style="font-size: 12px; color: var(--text-muted);">
                         Сбрасывает счетчики отправленного и принятого трафика в базе данных и у активных сессий в ноль.
                     </p>
+                </div>
+            </div>
+
+            <div class="api-card">
+                <div class="api-card-header">
+                    <span class="api-method post">POST</span>
+                    <span class="api-path">/api/clients/{password}/new-password</span>
+                    <span class="api-desc">Новый пароль ключа</span>
+                </div>
+                <div class="api-card-body">
+                    <p style="font-size: 12px; color: var(--text-muted); margin-bottom: 8px;">
+                        Старый пароль, ссылка и ссылка подписки перестают работать сразу, привязанные устройства забываются. Имя, срок, группа, ограничения и трафик остаются.
+                    </p>
+                    <pre class="api-code-block"><code>Ответ: { "ok": true, "password": "...", "sub_uuid": "e2a3b4c5-..." }</code></pre>
                 </div>
             </div>
 
@@ -11621,6 +11675,7 @@ const PANEL_HTML: &str = concat!(
             }
             const adminBtn = document.getElementById('groupAdminLinkBtn');
             const deleteAdminBtn = document.getElementById('groupAdminDeleteBtn');
+            document.getElementById('groupAdminRenewBtn').style.display = group.admin_uuid ? 'inline-flex' : 'none';
             if (adminBtn) {
                 if (group.admin_uuid) {
                     adminBtn.textContent = 'Ссылка админа';
@@ -11823,9 +11878,13 @@ const PANEL_HTML: &str = concat!(
             if (!window.currentViewingGroupId) return;
             const group = (window.groupsData || []).find(g => g.id === window.currentViewingGroupId);
             if (!group) return;
-            if (!confirm("Пересоздать ссылку админа группы? Старая ссылка перестанет работать.")) return;
+            showConfirm(`Сменить ссылку админа группы «${group.name || 'Группа'}»?`,
+                'Старая ссылка админа перестанет работать сразу. Отправьте администратору группы новую. Ключи группы не изменятся.',
+                'Сменить ссылку', 'btn-primary', () => renewGroupAdminLink(group));
+        }
+        async function renewGroupAdminLink(group) {
             try {
-                let r = await api("/api/groups/" + encodeURIComponent(window.currentViewingGroupId) + "/admin-link/regenerate", {
+                let r = await api("/api/groups/" + encodeURIComponent(group.id) + "/admin-link/regenerate", {
                     method: "POST"
                 });
                 if (r.ok) {
@@ -12672,6 +12731,51 @@ const PANEL_HTML: &str = concat!(
             loadClients();
         }
 
+        function askNewPassword() {
+            const client = activeClient, group = groupOf(client.group_id);
+            showConfirm(`Сменить пароль ключа «${client.name || 'Клиент'}»?`,
+                'Старый пароль, ссылка и ссылка подписки перестанут работать сразу, подключённые устройства отключатся. Привязанные устройства сервер забудет. '
+                + 'Имя, срок, группа, ограничения и трафик останутся. Отправьте клиенту новую ссылку.'
+                + (group && group.sub_uuid ? ' Ссылка подписки группы покажет новый ключ.' : ''),
+                'Сменить пароль', 'btn-danger', async () => {
+                    const r = await api("/api/clients/" + encodeURIComponent(client.password) + "/new-password", { method: "POST" });
+                    if (!r.ok) { showToast('Не удалось сменить пароль', 'error'); return; }
+                    const renewed = (await r.json()).password;
+                    if (!await listWith(x => x.password === renewed)) { document.getElementById('editDlg').close(); return; }
+                    // the window goes on with the key as it is now: what was typed in it is not lost, the old link is
+                    renewActive(client, renewed);
+                    showToast('Пароль изменён');
+                });
+        }
+        function askNewSubLink() {
+            const client = activeClient;
+            showConfirm(client.is_owner ? 'Сменить вашу ссылку подписки?' : `Сменить ссылку подписки ключа «${client.name || 'Клиент'}»?`,
+                'Старая ссылка подписки перестанет открываться и обновляться. Пароль не изменится, VPN не отключится.'
+                + (client.is_owner ? '' : ' Отправьте клиенту новую ссылку подписки.'),
+                'Сменить ссылку', 'btn-primary', async () => {
+                    const r = await api("/api/clients/" + encodeURIComponent(client.password) + "/sub-link/regenerate", { method: "POST" });
+                    if (!r.ok) { showToast('Не удалось сменить ссылку', 'error'); return; }
+                    client.sub_uuid = (await r.json()).sub_uuid;
+                    showToast('Ссылка подписки изменена');
+                    loadClients();
+                });
+        }
+        // the list as the server has it after a change: one read already under way may bring the old one first
+        async function listWith(found) {
+            for (let i = 0; i < 10; i++) {
+                await loadClients();
+                if ((window.clientsData || []).some(found)) return true;
+                await new Promise(done => setTimeout(done, 300));
+            }
+            return false;
+        }
+        function renewActive(client, password) {
+            if (activeClient !== client) return;
+            activeClient = (window.clientsData || []).find(x => x.password === password);
+            document.getElementById('edit_pass').value = password;
+            renderBound();
+        }
+
         function openEditClientDlg(c) {
             activeClient = c;
             // the owner's main key: the server neither renames, deletes nor switches it off (404), and it has no term
@@ -12683,6 +12787,7 @@ const PANEL_HTML: &str = concat!(
             show('edit_name_group', !owner);
             show('edit_group_group', !owner);
             show('edit_days_group', !owner);
+            show('edit_new_password', !owner);
             show('edit_device_limit_group', !owner);
             show('edit_bind_group', !owner);
             show('edit_owner_devices', owner, 'flex');
@@ -15307,7 +15412,7 @@ pub(crate) mod tests {
         let entry = crate::model::PasswordEntry { vk_hashes: "vkhash0123456789".into(), name: "Маша".into(), ..Default::default() };
         let plain = |db: &crate::model::Database| super::make_entry_link_plain("1.2.3.4", 46000, "client-pass-0001", &entry, db);
         assert_eq!((plain(&db), super::make_main_link_plain("1.2.3.4", 46000, &db)), (None, None), "«Свой звонок» on VK: one link");
-        assert!(super::entry_client_info(&db, "1.2.3.4", 46000, 0, "client-pass-0001", &entry).link_plain.is_none());
+        assert!(super::entry_client_info(&db, "1.2.3.4", 46000, (0, 0), "client-pass-0001", &entry).link_plain.is_none());
         let teams = crate::vk_teams::link_of("abcdefghijklmnopqrstuvwxyz012345");
         for (calls, prov, room, teams) in [
             (crate::model::VK_CALLS_HASHES, "", "", ""),
@@ -15329,7 +15434,7 @@ pub(crate) mod tests {
             assert_eq!(strip(decrypt_csqtt_link(&full).unwrap()), decrypt_csqtt_link(&other).unwrap(), "{case}");
             let owner = super::make_main_link_plain("1.2.3.4", 46000, &db).expect(&case);
             assert!(keys(&owner).iter().all(|key| MCRF.contains(&key.as_str())), "{case}: the owner's too");
-            let info = super::entry_client_info(&db, "1.2.3.4", 46000, 0, "client-pass-0001", &entry);
+            let info = super::entry_client_info(&db, "1.2.3.4", 46000, (0, 0), "client-pass-0001", &entry);
             assert_eq!(serde_json::to_value(&info).unwrap()["link_plain"], other.as_str(), "{case}: the clients list says it");
         }
         // the pages: the second link and «Ссылка для CSQTT» only while there is one
@@ -15339,7 +15444,7 @@ pub(crate) mod tests {
         assert!(!page.contains("__PLAIN_HIDDEN__") && !page.contains("__CSQTT_LINK_PLAIN__"));
         let page = super::render_client_sub_html("Маша", "csqtt://full", None, false);
         assert!(page.contains(r#"<div class="row-label" hidden>Ссылка для CSQTT</div>"#) && page.contains(r#"<div class="link-block" hidden>"#));
-        let item = super::GroupSubClientItem { name: "Маша".into(), link: "csqtt://full".into(), link_plain: None, sub_uuid: "s".into() };
+        let item = super::GroupSubClientItem { name: "Маша".into(), link: "csqtt://full".into(), link_plain: None, sub_uuid: "s".into(), expired: false };
         assert!(serde_json::to_value(&item).unwrap().get("link_plain").is_none(), "the feed's item carries one link");
         for (page, call) in [(PANEL_HTML, "showPlainLink(client.link_plain);"), (GROUP_ADMIN_HTML, "showPlainLink(activeClient.link_plain);")] {
             assert!(page.contains(call) && page.contains(r#"id="qrDlgPlainGroup""#) && page.contains("'Ссылка для CSQTT'"));
@@ -16491,7 +16596,7 @@ pub(crate) mod tests {
             main_workers: Some(12),
             ..Default::default()
         };
-        let owner = super::owner_client_info(&db, "203.0.113.5", 46000, "Владелец", (3, 4), 2);
+        let owner = super::owner_client_info(&db, "203.0.113.5", 46000, "Владелец", (3, 4), (2, 0));
         assert!(owner.is_owner);
         assert_eq!(owner.device_limit, None, "the owner's key has no device limit");
         assert_eq!((owner.expires, owner.active, owner.up, owner.down, owner.workers), (0, true, 3, 4, Some(12)));
@@ -16507,7 +16612,7 @@ pub(crate) mod tests {
             dtls_port: 0,
             ..Default::default()
         };
-        let key = super::entry_client_info(&db, "203.0.113.5", 46000, 1, "key-password", &entry);
+        let key = super::entry_client_info(&db, "203.0.113.5", 46000, (1, 0), "key-password", &entry);
         assert!(!key.is_owner);
         assert_eq!(serde_json::to_value(&key).unwrap()["is_owner"], false);
         assert_eq!((key.device_limit, key.workers, key.peer_port, key.active_sessions), (Some(2), Some(5), 46000, 1));
@@ -16913,7 +17018,7 @@ pub(crate) mod tests {
         let shown = async |name: &str| {
             let key = format!("{name}-password-1");
             let db = app.db.read().await;
-            let value = serde_json::to_value(super::entry_client_info(&db, "203.0.113.5", 46000, 0, &key, &db.passwords[&key])).unwrap();
+            let value = serde_json::to_value(super::entry_client_info(&db, "203.0.113.5", 46000, (0, 0), &key, &db.passwords[&key])).unwrap();
             assert_eq!(value["no_id_at"], now - 30);
             assert_eq!(value.get("bound_devices").is_some(), value["bind_devices"] == true);
             (value["bind_devices"].as_bool().unwrap(), value["bind_devices_own"].as_bool(), db.passwords[&key].bound.len())
@@ -16958,7 +17063,7 @@ pub(crate) mod tests {
         assert_eq!(moved.status(), ok);
         assert_eq!(shown("own").await, (false, None, 0));
         // the owner's main password is never bound
-        let owner = serde_json::to_value(super::owner_client_info(&*app.db.read().await, "h", 1, "", (0, 0), 0)).unwrap();
+        let owner = serde_json::to_value(super::owner_client_info(&*app.db.read().await, "h", 1, "", (0, 0), (0, 0))).unwrap();
         assert!(owner["bind_devices"].is_null() && owner.get("bound_devices").is_none());
 
         // an export has the choices, and another server takes them; a file of 2.6.1 has none
@@ -17033,7 +17138,7 @@ pub(crate) mod tests {
         assert_eq!(first["client_set"], serde_json::json!({}));
         let key = || async {
             let db = app.db.read().await;
-            super::entry_client_info(&db, "203.0.113.5", 46000, 0, "alice-password-1", &db.passwords["alice-password-1"])
+            super::entry_client_info(&db, "203.0.113.5", 46000, (0, 0), "alice-password-1", &db.passwords["alice-password-1"])
         };
         assert!(key().await.link_plain.is_some());
         assert!(serde_json::to_value(key().await).unwrap().get("bound_devices").is_none(), "nothing new while it is off");

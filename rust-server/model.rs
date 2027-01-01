@@ -1580,6 +1580,34 @@ pub fn get_next_ip(db: &Database, held: &std::collections::HashSet<[u8; 4]>) -> 
 }
 
 impl Database {
+    /// Card p3-panel-controls-2: the key under a new password. All it has goes with it, and the messages for it; not what the old
+    /// password let in: the subscription link and the devices it is bound to. Returns the new password and the messages it had
+    /// confirmed; none: no such key.
+    pub fn renew_password(&mut self, old: &str) -> Option<(String, Vec<NoticeAckRow>)> {
+        let mut entry = self.passwords.remove(old)?;
+        entry.sub_uuid = random_uuid_v4();
+        entry.bound.clear();
+        self.unbound_at.retain(|(password, _), _| password != old);
+        let new = loop {
+            let new = random_password();
+            if new != self.main_password && !self.passwords.contains_key(&new) {
+                break new;
+            }
+        };
+        let mut confirmed = Vec::new();
+        for notice in self.notices.values_mut() {
+            if let NoticeTo::Passwords(list) = &mut notice.to {
+                list.iter_mut().filter(|password| *password == old).for_each(|password| *password = new.clone());
+            }
+            if notice.acks.remove(old) {
+                notice.acks.insert(new.clone());
+                confirmed.push(NoticeAckRow { notice_id: notice.id.clone(), password: new.clone(), rev: notice.rev });
+            }
+        }
+        self.passwords.insert(new.clone(), entry);
+        Some((new, confirmed))
+    }
+
     /// Card p3-panel-controls-2: an address for a key. Keys whose term is over stay, and each keeps its address; only with none left
     /// does the one expired longest give its own up (none a session holds). It gets another when it connects again.
     pub fn take_ip(&mut self, held: &std::collections::HashSet<[u8; 4]>) -> Option<String> {

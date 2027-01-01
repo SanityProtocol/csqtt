@@ -26,7 +26,7 @@ async fn ask(app: &Arc<App>, method: &str, path: &str, body: serde_json::Value) 
         request = request.header("x-api-key", "owner-main-password");
     }
     let body = if body.is_null() { Body::empty() } else { Body::from(body.to_string()) };
-    let response = web_router(app.clone()).call(request.body(body).unwrap()).await.unwrap();
+    let response = web_router(app).call(request.body(body).unwrap()).await.unwrap();
     let status = response.status();
     (status, String::from_utf8(axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap().to_vec()).unwrap())
 }
@@ -105,5 +105,101 @@ async fn deleting_the_expired_keys_spares_one_prolonged_since_the_page_was_read(
     assert_eq!(left, ["key-never", "key-other", "key-prolonged"], "nor one the page did not name");
     let (_, answer) = ask(&app, "POST", "/api/clients/batch-delete", serde_json::json!({"passwords": ["key-never"]})).await;
     assert_eq!(serde_json::from_str::<serde_json::Value>(&answer).unwrap()["deleted"], 1, "without the word, as before");
+    gone(app);
+}
+
+fn session(app: &Arc<App>, id: u64, password: &str, up: u64) {
+    use std::sync::atomic::AtomicBool;
+    let device = crate::protocol::DeviceKey::Id(id.into());
+    let at = SocketAddr::from(([198, 51, 100, 1], 10_000 + id as u16));
+    let session = crate::protocol::Session::new(id, at, password, device, 1, "salt", false, Arc::new(AtomicBool::new(false)), 0);
+    session.up_bytes.store(up, Ordering::Relaxed);
+    app.sessions.insert(id, session);
+}
+
+#[tokio::test]
+async fn a_new_password_takes_all_of_the_key_and_leaves_nothing_to_the_old_one() {
+    use crate::model::{Notice, NoticeTo};
+    use crate::owner_controls::BoundDevice;
+    let masha = PasswordEntry {
+        ip: "10.66.67.3".into(),
+        extra_ips: vec!["10.66.67.4".into()],
+        up_bytes: 100,
+        down_bytes: 7,
+        group_id: "g1".into(),
+        routing_rule_id: "r1".into(),
+        vk_hashes: "abcdefghijklmnop".into(),
+        vk_hash: "abcdefghijklmnop".into(),
+        workers: Some(12),
+        device_limit: Some(2),
+        bind_devices: Some(true),
+        bound: vec![BoundDevice { device: 5, bound_at: 1, last_at: 2 }],
+        dtls_port: 46000,
+        local_port: 9000,
+        ..key("masha", now() + DAY)
+    };
+    let app = with(vec![masha.clone(), key("oleg", 0)]).await;
+    let notice = |id: &str, to, acks: &[&str]| Notice {
+        id: id.into(),
+        rev: 2,
+        text: "Привет".into(),
+        created_at: now(),
+        expires_at: now() + DAY,
+        to,
+        acks: acks.iter().map(|key| (*key).to_owned()).collect(),
+    };
+    {
+        let mut db = app.db.write().await;
+        db.unbound_at.insert(("key-masha".into(), 9), now());
+        db.unbound_at.insert(("key-oleg".into(), 9), now());
+        let both = NoticeTo::Passwords(vec!["key-oleg".into(), "key-masha".into()]);
+        db.notices.insert("n1".into(), notice("n1", both, &["key-masha"]));
+        db.notices.insert("n2".into(), notice("n2", NoticeTo::All, &["key-oleg"]));
+    }
+    (session(&app, 1, "key-masha", 40), session(&app, 2, "key-masha", 2), session(&app, 3, "key-oleg", 1));
+    app.derived_keys.insert("key-masha".into(), [0; 32]);
+
+    let (status, body) = ask(&app, "POST", "/api/clients/key-masha/new-password", serde_json::Value::Null).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let answer: serde_json::Value = serde_json::from_str(&body).unwrap();
+    let new = answer["password"].as_str().unwrap().to_owned();
+    assert!(new.len() == 16 && new != "key-masha", "{new}");
+    {
+        let db = app.db.read().await;
+        assert_eq!(db.passwords.keys().collect::<Vec<_>>().len(), 2);
+        assert!(!db.passwords.contains_key("key-masha") && !app.derived_keys.contains_key("key-masha"));
+        let sub_uuid = db.passwords[&new].sub_uuid.clone();
+        assert!(answer["sub_uuid"] == sub_uuid && sub_uuid != "sub-masha" && sub_uuid.len() == 36);
+        let same = PasswordEntry { sub_uuid, up_bytes: 142, bound: Vec::new(), ..masha };
+        assert_eq!(serde_json::to_value(&db.passwords[&new]).unwrap(), serde_json::to_value(same).unwrap());
+        assert_eq!(db.unbound_at.keys().map(|(key, _)| key.as_str()).collect::<Vec<_>>(), ["key-oleg"]);
+        assert_eq!(db.notices["n1"].to, NoticeTo::Passwords(vec!["key-oleg".into(), new.clone()]));
+        assert_eq!(db.notices["n1"].acks.iter().collect::<Vec<_>>(), [&new], "it is not shown again what it confirmed");
+        assert_eq!(db.notices["n2"].acks.iter().collect::<Vec<_>>(), ["key-oleg"]);
+    }
+    assert_eq!(app.sessions.iter().map(|session| session.id).collect::<Vec<_>>(), [3]);
+    // what the disk holds is the same, the confirmation too
+    assert!(ask(&app, "GET", "/sub-masha", serde_json::Value::Null).await.1.is_empty(), "the old subscription link opens nothing");
+    assert_eq!(ask(&app, "GET", &format!("/{}", answer["sub_uuid"].as_str().unwrap()), serde_json::Value::Null).await.0, StatusCode::OK);
+    for _ in 0..100 {
+        let db = crate::model::load_database(&app.config_dir).unwrap();
+        if db.notices.get("n1").is_some_and(|notice| notice.acks.contains(&new)) && db.passwords.contains_key(&new) {
+            assert!(!db.passwords.contains_key("key-masha"));
+            let (status, _) = ask(&app, "POST", "/api/clients/key-masha/new-password", serde_json::Value::Null).await;
+            assert_eq!(status, StatusCode::NOT_FOUND);
+            return gone(app);
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("not on the disk");
+}
+
+#[tokio::test]
+async fn the_owner_and_a_key_of_swg_panel_get_no_new_password_here() {
+    let app = with(vec![key("masha", 0)]).await;
+    assert_eq!(ask(&app, "POST", "/api/clients/owner-main-password/new-password", serde_json::Value::Null).await.0, StatusCode::NOT_FOUND);
+    crate::swgpanel::TEST_RUN_BY_SWG.with(|word| word.set(Some(true)));
+    assert_eq!(ask(&app, "POST", "/api/clients/key-masha/new-password", serde_json::Value::Null).await.0, StatusCode::CONFLICT);
+    assert!(app.db.read().await.passwords.contains_key("key-masha"));
     gone(app);
 }

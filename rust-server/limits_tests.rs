@@ -404,7 +404,7 @@ async fn a_further_address_unused_for_an_hour_goes_back_ahead_of_need_and_rests(
     server.connect("key-9", A, 2).await;
     assert!(server.connect("key-9", B, 3).await.line.starts_with("NOCONF"));
     assert_eq!(server.new_key().await, "");
-    assert_eq!(crate::model::import_ip(&*server.app.db.read().await, &pool(5), &Default::default()), "");
+    assert_eq!(crate::model::import_ip(&mut *server.app.db.write().await, &pool(5), &Default::default()), "");
     server.given_back(5, 119).await;
     assert_eq!(server.new_key().await, "");
     server.given_back(5, 120).await;

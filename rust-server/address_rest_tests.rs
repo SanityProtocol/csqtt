@@ -60,7 +60,7 @@ async fn with_the_panel_away_a_freed_address_goes_to_no_other_key_however_long()
         server.node_read(90_000 - after).await;
         flush_traffic(&server.app).await;
         assert_eq!(server.free().await, None, "read {after} s after");
-        assert_eq!(crate::model::import_ip(&*server.app.db.read().await, &pool(5), &Default::default()), "", "read {after} s after");
+        assert_eq!(crate::model::import_ip(&mut *server.app.db.write().await, &pool(5), &Default::default()), "", "read {after} s after");
         assert!(server.connect("key-9", B, 4).await.line.starts_with("NOCONF"), "read {after} s after");
     }
     // the panel is back
