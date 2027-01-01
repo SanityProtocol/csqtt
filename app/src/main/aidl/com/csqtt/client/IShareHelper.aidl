@@ -53,4 +53,11 @@ interface IShareHelper {
 
     /** Switches the phone's USB tethering on, as the system's own switch does. False: the phone refused. */
     boolean cableOn();
+
+    /**
+     * Lends csqtt's running process the rights this one works by, so that its own child ([ShareHelper], started by csqtt) can do
+     * all of the above: a cable ends the debugging's processes, and not csqtt's. They last until csqtt's process ends. False: the
+     * phone did not.
+     */
+    boolean lend();
 }

@@ -48,6 +48,7 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
+import java.io.File
 import java.lang.reflect.Proxy
 import java.util.concurrent.Executor
 import java.util.concurrent.atomic.AtomicBoolean
@@ -65,7 +66,15 @@ internal object ShareManager {
     val supported = Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+    /** Does the work: csqtt's own child ([ShareHelper]), or [lender] on a phone that lends no rights. */
     private val helper = MutableStateFlow<HelperLink?>(null)
+
+    /** The process of the phone's debugging. A cable's change ends it; the rights it lent csqtt stay until csqtt's process ends. */
+    private val lender = MutableStateFlow<HelperLink?>(null)
+
+    @Volatile
+    private var lent = false
+    private val ownStarts = Mutex()
     private val network = MutableStateFlow<Network?>(null)
     private val hotspotOn = MutableStateFlow<Boolean?>(null)
 
@@ -314,7 +323,11 @@ internal object ShareManager {
         // a computer in our network is given the phone's own internet first, which takes the helper's hand
         if (cable.value != null && way.value == ShareWay.Ours) withTimeoutOrNull(CABLE_ON_MS) { combine(network, cable) { ours, cable -> ours == null && cable != null }.first { it } }
         // a start on its way ends first; a helper that comes later is sent away as it arrives
-        starts.withLock { helper.value?.forget() }
+        starts.withLock {
+            lent = false
+            helper.value?.takeIf { it.own }?.quit()
+            lender.value?.forget()
+        }
     }
 
     /** The six digits for the window at [port]; the key a done pairing brings is kept, encrypted. */
@@ -341,7 +354,9 @@ internal object ShareManager {
             !supported || !store.shareEnabled.first() -> ShareEnd.NotSetUp
             helper.value?.alive?.value == true -> null
             store.shareKey() != null && comesBack() -> null
-            else -> bring(Start(attended)).also { if (it == ShareEnd.NeedsWifi) sayNoHelper() }
+            lent && startOwn() -> null
+            // its own child may be there where the debugging's process was ended by what it set up
+            else -> bring(Start(attended)).takeIf { helper.value?.alive?.value != true }.also { if (it == ShareEnd.NeedsWifi) sayNoHelper() }
         }
     }
 
@@ -396,6 +411,7 @@ internal object ShareManager {
      * never where Android would come up with its question about the network, and ten minutes apart on a phone that ends each.
      */
     private fun helperGone(lived: Long) {
+        if (helper.value?.own == true) return say("gone", "Телефон остановил помощника, раздача от него больше не зависит")
         // the start under way sees it itself
         if (starts.isLocked) return
         say(
@@ -464,6 +480,7 @@ internal object ShareManager {
         if (!supported) return
         app = context.applicationContext
         scope.launch { engine.run() }
+        scope.launch { borrowWithVpn() }
         // the Wi-Fi pause is looked at again as sharing begins and ends
         scope.launch {
             var held = false
@@ -544,13 +561,13 @@ internal object ShareManager {
             .invoke(app.getSystemService("tethering"), Executor { it.run() }, ear)
     }
 
-    /** From [ShareProvider], on the helper's word; perhaps before [begin]. */
-    fun helperArrived(context: Context, ipc: IShareHelper) {
+    /** From [ShareProvider], on the helper's word; perhaps before [begin]. [own]: csqtt's child. */
+    fun helperArrived(context: Context, ipc: IShareHelper, own: Boolean = false) {
         if (!supported) return
         if (!::app.isInitialized) app = context.applicationContext
         arriving.update { it + 1 }
         scope.launch(Dispatchers.IO) {
-            runCatching { take(ipc) }
+            runCatching { if (own) takeOwn(ipc) else take(ipc) }
             arriving.update { it - 1 }
         }
     }
@@ -560,7 +577,7 @@ internal object ShareManager {
         // one from before an update of csqtt starts one from the new APK, and is kept only if none comes
         val old = runCatching { ipc.apk() }.getOrNull() != app.applicationInfo.sourceDir
         if (old && renewed.compareAndSet(false, true) && runCatching { ipc.succeed() }.isSuccess) {
-            val next = withTimeoutOrNull(ARRIVAL_MS) { helper.first { it?.alive?.value == true } }
+            val next = withTimeoutOrNull(ARRIVAL_MS) { lender.first { it?.alive?.value == true } }
             if (next != null) {
                 runCatching { ipc.quit() }
                 return
@@ -568,15 +585,72 @@ internal object ShareManager {
             // switched off while it was waited for
             if (!store.shareEnabled.first()) return ipc.forget()
         }
-        val before = helper.value?.takeIf { it.alive.value }
-        if (before != null && engine.state.value !is ShareState.Off) {
+        val before = lender.value?.takeIf { it.alive.value }
+        if (before != null && before === helper.value && engine.state.value !is ShareState.Off) {
             ipc.quit()
             return
         }
-        val taken = HelperLink(ipc)
+        val taken = HelperLink(ipc, own = false)
+        taken.attach()
+        lender.value = taken
+        before?.quit()
+        if (helper.value?.takeIf { it.own }?.alive?.value == true) return
+        // the engine makes the network anew for each helper: it is shown the one that stays
+        if (borrow(taken)) return
+        say("lent", "Телефон не передал CSQTT управление раздачей: им занят помощник")
+        if (taken.alive.value) helper.value = taken
+    }
+
+    private suspend fun borrow(from: HelperLink): Boolean {
+        if (!from.lend()) return false
+        lent = true
+        return startOwn().also { if (it) say("lent", "Телефон передал CSQTT управление раздачей: кабель её больше не прерывает") }
+    }
+
+    /** Sharing may be set up before the user ever allowed csqtt a VPN, and nothing is lent until then: asked again with each run, while nobody is behind the phone. */
+    private suspend fun borrowWithVpn() {
+        phone.vpn.collect { on ->
+            val from = lender.value?.takeIf { it.alive.value }
+            if (on && from != null && helper.value === from && !others.value && hotspotOn.value != true && engine.state.value is ShareState.Off) borrow(from)
+        }
+    }
+
+    private suspend fun takeOwn(ipc: IShareHelper) {
+        if (!store.shareEnabled.first()) return ipc.quit()
+        val taken = HelperLink(ipc, own = true)
         taken.attach()
         helper.value = taken
-        before?.quit()
+    }
+
+    /** csqtt's child lives, or is started. False: it did not come, and the rights are as good as gone. */
+    private suspend fun startOwn(): Boolean = ownStarts.withLock {
+        fun lives() = helper.value?.takeIf { it.own }?.alive?.value == true
+        if (lives()) return@withLock true
+        val child = withContext(Dispatchers.IO) {
+            val nothing = File("/dev/null")
+            runCatching {
+                ProcessBuilder("/system/bin/app_process", "/system/bin", "--nice-name=csqtt_hands", ShareHelper::class.java.name)
+                    .redirectInput(nothing).redirectOutput(nothing).redirectError(nothing)
+                    .apply { environment()["CLASSPATH"] = app.applicationInfo.sourceDir }
+                    .start()
+            }.getOrNull()
+        }
+        withTimeoutOrNull(ARRIVAL_MS) { while (!lives() && child?.isAlive == true) delay(LOOK_MS) }
+        lives().also {
+            lent = it
+            if (!it) child?.destroy()
+        }
+    }
+
+    /** csqtt's child ended by itself. One that did not live long is not followed by another: [lender] does the work, if it is there. */
+    private fun ownGone(lived: Long) {
+        say("own_gone", "Телефон остановил часть CSQTT, которая управляет раздачей, она работала ${lived / 60_000} мин")
+        if (lived < OWN_LIVES_MS) lent = false
+        scope.launch {
+            delay(AGAIN_AFTER_MS)
+            if (lent && startOwn()) return@launch
+            helper.compareAndSet(null, lender.value?.takeIf { it.alive.value })
+        }
     }
 
     /** The core is started: the shared network goes to it before the VPN's own; null when nothing is shared. */
@@ -612,7 +686,7 @@ internal object ShareManager {
     private fun say(key: String, text: String, error: Boolean = false) =
         TunnelManager.updateLog("share_$key", "[РАЗДАЧА] $text", 40, error, if (error) LogLevel.ERR else LogLevel.NET)
 
-    private class HelperLink(private val ipc: IShareHelper) : IShareEvents.Stub(), ShareHands {
+    private class HelperLink(private val ipc: IShareHelper, val own: Boolean) : IShareEvents.Stub(), ShareHands {
         override val alive = MutableStateFlow(true)
         override val hotspot = MutableStateFlow(HotspotView())
         private val answers = Channel<Int>(Channel.CONFLATED)
@@ -626,7 +700,9 @@ internal object ShareManager {
             ipc.asBinder().linkToDeath({
                 alive.value = false
                 helper.compareAndSet(this, null)
-                if (!dismissed) helperGone(SystemClock.elapsedRealtime() - since)
+                lender.compareAndSet(this, null)
+                val lived = SystemClock.elapsedRealtime() - since
+                if (!dismissed) if (own) ownGone(lived) else helperGone(lived)
             }, 0)
             ipc.attach(this)
         }
@@ -663,6 +739,7 @@ internal object ShareManager {
         suspend fun cableOn(): Boolean? = ask { it.cableOn() }
         suspend fun share() = ask { it.share(CsqttConstants.Vpn.MTU_NO_SPLIT) }
         suspend fun unshare() { ask { it.unshare() } }
+        suspend fun lend(): Boolean = ask { it.lend() } == true
         suspend fun settle(): Int? = ask { it.settle() }
         suspend fun wirelessOff() { ask { it.wirelessOff() } }
         suspend fun forget() = dismiss { it.forget() }
@@ -926,7 +1003,7 @@ internal object ShareManager {
         private suspend fun becomes(on: Boolean, within: Long) = withTimeoutOrNull(within) { while ((debugging() == Told.On) != on) delay(LOOK_MS) } != null
 
         override fun wirelessBack() {
-            if (!switchedOn || helper.value?.alive?.value == true) return
+            if (!switchedOn || lender.value?.alive?.value == true) return
             runCatching { Settings.Global.putInt(app.contentResolver, WIRELESS, 0) }
             // another app may take its port
             debuggingPort = null
@@ -953,10 +1030,10 @@ internal object ShareManager {
                 if (it.result == AdbAnswer.Result.Failed) say("start", "Помощник не запустился: ${it.why.orEmpty()}", error = true)
             }
 
-        override suspend fun arrived(): Boolean = withTimeoutOrNull(ARRIVAL_MS) { helper.first { it?.alive?.value == true } } != null
+        override suspend fun arrived(): Boolean = withTimeoutOrNull(ARRIVAL_MS) { lender.first { it?.alive?.value == true } } != null
 
         override suspend fun settled(): Boolean {
-            val hands = helper.value ?: return false
+            val hands = lender.value ?: return false
             // no answer: it most likely died on it, and Android's word of that is a moment behind
             val done = hands.settle() ?: return withTimeoutOrNull(SETTLE_MS) { hands.alive.first { !it } } == null
             if (done and ShareHelper.SETTLED_USB_JUST_NOW != 0 && withTimeoutOrNull(SETTLE_MS) { hands.alive.first { !it } } != null) return false
@@ -970,6 +1047,8 @@ internal object ShareManager {
                 off -> "больше не нужна и выключена"
                 else -> "остаётся включённой"
             } + if (done and ShareHelper.SETTLED_GRANTED == 0) "; включать её сам телефон CSQTT не разрешил" else "")
+            // whoever does the work is there by now, or comes
+            withTimeoutOrNull(ARRIVAL_MS) { helper.first { it?.alive?.value == true } }
             return hands.alive.value
         }
 
@@ -1000,6 +1079,7 @@ internal object ShareManager {
     private const val SWITCH_MS = 2_000L
     private const val AGAIN_AFTER_MS = 3_000L
     private const val AGAIN_EVERY_MS = 10 * 60_000L
+    private const val OWN_LIVES_MS = 60_000L
     private const val HAND_OVER_MS = 8_000L
     private const val ARRIVAL_MS = 20_000L
     private const val TAKE_MS = 25_000L

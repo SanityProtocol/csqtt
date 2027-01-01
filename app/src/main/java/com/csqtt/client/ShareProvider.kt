@@ -16,9 +16,11 @@ class ShareProvider : ContentProvider() {
     override fun onCreate(): Boolean = true
 
     override fun call(method: String, arg: String?, extras: Bundle?): Bundle? {
-        if (!ShareManager.supported || method != METHOD || Binder.getCallingUid() != Process.SHELL_UID) return null
+        val caller = Binder.getCallingUid()
+        // the debugging's helper, or csqtt's own child
+        if (!ShareManager.supported || method != METHOD || caller != Process.SHELL_UID && caller != Process.myUid()) return null
         val helper = extras?.getBinder(HELPER) ?: return null
-        ShareManager.helperArrived(context ?: return null, IShareHelper.Stub.asInterface(helper))
+        ShareManager.helperArrived(context ?: return null, IShareHelper.Stub.asInterface(helper), own = caller == Process.myUid())
         return null
     }
 

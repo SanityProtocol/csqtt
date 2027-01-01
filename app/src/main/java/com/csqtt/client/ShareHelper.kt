@@ -2,8 +2,10 @@ package com.csqtt.client
 
 import android.annotation.SuppressLint
 import android.content.AttributionSource
+import android.content.ComponentName
 import android.content.Context
 import android.content.ContextWrapper
+import android.content.pm.PackageManager
 import android.net.ConnectivityManager
 import android.net.LinkProperties
 import android.net.Network
@@ -39,6 +41,10 @@ import java.util.function.Supplier
  *
  * The calls hidden from apps are reached by reflection; a process of the shell's is not held to the hidden-API list.
  * None of the app's own state exists here: no Application, no store, no log but logcat's.
+ *
+ * The same runs once more as csqtt's own child, of csqtt's uid, by the rights the shell's process lends it
+ * ([IShareHelper.lend]). The phone ends whatever its debugging started as the mode of a cable changes, and that child lives on: where
+ * the loan is given it does the work, and the shell's process only watches over csqtt's death.
  */
 object ShareHelper {
     const val ADDRESS = "192.0.2.1"
@@ -54,10 +60,14 @@ object ShareHelper {
     @JvmStatic
     fun main(args: Array<String>) {
         try {
-            check(Process.myUid() == Process.SHELL_UID) { "uid ${Process.myUid()}" }
+            val own = Process.myUid() != Process.SHELL_UID
             @Suppress("DEPRECATION")
             Looper.prepareMainLooper()
-            Helper(systemContext()).begin()
+            val system = systemContext()
+            if (own) LOAN.forEach { right ->
+                check(system.checkPermission(right, Process.myPid(), Process.myUid()) == PackageManager.PERMISSION_GRANTED) { "not lent: $right" }
+            }
+            Helper(system, own).begin()
             Looper.loop()
         } catch (error: Throwable) {
             Log.e(TAG, "start", cause(error))
@@ -78,11 +88,12 @@ object ShareHelper {
     private fun Any.hidden(name: String, vararg types: Class<*>): Method = runCatching { javaClass.getMethod(name, *types) }
         .getOrElse { javaClass.getDeclaredMethod(name, *types) }.apply { isAccessible = true }
 
-    private class Helper(private val system: Context) : IShareHelper.Stub() {
-        /** Android checks that the package a caller names is its own: the shell's. */
+    /** [own]: csqtt's child; else the debugging's process. */
+    private class Helper(private val system: Context, private val own: Boolean) : IShareHelper.Stub() {
+        /** Android checks that the package a caller names is its own. */
         private val shell = object : ContextWrapper(system) {
-            override fun getPackageName() = "com.android.shell"
-            override fun getOpPackageName() = "com.android.shell"
+            override fun getPackageName() = if (own) BuildConfig.APPLICATION_ID else SHELL_PACKAGE
+            override fun getOpPackageName() = packageName
             override fun getApplicationContext(): Context = this
         }
         private val main = Handler(Looper.getMainLooper())
@@ -113,6 +124,8 @@ object ShareHelper {
         private var ours = false
         /** csqtt's own word switches the hotspot off: the sharing is over. */
         private var stopped = false
+        /** csqtt's child has the work: this process watches over csqtt's death alone. */
+        private var lent = false
         /** To end once the hotspot is off. */
         private var leaving = false
         /** The hotspot's settings before we set 2.4 GHz. */
@@ -121,7 +134,8 @@ object ShareHelper {
         fun begin() {
             val callback = Class.forName("android.net.TetheringManager\$TetheringEventCallback")
             tethering.hidden("registerTetheringEventCallback", Executor::class.java, callback).invoke(tethering, direct, listener(callback, ::tetheringEvent))
-            watchApp()
+            // csqtt's child ends with it
+            if (!own) watchApp()
             hands.execute { handOver() }
         }
 
@@ -190,7 +204,8 @@ object ShareHelper {
             if (orphaned) {
                 cablesOff()
                 orphanOver()
-            } else if (shared == null && !serves()) attempt("preference off") { prefer(false) }
+            // the preference is the phone's one, and csqtt's child needs it
+            } else if (shared == null && !serves() && !(lent && app != null)) attempt("preference off") { prefer(false) }
         }
 
         /** A computer at the cable is in our network. */
@@ -262,8 +277,10 @@ object ShareHelper {
             }
         }
 
+        private fun activities(): Any = Class.forName("android.app.ActivityManager").getMethod("getService").invoke(null)!!
+
         private fun callProvider() {
-            val activities = Class.forName("android.app.ActivityManager").getMethod("getService").invoke(null)!!
+            val activities = activities()
             val authority = BuildConfig.APPLICATION_ID + ShareProvider.AUTHORITY_SUFFIX
             val token = Binder()
             val holder = activities.hidden("getContentProviderExternal", String::class.java, Int::class.java, IBinder::class.java, String::class.java)
@@ -294,7 +311,7 @@ object ShareHelper {
                 }
             }
             val observer = stub.getMethod("asInterface", IBinder::class.java).invoke(null, ear)
-            val activities = Class.forName("android.app.ActivityManager").getMethod("getService").invoke(null)!!
+            val activities = activities()
             activities.hidden("registerUidObserver", Class.forName("android.app.IUidObserver"), Int::class.java, Int::class.java, String::class.java)
                 .invoke(activities, observer, UID_OBSERVER_ACTIVE, -1, shell.packageName)
         }
@@ -311,7 +328,13 @@ object ShareHelper {
                 if (!orphaned) cablesOff()
                 // a hotspot that never came on says no «off»
                 main.postDelayed({ synchronized(this) { if (orphaned && !on) wentOff() } }, if (sent) 15_000L else 0L)
+                // csqtt's child has no rights left, and no use but to hold the network from under those still in it
+                if (own) {
+                    leaving = true
+                    if (!orphaned) Runtime.getRuntime().halt(0)
+                }
             }
+            if (own) return
             // csqtt removed from the phone: nothing is left to serve
             main.postDelayed({
                 if (appUid() < 0) {
@@ -370,6 +393,8 @@ object ShareHelper {
 
         override fun share(mtu: Int): ParcelFileDescriptor = asked("share") {
             synchronized(this) {
+                // csqtt's child did not come: the work is this process'
+                lent = false
                 release()
                 val addressType = Class.forName("android.net.LinkAddress")
                 val address = addressType.getDeclaredConstructor(String::class.java).apply { isAccessible = true }.newInstance("$ADDRESS/32")
@@ -497,6 +522,26 @@ object ShareHelper {
             softAp().let { config -> config.ssid?.let { arrayOf(it, config.passphrase.orEmpty()) } }
         }
 
+        override fun lend(): Boolean = asked("lend") {
+            // while the loan lasts Android asks the debugging's own user about csqtt's VPN too, which may have none: no VPN would start.
+            // By uid, or the phone's list of VPN apps shows «Shell». Never before the user allowed csqtt itself a VPN.
+            if (!mayVpn(BuildConfig.APPLICATION_ID)) return@asked false
+            run("appops", "set", "--uid", SHELL_PACKAGE, VPN_RIGHT, "allow")
+            if (!mayVpn(SHELL_PACKAGE)) return@asked false
+            val activities = activities()
+            val loan = ComponentName(BuildConfig.APPLICATION_ID, ShareLoan::class.java.name)
+            // Android asks for a connection of the debugging's own; nobody ever uses it
+            val connection = Class.forName("android.app.UiAutomationConnection").getConstructor().newInstance()
+            val started = activities.javaClass.methods.first { it.name == "startInstrumentation" }
+                .invoke(activities, loan, null, INSTRUMENT_NO_RESTART, Bundle(), null, connection, 0, null)
+            if (started != true) return@asked false
+            activities.hidden("startDelegateShellPermissionIdentity", Int::class.java, Array<String>::class.java).invoke(activities, appUid(), LOAN)
+            synchronized(this) { lent = true }
+            true
+        }
+
+        private fun mayVpn(name: String) = run("appops", "get", name, VPN_RIGHT).contains("$VPN_RIGHT: allow")
+
         // ---- the phone's debugging ----
 
         override fun settle(): Int = asked("settle") {
@@ -518,6 +563,11 @@ object ShareHelper {
         }
 
         override fun forget() = asked("forget") {
+            if (lent) attempt("loan back") {
+                val back = activities().javaClass.methods.first { it.name == "stopDelegateShellPermissionIdentity" }
+                if (back.parameterCount == 0) back.invoke(activities()) else back.invoke(activities(), appUid())
+                run("appops", "set", "--uid", SHELL_PACKAGE, VPN_RIGHT, "default")
+            }
             attempt("expiry back") { run("settings", "delete", "global", EXPIRY) }
             end()
         }
@@ -557,6 +607,12 @@ object ShareHelper {
         }
     }
 
+    /** What csqtt's child works by: its own network, the preference for it, the hotspot and «USB-модем», and csqtt's provider. */
+    private val LOAN = arrayOf(
+        "android.permission.MANAGE_TEST_NETWORKS", "android.permission.CONNECTIVITY_USE_RESTRICTED_NETWORKS", "android.permission.NETWORK_SETTINGS",
+        "android.permission.TETHER_PRIVILEGED", "android.permission.OVERRIDE_WIFI_CONFIG", "android.permission.ACCESS_CONTENT_PROVIDERS_EXTERNALLY",
+    )
+    private const val INSTRUMENT_NO_RESTART = 1 shl 3
     private const val TETHERING_WIFI = 0
     private const val TETHERING_USB = 1
     /** USB in the older form and in the newer, NCM. */
@@ -571,4 +627,6 @@ object ShareHelper {
     private const val USB_DEBUGGING = "adb_enabled"
     private const val WIRELESS_DEBUGGING = "adb_wifi_enabled"
     private const val EXPIRY = "adb_allowed_connection_time"
+    private const val SHELL_PACKAGE = "com.android.shell"
+    private const val VPN_RIGHT = "ACTIVATE_VPN"
 }
