@@ -821,8 +821,12 @@ internal object ShareManager {
             return first != null
         }
 
-        /** Whether whoever asks of all networks is told of ours before the one the phone itself uses. */
+        /**
+         * Whether whoever asks of all networks is told of ours before the one the phone itself uses. Android 13 takes ours from any
+         * place, and a search for the first one there only took a good network from under who was about to use it.
+         */
         override suspend fun standsFirst(): Boolean {
+            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.UPSIDE_DOWN_CAKE) return true
             val ours = ShareManager.network.value ?: return true
             var ear: ConnectivityManager.NetworkCallback? = null
             try {
