@@ -5632,29 +5632,8 @@ fn resolve_routing_rule_access<'a>(
     access: &CredentialAccess,
 ) -> Option<&'a crate::model::RoutingRule> {
     match access {
-        CredentialAccess::Main => {
-            if !db.main_routing_rule_id.is_empty() {
-                db.routing_rules.get(&db.main_routing_rule_id)
-            } else {
-                None
-            }
-        }
-        CredentialAccess::Slot(key) => {
-            if let Some(entry) = db.passwords.get(key) {
-                if !entry.routing_rule_id.is_empty()
-                    && let Some(rule) = db.routing_rules.get(&entry.routing_rule_id)
-                {
-                    return Some(rule);
-                }
-                if !entry.group_id.is_empty()
-                    && let Some(group) = db.groups.get(&entry.group_id)
-                    && !group.routing_rule_id.is_empty()
-                {
-                    return db.routing_rules.get(&group.routing_rule_id);
-                }
-            }
-            None
-        }
+        CredentialAccess::Main => db.routing_rules.get(&db.main_routing_rule_id),
+        CredentialAccess::Slot(key) => db.rule_of(db.passwords.get(key)?),
     }
 }
 

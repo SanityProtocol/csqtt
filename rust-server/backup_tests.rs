@@ -24,6 +24,7 @@ fn full() -> Database {
         main_sub_uuid: "sub-owner".into(),
         main_vk_hashes: "https://vk.ru/call/join/owner".into(),
         main_routing_rule_id: "r9".into(),
+        default_routing_rule_id: "r9".into(),
         main_workers: Some(12),
         device_limit: Some(4),
         strict_apps: true,
@@ -213,7 +214,7 @@ fn a_file_brings_back_everything_and_without_a_password_says_what_it_leaves_out(
 
 /// [full] with nobody's own binding, as every store before card p3-bind-per-key.
 fn none_has_its_own() -> Database {
-    let mut db = full();
+    let mut db = Database { default_routing_rule_id: String::new(), ..full() };
     db.passwords.values_mut().for_each(|entry| entry.bind_devices = None);
     db.groups.values_mut().for_each(|group| group.bind_devices = None);
     db
@@ -223,12 +224,13 @@ fn none_has_its_own() -> Database {
 /// them are nobody's.)
 #[test]
 fn the_kept_files_still_open() {
-    // the first two are older than the switch of the way through DNS, which is on where a file says nothing of it
+    // the first two are older than the switch of the way through DNS, which is on where a file says nothing of it; all four than the
+    // rule for everyone
     for (file, password, store) in [
         (&include_bytes!("testdata/backup-1-open.json")[..], None, Database { net_dns_off: false, ..none_has_its_own() }),
         (&include_bytes!("testdata/backup-1-locked.json")[..], Some(PASSWORD), Database { net_dns_off: false, ..none_has_its_own() }),
-        (&include_bytes!("testdata/backup-2-open.json")[..], None, full()),
-        (&include_bytes!("testdata/backup-2-locked.json")[..], Some(PASSWORD), full()),
+        (&include_bytes!("testdata/backup-2-open.json")[..], None, Database { default_routing_rule_id: String::new(), ..full() }),
+        (&include_bytes!("testdata/backup-2-locked.json")[..], Some(PASSWORD), Database { default_routing_rule_id: String::new(), ..full() }),
     ] {
         let back = opened(file, password);
         assert_eq!((back.store.passwords.len(), back.store.groups["g9"].name.as_str(), back.server.port), (2, "Друзья", 46000));
@@ -237,10 +239,10 @@ fn the_kept_files_still_open() {
     }
 }
 
-/// 2.6.1 refuses a file with a number above 1, in words: one it would take and lose somebody's own binding from, unsaid, has 2.
-/// Every other file it can still take.
+/// 2.6.1 refuses a file with a number above 1, in words: one it would take and lose something from, unsaid, has 2: somebody's own
+/// binding, the rule for everyone, somebody's «Без маршрутизации приложений». Every other file it can still take.
 #[test]
-fn a_file_is_numbered_2_only_where_somebody_has_a_binding_of_their_own() {
+fn a_file_is_numbered_2_only_where_2_6_1_would_lose_something() {
     let number = |store: Database| serde_json::from_slice::<Envelope>(&pack(content(store), None).unwrap()).unwrap().backup;
     assert_eq!(number(none_has_its_own()), 1);
     for own in [true, false] {
@@ -249,6 +251,11 @@ fn a_file_is_numbered_2_only_where_somebody_has_a_binding_of_their_own() {
         group.groups.get_mut("g9").unwrap().bind_devices = Some(own);
         assert_eq!((number(key), number(group)), (2, 2));
     }
+    let (mut key, mut group, mut all) = (none_has_its_own(), none_has_its_own(), none_has_its_own());
+    key.passwords.get_mut("key-boris").unwrap().routing_rule_id = model::NO_ROUTING_RULE.into();
+    group.groups.get_mut("g9").unwrap().routing_rule_id = model::NO_ROUTING_RULE.into();
+    all.default_routing_rule_id = "r9".into();
+    assert_eq!((number(key), number(group), number(all)), (2, 2, 2));
 }
 
 #[test]
@@ -453,6 +460,28 @@ async fn a_copy_leaves_no_server_without_a_main_password_and_brings_no_ended_mes
     assert!(plan.changes.nothing(), "{:?}", plan.changes);
     assert_eq!((plan.next.main_password.as_str(), plan.next.notices.len(), plan.next.words_since), ("owner-main-password", 0, 0));
     gone(app);
+}
+
+/// Card p3-panel-controls-2: an export of 2.6.1 knows neither a rule for everyone nor «Без маршрутизации приложений»: what is here stays,
+/// but not a rule that does not come back.
+#[test]
+fn an_export_without_a_rule_for_everyone_keeps_the_one_here_while_it_is_there() {
+    let none = || model::NO_ROUTING_RULE.to_owned();
+    let mut here = full();
+    here.passwords.get_mut("key-boris").unwrap().routing_rule_id = none();
+    here.groups.get_mut("g9").unwrap().routing_rule_id = none();
+    let mut file = crate::web_panel::export_of(&none_has_its_own(), 1);
+    file.clients.iter_mut().for_each(|client| client.routing_rule_id.clear());
+    file.groups.values_mut().for_each(|group| group.routing_rule_id.clear());
+    let of = |next: &Database| {
+        [&next.default_routing_rule_id, &next.passwords["key-anna"].routing_rule_id, &next.passwords["key-boris"].routing_rule_id, &next.groups["g9"].routing_rule_id].map(String::clone)
+    };
+    // a file of this version says it all itself
+    assert_eq!(of(&old_next(&here, &file, false).0), ["", "", "", ""]);
+    file.default_routing_rule_id = None;
+    assert_eq!(of(&old_next(&here, &file, false).0), ["r9".to_owned(), String::new(), none(), none()]);
+    file.routing_rules.clear();
+    assert_eq!(of(&old_next(&here, &file, false).0), [String::new(), String::new(), none(), none()]);
 }
 
 #[test]

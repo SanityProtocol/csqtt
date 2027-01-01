@@ -203,3 +203,48 @@ async fn the_owner_and_a_key_of_swg_panel_get_no_new_password_here() {
     assert!(app.db.read().await.passwords.contains_key("key-masha"));
     gone(app);
 }
+
+#[tokio::test]
+async fn the_rule_for_everyone_and_a_keys_own_through_the_api() {
+    let app = with(vec![key("masha", 0)]).await;
+    let (ok, bad) = (StatusCode::OK, StatusCode::BAD_REQUEST);
+    let send = |method: &'static str, path: &str, body: serde_json::Value| {
+        let (app, path) = (app.clone(), path.to_owned());
+        async move { ask(&app, method, &path, body).await }
+    };
+    let rule = serde_json::json!({"name": "Банки", "direct_domains": ["bank.ru"]});
+    let (status, body) = send("POST", "/api/routing-rules", rule).await;
+    assert_eq!(status, ok, "{body}");
+    let id = serde_json::from_str::<serde_json::Value>(&body).unwrap()["id"].as_str().unwrap().to_owned();
+    let stored = async || {
+        let db = app.db.read().await;
+        [db.default_routing_rule_id.clone(), db.groups["g1"].routing_rule_id.clone(), db.passwords["key-masha"].routing_rule_id.clone()]
+    };
+
+    assert_eq!(send("POST", "/api/settings", serde_json::json!({"routing_rule_id": "gone", "device_limit": 9})).await.0, bad);
+    assert_eq!(send("POST", "/api/settings", serde_json::json!({"routing_rule_id": "none"})).await.0, bad);
+    assert_eq!(app.db.read().await.device_limit, None, "nothing of a refused request");
+    assert_eq!(send("POST", "/api/settings", serde_json::json!({"routing_rule_id": id})).await.0, ok);
+    let settings = told(&app, "/api/settings").await;
+    assert_eq!(settings["routing_rule_id"], id);
+    assert_eq!(settings["routing_rules"], serde_json::json!([{"id": id, "name": "Банки"}]));
+    assert_eq!(send("POST", "/api/settings", serde_json::json!({"device_limit": 5})).await.0, ok);
+
+    for (path, method) in [("/api/clients/key-masha", "POST"), ("/api/groups/g1", "PUT")] {
+        assert_eq!(send(method, path, serde_json::json!({"name": "Новая", "routing_rule_id": "gone"})).await.0, bad, "{path}");
+        assert_eq!(send(method, path, serde_json::json!({"name": "Новая", "routing_rule_id": "none"})).await.0, ok, "{path}");
+        assert_eq!(send(method, path, serde_json::json!({"name": "Новая"})).await.0, ok, "{path}");
+    }
+    assert_eq!(stored().await, [id.as_str(), "none", "none"], "what a request does not name stays");
+    let made = serde_json::json!({"name": "Олег", "days": 0, "password": "key-oleg", "routing_rule_id": id});
+    assert_eq!(send("POST", "/api/clients", made).await.0, ok);
+    assert_eq!(app.db.read().await.passwords["key-oleg"].routing_rule_id, id);
+    assert_eq!(send("POST", "/api/clients", serde_json::json!({"name": "Ева", "days": 0, "routing_rule_id": "gone"})).await.0, bad);
+
+    // on the disk too; and a rule that is deleted is nobody's, «none» stays
+    assert_eq!(crate::model::load_database(&app.config_dir).unwrap().default_routing_rule_id, id);
+    assert_eq!(send("DELETE", &format!("/api/routing-rules/{id}"), serde_json::Value::Null).await.0, ok);
+    assert_eq!(stored().await, ["", "none", "none"]);
+    assert_eq!(app.db.read().await.passwords["key-oleg"].routing_rule_id, "");
+    gone(app);
+}

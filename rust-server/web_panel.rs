@@ -72,7 +72,13 @@ struct CreateClientRequest {
     /// Card p3-bind-per-key: the key's own «Привязка к устройству»: true, false, or null for none of its own; absent: as above
     #[serde(default, deserialize_with = "given")]
     bind_devices: Option<Option<bool>>,
+    /// Card p3-panel-controls-2: the key's own rule: an id, `none` for no rule at all, or empty for its group's or everyone's; absent:
+    /// as above
+    #[serde(default)]
+    routing_rule_id: Option<String>,
 }
+
+const NO_SUCH_RULE: &str = "Такого правила уже нет";
 
 /// A field that is there, null included: apart from one that is not (none).
 fn given<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Option<Option<bool>>, D::Error> {
@@ -148,6 +154,9 @@ struct SettingsRequest {
     bind_devices: Option<bool>,
     #[serde(default)]
     client_set: Option<ClientSet>,
+    /// Card p3-panel-controls-2: the rule of every key without one of its own or its group's; empty: none
+    #[serde(default)]
+    routing_rule_id: Option<String>,
 }
 
 /// The preview of «Название подключения» (card p3-link-titles): a template not stored
@@ -1579,6 +1588,9 @@ async fn settings_get(State(state): State<WebState>) -> impl IntoResponse {
         "strict_apps": switch_view(&db, db.strict_apps, |entry| entry.no_word_at, now()),
         "bind_devices": bind_view(&db, now()),
         "client_set": &db.client_set,
+        // card p3-panel-controls-2: the rule for everyone, and the names to choose from
+        "routing_rule_id": &db.default_routing_rule_id,
+        "routing_rules": db.routing_rules.values().map(|rule| serde_json::json!({ "id": rule.id, "name": rule.name })).collect::<Vec<_>>(),
         // card p3-dns-question: the switch, and what the server's own check found last (null: not looked yet, or off)
         "net_dns": {
             "on": !db.net_dns_off,
@@ -1912,6 +1924,9 @@ async fn settings_post(
     let requested_auto_restart_interval = request.auto_restart_interval_hours;
     let (revision, retired_main_password, applied_dns) = {
         let mut db = state.app.db.write().await;
+        if request.routing_rule_id.as_deref().is_some_and(|id| !id.is_empty() && !db.routing_rules.contains_key(id)) {
+            return (StatusCode::BAD_REQUEST, NO_SUCH_RULE).into_response();
+        }
         let retired_main_password = if let Some(password) = request.main_password {
             if db.passwords.contains_key(&password) {
                 return (
@@ -1967,6 +1982,9 @@ async fn settings_post(
         }
         if let Some(set) = request.client_set {
             db.client_set = set;
+        }
+        if let Some(rule) = request.routing_rule_id {
+            db.default_routing_rule_id = rule;
         }
         (
             state.app.db_persistence.submit(db.clone()),
@@ -2467,6 +2485,9 @@ async fn clients_create(
 
     let (password, expires, revision, link, sub_uuid) = {
         let mut db = state.app.db.write().await;
+        if request.routing_rule_id.as_deref().is_some_and(|id| !db.is_rule_choice(id)) {
+            return (StatusCode::BAD_REQUEST, NO_SUCH_RULE).into_response();
+        }
         if request.vk_token && owner_hashes(&db, &group_id).trim().is_empty() {
             return (StatusCode::BAD_REQUEST, OWNER_HASHES_FIRST).into_response();
         }
@@ -2532,7 +2553,7 @@ async fn clients_create(
                 wg_port: 0,
                 local_port,
                 group_id: group_id.clone(),
-                routing_rule_id: String::new(),
+                routing_rule_id: request.routing_rule_id.unwrap_or_default(),
                 sub_uuid: sub_uuid.clone(),
                 workers: validated_workers,
                 device_limit,
@@ -2595,6 +2616,9 @@ async fn client_update(
 
     let revision = {
         let mut db = state.app.db.write().await;
+        if request.routing_rule_id.as_deref().is_some_and(|id| !db.is_rule_choice(id)) {
+            return (StatusCode::BAD_REQUEST, NO_SUCH_RULE).into_response();
+        }
         // only a request that turns token mode ON needs owner hashes: the panel resends a token-mode client's flag on
         // every edit, and a 2.5 owner whose token was erased must still be able to rename, extend or move such a client
         let token_mode_now = if secret_eq(&password, &db.main_password) {
@@ -2669,6 +2693,9 @@ async fn client_update(
             }
             if let Some(own) = request.bind_devices {
                 entry.bind_devices = own;
+            }
+            if let Some(rule) = request.routing_rule_id {
+                entry.routing_rule_id = rule;
             }
             // its choice or its group may have ended the binding
             db.forget_unbound();
@@ -3195,6 +3222,10 @@ struct ServerExportData {
     net_dns: Option<bool>,
     #[serde(default)]
     client_set: Option<ClientSet>,
+    /// Card p3-panel-controls-2: the rule for everyone, empty for none; a file without it, or of a rule that is not here, keeps the
+    /// server's own
+    #[serde(default)]
+    default_routing_rule_id: Option<String>,
     #[serde(default)]
     groups: std::collections::BTreeMap<String, ClientGroup>,
     #[serde(default)]
@@ -3285,6 +3316,7 @@ fn export_of(db: &model::Database, exported_at: i64) -> ServerExportData {
         bind_devices: Some(db.bind_devices),
         net_dns: Some(!db.net_dns_off),
         client_set: Some(db.client_set.clone()),
+        default_routing_rule_id: Some(db.default_routing_rule_id.clone()),
         groups: db.groups.clone(),
         routing_rules: db.routing_rules.clone(),
         clients,
@@ -3388,6 +3420,11 @@ fn import_settings(db: &mut model::Database, export: &ServerExportData, vk_works
     }
     if let Some(set) = &export.client_set {
         db.client_set = set.clone().cleaned();
+    }
+    if let Some(id) = &export.default_routing_rule_id
+        && (id.is_empty() || db.routing_rules.contains_key(id))
+    {
+        db.default_routing_rule_id = id.clone();
     }
 }
 
@@ -3664,9 +3701,13 @@ async fn groups_update(
 ) -> Response {
     let revision = {
         let mut db = state.app.db.write().await;
+        let no_such_rule = request.routing_rule_id.as_deref().is_some_and(|id| !db.is_rule_choice(id));
         let Some(group) = db.groups.get_mut(&id) else {
             return StatusCode::NOT_FOUND.into_response();
         };
+        if no_such_rule {
+            return (StatusCode::BAD_REQUEST, NO_SUCH_RULE).into_response();
+        }
         if let Err(message) = apply_group_update(group, request) {
             return (StatusCode::BAD_REQUEST, message).into_response();
         }
@@ -5492,6 +5533,9 @@ async fn routing_rules_delete(State(state): State<WebState>, Path(id): Path<Stri
         }
         if db.main_routing_rule_id == id {
             db.main_routing_rule_id.clear();
+        }
+        if db.default_routing_rule_id == id {
+            db.default_routing_rule_id.clear();
         }
         state.app.db_persistence.submit(db.clone())
     };
@@ -9287,7 +9331,7 @@ const PANEL_HTML: &str = concat!(
         </div>
         <div class="input-group" id="edit_group_group">
             <label for="edit_group">Группа</label>
-            <select id="edit_group" onchange="nameEmptyLimits('edit', this.value); sayBind('edit', this.value)">
+            <select id="edit_group" onchange="nameEmptyLimits('edit', this.value); sayBind('edit', this.value); sayRule('edit', this.value)">
                 <option value="">Без группы</option>
             </select>
         </div>
@@ -9334,6 +9378,11 @@ const PANEL_HTML: &str = concat!(
             <span class="sec" id="edit_bound_title"></span>
             <div class="cells" id="edit_bound_list"></div>
             <span class="hint">Переустановленное приложение считается новым устройством.</span>
+        </div>
+        <div class="input-group" id="edit_rule_group">
+            <label for="edit_rule">Маршрутизация приложений</label>
+            <select id="edit_rule" onchange="sayRule('edit', document.getElementById('edit_group').value)"></select>
+            <span class="hint" id="edit_rule_hint"></span>
         </div>
         <span class="sec">Если ключ или ссылка попали к чужим</span>
         <div class="cells">
@@ -9478,6 +9527,11 @@ const PANEL_HTML: &str = concat!(
             </select>
             <span class="hint" id="group_bind_hint"></span>
         </div>
+        <div class="input-group" id="group_rule_group">
+            <label for="group_rule">Маршрутизация приложений</label>
+            <select id="group_rule" onchange="sayRule('group')"></select>
+            <span class="hint" id="group_rule_hint"></span>
+        </div>
         <span class="hint">Ключ со своим значением сохраняет его.</span>
         <span class="sec" id="groupMembersTitle">Участники</span>
         <div class="search">
@@ -9499,6 +9553,12 @@ const PANEL_HTML: &str = concat!(
             <button class="close-btn" onclick="document.getElementById('routingRulesDlg').close()" aria-label="Закрыть"><svg class="ic" aria-hidden="true"><use href="#i-x"></use></svg></button>
         </div>
         <p>Правило приходит на телефон с сервера и действует вместо его своих списков, пока в приложении выбрано «Правила сервера». Обязательное действует всегда.</p>
+        <div class="input-group">
+            <label for="ruleForAll">Для всех ключей</label>
+            <select id="ruleForAll" onchange="saveRuleForAll(this.value)"></select>
+            <span class="hint">Действует для ключей, у которых нет своего правила или правила группы. Владельца не касается. Со следующего подключения.</span>
+        </div>
+        <span class="sec">Правила</span>
         <div id="routingRulesList" class="cells"></div>
         <div class="dlg-actions">
             <button class="btn btn-primary" onclick="openEditRoutingRuleDlg(null)"><svg class="ic" aria-hidden="true"><use href="#i-plus"></use></svg>Создать правило</button>
@@ -9964,7 +10024,7 @@ const PANEL_HTML: &str = concat!(
                 </div>
                 <div class="api-card-body">
                     <p style="font-size: 12px; color: var(--text-muted); margin-bottom: 6px;">
-                        Возвращает массив клиентов: расход трафика, статус активности, срок, <code>ip</code>, <code>sub_uuid</code> и <code>link</code>. У главного пароля владельца <code>is_owner</code> равно <code>true</code>. <code>device_limit</code> — действующее число подключений одновременно, <code>device_limit_own</code> — своё число ключа (<code>null</code> — от группы или сервера; при сохранении <code>device_limit</code>: <code>0</code> убирает своё). <code>bind_devices</code> — действует ли привязка к устройству, <code>bind_devices_own</code> — своя настройка ключа (<code>null</code> — от группы или сервера; при сохранении <code>bind_devices</code>: <code>true</code>, <code>false</code> или <code>null</code>, без поля — без изменений). <code>no_id_at</code> — когда ключ последний раз приходил старым приложением, которое привязать нельзя. Ключ с истёкшим сроком остаётся в списке: <code>active</code> и <code>is_deactivated</code> у него <code>false</code>. <code>devices_on</code> — сколько его устройств подключено сейчас.
+                        Возвращает массив клиентов: расход трафика, статус активности, срок, <code>ip</code>, <code>sub_uuid</code> и <code>link</code>. У главного пароля владельца <code>is_owner</code> равно <code>true</code>. <code>device_limit</code> — действующее число подключений одновременно, <code>device_limit_own</code> — своё число ключа (<code>null</code> — от группы или сервера; при сохранении <code>device_limit</code>: <code>0</code> убирает своё). <code>bind_devices</code> — действует ли привязка к устройству, <code>bind_devices_own</code> — своя настройка ключа (<code>null</code> — от группы или сервера; при сохранении <code>bind_devices</code>: <code>true</code>, <code>false</code> или <code>null</code>, без поля — без изменений). <code>routing_rule_id</code> — своё правило ключа: пусто — от группы или для всех, <code>none</code> — без маршрутизации приложений. <code>no_id_at</code> — когда ключ последний раз приходил старым приложением, которое привязать нельзя. Ключ с истёкшим сроком остаётся в списке: <code>active</code> и <code>is_deactivated</code> у него <code>false</code>. <code>devices_on</code> — сколько его устройств подключено сейчас.
                     </p>
                     <p style="font-size: 11px; color: var(--primary);">
                         Фильтры (Query): <code>?group_id={id|root}</code>, <code>?active=true|false</code>, <code>?search=текст</code>.
@@ -10198,7 +10258,7 @@ const PANEL_HTML: &str = concat!(
                 </div>
                 <div class="api-card-body">
                     <p style="font-size: 12px; color: var(--text-muted);">
-                        Возвращает все группы: <code>id</code>, <code>name</code>, привязанное правило <code>routing_rule_id</code>, потоки для ключей группы <code>workers</code> (<code>null</code> — без ограничения), подключения <code>device_limit</code> (<code>null</code> — как у сервера), привязка к устройству <code>bind_devices</code> (<code>null</code> — как у сервера), постоянный <code>sub_uuid</code> групповой подписки, статус админ-панели и <code>admin_uuid</code>.
+                        Возвращает все группы: <code>id</code>, <code>name</code>, привязанное правило <code>routing_rule_id</code> (пусто — правило для всех, <code>none</code> — без маршрутизации приложений), потоки для ключей группы <code>workers</code> (<code>null</code> — без ограничения), подключения <code>device_limit</code> (<code>null</code> — как у сервера), привязка к устройству <code>bind_devices</code> (<code>null</code> — как у сервера), постоянный <code>sub_uuid</code> групповой подписки, статус админ-панели и <code>admin_uuid</code>.
                     </p>
                 </div>
             </div>
@@ -10531,7 +10591,7 @@ const PANEL_HTML: &str = concat!(
                 </div>
                 <div class="api-card-body">
                     <p style="font-size: 12px; color: var(--text-muted);">
-                        Получение и сохранение настроек: главный пароль, DNS, интервал автоперезапуска, ссылки VK сервера (<code>vk_hashes</code>), звонки (<code>vk_calls</code>: own, hashes, server), провайдер (<code>prov</code>: vk, dion), защита от сканеров (<code>ice_lock</code> — проверка по DTLS, <code>dtls_only</code> — только DTLS), запасной путь через DNS (<code>net_dns</code>), подключений одновременно у ключей без своего значения (<code>device_limit</code>: 1–100), только новые приложения, которые соблюдают ограничения (<code>strict_apps</code>), привязка к устройству для ключей и групп без своей настройки (<code>bind_devices</code>), настройки клиентов, заданные сервером (<code>client_set</code>: <code>{ "calls": true, "prov": true, "streams": 0, "dns": true, "lan": false }</code>, только заданные), название подключения (<code>link_title</code>: шаблон с <code>{client}</code>, <code>{group}</code>, <code>{server}</code>; <code>{client}</code> — имя клиента, по умолчанию; пустой — без названия). GET также отдаёт ссылки VK Teams и комнату Dion сервера. <code>POST /api/settings/link-title-preview</code> с <code>{"link_title": …}</code> возвращает пример названия, не сохраняя шаблон. <code>POST /api/settings/net-dns-look</code> проверяет запасной путь через DNS; что нашлось, через несколько секунд отдаёт GET.
+                        Получение и сохранение настроек: главный пароль, DNS, интервал автоперезапуска, ссылки VK сервера (<code>vk_hashes</code>), звонки (<code>vk_calls</code>: own, hashes, server), провайдер (<code>prov</code>: vk, dion), защита от сканеров (<code>ice_lock</code> — проверка по DTLS, <code>dtls_only</code> — только DTLS), запасной путь через DNS (<code>net_dns</code>), подключений одновременно у ключей без своего значения (<code>device_limit</code>: 1–100), только новые приложения, которые соблюдают ограничения (<code>strict_apps</code>), привязка к устройству для ключей и групп без своей настройки (<code>bind_devices</code>), настройки клиентов, заданные сервером (<code>client_set</code>: <code>{ "calls": true, "prov": true, "streams": 0, "dns": true, "lan": false }</code>, только заданные), название подключения (<code>link_title</code>: шаблон с <code>{client}</code>, <code>{group}</code>, <code>{server}</code>; <code>{client}</code> — имя клиента, по умолчанию; пустой — без названия), правило для ключей без своего и без правила группы (<code>routing_rule_id</code>, пусто — нет). GET также отдаёт ссылки VK Teams и комнату Dion сервера. <code>POST /api/settings/link-title-preview</code> с <code>{"link_title": …}</code> возвращает пример названия, не сохраняя шаблон. <code>POST /api/settings/net-dns-look</code> проверяет запасной путь через DNS; что нашлось, через несколько секунд отдаёт GET.
                     </p>
                 </div>
             </div>
@@ -10782,6 +10842,56 @@ const PANEL_HTML: &str = concat!(
                 ? `Только для ${dialog === 'group' ? 'ключей этой группы' : 'этого ключа'}. Настройка по умолчанию не действует.`
                 : !byGroup && !ownerSwitches.bind ? '' : `Сейчас по умолчанию ${bindDefault(groupId) ? 'включена' : 'выключена'}: так задано ${byGroup ? `в группе «${group.name}»` : 'в настройках сервера'}.`;
         }
+        // «Маршрутизация приложений» (card p3-panel-controls-2): a key's own rule, else its group's, else the one for everyone; '' is none
+        // of its own, 'none' no rule at all
+        let serverRules = null;
+        function readServerRules(settings) {
+            serverRules = { all: settings.routing_rule_id || '', names: new Map((settings.routing_rules || []).map(r => [r.id, r.name || 'Без имени'])) };
+        }
+        const ruleOptions = (first, rules) => [['', first], ...rules].map(([id, name]) => `<option value="${esc(id)}">${esc(name)}</option>`).join('');
+        function setRule(dialog, own, groupId) {
+            const select = document.getElementById(dialog + '_rule');
+            // (until the server's rules are read there is nothing to choose, and a save leaves the rule alone)
+            select.disabled = !serverRules;
+            select.innerHTML = ruleOptions('По умолчанию', serverRules ? [['none', 'Без маршрутизации приложений'], ...serverRules.names] : []);
+            select.value = own || '';
+            if (select.selectedIndex < 0) select.value = '';
+            sayRule(dialog, groupId);
+        }
+        const ownRule = (dialog) => serverRules ? document.getElementById(dialog + '_rule').value : undefined;
+        // the rule in force and who set it, or whom this one is for
+        function sayRule(dialog, groupId) {
+            const own = ownRule(dialog), hint = document.getElementById(dialog + '_rule_hint'), key = dialog === 'edit';
+            if (own === undefined) { hint.textContent = ''; return; }
+            const group = groupOf(groupId), known = (id) => id === 'none' || serverRules.names.has(id);
+            const byGroup = group && known(group.routing_rule_id), id = byGroup ? group.routing_rule_id : serverRules.all;
+            hint.textContent = (own === 'none'
+                ? (key ? 'Только для этого ключа: сервер не задаёт правила, что бы ни было выбрано для группы и для всех.' : 'Только для ключей этой группы: сервер не задаёт правила, что бы ни было выбрано для всех.')
+                : own ? (key ? 'Только для этого ключа. Правила группы и для всех не действуют.' : 'Только для ключей этой группы. Правило для всех не действует.')
+                : id === 'none' ? `Сейчас по умолчанию без маршрутизации приложений: так задано в группе «${group.name}».`
+                : known(id) ? `Сейчас по умолчанию «${serverRules.names.get(id)}»: так задано ${byGroup ? `в группе «${group.name}»` : 'для всех ключей'}.`
+                : 'Сейчас по умолчанию правила нет.') + ' Со следующего подключения.';
+        }
+        function renderRuleForAll() {
+            const select = document.getElementById('ruleForAll');
+            select.disabled = !serverRules;
+            select.innerHTML = ruleOptions('Нет правила', serverRules ? [...serverRules.names] : []);
+            select.value = serverRules ? serverRules.all : '';
+        }
+        async function saveRuleForAll(id) {
+            const select = document.getElementById('ruleForAll');
+            select.disabled = true;
+            let error = 'Сервер не ответил. Правило для всех не изменилось.';
+            try {
+                const r = await api("/api/settings", { method: "POST", body: JSON.stringify({ routing_rule_id: id }) });
+                error = r.ok ? '' : await r.text();
+            } catch (e) {}
+            if (error) showToast(error, 'error');
+            else { serverRules.all = id; showToast('Сохранено'); }
+            renderRuleForAll();
+            renderRoutingRulesList();
+        }
+
         // before a save after which the binding of these clients is `on` (`one`: of the key being edited): what the owner would not
         // expect is asked first
         function askBind(clients, on, one, save) {
@@ -11526,11 +11636,15 @@ const PANEL_HTML: &str = concat!(
             if (clientsInFlight) return;
             clientsInFlight = true;
             try {
-                // the server's «Привязка к устройству» is what a key and a group have by default: read with them, and only it, so that
+                // the server's «Привязка к устройству» and its rule are what a key and a group have by default: read with them, and only they, so that
                 // nothing typed in «Настройки» is lost
                 const [rC, rG, rS] = await Promise.all([api("/api/clients"), api("/api/groups"), api("/api/settings")]);
                 if (!rC.ok) return;
-                if (rS.ok) renderBindSwitch((await rS.json()).bind_devices);
+                if (rS.ok) {
+                    const settings = await rS.json();
+                    renderBindSwitch(settings.bind_devices);
+                    readServerRules(settings);
+                }
                 const a = await rC.json() || [];
                 window.clientsData = a;
                 if (a.length > 0 && a[0].peer_port) {
@@ -11745,6 +11859,7 @@ const PANEL_HTML: &str = concat!(
             document.getElementById('group_device_limit').placeholder = `как у сервера: ${savedDeviceLimit}`;
             setLimit('group_device_limit', openedGroup && openedGroup.device_limit);
             setBind('group', openedGroup && openedGroup.bind_devices);
+            setRule('group', openedGroup && openedGroup.routing_rule_id);
             const inputEl = document.getElementById('groupDlgTitleInput');
             if (inputEl) {
                 inputEl.onkeydown = (e) => {
@@ -11760,7 +11875,7 @@ const PANEL_HTML: &str = concat!(
             if (!groupId) return;
             const workers = limitValue('group_workers'), device_limit = limitValue('group_device_limit');
             if (workers === null || device_limit === null) return;
-            const body = { workers, device_limit, bind_devices: ownBind('group') };
+            const body = { workers, device_limit, bind_devices: ownBind('group'), routing_rule_id: ownRule('group') };
             // a name being typed in the title is saved with the rest, not dropped
             if (isGroupInlineEditing) {
                 body.name = document.getElementById('groupDlgTitleInput').value.trim();
@@ -11790,6 +11905,7 @@ const PANEL_HTML: &str = concat!(
                         group.workers = body.workers || null;
                         group.device_limit = body.device_limit || null;
                         group.bind_devices = body.bind_devices;
+                        group.routing_rule_id = body.routing_rule_id ?? group.routing_rule_id;
                         if (body.name) group.name = body.name;
                     }
                     showToast("Изменения сохранены");
@@ -11948,10 +12064,13 @@ const PANEL_HTML: &str = concat!(
             // no old row can be opened, and saved back, while the new list is on its way
             document.getElementById('routingRulesList').innerHTML = `<div class="empty-state">Загружаем правила…</div>`;
             let rules = null;
+            renderRuleForAll();
             try {
-                const r = await api("/api/routing-rules", { signal: longSignal() });
+                const [r, s] = await Promise.all([api("/api/routing-rules", { signal: longSignal() }), api("/api/settings")]);
+                if (s.ok) readServerRules(await s.json());
                 if (r.ok) rules = await r.json() || [];
             } catch (e) {}
+            renderRuleForAll();
             if (!rules) {
                 document.getElementById('routingRulesList').innerHTML = `<div class="empty-state">Не удалось загрузить правила. Закройте окно и откройте его снова.</div>`;
                 return;
@@ -11969,13 +12088,14 @@ const PANEL_HTML: &str = concat!(
             // «всё, кроме 2» or «только 3»; a list with nothing in it changes nothing
             const listText = (mode, n) => n ? (mode === 'whitelist' ? 'только ' : 'всё, кроме ') + n : '—';
             container.innerHTML = window.routingRulesData.map(rule => {
+                const forAll = serverRules && serverRules.all === rule.id;
                 const names = (rule.target_group_ids || []).map(id => ((window.groupsData || []).find(g => g.id === id) || {}).name)
                     .concat((rule.target_client_passwords || []).map(p => ((window.clientsData || []).find(c => c.password === p) || {}).name))
                     .filter(Boolean);
                 const chips = names.length
                     ? names.slice(0, 3).map(n => `<span class="chip sm name"><span>${esc(n)}</span></span>`).join('')
                         + (names.length > 3 ? `<span class="chip sm">+${names.length - 3}</span>` : '')
-                    : '<span class="chip sm">никому</span>';
+                    : forAll ? '' : '<span class="chip sm">никому</span>';
                 const domains = [(rule.domains || []).length ? listText(rule.domains_mode, rule.domains.length) : '',
                     rule.template_domains ? 'список RU' : ''].filter(Boolean).join(' + ') || '—';
                 return `
@@ -11984,7 +12104,7 @@ const PANEL_HTML: &str = concat!(
                         <span class="t b">${esc(rule.name || 'Без имени')}</span>
                         <span class="s">Приложения: ${listText(rule.mode, (rule.packages || []).length)} · Домены: ${domains} · Адреса: ${listText(rule.ip_mode, (rule.ips || []).length)}</span>
                     </span>
-                    <span class="tags">${rule.forced ? '<span class="chip sm acc">обязательное</span>' : ''}${chips}</span>
+                    <span class="tags">${forAll ? '<span class="chip sm ok">для всех</span>' : ''}${rule.forced ? '<span class="chip sm acc">обязательное</span>' : ''}${chips}</span>
                     ${ic('chevron-right')}
                 </button>
                 `;
@@ -12107,7 +12227,9 @@ const PANEL_HTML: &str = concat!(
                 }).join('');
             }
 
-            const clients = (window.clientsData || []).filter(c => !c.group_id);
+            // a key of a group is here while it has this rule of its own: left out, a save would take the rule from it
+            const given = new Set(rule && rule.target_client_passwords || []);
+            const clients = (window.clientsData || []).filter(c => !c.group_id || given.has(c.password));
             if (clients.length > 0) {
                 targetsHtml += '<div class="cell-title">Отдельные клиенты</div>';
                 targetsHtml += clients.map(c => {
@@ -12116,6 +12238,7 @@ const PANEL_HTML: &str = concat!(
                     <div class="cell pick rule-target-item" onclick="toggleRuleTargetItem(event, this)">
                         <input type="checkbox" class="rule-target-client-cb" value="${esc(c.password)}" ${checked ? 'checked' : ''}>
                         <span class="grow t">${esc(c.name || 'Клиент')}</span>
+                        ${groupOf(c.group_id) ? `<span class="chip sm name"><span>${esc(groupOf(c.group_id).name)}</span></span>` : ''}
                     </div>
                     `;
                 }).join('');
@@ -12810,6 +12933,8 @@ const PANEL_HTML: &str = concat!(
             setLimit('edit_device_limit', c.device_limit_own);
             nameEmptyLimits('edit', c.group_id);
             setBind('edit', c.bind_devices_own, c.group_id);
+            setRule('edit', c.routing_rule_id, c.group_id);
+            show('edit_rule_group', !owner);
             renderBound();
 
             document.getElementById('edit_ip_info').textContent = c.ip || '—';
@@ -12925,6 +13050,7 @@ const PANEL_HTML: &str = concat!(
             };
             if (client.is_owner) return sendClientChanges(client, body);
             body.bind_devices = ownBind('edit');
+            body.routing_rule_id = ownRule('edit');
             await askBind([client], body.bind_devices ?? bindDefault(targetGid), true, () => sendClientChanges(client, body));
         }
 
@@ -16040,7 +16166,7 @@ pub(crate) mod tests {
         let clients = set(&["clients", "groups", "routing_rules"]);
         let settings = set(&[
             "main_password", "dns", "dns_provider", "auto_restart_interval_hours", "vk_access_token", "vk_hashes", "vk_calls", "prov",
-            "link_title", "device_limit", "strict_apps", "bind_devices", "net_dns", "client_set",
+            "link_title", "device_limit", "strict_apps", "bind_devices", "net_dns", "client_set", "default_routing_rule_id",
         ]);
 
         let app = router_app("");
@@ -16049,6 +16175,7 @@ pub(crate) mod tests {
             db.main_password = "the-exported-main-1".to_owned();
             db.dns = "9.9.9.9, 1.1.1.1".to_owned();
             (db.strict_apps, db.device_limit, db.net_dns_off) = (true, Some(7), true);
+            db.default_routing_rule_id = "r9".to_owned();
             db.set_bind_devices(true);
             db.client_set = crate::owner_controls::ClientSet { calls: true, streams: Some(0), lan: Some(false), ..Default::default() };
             db.passwords.insert("an-exported-key-1".to_owned(), crate::model::PasswordEntry { name: "Маша".into(), group_id: "g9".into(), ..Default::default() });
@@ -16084,6 +16211,8 @@ pub(crate) mod tests {
             assert_eq!((&db.main_password, &db.dns, &db.dns_provider), (&from.main_password, &from.dns, &from.dns_provider));
             assert_eq!((db.strict_apps, db.bind_devices, &db.client_set), (from.strict_apps, from.bind_devices, &from.client_set));
             assert_eq!(db.net_dns_off, from.net_dns_off);
+            // «Настройки» alone name a rule that is not here
+            assert_eq!(db.default_routing_rule_id, if with_clients && with_settings { "r9" } else { "" });
             assert_eq!(db.server_device_limit(), from.server_device_limit());
             let _ = std::fs::remove_dir_all(&other.config_dir);
         }

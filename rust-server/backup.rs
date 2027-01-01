@@ -159,6 +159,14 @@ fn leave_out(content: &mut Content) {
     }
 }
 
+/// Whether the store says something 2.6.1 does not know and would lose unseen.
+fn is_of_format_2(store: &Database) -> bool {
+    has_own_binding(&store.passwords, &store.groups)
+        || !store.default_routing_rule_id.is_empty()
+        || store.passwords.values().any(|entry| entry.routing_rule_id == model::NO_ROUTING_RULE)
+        || store.groups.values().any(|group| group.routing_rule_id == model::NO_ROUTING_RULE)
+}
+
 /// Whether any key or group has its own «Привязка к устройству».
 fn has_own_binding(keys: &std::collections::BTreeMap<String, PasswordEntry>, groups: &std::collections::BTreeMap<String, ClientGroup>) -> bool {
     keys.values().any(|entry| entry.bind_devices.is_some()) || groups.values().any(|group| group.bind_devices.is_some())
@@ -189,7 +197,7 @@ fn pack(mut content: Content, password: Option<&str>) -> anyhow::Result<Vec<u8>>
         }
     };
     let made_by = content.made_by;
-    let backup = if has_own_binding(&content.store.passwords, &content.store.groups) { FORMAT } else { FORMAT_BEFORE_OWN_BINDING };
+    let backup = if is_of_format_2(&content.store) { FORMAT } else { FORMAT_BEFORE_OWN_BINDING };
     let file = serde_json::to_vec(&Envelope { product: PRODUCT.to_owned(), backup, made_by, locked, sha256: hex_sha256(data.as_bytes()), data })?;
     if file.len() > FILE_LIMIT_BYTES {
         anyhow::bail!(COPY_TOO_BIG);
@@ -556,6 +564,11 @@ fn settings_changes(here: &Database, next: &Database) -> Vec<String> {
         (db.main_sub_uuid.clone(), db.main_vk_hashes.clone(), db.main_vk_token_enabled, db.main_workers, db.main_routing_rule_id.clone())
     };
     let proxy = |db: &Database| db.local_proxy.active_profile().map_or("выкл.".to_owned(), |profile| profile.name.clone());
+    let rule_of_all = |db: &Database| {
+        let id = db.default_routing_rule_id.clone();
+        let name = db.routing_rules.get(&id).map_or("нет".to_owned(), |rule| rule.name.clone());
+        (id, name)
+    };
     let hours = |db: &Database| match db.auto_restart_interval_hours() {
         0 => "отключён".to_owned(),
         hours => format!("{hours} ч"),
@@ -585,6 +598,7 @@ fn settings_changes(here: &Database, next: &Database) -> Vec<String> {
         (here.local_proxy.profiles != next.local_proxy.profiles || proxy(here) != proxy(next)).then(|| format!("Локальный прокси: {}", proxy(next))),
         (logs(here) != logs(next)).then(|| format!("Логи: {}", on_off(logs(next)))),
         named_changes("Группы", &here.groups, &next.groups, |group| &group.name),
+        (rule_of_all(here) != rule_of_all(next)).then(|| format!("Правило для всех ключей: {}", rule_of_all(next).1)),
         named_changes("Правила", &here.routing_rules, &next.routing_rules, |rule| &rule.name),
         (messages(here) != messages(next)).then(|| format!("Сообщения: станет {}", messages(next).len())),
     ]
@@ -830,6 +844,23 @@ fn old_next(here: &Database, file: &ServerExportData, vk_works: bool) -> (Databa
         }
     }
     import_settings(&mut next, file, vk_works);
+    // nor of who is to have no rule; and a rule for everyone kept from here may be one the file does not have
+    if file.default_routing_rule_id.is_none() {
+        let none = |id: Option<&String>| id.is_some_and(|id| id == model::NO_ROUTING_RULE);
+        for (key, entry) in &mut next.passwords {
+            if entry.routing_rule_id.is_empty() && none(here.passwords.get(key).map(|old| &old.routing_rule_id)) {
+                entry.routing_rule_id = model::NO_ROUTING_RULE.to_owned();
+            }
+        }
+        for (id, group) in &mut next.groups {
+            if group.routing_rule_id.is_empty() && none(here.groups.get(id).map(|old| &old.routing_rule_id)) {
+                group.routing_rule_id = model::NO_ROUTING_RULE.to_owned();
+            }
+        }
+    }
+    if !next.routing_rules.contains_key(&next.default_routing_rule_id) {
+        next.default_routing_rule_id.clear();
+    }
     next.forget_unbound();
     if !next.main_routing_rule_id.is_empty() && !next.routing_rules.contains_key(&next.main_routing_rule_id) {
         next.main_routing_rule_id.clear();

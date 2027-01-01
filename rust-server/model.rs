@@ -63,6 +63,10 @@ pub struct RoutingRule {
     pub forced: bool,
 }
 
+/// «Без маршрутизации приложений» in the `routing_rule_id` of a key or a group (card p3-panel-controls-2). No rule has this id: the
+/// panel makes them `rule_…`, swg-panel `swg…`.
+pub const NO_ROUTING_RULE: &str = "none";
+
 /// The most entries one list of a rule may carry: the client refuses a longer one, and with it the whole rule
 /// (ServerRoutingRule.kt `parseServerRoutingRule`).
 pub const ROUTING_LIST_MAX: usize = 4096;
@@ -462,6 +466,10 @@ pub struct Database {
     pub main_vk_token_enabled: bool,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub main_routing_rule_id: String,
+    /// Card p3-panel-controls-2: the rule of every key that has none of its own and none of its group ([Database::rule_of]); never
+    /// the owner's main password's
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub default_routing_rule_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub main_workers: Option<u32>,
     /// Card p3-limits-server: «Подключений одновременно» of the keys that set none of their own and whose group sets none.
@@ -928,28 +936,26 @@ impl Database {
         changed
     }
 
-    pub fn resolve_routing_rule<'a>(&'a self, password: &str) -> Option<&'a RoutingRule> {
-        if secret_eq(password, &self.main_password)
-            && !self.main_routing_rule_id.is_empty()
-            && let Some(rule) = self.routing_rules.get(&self.main_routing_rule_id)
-        {
-            return Some(rule);
+    /// Card p3-panel-controls-2: the rule a key gets: its own, else its group's, else the one for everyone. [NO_ROUTING_RULE] in
+    /// one of these places says none, whatever the next ones say; a rule that is gone says nothing. Under swg-panel the key's own
+    /// is all there is: it is swg-panel's word.
+    pub fn rule_of(&self, entry: &PasswordEntry) -> Option<&RoutingRule> {
+        let says = |id: &str| match id {
+            NO_ROUTING_RULE => Some(None),
+            id => self.routing_rules.get(id).map(Some),
+        };
+        if crate::swgpanel::run_by_swg() {
+            return says(&entry.routing_rule_id).flatten();
         }
-        if let Some(entry) = self.passwords.get(password) {
-            if !entry.routing_rule_id.is_empty()
-                && let Some(rule) = self.routing_rules.get(&entry.routing_rule_id)
-            {
-                return Some(rule);
-            }
-            if !entry.group_id.is_empty()
-                && let Some(group) = self.groups.get(&entry.group_id)
-                && !group.routing_rule_id.is_empty()
-                && let Some(rule) = self.routing_rules.get(&group.routing_rule_id)
-            {
-                return Some(rule);
-            }
-        }
-        None
+        says(&entry.routing_rule_id)
+            .or_else(|| says(&self.groups.get(&entry.group_id)?.routing_rule_id))
+            .or_else(|| says(&self.default_routing_rule_id))
+            .flatten()
+    }
+
+    /// Whether a key or a group may have this as its rule: none of its own, no rule at all, or one that is there.
+    pub fn is_rule_choice(&self, id: &str) -> bool {
+        id.is_empty() || id == NO_ROUTING_RULE || self.routing_rules.contains_key(id)
     }
 
     pub fn resolve_worker_limit(&self, password: &str) -> Option<u32> {
@@ -2046,6 +2052,7 @@ fn write_database_snapshot(connection: &mut Connection, db: &Database) -> Result
         ("vk_access_token", db.vk_access_token.as_str()),
         ("vk_hashes", db.vk_hashes.as_str()),
         ("main_routing_rule_id", db.main_routing_rule_id.as_str()),
+        ("default_routing_rule_id", db.default_routing_rule_id.as_str()),
         ("vk_calls", db.vk_calls.as_str()),
         ("teams_links", db.teams_links.as_str()),
         ("prov", db.prov.as_str()),
@@ -2464,6 +2471,7 @@ fn read_database_snapshot(config_dir: &Path) -> Result<Database> {
                 "vk_access_token" => db.vk_access_token = value,
                 "vk_hashes" => db.vk_hashes = value,
                 "main_routing_rule_id" => db.main_routing_rule_id = value,
+                "default_routing_rule_id" => db.default_routing_rule_id = value,
                 "vk_calls" => db.vk_calls = value,
                 "teams_links" => db.teams_links = value,
                 "prov" => db.prov = value,

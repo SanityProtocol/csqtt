@@ -541,6 +541,59 @@ fn a_keys_own_choice_counts_first_then_its_groups_then_the_servers() {
     }
 }
 
+/// Card p3-panel-controls-2: the rule a phone gets: the key's own, else its group's, else the one for everyone; «none» anywhere on the
+/// way ends it. Under swg-panel the key's own alone. The owner's main password never has the one for everyone.
+#[tokio::test]
+async fn a_key_gets_its_own_rule_then_its_groups_then_everyones() {
+    use crate::model::{ClientGroup, NO_ROUTING_RULE, RoutingRule};
+    let named = |id: &str| RoutingRule { id: id.into(), name: id.into(), ips: vec!["1.2.3.4".into()], ..Default::default() };
+    for by_swg in [false, true] {
+        let mut server = Server::new(&[("alice", "10.66.67.3", Some(1))], by_swg);
+        server.says = V260;
+        {
+            let mut db = server.app.db.write().await;
+            for id in ["own", "group", "all"] {
+                db.routing_rules.insert(id.into(), named(id));
+            }
+            db.passwords.get_mut("alice").unwrap().group_id = "g".into();
+            db.groups.insert("g".into(), ClientGroup { id: "g".into(), ..Default::default() });
+        }
+        let mut run = 0;
+        // "gone" is a rule that is not there any more: it says nothing
+        for (own, group, all, wanted) in [
+            ("", "", "", None),
+            ("", "", "all", Some("all")),
+            ("", "group", "all", Some("group")),
+            ("own", "group", "all", Some("own")),
+            (NO_ROUTING_RULE, "group", "all", None),
+            ("", NO_ROUTING_RULE, "all", None),
+            ("own", NO_ROUTING_RULE, "", Some("own")),
+            ("gone", "gone", "all", Some("all")),
+            ("gone", "", "gone", None),
+        ] {
+            {
+                let mut db = server.app.db.write().await;
+                db.passwords.get_mut("alice").unwrap().routing_rule_id = own.into();
+                db.groups.get_mut("g").unwrap().routing_rule_id = group.into();
+                db.default_routing_rule_id = all.into();
+            }
+            run += 1;
+            let answer = server.connect("alice", A, run).await;
+            let told = message(&answer, "ROUTING").map(|rule| rule["name"].as_str().unwrap().to_owned());
+            let wanted = if by_swg { wanted.filter(|rule| *rule == "own") } else { wanted };
+            assert_eq!(told.as_deref(), wanted, "key {own:?}, group {group:?}, all {all:?}, swg {by_swg}");
+            server.stop(&answer);
+        }
+        server.app.db.write().await.default_routing_rule_id = "all".into();
+        let owner = server.connect("owner-main-password", B, 100).await;
+        assert!(message(&owner, "ROUTING").is_none());
+        server.stop(&owner);
+        server.app.db.write().await.main_routing_rule_id = "own".into();
+        let owner = server.connect("owner-main-password", B, 101).await;
+        assert_eq!(message(&owner, "ROUTING").unwrap()["name"], "own");
+    }
+}
+
 /// The server's switch going off forgets the keys that follow it, and no other; the same rule where a group or a key changes.
 #[tokio::test]
 async fn a_switch_going_off_forgets_only_the_keys_it_decides() {
