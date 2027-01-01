@@ -622,6 +622,9 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
         /** The hotspot's name and password as the user typed them, on a phone that does not give them. */
         private val SHARE_NET = stringPreferencesKey("share_net")
         private val SHARE_WIFIS = stringSetPreferencesKey("share_wifis")
+
+        /** «Скрыть» on «Сервер»: what is left of removed servers and not shown, as «VPS's slot|installation's name». */
+        private val HIDDEN_LEFTOVERS = stringSetPreferencesKey("server_hidden_leftovers")
         // the phone's boot count while a hotspot csqtt started may be on; absent: none is
         private val SHARE_HOTSPOT_BOOT = intPreferencesKey("share_hotspot_boot")
         // P3 B6a-2 (§1.7): where the auto-pause acts — two lists and what any other network gets
@@ -1273,6 +1276,8 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
                 SHARE_ENABLED, SHARE_KEY, SHARE_NET, SHARE_WIFIS, SHARE_HOTSPOT_BOOT,
                 // this phone's too: another app on it was set up with them
                 PROXY_MODE, PROXY_PORT, PROXY_PASSWORD,
+                // and how «Сервер» is looked at on it
+                HIDDEN_LEFTOVERS,
             ).mapTo(HashSet()) { it.name }
         }
 
@@ -1595,9 +1600,20 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
         /** Deletes VPS record [index] and every link to it; the profiles keep their connection (M-41, M-104). */
         internal fun deleteVpsKeys(prefs: MutablePreferences, index: Int) {
             clearProfileKeys(prefs, index, VPS)
+            // the slot is the next VPS's
+            hideLeftovers(prefs, index, emptySet())
             for (profile in profileIndices) {
                 if (linkedVps(prefs, profile) == index) prefs.remove(getProfileKey(VPS_REF, profile))
             }
+        }
+
+        /** The leftovers of VPS [index] that are hidden, by their names. */
+        internal fun hiddenLeftovers(prefs: Preferences, index: Int): Set<String> =
+            prefs[HIDDEN_LEFTOVERS].orEmpty().filter { it.startsWith("$index|") }.mapTo(HashSet()) { it.substringAfter('|') }
+
+        internal fun hideLeftovers(prefs: MutablePreferences, index: Int, names: Set<String>) {
+            val kept = prefs[HIDDEN_LEFTOVERS].orEmpty().filterNot { it.startsWith("$index|") } + names.map { "$index|$it" }
+            if (kept.isEmpty()) prefs.remove(HIDDEN_LEFTOVERS) else prefs[HIDDEN_LEFTOVERS] = kept.toSet()
         }
 
         /** P3 B4a: the VPS records «Сервер» lists — those with an address to sign in to — in the order of their slots. */
@@ -3750,6 +3766,17 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
         val preview = vpsDeletePreview(prefs, index)
         preview to (preview.keep + preview.shadows).associateWith { profileDisplayName(prefs, it) }
     }.distinctUntilChanged()
+
+    internal fun hiddenLeftovers(vps: Int): Flow<Set<String>> = dataStore.data.map { hiddenLeftovers(it, vps) }.distinctUntilChanged()
+
+    /** Changes what is hidden on VPS [vps]: [change] is given what is hidden now. */
+    internal suspend fun hideLeftovers(vps: Int, change: (Set<String>) -> Set<String>) {
+        dataStore.edit { prefs ->
+            val now = hiddenLeftovers(prefs, vps)
+            val then = change(now)
+            if (then != now) hideLeftovers(prefs, vps, then)
+        }
+    }
 
     /** «Удалить VPS из приложения» (deleteVpsKeysAndProfiles); what went comes back whole, for «Вернуть». */
     internal suspend fun deleteVps(index: Int, withProfiles: Boolean): Removed {

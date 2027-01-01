@@ -28,6 +28,11 @@ internal object Reports {
         return lines.joinToString("\n") + "\nCSQTT_END|${lines.size}\n"
     }
 
+    /** What is left of a server of ours that was removed with its base kept. */
+    fun leftover(id: String): List<String> = listOf("CSQTT_INV|store|dir=/var/lib/sanityprotocol/csqtt/$id|files=csqtt.db,env,unit.saved,manifest.json|" +
+        "lock=none|schema=table:client_groups|env_keys=CSQTT_WEB_PASS|public_ip=|domain=|kept_flags=--listen 0.0.0.0:41111 --web-port 41222 " +
+        "--config-dir /var/lib/sanityprotocol/csqtt/$id --instance sqc-$id --iface sqc1 --instance-slot 1|kept_release=2.6.0-0a1b2c3d")
+
     /** An instance of ours, as the engine's own tests write one: its unit, its binary, its store. */
     fun ours(id: String, slot: Int, state: String = "active", version: String = "2.6.0", clients: Int? = null, title: String = ""): List<String> = listOf(
         "CSQTT_INV|exe|sha=${id}0000000000000000000000000000000000000000000000000000000000|path=/opt/sanityprotocol/csqtt/$id/current/csqtt-server|" +
@@ -212,15 +217,15 @@ class ServerCheckTest {
 
         val none = Reports.box(Reports.report())
         assertEquals("Серверов CSQTT на нём нет. Можно создать новый.", serverQuestionText(none))
-        assertEquals("серверов CSQTT нет", none.countText())
+        assertEquals("серверов нет", none.countText())
 
         val one = Reports.box(Reports.fixture("v253main-systemd-noble"))
         assertEquals("Нашёлся 1 сервер CSQTT. Что с ним сделать?", serverQuestionText(one))
-        assertEquals("1 сервер CSQTT", one.countText())
+        assertEquals("1 сервер", one.countText())
 
         val two = Reports.box(Reports.report(more = Reports.ours("0a1b2c", 1) + Reports.ours("0d4e5f", 2)))
         assertEquals("Нашлось 2 сервера CSQTT. Что с ними сделать?", serverQuestionText(two))
-        assertEquals("2 сервера CSQTT", two.countText())
+        assertEquals("2 сервера", two.countText())
 
         // another protocol's server is an entry of the list, and no server CSQTT to count
         val mixed = Reports.box(Reports.report("mrtt-systemd-noble", more = Reports.ours("0a1b2c", 1)))
@@ -230,7 +235,11 @@ class ServerCheckTest {
         val other = Reports.box(Reports.fixture("mrtt-systemd-noble"))
         assertEquals(1, other.entries.size)
         assertEquals("Нашлась 1 запись. Что с ней сделать?", serverQuestionText(other))
-        assertTrue(mixed.countText(), mixed.countText().startsWith("${mixed.entries.size} запис"))
+        assertEquals("another protocol's is a server all the same", "2 сервера", mixed.countText())
+        // what is left of a removed server is no server
+        val left = Reports.box(Reports.report(more = Reports.leftover("0d4e5f") + Reports.ours("0a1b2c", 1)))
+        assertEquals(2 to "1 сервер", left.entries.size to left.countText())
+        assertEquals("серверов нет", Reports.box(Reports.report(more = Reports.leftover("0d4e5f"))).countText())
     }
 
     @Test
@@ -263,12 +272,13 @@ class ServerCheckTest {
         val named = VpsEntry(1, "Хельсинки", "203.0.113.5", 22, "root", byKey = true, profiles = emptyList())
         val bare = named.copy(name = "")
         val time = { ms: Long -> "t${ms / 1000}" }
-        assertEquals("VPS · 203.0.113.5 · ещё не проверен", vpsLine(named, VpsState.Unchecked, time))
-        assertEquals("VPS · ещё не проверен", vpsLine(bare, VpsState.Unchecked, time))
+        assertEquals("203.0.113.5 · ещё не проверен", vpsLine(named, VpsState.Unchecked, counts = true, time))
+        assertEquals("ещё не проверен", vpsLine(bare, VpsState.Unchecked, counts = true, time))
         val box = Reports.box(Reports.fixture("v253main-systemd-noble"))
-        assertEquals("VPS · 203.0.113.5 · 1 сервер CSQTT · проверено t77", vpsLine(named, VpsState.Checked(box, 77), time))
+        assertEquals("over its servers: when they were looked at", "203.0.113.5 · проверено t77", vpsLine(named, VpsState.Checked(box, 77), counts = false, time))
+        assertEquals("in the list of VPS: how many they are", "203.0.113.5 · 1 сервер", vpsLine(named, VpsState.Checked(box, 77), counts = true, time))
         val failed = VpsState.Failed(CheckProgress("root@203.0.113.5:22", false, CheckStage.Connecting, ssh = SshFailure.TIMEOUT), atMs = 5_000, tookMs = 30_000)
-        assertEquals("VPS · проверка не удалась t5", vpsLine(bare, failed, time))
-        assertEquals("VPS · проверка остановлена", vpsLine(bare, VpsState.KeyRefused, time))
+        assertEquals("проверка не удалась t5", vpsLine(bare, failed, counts = true, time))
+        assertEquals("проверка остановлена", vpsLine(bare, VpsState.KeyRefused, counts = true, time))
     }
 }

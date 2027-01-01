@@ -345,18 +345,23 @@ internal class ServerBox private constructor(
     val servers: Int
         get() = entries.count { it.installation.state != InstallState.LEFTOVER && it.compatibility != Compatibility.OTHER_PROTOCOL }
 
-    /** «1 сервер CSQTT», «8 записей» (leftovers and other protocols among them), «серверов CSQTT нет». */
-    fun countText(): String = swg?.takeIf { it.role != null }?.let { host ->
+    /** «3 сервера», swgPanel's own among them; what is left of a removed one is none. «swgPanel» where it has none yet. */
+    fun countText(): String {
+        val host = swg?.takeIf { it.role != null }
         // the node's servers one by one (a Docker node's fold into one entry: SwgHost.servers), and every other server
-        val n = host.servers.size + entries.count {
-            !swgOwned(it) && it.installation.state != InstallState.LEFTOVER && it.compatibility != Compatibility.OTHER_PROTOCOL
+        val n = host?.servers.orEmpty().size + entries.count { (host == null || !swgOwned(it)) && it.installation.state != InstallState.LEFTOVER }
+        return when {
+            n > 0 -> "$n ${ServerTexts.plural(n, "сервер", "сервера", "серверов")}"
+            host != null -> "swgPanel"
+            else -> "серверов нет"
         }
-        if (n == 0) "swgPanel" else "swgPanel и $n ${ServerTexts.plural(n, "сервер", "сервера", "серверов")} CSQTT"
-    } ?: when {
-        entries.isEmpty() -> "серверов CSQTT нет"
-        servers == entries.size -> "$servers ${ServerTexts.plural(servers, "сервер", "сервера", "серверов")} CSQTT"
-        else -> "${entries.size} ${ServerTexts.plural(entries.size, "запись", "записи", "записей")}"
     }
+
+    /** What is left here of removed servers, by name. */
+    val leftovers: Set<String> get() = entries.filter { it.installation.state == InstallState.LEFTOVER }.mapTo(HashSet()) { it.installation.name }
+
+    /** The leftovers «Скрыть» may put out of sight. One whose Docker is stopped may be a server that runs: it stays. */
+    val hideable: Set<String> get() = entries.filter { it.installation.hides }.mapTo(HashSet()) { it.installation.name }
 
     companion object {
         /** Null for a report that is not whole: nothing is read from a part of one. */
@@ -831,23 +836,30 @@ internal fun serverTabVps(entries: List<VpsEntry>, states: Map<Int, VpsState>, p
         ?: entries.firstOrNull { it.index == connectionVps }
         ?: entries.firstOrNull()
 
-/** The line under a VPS's name: where it is, and what is known of it. [time] words a moment (epoch milliseconds). */
-internal fun vpsLine(entry: VpsEntry, state: VpsState, time: (Long) -> String): String {
-    val known = when (state) {
+internal val Installation.hides: Boolean get() = state == InstallState.LEFTOVER && !dockerUnseen
+
+/**
+ * What is known of a VPS, and when it was learnt. [counts]: how many servers it has, where they are not on the screen
+ * themselves. [time] words a moment (epoch milliseconds).
+ */
+internal fun vpsKnown(state: VpsState, counts: Boolean, time: (Long) -> String): String {
+    fun list(box: ServerBox, at: Long) = if (counts) box.countText() else "проверено ${time(at * 1000)}"
+    return when (state) {
         VpsState.Unchecked -> "ещё не проверен"
         is VpsState.Checking -> "проверяется"
         is VpsState.Failed -> "проверка не удалась ${time(state.atMs)}"
         is VpsState.KeyChanged -> "SSH-ключ изменился"
         VpsState.KeyRefused -> "проверка остановлена"
-        is VpsState.Checked -> "${state.box.countText()} · проверено ${time(state.atSeconds * 1000)}"
+        is VpsState.Checked -> list(state.box, state.atSeconds)
         is VpsState.Running -> RunTexts.running(state.run.request.work).replaceFirstChar { it.lowercase() }
         // under a result the list is as the server was inspected right after; with no list, the result says what is known
-        is VpsState.Ended -> state.box?.let { "${it.countText()} · проверено ${time(state.atSeconds * 1000)}" }
-            ?: RunTexts.title(state.end).replaceFirstChar { it.lowercase() }
+        is VpsState.Ended -> state.box?.let { list(it, state.atSeconds) } ?: RunTexts.title(state.end).replaceFirstChar { it.lowercase() }
     }
-    // a VPS without a name of its own is called by its address: the line does not say the address twice
-    return listOfNotNull("VPS", entry.host.takeIf { entry.name.isNotBlank() }, known).joinToString(" · ")
 }
+
+/** The line under a VPS's name: where it is, and [vpsKnown]. One without a name of its own is called by its address, said once. */
+internal fun vpsLine(entry: VpsEntry, state: VpsState, counts: Boolean, time: (Long) -> String): String =
+    listOfNotNull(entry.host.takeIf { entry.name.isNotBlank() }, vpsKnown(state, counts, time)).joinToString(" · ")
 
 /** «Подробнее»: what the inspection read of one installation, a label and a value each; what it did not read is left out. */
 internal fun instanceDetails(install: Installation, checkedAt: Long = 0L, time: (Long) -> String = { "" }): List<Pair<String, String>> {

@@ -86,6 +86,8 @@ import com.csqtt.client.VpsState
 import com.csqtt.client.checkAsksForAccess
 import com.csqtt.client.checkHelp
 import com.csqtt.client.checkRows
+import com.csqtt.client.list
+import com.csqtt.client.hides
 import com.csqtt.client.serverTabVps
 import com.csqtt.client.ui.components.Btn
 import com.csqtt.client.ui.components.Sheet
@@ -252,10 +254,8 @@ private fun EmptyCard(onAdd: () -> Unit) {
 private fun VpsHead(entry: VpsEntry, state: VpsState) {
     val colors = Csq.colors
     val nav = LocalNav.current
-    val deploy = LocalOwners.current.deploy
     var menu by rememberSaveable { mutableStateOf(false) }
-    val form by deploy.form.collectAsStateWithLifecycle()
-    val line = vpsLine(entry, state, ::clockText)
+    val line = vpsLine(entry, state, counts = false, ::clockText)
     val description = stringResource(R.string.server_vps_description, entry.title)
     Row(Modifier.fillMaxWidth().height(IntrinsicSize.Min), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
         Row(
@@ -279,44 +279,61 @@ private fun VpsHead(entry: VpsEntry, state: VpsState) {
                     .clickable(role = Role.Button, onClickLabel = stringResource(R.string.server_vps_actions)) { menu = true },
                 contentAlignment = Alignment.Center,
             ) { Icon(Icons.more, contentDescription = stringResource(R.string.server_vps_actions), modifier = Modifier.size(22.dp), tint = colors.text) }
-            Menu(menu, { menu = false }) {
-                // a check while a run goes on here would take the run's place on the screen: it waits for the run's end
-                val checking = state is VpsState.Checking || state is VpsState.Running
-                MenuRow(Icons.refresh, stringResource(R.string.server_menu_recheck), null, enabled = !checking) {
-                    menu = false
-                    deploy.showForm(null)
-                    deploy.check(entry.index)
-                }
-                // «Вход без пароля» (P3 B4b-2): offered to a password login; once on, «Отключить» in its place. Not while
-                // «Доступ по SSH» is the VPS's body: that form holds the sign-in it read, and saved it would write it back
-                // over the key (the review's F1) — a VPS is checked, signed in to, first
-                val accessShown = state is VpsState.Unchecked || form == entry.index.toString()
-                if (accessShown) {
-                    // (nothing: the access form is on the screen)
-                } else if (!entry.byKey) {
-                    MenuRow(Icons.key, stringResource(R.string.server_menu_key_on), stringResource(R.string.server_menu_key_on_sub), enabled = !checking) {
-                        menu = false
-                        nav.open(Routes.loginKey(entry.index, on = true))
-                    }
-                } else if (entry.appKey) {
-                    MenuRow(Icons.key, stringResource(R.string.server_menu_key_off), stringResource(R.string.server_menu_key_off_sub), enabled = !checking) {
-                        menu = false
-                        nav.open(Routes.loginKey(entry.index, on = false))
-                    }
-                }
-                MenuRow(Icons.pencil, stringResource(R.string.server_menu_access), stringResource(R.string.server_menu_access_sub), enabled = !checking) {
-                    menu = false
-                    deploy.showForm(entry.index.toString())
-                }
-                MenuRow(Icons.pencil, stringResource(R.string.server_menu_rename), null) {
-                    menu = false
-                    nav.open(Routes.vpsRename(entry.index))
-                }
-                MenuRow(Icons.trash, stringResource(R.string.server_menu_delete), stringResource(R.string.server_menu_delete_sub), danger = true) {
-                    menu = false
-                    nav.open(Routes.vpsDelete(entry.index))
-                }
+            VpsMenu(entry, state, menu) { menu = false }
+        }
+    }
+}
+
+/** ⋮ of a VPS (F-VpsMenu), [open] at where it stands. */
+@Composable
+private fun VpsMenu(entry: VpsEntry, state: VpsState, open: Boolean, close: () -> Unit) {
+    val nav = LocalNav.current
+    val store = LocalStore.current
+    val deploy = LocalOwners.current.deploy
+    val form by deploy.form.collectAsStateWithLifecycle()
+    val hidden by remember(entry.index) { store.hiddenLeftovers(entry.index) }.collectAsStateWithLifecycle(initialValue = emptySet())
+    Menu(open, close) {
+        // a check while a run goes on here would take the run's place on the screen: it waits for the run's end
+        val checking = state is VpsState.Checking || state is VpsState.Running
+        MenuRow(Icons.refresh, stringResource(R.string.server_menu_recheck), null, enabled = !checking) {
+            close()
+            deploy.showForm(null)
+            deploy.check(entry.index)
+        }
+        val out = state.list?.hideable.orEmpty().count { it in hidden }
+        if (out > 0) MenuRow(Icons.eye, stringResource(R.string.server_menu_hidden, out), null) {
+            close()
+            TunnelManager.scope.launch { store.hideLeftovers(entry.index) { emptySet() } }
+        }
+        // «Вход без пароля» (P3 B4b-2): offered to a password login; once on, «Отключить» in its place. Not while
+        // «Доступ по SSH» is the VPS's body: that form holds the sign-in it read, and saved it would write it back
+        // over the key (the review's F1) — a VPS is checked, signed in to, first
+        val accessShown = state is VpsState.Unchecked || form == entry.index.toString()
+        if (accessShown) {
+            // (nothing: the access form is on the screen)
+        } else if (!entry.byKey) {
+            MenuRow(Icons.key, stringResource(R.string.server_menu_key_on), stringResource(R.string.server_menu_key_on_sub), enabled = !checking) {
+                close()
+                nav.open(Routes.loginKey(entry.index, on = true))
             }
+        } else if (entry.appKey) {
+            MenuRow(Icons.key, stringResource(R.string.server_menu_key_off), stringResource(R.string.server_menu_key_off_sub), enabled = !checking) {
+                close()
+                nav.open(Routes.loginKey(entry.index, on = false))
+            }
+        }
+        MenuRow(Icons.pencil, stringResource(R.string.server_menu_access), stringResource(R.string.server_menu_access_sub), enabled = !checking) {
+            close()
+            deploy.showForm(entry.index.toString())
+        }
+        MenuRow(Icons.pencil, stringResource(R.string.server_menu_rename), null) {
+            close()
+            nav.open(Routes.vpsRename(entry.index))
+        }
+        Hairline()
+        MenuRow(Icons.trash, stringResource(R.string.server_menu_delete), stringResource(R.string.server_menu_delete_sub), danger = true) {
+            close()
+            nav.open(Routes.vpsDelete(entry.index))
         }
     }
 }
@@ -635,6 +652,12 @@ private fun Found(entry: VpsEntry, box: ServerBox, profiles: List<ServerProfile>
     val look by remember { derivedStateOf { TunnelLook.of(tunnel.value, ProxyWait.of(tunnel.value, waits.value)) } }
     val connection by store.connectionProfile.collectAsStateWithLifecycle(initialValue = null)
     val runsOn = connection?.takeIf { look.on }
+    // null until read: a hidden leftover is not shown for a moment first
+    val hidden by remember(entry.index) { store.hiddenLeftovers(entry.index) }.collectAsStateWithLifecycle(initialValue = null)
+    // only what is still left of a server stays hidden: one restored, or removed for good, is forgotten
+    LaunchedEffect(box, hidden) {
+        if (hidden.orEmpty().any { it !in box.leftovers }) store.hideLeftovers(entry.index) { now -> now.filterTo(HashSet()) { it in box.leftovers } }
+    }
     // what also stops an update is the stop to name: the card's second sentence is about it
     (box.coreStops.firstOrNull() ?: box.stops.firstOrNull())?.let { stop ->
         NoteCard(
@@ -664,6 +687,7 @@ private fun Found(entry: VpsEntry, box: ServerBox, profiles: List<ServerProfile>
     }
     for (view in views) {
         if (swgHost != null && box.swgOwned(view.entry)) continue
+        if (view.entry.installation.hides && (hidden?.contains(view.key) != false)) continue
         val slot = view.connectSlot(runsOn)
         Instance(
             entry.index, view, slot, look, reading?.takeIf { it.request.work == Work.Connect && it.request.target == view.key },
@@ -693,6 +717,7 @@ private fun Found(entry: VpsEntry, box: ServerBox, profiles: List<ServerProfile>
                 }
             },
             onRename = if (view.renames) ({ nav.open(Routes.serverRename(entry.index, view.key)) }) else null,
+            onHide = if (view.entry.installation.hides) ({ TunnelManager.scope.launch { store.hideLeftovers(entry.index) { it + view.key } } }) else null,
         )
     }
     if (box.canCreate) {
@@ -727,7 +752,7 @@ internal fun Tone.chip(): ChipKind = when (this) {
 @Composable
 private fun Instance(
     vps: Int, view: InstanceView, slot: ConnectSlot?, look: TunnelLook, reading: RunProgress?, started: GoodEnd?, onAction: (ShownAction) -> Unit,
-    onRename: (() -> Unit)?,
+    onRename: (() -> Unit)?, onHide: (() -> Unit)?,
 ) {
     val nav = LocalNav.current
     var menu by rememberSaveable(view.key) { mutableStateOf(false) }
@@ -775,6 +800,7 @@ private fun Instance(
                     menu = false
                     run()
                 }
+                if (onHide != null) row(Icons.eyeOff, stringResource(R.string.server_card_hide), run = onHide)
                 row(Icons.info, stringResource(R.string.instance_details)) { nav.open(Routes.instanceDetails(vps, view.key)) }
                 if (view.hasPanel) row(Icons.key, stringResource(R.string.server_panel_title)) { nav.open(Routes.panelAccess(vps, view.key)) }
                 if (onRename != null) row(Icons.pencil, stringResource(R.string.server_title_rename), run = onRename)

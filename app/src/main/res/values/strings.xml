@@ -1545,6 +1545,8 @@
     <string name="server_panel_copy_local">Копировать адрес</string>
     <string name="server_panel_title">Доступ к панели</string>
     <string name="server_card_panel">Панель</string>
+    <string name="server_card_hide">Скрыть</string>
+    <string name="server_menu_hidden">Показать скрытые · %1$d</string>
     <string name="server_panel_unknown">Адрес панели не найден</string>
     <string name="server_panel_reading">Читаем доступ к панели с сервера</string>
     <string name="server_panel_open">Открыть панель</string>

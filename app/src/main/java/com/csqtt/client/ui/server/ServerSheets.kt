@@ -129,7 +129,7 @@ internal fun VpsListSheet(close: () -> Unit) {
                 list.forEachIndexed { at, entry ->
                     Cell(
                         entry.title,
-                        sub = vpsLine(entry, states[entry.index] ?: VpsState.Unchecked, ::clockText),
+                        sub = vpsLine(entry, states[entry.index] ?: VpsState.Unchecked, counts = true, ::clockText),
                         selected = entry.index == picked,
                         divided = at > 0,
                         onClick = {

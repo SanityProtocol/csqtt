@@ -448,6 +448,15 @@ internal sealed interface VpsState {
     data class Ended(val end: RunEnd, val box: ServerBox?, val atSeconds: Long, val rechecking: Boolean = false) : VpsState
 }
 
+/** The list of what is installed there, as far as one is known. */
+internal val VpsState.list: ServerBox?
+    get() = when (this) {
+        is VpsState.Checked -> box
+        is VpsState.Ended -> box
+        is VpsState.Running -> box
+        else -> null
+    }
+
 /**
  * What waits for the user on «Сервер» (§0 item 26, R3): a result that did not end well (a good end said once is no
  * longer a result: its list asks nothing), a changed host key, a check's list no action was chosen from.

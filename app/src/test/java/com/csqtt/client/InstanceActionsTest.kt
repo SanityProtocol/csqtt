@@ -137,9 +137,7 @@ class InstanceActionsTest {
 
     @Test
     fun `a removed server of ours is brought back from its row, and removed for good from its menu`() {
-        val kept = Reports.report(more = listOf("CSQTT_INV|store|dir=/var/lib/sanityprotocol/csqtt/0a1b2c|files=csqtt.db,env,unit.saved,manifest.json|" +
-            "lock=none|schema=table:client_groups|env_keys=CSQTT_WEB_PASS|public_ip=|domain=|kept_flags=--listen 0.0.0.0:41111 --web-port 41222 " +
-            "--config-dir /var/lib/sanityprotocol/csqtt/0a1b2c --instance sqc-0a1b2c --iface sqc1 --instance-slot 1|kept_release=2.6.0-0a1b2c3d"))
+        val kept = Reports.report(more = Reports.leftover("0a1b2c"))
         val view = views(kept).single()
         assertEquals("удалён" to "база клиентов осталась", view.word?.first to view.sub)
         assertEquals(listOf("Восстановить") to listOf("Удалить остатки"), view.row() to view.menu())

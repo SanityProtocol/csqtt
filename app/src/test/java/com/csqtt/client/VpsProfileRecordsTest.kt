@@ -220,4 +220,16 @@ class VpsProfileRecordsTest {
         SettingsStore.deleteProfileKeys(prefs, 7)
         assertEquals("203.0.113.8", prefs[key("deploy_ip", 8)])
     }
+
+    @Test
+    fun `what is hidden on a VPS is that VPS's alone, and goes with its record`() {
+        val prefs = twoProfilesOneVps()
+        SettingsStore.hideLeftovers(prefs, 2, setOf("csqtt", "sanity-0a1b2c"))
+        SettingsStore.hideLeftovers(prefs, 12, setOf("csqtt"))
+        assertEquals(setOf("csqtt", "sanity-0a1b2c"), SettingsStore.hiddenLeftovers(prefs, 2))
+        SettingsStore.hideLeftovers(prefs, 2, setOf("csqtt"))
+        assertEquals("the other VPS keeps its own", listOf(setOf("csqtt"), setOf("csqtt")), listOf(2, 12).map { SettingsStore.hiddenLeftovers(prefs, it) })
+        SettingsStore.deleteVpsKeys(prefs, 2)
+        assertEquals("the slot is the next VPS's", emptySet<String>() to setOf("csqtt"), SettingsStore.hiddenLeftovers(prefs, 2) to SettingsStore.hiddenLeftovers(prefs, 12))
+    }
 }
