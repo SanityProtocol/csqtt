@@ -210,6 +210,30 @@ class AllServersTest {
         }
     }
 
+    /** A VPS whose password the phone does not keep: the tap on it leads to its access form, with no form of a new server over it. */
+    @Test
+    fun aVpsWithNoPasswordKeptLeadsToItsAccessForm() {
+        val third = checkNotNull(runBlocking { store.saveVpsAccess(null, VpsAccess(name = "Без пароля", host = "203.0.113.73", sshPort = "22", login = "root", password = "")) })
+        try {
+            ActivityScenario.launch(MainActivity::class.java).use {
+                server()
+                compose.waitUntil(10_000) { shown("$FIRST · ", substring = true) }
+                compose.runOnUiThread { deploy.check(first) }
+                compose.waitUntil(10_000) { shown("Создать новый") }
+                compose.onNodeWithText("Создать новый").performScrollTo().performClick()
+                compose.waitUntil(10_000) { shown("Установить отдельно") }
+                compose.onNode(hasContentDescription("VPS: Хельсинки")).performScrollTo().performClick()
+                compose.waitUntil(5_000) { shown("Где создать сервер?") }
+                compose.onAllNodes(hasText("Без пароля")).onLast().performScrollTo().performClick()
+                compose.waitUntil(5_000) { !shown("Где создать сервер?") && !shown("Установить отдельно") && shown("Доступ по SSH") }
+                assertTrue(shown("203.0.113.73"))
+            }
+        } finally {
+            deploy.form.value = null
+            runBlocking { store.deleteVps(third, withProfiles = true) }
+        }
+    }
+
     @Test
     fun whatIsLeftOfAServerIsHiddenAndShownAgain() {
         ActivityScenario.launch(MainActivity::class.java).use {

@@ -189,15 +189,15 @@ internal fun VpsListSheet(close: () -> Unit) {
  * tap and then picked; one that takes no new server says why. [onAdd]: «Добавить VPS», where no form is left by it.
  */
 @Composable
-internal fun VpsPickSheet(list: List<VpsEntry>, selected: Int?, onDismiss: () -> Unit, onAdd: (() -> Unit)? = null, onPick: (Int) -> Unit) {
+internal fun VpsPickSheet(list: List<VpsEntry>, selected: Int?, onDismiss: () -> Unit, onAdd: (() -> Unit)? = null, onAccess: () -> Unit = onDismiss, onPick: (Int) -> Unit) {
     val deploy = LocalOwners.current.deploy
     val states by deploy.states.collectAsStateWithLifecycle()
     var waiting by rememberSaveable { mutableStateOf<Int?>(null) }
     val arrived = waiting?.takeIf { newServerOn(states[it] ?: VpsState.Unchecked).first == NewServerOn.Opens }
     LaunchedEffect(arrived) { if (arrived != null) onPick(arrived) }
-    // one with no password kept asks for it in its access form, on the tab under this
+    // the tapped one keeps no password: its access form opened on the tab, and [onAccess] clears the way to it
     val form by deploy.form.collectAsStateWithLifecycle()
-    LaunchedEffect(form) { if (form != null) onDismiss() }
+    LaunchedEffect(form, waiting) { if (waiting != null && form == waiting.toString()) onAccess() }
     Sheet(onDismiss = onDismiss, title = stringResource(R.string.server_pick_title)) {
         Card(flush = true, gap = 0.dp) {
             list.forEachIndexed { at, entry ->

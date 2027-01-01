@@ -253,7 +253,7 @@ internal fun CreateForm(arg: String, close: () -> Unit) {
     val where = @Composable {
         if (list.size > 1) VpsField(entry.title, moved = at != opened) { picking = true }
         // (from inside the form: its window stands over the form's, also where both are made again on a turned phone)
-        if (picking) VpsPickSheet(list, selected = at, onDismiss = { picking = false }) { to ->
+        if (picking) VpsPickSheet(list, selected = at, onDismiss = { picking = false }, onAccess = leave) { to ->
             picking = false
             if (to != at) {
                 CreateDrafts.move(at, to)
@@ -573,6 +573,8 @@ private fun AloneForm(vps: Int, entry: VpsEntry, box: ServerBox, draft: Proposal
                         // the install screen at once (card p3-alone-stays): what only the server can say, the run's first step
                         // asks; the passwords stay for its «Изменить»
                         if (deploy.run(vps, RunRequest(Work.Create, create = spec), credentials, copy = copy?.content)) {
+                            // (a panel's password typed under «На swgPanel» is no server's of ours)
+                            SwgDrafts.clear(vps)
                             deploy.picked.value = vps
                             close()
                         } else {
