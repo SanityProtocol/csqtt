@@ -14,15 +14,13 @@ internal sealed interface ShareLook {
     data class On(val devices: Int?) : ShareLook
     /** A hotspot is on whose devices go past the VPN. */
     data object Outside : ShareLook
-    /** The same of a computer at the cable. */
-    data object CableOutside : ShareLook
 }
 
-internal fun shareLook(state: ShareState, outside: Boolean, cable: Boolean = false): ShareLook = when (state) {
+internal fun shareLook(state: ShareState, outside: Boolean): ShareLook = when (state) {
     is ShareState.On -> ShareLook.On(state.devices)
     ShareState.Starting, is ShareState.ByHand, ShareState.Stopping -> ShareLook.Turning
     is ShareState.Lost -> ShareLook.Outside
-    is ShareState.Off -> if (outside) ShareLook.Outside else if (cable) ShareLook.CableOutside else ShareLook.Off
+    is ShareState.Off -> if (outside) ShareLook.Outside else ShareLook.Off
 }
 
 /** The row of a computer at the cable. */

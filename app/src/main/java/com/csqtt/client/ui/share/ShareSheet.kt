@@ -1,5 +1,6 @@
 package com.csqtt.client.ui.share
 
+import androidx.annotation.StringRes
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
@@ -282,16 +283,24 @@ private fun NetRow(label: String, value: String, copy: String, mono: Boolean = f
     }
 }
 
+@StringRes
+internal fun cableSays(look: CableLook): Int = when (look) {
+    CableLook.Off -> R.string.share_cable_row_off
+    CableLook.Plain -> R.string.share_cable_row_plain
+    CableLook.Coming -> R.string.share_cable_row_coming
+    CableLook.Vpn -> R.string.share_cable_row_vpn
+    CableLook.Past -> R.string.share_cable_row_past
+}
+
 /** A computer at the phone's cable: switched on here, or said where it goes. */
 @Composable
 private fun CableRow(look: CableLook, acts: ShareSheetActs) {
     val colors = Csq.colors
-    val (says, tone) = when (look) {
-        CableLook.Off -> R.string.share_cable_row_off to colors.muted
-        CableLook.Plain -> R.string.share_cable_row_plain to colors.muted
-        CableLook.Coming -> R.string.share_cable_row_coming to colors.muted
-        CableLook.Vpn -> R.string.share_cable_row_vpn to colors.ok
-        CableLook.Past -> R.string.share_cable_row_past to colors.warn
+    val says = cableSays(look)
+    val tone = when (look) {
+        CableLook.Off, CableLook.Plain, CableLook.Coming -> colors.muted
+        CableLook.Vpn -> colors.ok
+        CableLook.Past -> colors.warn
     }
     val tap = when (look) {
         CableLook.Off -> acts.cable

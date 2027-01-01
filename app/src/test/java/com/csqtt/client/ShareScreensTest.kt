@@ -34,9 +34,6 @@ class ShareScreensTest {
         // a hotspot left on in our network is no sharing; the one of a csqtt that died goes past the VPN
         assertEquals(ShareLook.Off, shareLook(ShareState.Off(left = true), outside = false))
         assertEquals(ShareLook.Outside, shareLook(ShareState.Lost(), outside = false))
-        assertEquals(ShareLook.CableOutside, shareLook(ShareState.Off(), outside = false, cable = true))
-        assertEquals(ShareLook.Outside, shareLook(ShareState.Off(), outside = true, cable = true))
-        assertEquals(ShareLook.Turning, shareLook(ShareState.Starting, outside = false, cable = true))
     }
 
     /** The rows of the plan's table. */

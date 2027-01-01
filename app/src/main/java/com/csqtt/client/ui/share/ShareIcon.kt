@@ -7,8 +7,12 @@ import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxScope
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.CircleShape
@@ -28,6 +32,8 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.clearAndSetSemantics
@@ -36,6 +42,7 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.csqtt.client.CableLook
 import com.csqtt.client.R
 import com.csqtt.client.ShareLook
 import com.csqtt.client.ShareManager
@@ -75,7 +82,7 @@ internal fun HomeShareIcon(start: HomeStart, modifier: Modifier = Modifier) {
     val nav = LocalNav.current
     val state by ShareManager.state.collectAsStateWithLifecycle()
     val outside by ShareNews.outside.collectAsStateWithLifecycle(initialValue = false)
-    val cable by ShareNews.cable.collectAsStateWithLifecycle(initialValue = false)
+    val cable by ShareManager.cableLook.collectAsStateWithLifecycle(initialValue = CableLook.Off)
     val asked by ShareNews.ask.collectAsStateWithLifecycle()
     val start by rememberUpdatedState(start)
 
@@ -102,8 +109,8 @@ internal fun HomeShareIcon(start: HomeStart, modifier: Modifier = Modifier) {
     LaunchedEffect(asked, start.loaded) {
         if (asked && start.loaded && ShareNews.ask.compareAndSet(expect = true, update = false)) begin()
     }
-    ShareIcon(
-        shareLook(state, outside, cable),
+    Beside(modifier, cable, onCable = { nav.open(Routes.share()) }) { ShareIcon(
+        shareLook(state, outside),
         onTap = {
             when (ShareManager.state.value) {
                 is ShareState.Off -> if (start.loaded) begin()
@@ -122,8 +129,52 @@ internal fun HomeShareIcon(start: HomeStart, modifier: Modifier = Modifier) {
                 }
             }
         },
-        modifier = modifier,
-    )
+    ) }
+}
+
+/** The computer at the cable beside the hotspot while the phone shares over it (the operator, 2027-01-01): each with its own state. */
+@Composable
+private fun Beside(modifier: Modifier, cable: CableLook, onCable: () -> Unit, hotspot: @Composable () -> Unit) {
+    val computer: @Composable () -> Unit = { if (cable != CableLook.Off) CableIcon(cable, onCable) }
+    // on its side the phone has room for one beside the card
+    if (LocalConfiguration.current.run { screenWidthDp > screenHeightDp }) Column(modifier) { hotspot(); computer() }
+    else Row(modifier) { computer(); hotspot() }
+}
+
+@Composable
+internal fun CableIcon(look: CableLook, onTap: () -> Unit, modifier: Modifier = Modifier) {
+    val colors = Csq.colors
+    val (ground, ink) = when (look) {
+        CableLook.Off, CableLook.Plain -> Color.Transparent to colors.text
+        CableLook.Coming -> Color.Transparent to colors.accentText
+        CableLook.Past -> colors.warnSoft to colors.warn
+        CableLook.Vpn -> colors.accentSoft to colors.accentText
+    }
+    IconFace(Icons.computer, stringResource(R.string.share_cable_row), stringResource(cableSays(look)), ground, ink, look == CableLook.Coming, modifier) {
+        Modifier.clickable(role = Role.Button, onClickLabel = stringResource(R.string.share_details), onClick = onTap)
+    }
+}
+
+/** What both icons are drawn with. */
+@Composable
+private fun IconFace(
+    icon: ImageVector, title: String, says: String, ground: Color, ink: Color, turning: Boolean, modifier: Modifier = Modifier,
+    badge: @Composable BoxScope.() -> Unit = {}, act: @Composable () -> Modifier,
+) {
+    Box(modifier.minimumInteractiveComponentSize()) {
+        Box(
+            Modifier.size(44.dp).clip(CircleShape).background(ground).then(act())
+                .semantics {
+                    contentDescription = title
+                    stateDescription = says
+                },
+            contentAlignment = Alignment.Center,
+        ) {
+            if (turning) Turn(Csq.colors.accent)
+            Icon(icon, contentDescription = null, modifier = Modifier.size(22.dp), tint = ink)
+        }
+        badge()
+    }
 }
 
 @OptIn(ExperimentalFoundationApi::class)
@@ -135,45 +186,37 @@ internal fun ShareIcon(look: ShareLook, onTap: () -> Unit, onLong: () -> Unit, m
         ShareLook.Off -> stringResource(R.string.share_state_off)
         ShareLook.Turning -> stringResource(R.string.share_state_turning)
         ShareLook.Outside -> stringResource(R.string.share_outside)
-        ShareLook.CableOutside -> stringResource(R.string.share_cable_past)
         is ShareLook.On -> sharedLine(look.devices)
     }
     val (ground, ink) = when (look) {
         ShareLook.Off -> Color.Transparent to colors.text
         ShareLook.Turning -> Color.Transparent to colors.accentText
-        ShareLook.Outside, ShareLook.CableOutside -> colors.warnSoft to colors.warn
+        ShareLook.Outside -> colors.warnSoft to colors.warn
         is ShareLook.On -> colors.accentSoft to colors.accentText
     }
-    Box(modifier.minimumInteractiveComponentSize()) {
-        Box(
-            Modifier.size(44.dp).clip(CircleShape).background(ground)
-                .combinedClickable(
-                    role = Role.Button,
-                    onClickLabel = stringResource(
-                        when (look) {
-                            is ShareLook.On, ShareLook.Turning -> R.string.share_stop
-                            ShareLook.Off, ShareLook.Outside, ShareLook.CableOutside -> R.string.share_title
-                        },
-                    ),
-                    onLongClickLabel = stringResource(R.string.share_details),
-                    onLongClick = onLong, onClick = onTap,
+    IconFace(
+        Icons.hotspot, title, says, ground, ink, look == ShareLook.Turning, modifier,
+        badge = {
+            // beside the clipped circle; the description has the number already
+            if (look is ShareLook.On && look.devices != null && look.devices > 0) {
+                CountPill(
+                    look.devices.toString(), ink = colors.accentText, ground = colors.surface, least = 20.dp, edge = colors.accent,
+                    modifier = Modifier.align(Alignment.TopEnd).offset(x = 4.dp, y = (-3).dp).clearAndSetSemantics {},
                 )
-                .semantics {
-                    contentDescription = title
-                    stateDescription = says
+            }
+        },
+    ) {
+        Modifier.combinedClickable(
+            role = Role.Button,
+            onClickLabel = stringResource(
+                when (look) {
+                    is ShareLook.On, ShareLook.Turning -> R.string.share_stop
+                    ShareLook.Off, ShareLook.Outside -> R.string.share_title
                 },
-            contentAlignment = Alignment.Center,
-        ) {
-            if (look == ShareLook.Turning) Turn(colors.accent)
-            Icon(Icons.hotspot, contentDescription = null, modifier = Modifier.size(22.dp), tint = ink)
-        }
-        // beside the clipped circle; the description has the number already
-        if (look is ShareLook.On && look.devices != null && look.devices > 0) {
-            CountPill(
-                look.devices.toString(), ink = colors.accentText, ground = colors.surface, least = 20.dp, edge = colors.accent,
-                modifier = Modifier.align(Alignment.TopEnd).offset(x = 4.dp, y = (-3).dp).clearAndSetSemantics {},
-            )
-        }
+            ),
+            onLongClickLabel = stringResource(R.string.share_details),
+            onLongClick = onLong, onClick = onTap,
+        )
     }
 }
 
