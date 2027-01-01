@@ -458,7 +458,10 @@ object ShareHelper {
             val made = tests.hidden("createTapInterface").invoke(tests)!!
             val card = made.hidden("getFileDescriptor").invoke(made) as ParcelFileDescriptor
             try {
-                startTethering(CARD, made.hidden("getInterfaceName").invoke(made) as String) { if (it != 0) Log.w(TAG, "card: $it") }
+                val answer = ArrayBlockingQueue<Int>(1)
+                startTethering(CARD, made.hidden("getInterfaceName").invoke(made) as String) { answer.offer(it) }
+                val code = answer.poll(CARD_MS, TimeUnit.MILLISECONDS)
+                check(code == 0) { "refused: $code" }
             } catch (error: Throwable) {
                 card.close()
                 throw error
@@ -677,11 +680,15 @@ object ShareHelper {
     val CABLE_NAMES = listOf("usb", "rndis", "ncm")
     private const val TETHERING_ETHERNET = 5
     private const val TETHERING_VIRTUAL = 7
-    /** How Android shares a card that is only there in name: as a virtual machine's since 15. */
-    private val CARD = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.VANILLA_ICE_CREAM) TETHERING_VIRTUAL else TETHERING_ETHERNET
+    /** How Android shares a card that is there in name alone: as a virtual machine's, where its tethering, updated apart from Android itself, knows how. */
+    private val CARD by lazy {
+        val builder = Class.forName("android.net.TetheringManager\$TetheringRequest\$Builder")
+        if (builder.methods.any { it.name == "setInterfaceName" }) TETHERING_VIRTUAL else TETHERING_ETHERNET
+    }
     private const val SCOPE_LOCAL = 2
     private const val CABLE_ON_S = 10L
     private const val NAMED_MS = 1_000L
+    private const val CARD_MS = 2_000L
     private const val TRANSPORT_TEST = 7
     private const val BAND_2GHZ = 1
     private const val UID_OBSERVER_ACTIVE = 1 shl 3
