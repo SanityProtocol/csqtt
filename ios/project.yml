@@ -1,0 +1,88 @@
+# The Xcode project is made from this file: `xcodegen generate` in ios/. Never edit the .xcodeproj, it is not kept.
+name: Csqtt
+options:
+  bundleIdPrefix: org.csqtt
+  deploymentTarget: { iOS: "16.0" }
+  createIntermediateGroups: true
+settings:
+  base:
+    MARKETING_VERSION: "0.1"
+    CURRENT_PROJECT_VERSION: "1"
+    SWIFT_VERSION: "5.0"
+    TARGETED_DEVICE_FAMILY: "1"
+    ENABLE_BITCODE: NO
+    SWIFT_OBJC_BRIDGING_HEADER: Shared/Bridge.h
+    HEADER_SEARCH_PATHS: ["$(SRCROOT)/../rust-client/ios", "$(SRCROOT)/core", "$(SRCROOT)/MemoryCheck"]
+    # made by build-core.sh: core/iphoneos and core/iphonesimulator
+    LIBRARY_SEARCH_PATHS: ["$(SRCROOT)/core/$(PLATFORM_NAME)"]
+    EXCLUDED_ARCHS[sdk=iphonesimulator*]: x86_64
+    CODE_SIGN_STYLE: Automatic
+
+targets:
+  Csqtt:
+    type: application
+    platform: iOS
+    sources:
+      - App
+      - path: Shared
+        excludes: [Core.swift]  # the core runs in the extension alone
+    info:
+      path: build/Csqtt-Info.plist
+      properties:
+        CFBundleDisplayName: csqtt
+        UILaunchScreen: {}
+        UISupportedInterfaceOrientations: [UIInterfaceOrientationPortrait]
+        CFBundleURLTypes: [{ CFBundleURLName: org.csqtt.app, CFBundleURLSchemes: [csqtt] }]
+        AppGroup: $(APP_GROUP)
+    entitlements:
+      path: build/Csqtt.entitlements
+      properties: &rights
+        com.apple.developer.networking.networkextension: [packet-tunnel-provider]
+        com.apple.security.application-groups: [$(APP_GROUP)]
+    settings:
+      base: { PRODUCT_BUNDLE_IDENTIFIER: org.csqtt.app, APP_GROUP: group.org.csqtt.app, OTHER_LDFLAGS: [] }
+    dependencies: [{ target: Tunnel }]
+
+  Tunnel:
+    type: app-extension
+    platform: iOS
+    sources: [Tunnel, Shared]
+    info:
+      path: build/Tunnel-Info.plist
+      properties:
+        CFBundleDisplayName: csqtt
+        NSExtension:
+          NSExtensionPointIdentifier: com.apple.networkextension.packet-tunnel
+          NSExtensionPrincipalClass: $(PRODUCT_MODULE_NAME).PacketTunnelProvider
+        AppGroup: $(APP_GROUP)
+    entitlements: { path: build/Tunnel.entitlements, properties: *rights }
+    settings:
+      base: { PRODUCT_BUNDLE_IDENTIFIER: org.csqtt.app.tunnel, APP_GROUP: group.org.csqtt.app, OTHER_LDFLAGS: [-lcsqtt_core] }
+    dependencies: [{ sdk: NetworkExtension.framework }, { sdk: Security.framework }, { sdk: SystemConfiguration.framework }]
+
+  # The core in an ordinary app: no VPN, no rights, so that a free Apple Account can sign it. A name of its own, never the
+  # app's: a name once signed by one team is lost to the others.
+  MemoryCheck:
+    type: application
+    platform: iOS
+    sources:
+      - MemoryCheck
+      - Shared/Bridge.h
+      - Shared/Core.swift
+      - Shared/Numbers.swift
+      - Shared/Share.swift
+    info:
+      path: build/MemoryCheck-Info.plist
+      properties:
+        CFBundleDisplayName: Memory Check
+        UILaunchScreen: {}
+        UISupportedInterfaceOrientations: [UIInterfaceOrientationPortrait]
+        NSLocalNetworkUsageDescription: The other end of the check may be a computer in this network.
+        CFBundleURLTypes: [{ CFBundleURLName: org.csqtt.memorycheck, CFBundleURLSchemes: [csqttcheck] }]
+    settings:
+      base: { PRODUCT_BUNDLE_IDENTIFIER: org.csqtt.memorycheck, OTHER_LDFLAGS: [-lcsqtt_core], SWIFT_ACTIVE_COMPILATION_CONDITIONS: "$(inherited) MEMORY_CHECK" }
+    dependencies: [{ sdk: Security.framework }, { sdk: SystemConfiguration.framework }]
+
+schemes:
+  Csqtt: { build: { targets: { Csqtt: all, Tunnel: all } }, run: { config: Release } }
+  MemoryCheck: { build: { targets: { MemoryCheck: all } }, run: { config: Release, debugEnabled: false } }

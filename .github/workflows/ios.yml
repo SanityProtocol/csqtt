@@ -1,0 +1,95 @@
+# csqtt for iOS: the core with the iPhone's numbers, tested; the core as a library, the app, its tunnel extension and the memory
+# check, built on a Mac without signing; pictures from Apple's simulator. It has no secret, signs nothing and publishes
+# nothing: what it makes are the run's own artifacts. Android is build.yml's alone, and neither waits for the other.
+name: ios
+
+on:
+  push:
+    # only what the iPhone's build is made of
+    branches: [dev, main, "ios-**"]
+    paths: ["ios/**", "rust-client/**", "shared/**", "domains.txt", ".github/workflows/ios.yml"]
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: ios-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  core:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    permissions: { contents: read }
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - name: The core's tests with the iPhone's numbers
+        working-directory: rust-client
+        run: |
+          rust=$(sed -n 's/^rust-version = "\(.*\)"$/\1/p' Cargo.toml)
+          rustup toolchain install "$rust" --profile minimal --no-self-update
+          cargo "+$rust" test --locked --release --features ios
+
+  app:
+    runs-on: xcode-27
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix: { place: [device, simulator] }
+    permissions: { contents: read }
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_27.2.app/Contents/Developer
+      XCODEGEN: 2.49.1
+      XCODEGEN_SHA256: 85a9fc411a8d0c1679093b9cd56f6cc4d6b360758eb8a0819cc730e10730f63b
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+
+      - name: The core as a library
+        run: ios/build-core.sh ${{ matrix.place }}
+
+      - name: The Xcode project
+        run: |
+          curl -fsSL --retry 5 -o "$RUNNER_TEMP/xcodegen.zip" "https://github.com/yonaskolb/XcodeGen/releases/download/$XCODEGEN/xcodegen.zip"
+          echo "$XCODEGEN_SHA256  $RUNNER_TEMP/xcodegen.zip" | shasum -a 256 -c -
+          unzip -q "$RUNNER_TEMP/xcodegen.zip" -d "$RUNNER_TEMP"
+          cd ios && "$RUNNER_TEMP/xcodegen/bin/xcodegen" generate
+
+      - name: The app, its extension and the memory check, unsigned
+        if: matrix.place == 'device'
+        working-directory: ios
+        run: |
+          for scheme in Csqtt MemoryCheck; do
+            xcodebuild -project Csqtt.xcodeproj -scheme "$scheme" -configuration Release -destination 'generic/platform=iOS' \
+              -derivedDataPath build/device CODE_SIGNING_ALLOWED=NO build -quiet
+          done
+          size -m build/device/Build/Products/Release-iphoneos/Csqtt.app/PlugIns/Tunnel.appex/Tunnel
+          ls -lR build/device/Build/Products/Release-iphoneos/Csqtt.app build/device/Build/Products/Release-iphoneos/MemoryCheck.app
+
+      - name: The simulator opens both apps
+        if: matrix.place == 'simulator'
+        working-directory: ios
+        run: ./simulator.sh build/pictures
+
+      - name: Pictures
+        if: ${{ !cancelled() && matrix.place == 'simulator' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with: { name: ios-pictures, path: ios/build/pictures, if-no-files-found: warn, retention-days: 30 }
+
+      # the project with the library in it: opened in Xcode, it needs no Rust and no generator
+      - name: The project for Xcode
+        if: matrix.place == 'device'
+        run: |
+          to=out/csqtt-ios
+          mkdir -p $to/ios/core $to/ios/build $to/rust-client/ios
+          cp -R ios/App ios/Tunnel ios/Shared ios/MemoryCheck ios/Csqtt.xcodeproj $to/ios/
+          cp -R ios/core/iphoneos $to/ios/core/
+          cp ios/build/*.plist ios/build/*.entitlements $to/ios/build/
+          cp rust-client/ios/csqtt_core.h $to/rust-client/ios/
+          cp LICENSE NOTICE $to/
+          cd out && zip -qry csqtt-ios.zip csqtt-ios
+      - name: The project's upload
+        if: matrix.place == 'device'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with: { name: csqtt-ios-xcode, path: out/csqtt-ios.zip, if-no-files-found: error, retention-days: 30 }
