@@ -134,7 +134,8 @@ internal interface ShareWorld {
     val stopWhenIdle: Flow<Boolean>
     /** Starts the helper; null: it lives. */
     suspend fun bringHelper(): ShareEnd?
-    suspend fun openNetwork(): Boolean
+    /** [patient]: nobody waits for it, and it is made anew for longer until it stands first ([openStandingFirst]). */
+    suspend fun openNetwork(patient: Boolean = false): Boolean
     /** Whether a hotspot that comes on is told of our network before the phone's own ([openStandingFirst]). */
     suspend fun standsFirst(): Boolean
     /** The network's packets go to the core from now on, after a restart of it too. Waits for a core that is starting. */
@@ -366,7 +367,7 @@ internal class ShareEngine(private val world: ShareWorld) {
             var stands = false
             try {
                 // one that stands behind the phone's own network would be missed, with nobody there to see it
-                stands = world.openNetwork() && world.standsFirst()
+                stands = firstOf({ world.openNetwork(patient = true) && world.standsFirst() }, { here.first { it != now }; false })
                 if (stands) hands.name()?.let { named = it }
             } finally {
                 // broken off by something else that happened: it is made another time
@@ -821,11 +822,11 @@ internal val DEBUGGING_ENDS = setOf(ShareEnd.NeedsDebugging, ShareEnd.DebuggingU
 /**
  * Android's hotspot is told of the phone's networks one by one as it starts, takes the default one if that comes before
  * ours, and since Android 14 does not look again: its guests would go past the VPN. The order is the phone's, by chance and
- * fixed for as long as a network stands, so before any hotspot is on ours is made anew until it stands [first], for
- * [FIRST_MS] at most. Null: no network came; else whether ours stands first.
+ * fixed for as long as a network stands: behind a Wi-Fi that drew a low place ours may need hundreds of tries until that
+ * Wi-Fi is joined anew. So before any hotspot is on ours is made anew until it stands [first], for [lasts] ms at most. Null: no network came; else whether ours stands first.
  */
-internal suspend fun openStandingFirst(now: () -> Long, open: suspend () -> Boolean, first: suspend () -> Boolean, close: suspend () -> Unit): Boolean? {
-    val until = now() + FIRST_MS
+internal suspend fun openStandingFirst(lasts: Long, now: () -> Long, open: suspend () -> Boolean, first: suspend () -> Boolean, close: suspend () -> Unit): Boolean? {
+    val until = now() + lasts
     while (true) {
         if (!open()) return null
         if (first()) return true
@@ -834,4 +835,6 @@ internal suspend fun openStandingFirst(now: () -> Long, open: suspend () -> Bool
     }
 }
 
-private const val FIRST_MS = 3_000L
+/** Somebody waits. */
+internal const val FIRST_MS = 3_000L
+internal const val FIRST_PATIENT_MS = 30_000L

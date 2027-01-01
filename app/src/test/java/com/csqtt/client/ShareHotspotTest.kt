@@ -51,7 +51,7 @@ class ShareHotspotTest {
             return null
         }
 
-        override suspend fun openNetwork(): Boolean {
+        override suspend fun openNetwork(patient: Boolean): Boolean {
             network.value = true
             return true
         }

@@ -786,7 +786,7 @@ internal object ShareManager {
          * died would take the network from under its guests while the hotspot stays on ([ShareHelper], share).
          */
         @SuppressLint("WrongConstant", "MissingPermission")
-        override suspend fun openNetwork(): Boolean {
+        override suspend fun openNetwork(patient: Boolean): Boolean {
             val hands = ShareManager.helper.value ?: return false
             val request = NetworkRequest.Builder().clearCapabilities()
                 .addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_RESTRICTED)
@@ -804,6 +804,7 @@ internal object ShareManager {
             if (runCatching { connectivity.requestNetwork(request, callback) }.isFailure) return false
             held = callback
             val first = openStandingFirst(
+                lasts = if (patient) FIRST_PATIENT_MS else FIRST_MS,
                 now = SystemClock::elapsedRealtime,
                 open = {
                     link = hands.share()?.let(::ShareLink)

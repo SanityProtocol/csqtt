@@ -100,7 +100,11 @@ class ShareEngineTest {
             return null
         }
 
-        override suspend fun openNetwork(): Boolean {
+        /** In the background each network takes this long to stand first. */
+        var takes = 0L
+
+        override suspend fun openNetwork(patient: Boolean): Boolean {
+            if (patient) delay(takes)
             done += "network"
             made++
             network.value = networkComes
@@ -341,6 +345,7 @@ class ShareEngineTest {
             var opens = 0
             var closes = 0
             val stands = openStandingFirst(
+                lasts = FIRST_MS,
                 now = { testScheduler.currentTime },
                 open = { opens++; delay(100); comes },
                 first = { opens >= firstAt },
@@ -1179,6 +1184,30 @@ class ShareEngineTest {
         phone.usb(false)
         advanceTimeBy(5_000)
         assertEquals(listOf("core off", "network off", "network"), phone.done)
+    }
+
+    /** A Wi-Fi behind which ours hardly ever stands first: the search goes on while nobody waits, and gives way to the user. */
+    @Test
+    fun aLongSearchForTheFirstPlace() {
+        rules { engine, phone ->
+            phone.takes = 20_000
+            phone.helper.value = phone.next
+            phone.runAsked.value = true
+            advanceTimeBy(15_000)
+            assertEquals(emptyList<String>(), phone.done)
+            sharing(engine, phone)
+        }
+        // the phone leaves that Wi-Fi: another luck at once
+        rules { _, phone ->
+            phone.takes = 1_000_000
+            phone.helper.value = phone.next
+            phone.runAsked.value = true
+            advanceTimeBy(15_000)
+            phone.takes = 0
+            phone.phoneNetworks.value = setOf("mobile")
+            advanceTimeBy(2_000)
+            assertEquals(listOf("network"), phone.done)
+        }
     }
 
     /** «USB-модем» first, then the VPN. */
