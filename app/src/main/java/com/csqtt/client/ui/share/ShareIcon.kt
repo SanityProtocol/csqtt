@@ -75,6 +75,7 @@ internal fun HomeShareIcon(start: HomeStart, modifier: Modifier = Modifier) {
     val nav = LocalNav.current
     val state by ShareManager.state.collectAsStateWithLifecycle()
     val outside by ShareNews.outside.collectAsStateWithLifecycle(initialValue = false)
+    val cable by ShareNews.cable.collectAsStateWithLifecycle(initialValue = false)
     val asked by ShareNews.ask.collectAsStateWithLifecycle()
     val start by rememberUpdatedState(start)
 
@@ -102,7 +103,7 @@ internal fun HomeShareIcon(start: HomeStart, modifier: Modifier = Modifier) {
         if (asked && start.loaded && ShareNews.ask.compareAndSet(expect = true, update = false)) begin()
     }
     ShareIcon(
-        shareLook(state, outside),
+        shareLook(state, outside, cable),
         onTap = {
             when (ShareManager.state.value) {
                 is ShareState.Off -> if (start.loaded) begin()
@@ -134,12 +135,13 @@ internal fun ShareIcon(look: ShareLook, onTap: () -> Unit, onLong: () -> Unit, m
         ShareLook.Off -> stringResource(R.string.share_state_off)
         ShareLook.Turning -> stringResource(R.string.share_state_turning)
         ShareLook.Outside -> stringResource(R.string.share_outside)
+        ShareLook.CableOutside -> stringResource(R.string.share_cable_past)
         is ShareLook.On -> sharedLine(look.devices)
     }
     val (ground, ink) = when (look) {
         ShareLook.Off -> Color.Transparent to colors.text
         ShareLook.Turning -> Color.Transparent to colors.accentText
-        ShareLook.Outside -> colors.warnSoft to colors.warn
+        ShareLook.Outside, ShareLook.CableOutside -> colors.warnSoft to colors.warn
         is ShareLook.On -> colors.accentSoft to colors.accentText
     }
     Box(modifier.minimumInteractiveComponentSize()) {
@@ -150,7 +152,7 @@ internal fun ShareIcon(look: ShareLook, onTap: () -> Unit, onLong: () -> Unit, m
                     onClickLabel = stringResource(
                         when (look) {
                             is ShareLook.On, ShareLook.Turning -> R.string.share_stop
-                            ShareLook.Off, ShareLook.Outside -> R.string.share_title
+                            ShareLook.Off, ShareLook.Outside, ShareLook.CableOutside -> R.string.share_title
                         },
                     ),
                     onLongClickLabel = stringResource(R.string.share_details),

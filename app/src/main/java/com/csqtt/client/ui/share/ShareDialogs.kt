@@ -4,6 +4,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.produceState
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.lifecycle.Lifecycle
@@ -47,6 +48,10 @@ internal object ShareAsk {
     const val LEFT = "left"
     /** It stayed on without csqtt: they go past the VPN. */
     const val PAST = "past"
+    /** A computer at the cable goes past the VPN. */
+    const val CABLE = "cable"
+    /** csqtt took it out of what the phone shares, and it did not come back. */
+    const val CABLE_LOST = "cable-lost"
     /** The feature was switched off. */
     const val OFF = "off"
 
@@ -84,6 +89,8 @@ internal fun ShareWords() {
             ShareWord.SetUp -> openShareSetup(nav, anew = false)
             ShareWord.NotStarted -> failed(R.string.share_said_not_started)
             ShareWord.Stopped -> failed(R.string.share_said_stopped)
+            ShareWord.CableTaken -> messages.show(text(R.string.share_cable_taken))
+            ShareWord.CableLost -> nav.open(Routes.shareAsk(ShareAsk.CABLE_LOST))
             ShareWord.NotAllowed -> {
                 // the icon goes with the feature's switch; «Настройки» can bring it back
                 TunnelManager.scope.launch { ShareManager.enable(false) }
@@ -102,6 +109,15 @@ internal fun ShareWords() {
         lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
             coroutineScope {
                 launch { ShareNews.word.collect { word -> if (word != null && ShareNews.take(context, word)) say(word) } }
+                // a computer at the cable that csqtt cannot take in: asked once for each
+                launch {
+                    ShareNews.cable.collect { past ->
+                        if (past && !ShareNews.cableSaid) {
+                            ShareNews.cableSaid = true
+                            nav.open(Routes.shareAsk(ShareAsk.CABLE))
+                        }
+                    }
+                }
                 // a hotspot the user switched on by themselves: said once for each
                 launch {
                     combine(ShareNews.outside, store.shareEnabled) { outside, offered -> outside && offered }.collect { outside ->
@@ -124,11 +140,14 @@ internal fun ShareAskDialog(topic: String, close: () -> Unit) {
     val nav = LocalNav.current
     val context = LocalContext.current
     val state by ShareManager.state.collectAsStateWithLifecycle()
+    val cable by ShareManager.cablePast.collectAsStateWithLifecycle(initialValue = true)
+    val cableText by produceState(R.string.share_cable_again, topic) { if (topic == ShareAsk.CABLE) value = ShareNews.cableText() }
     // the question goes once what it asks about is over: the hotspot was switched on, or off, in the phone's settings
     val over = when (topic) {
         ShareAsk.BY_HAND, ShareAsk.ALONE -> state !is ShareState.ByHand
         ShareAsk.LEFT -> (state as? ShareState.Off)?.left != true
         ShareAsk.PAST -> state !is ShareState.Lost
+        ShareAsk.CABLE -> !cable
         else -> false
     }
     LaunchedEffect(over) { if (over) close() }
@@ -155,11 +174,12 @@ internal fun ShareAskDialog(topic: String, close: () -> Unit) {
             close()
             nav.select(Tab.Logs)
         },
+        cableText = cableText,
     )
 }
 
 @Composable
-internal fun ShareAskBody(topic: String, dismiss: () -> Unit, setting: () -> Unit = {}, logs: () -> Unit = {}) {
+internal fun ShareAskBody(topic: String, dismiss: () -> Unit, setting: () -> Unit = {}, logs: () -> Unit = {}, cableText: Int = R.string.share_cable_again) {
     val (title, text) = when (topic) {
         ShareAsk.BY_HAND -> R.string.share_by_hand_title to R.string.share_by_hand_text
         ShareAsk.ALONE -> R.string.share_by_hand_title to R.string.share_alone_text
@@ -168,6 +188,8 @@ internal fun ShareAskBody(topic: String, dismiss: () -> Unit, setting: () -> Uni
         ShareAsk.WIFI -> R.string.share_wifi_title to R.string.share_wifi_text
         ShareAsk.LEFT -> R.string.share_left_title to R.string.share_left_text
         ShareAsk.PAST -> R.string.share_past_title to R.string.share_past_text
+        ShareAsk.CABLE -> R.string.share_cable_past to cableText
+        ShareAsk.CABLE_LOST -> R.string.share_cable_lost to R.string.share_cable_lost_text
         ShareAsk.OFF_UNSEEN -> R.string.share_off_title to R.string.share_off_text_unseen
         else -> R.string.share_off_title to R.string.share_off_text
     }
@@ -178,7 +200,7 @@ internal fun ShareAskBody(topic: String, dismiss: () -> Unit, setting: () -> Uni
                 ShareAsk.WIFI -> Unit
                 ShareAsk.NOT_ALLOWED -> TextBtn(stringResource(R.string.share_not_allowed_logs), logs)
                 ShareAsk.LEFT, ShareAsk.PAST -> TextBtn(stringResource(R.string.share_later), dismiss)
-                ShareAsk.BY_HAND, ShareAsk.ALONE, ShareAsk.STRAYED -> TextBtn(stringResource(R.string.action_cancel), dismiss)
+                ShareAsk.BY_HAND, ShareAsk.ALONE, ShareAsk.STRAYED, ShareAsk.CABLE, ShareAsk.CABLE_LOST -> TextBtn(stringResource(R.string.action_cancel), dismiss)
                 else -> TextBtn(stringResource(R.string.action_understood), dismiss)
             }
             when (topic) {

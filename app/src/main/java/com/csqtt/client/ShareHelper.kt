@@ -25,6 +25,7 @@ import java.lang.reflect.InvocationTargetException
 import java.lang.reflect.Method
 import java.lang.reflect.Proxy
 import java.net.InetAddress
+import java.util.concurrent.ArrayBlockingQueue
 import java.util.concurrent.Executor
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
@@ -105,6 +106,8 @@ object ShareHelper {
         /** A start was sent and no «off» since: the hotspot may come on yet. */
         private var sent = false
         private var devices = 0
+        /** What is shared by a cable, as Android's types of it; a phone may have two: the older form and the newer. */
+        private var cables = emptySet<Int>()
         private var way: Network? = null
         /** To end once the hotspot is off. */
         private var leaving = false
@@ -140,18 +143,25 @@ object ShareHelper {
                 }
             })
 
-        /** Wi-Fi alone: a USB or Bluetooth hotspot the user holds is none of ours. */
-        private fun isWifi(item: Any?): Boolean = item != null && runCatching {
-            val name = if (item.javaClass.simpleName == "TetheredClient") "getTetheringType" else "getType"
-            item.hidden(name).invoke(item) == TETHERING_WIFI
-        }.getOrDefault(true)
+        private fun type(item: Any?): Int? = item?.let {
+            runCatching {
+                val name = if (item.javaClass.simpleName == "TetheredClient") "getTetheringType" else "getType"
+                item.hidden(name).invoke(item) as Int
+            }.getOrDefault(TETHERING_WIFI)
+        }
+
+        private fun isWifi(item: Any?): Boolean = type(item) == TETHERING_WIFI
 
         private fun tetheringEvent(name: String, args: List<Any?>) {
             val value = args.firstOrNull()
             synchronized(this) {
                 val was = on
                 when (name) {
-                    "onTetheredInterfacesChanged" -> on = (value as? Collection<*>).orEmpty().any(::isWifi)
+                    "onTetheredInterfacesChanged" -> {
+                        on = (value as? Collection<*>).orEmpty().any(::isWifi)
+                        cables = (value as? Collection<*>).orEmpty().mapNotNull(::type).filterTo(mutableSetOf()) { it in CABLES }
+                        if (orphaned && !was && !on && !sent) orphanOver()
+                    }
                     "onClientsChanged" -> devices = (value as? Collection<*>).orEmpty().count(::isWifi)
                     "onUpstreamChanged" -> way = value as? Network
                     else -> return
@@ -168,8 +178,15 @@ object ShareHelper {
             sent = false
             // the phone's settings switch it off and on again as they save its name: it needs our band until the sharing ends
             if (shared == null || orphaned) bandBack()
-            if (orphaned) release()
-            if (shared == null) attempt("preference off") { prefer(false) }
+            if (orphaned) orphanOver()
+            else if (shared == null) attempt("preference off") { prefer(false) }
+        }
+
+        /** csqtt died: once nobody is left in the network, it goes. */
+        private fun orphanOver() {
+            if (on || cables.isNotEmpty()) return
+            release()
+            attempt("preference off") { prefer(false) }
             if (leaving) Runtime.getRuntime().halt(0)
         }
 
@@ -270,6 +287,8 @@ object ShareHelper {
                 // the network stands until the hotspot is off, with nobody reading it: no guest goes past the VPN meanwhile
                 orphaned = shared != null
                 if (orphaned && (on || sent)) attempt("hotspot off") { tetheringOff() }
+                // and a computer at the cable: nobody is left to carry it, and past the VPN it must not go in silence
+                if (orphaned) cables.forEach { type -> attempt("cable off") { tetheringOff(type) } }
                 // a hotspot that never came on says no «off»
                 main.postDelayed({ synchronized(this) { if (orphaned && !on) wentOff() } }, if (sent) 15_000L else 0L)
             }
@@ -389,17 +408,7 @@ object ShareHelper {
                     val now = softAp()
                     if (save(changed(now) { it.hidden("setBand", Int::class.java).invoke(it, BAND_2GHZ) }) && bandBefore == null) bandBefore = now
                 }
-                val builder = Class.forName("android.net.TetheringManager\$TetheringRequest\$Builder").getConstructor(Int::class.java).newInstance(TETHERING_WIFI)
-                builder.hidden("setShouldShowEntitlementUi", Boolean::class.java).invoke(builder, false)
-                val request = builder.hidden("build").invoke(builder)!!
-                val callback = Class.forName("android.net.TetheringManager\$StartTetheringCallback")
-                val answer = listener(callback) { name, args ->
-                    when (name) {
-                        "onTetheringStarted" -> synchronized(this) { tell { it.started(0) } }
-                        "onTetheringFailed" -> synchronized(this) { tell { it.started((args.firstOrNull() as? Int) ?: -1) } }
-                    }
-                }
-                tethering.hidden("startTethering", request.javaClass, Executor::class.java, callback).invoke(tethering, request, direct, answer)
+                startTethering(TETHERING_WIFI) { code -> synchronized(this) { tell { it.started(code) } } }
             }
             if (!called) synchronized(this) { tell { it.started(-1) } }
         }
@@ -408,8 +417,34 @@ object ShareHelper {
 
         override fun accessPoint(): Int = asked("access point") { runCatching { wifi.hidden("getWifiApState").invoke(wifi) as Int }.getOrDefault(-1) }
 
-        private fun tetheringOff() {
-            tethering.hidden("stopTethering", Int::class.java).invoke(tethering, TETHERING_WIFI)
+        private fun tetheringOff(type: Int = TETHERING_WIFI) {
+            tethering.hidden("stopTethering", Int::class.java).invoke(tethering, type)
+        }
+
+        override fun cable(name: String, shared: Boolean): Boolean = asked("cable") {
+            CABLE_NAMES.any(name::startsWith) &&
+                tethering.hidden(if (shared) "tether" else "untether", String::class.java).invoke(tethering, name) == 0
+        }
+
+        override fun cableOn(): Boolean = asked("cable on") {
+            val answer = ArrayBlockingQueue<Boolean>(1)
+            startTethering(TETHERING_USB) { answer.offer(it == 0) }
+            answer.poll(CABLE_ON_S, TimeUnit.SECONDS) == true
+        }
+
+        /** [answer]: 0, or Android's TETHER_ERROR code. */
+        private fun startTethering(type: Int, answer: (Int) -> Unit) {
+            val builder = Class.forName("android.net.TetheringManager\$TetheringRequest\$Builder").getConstructor(Int::class.java).newInstance(type)
+            builder.hidden("setShouldShowEntitlementUi", Boolean::class.java).invoke(builder, false)
+            val request = builder.hidden("build").invoke(builder)!!
+            val callback = Class.forName("android.net.TetheringManager\$StartTetheringCallback")
+            val told = listener(callback) { name, args ->
+                when (name) {
+                    "onTetheringStarted" -> answer(0)
+                    "onTetheringFailed" -> answer((args.firstOrNull() as? Int) ?: -1)
+                }
+            }
+            tethering.hidden("startTethering", request.javaClass, Executor::class.java, callback).invoke(tethering, request, direct, told)
         }
 
         private fun softAp(): SoftApConfiguration = wifi.hidden("getSoftApConfiguration").invoke(wifi) as SoftApConfiguration
@@ -483,9 +518,9 @@ object ShareHelper {
             synchronized(this) {
                 // csqtt died while it shared and is back with a newer helper, the hotspot's «off» still on its way: without this
                 // process its guests would go past the VPN
-                leaving = orphaned && on
+                leaving = orphaned && (on || cables.isNotEmpty())
                 if (leaving) return
-                if (shared != null && !on) attempt("preference off") { prefer(false) }
+                if (shared != null && !on && cables.isEmpty()) attempt("preference off") { prefer(false) }
             }
             // after this call's answer is on its way
             main.postDelayed({ Runtime.getRuntime().halt(0) }, 200L)
@@ -493,6 +528,12 @@ object ShareHelper {
     }
 
     private const val TETHERING_WIFI = 0
+    private const val TETHERING_USB = 1
+    /** USB in the older form and in the newer, NCM. */
+    private val CABLES = setOf(TETHERING_USB, 4)
+    /** An interface a cable is shared on. */
+    val CABLE_NAMES = listOf("usb", "rndis", "ncm")
+    private const val CABLE_ON_S = 10L
     private const val TRANSPORT_TEST = 7
     private const val BAND_2GHZ = 1
     private const val UID_OBSERVER_ACTIVE = 1 shl 3

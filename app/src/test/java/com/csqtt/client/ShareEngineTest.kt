@@ -28,6 +28,32 @@ class ShareEngineTest {
         override val way = MutableStateFlow(ShareWay.None)
         override val phoneNetworks = MutableStateFlow<Set<Any>>(setOf("home"))
         override val others = MutableStateFlow(false)
+        override val cable = MutableStateFlow<String?>(null)
+        var taken = 0
+        var lost = 0
+        override fun cableTaken() { taken++ }
+        override fun cableLost() { lost++ }
+        /** When a computer at the cable could go past a VPN that is on. */
+        val past = mutableListOf<Long>()
+        /** From Android 16 on no cable is taken out. */
+        var takesCables = true
+        /** Where a computer goes that is put in again; null: into our network if it stands. */
+        var cableWay: ShareWay? = null
+        var onBack: () -> Unit = {}
+        /** How often our network was made. */
+        var made = 0
+
+        /** The user's «USB-модем». */
+        fun usb(on: Boolean) {
+            others.value = on
+            cable.value = if (on) "rndis0" else null
+            if (hotspotOn.value != true) goes(if (!on) ShareWay.None else cableWay ?: if (network.value) ShareWay.Ours else ShareWay.Other)
+        }
+
+        fun goes(to: ShareWay) {
+            way.value = to
+            if (to == ShareWay.Other && cable.value != null && vpn.value) past += now
+        }
         override val stopWhenIdle = MutableStateFlow(true)
         var next = Hands(this)
         var obstacle: ShareEnd? = null
@@ -64,6 +90,7 @@ class ShareEngineTest {
 
         override suspend fun openNetwork(): Boolean {
             done += "network"
+            made++
             network.value = networkComes
             networkLasts?.let { later(it) { network.value = false } }
             return networkComes
@@ -89,6 +116,7 @@ class ShareEngineTest {
             done += "network off"
             network.value = false
             carried = false
+            if (others.value) goes(ShareWay.Other)
         }
 
         override suspend fun keepMayBeOn(may: Boolean) { kept = may }
@@ -141,9 +169,20 @@ class ShareEngineTest {
             phone.stops += phone.now
             if (stops && alive.value) phone.later(300) {
                 hotspot.value = HotspotView()
-                phone.way.value = ShareWay.None
+                // a computer at the cable keeps the one way out Android has for all it shares
+                if (!phone.others.value) phone.way.value = ShareWay.None
                 if (phone.speaks) phone.hotspotOn.value = false
             }
+        }
+
+        override suspend fun cable(name: String, shared: Boolean): Boolean {
+            assertEquals("rndis0", name)
+            if (!alive.value || !phone.takesCables) return false
+            phone.done += if (shared) "cable in" else "cable out"
+            if (shared) phone.onBack()
+            if (!alive.value) return false
+            phone.usb(shared)
+            return true
         }
 
         override suspend fun idle() = alive.value && !changing && !hotspot.value.on
@@ -1030,12 +1069,194 @@ class ShareEngineTest {
             phone.vpn.value = false
             advanceTimeBy(1)
             assertFalse(phone.network.value)
-            phone.vpn.value = true
             advanceTimeBy(60_000)
             assertFalse("none is made under them", phone.network.value)
-            phone.others.value = false
+            phone.vpn.value = true
             advanceTimeBy(5_000)
             assertTrue(phone.network.value)
+        }
+    }
+
+    /** The hotspot comes and goes beside a computer at the cable, many times: the computer stays in the VPN, with no break. */
+    @Test
+    fun aHotspotOnAndOffBesideTheCable() = car { engine, phone ->
+        phone.usb(true)
+        advanceTimeBy(100)
+        assertTrue(phone.carried)
+        repeat(20) {
+            sharing(engine, phone)
+            engine.off()
+            ends(engine, null, 5_000)
+            assertEquals(ShareWay.Ours, phone.way.value)
+            assertTrue(phone.carried)
+        }
+        assertEquals(emptyList<Long>(), phone.past)
+        assertEquals("the network it began in", 1, phone.made)
+        // the VPN goes off beside both: the network goes, and the computer has the phone's own internet
+        sharing(engine, phone)
+        phone.vpn.value = false
+        phone.runAsked.value = false
+        ends(engine, ShareEnd.VpnOff)
+        assertFalse(phone.network.value)
+        assertEquals(ShareWay.Other, phone.way.value)
+        assertEquals("Android 13 would leave it in the network that is gone", listOf("off", "cable out", "network off", "cable in"), phone.done)
+    }
+
+    /** One that is in the VPN is not disturbed for a helper that came later. */
+    @Test
+    fun anotherHelperLeavesAServedComputerAlone() = car { engine, phone ->
+        phone.usb(true)
+        advanceTimeBy(100)
+        phone.cable()
+        advanceTimeBy(5_000)
+        phone.next = Hands(phone)
+        phone.helper.value = phone.next
+        advanceTimeBy(120_000)
+        assertEquals(emptyList<String>(), phone.done)
+        assertTrue(phone.carried)
+        assertEquals(ShareState.Off(), engine.state.value)
+        // it goes: now the network is made with the helper that is there
+        phone.usb(false)
+        advanceTimeBy(5_000)
+        assertEquals(listOf("core off", "network off", "network"), phone.done)
+    }
+
+    /** «USB-модем» first, then the VPN. */
+    @Test
+    fun aComputerThatWasThereFirstIsTakenIn() = rules { engine, phone ->
+        phone.speaks = true
+        phone.hotspotOn.value = false
+        phone.helper.value = phone.next
+        phone.vpn.value = false
+        phone.usb(true)
+        advanceTimeBy(60_000)
+        assertEquals("the VPN is off: nothing is done", emptyList<String>(), phone.done)
+        phone.vpn.value = true
+        phone.runAsked.value = true
+        advanceTimeBy(1_500)
+        assertEquals(listOf("network", "cable out", "cable in", "core"), phone.done)
+        assertEquals(ShareWay.Ours, phone.way.value)
+        assertEquals(1, phone.taken)
+        assertFalse(engine.cableStuck.value)
+        // the VPN goes: the phone's own internet, and nothing is made under the computer
+        phone.vpn.value = false
+        advanceTimeBy(60_000)
+        assertEquals(ShareWay.Other, phone.way.value)
+        assertFalse(phone.network.value)
+        phone.done.clear()
+        phone.vpn.value = true
+        advanceTimeBy(1_500)
+        assertEquals(listOf("network", "cable out", "cable in", "core"), phone.done)
+    }
+
+    /** What csqtt cannot do for it is said, and the computer's internet is not broken again and again. */
+    @Test
+    fun aComputerThatIsNotTakenIn() {
+        fun first(test: suspend TestScope.(ShareEngine, Phone) -> Unit) = rules { engine, phone ->
+            phone.speaks = true
+            phone.hotspotOn.value = false
+            phone.usb(true)
+            phone.runAsked.value = true
+            test(engine, phone)
+        }
+        // no helper
+        first { engine, phone ->
+            advanceTimeBy(1_000)
+            assertTrue(engine.cableStuck.value)
+            phone.helper.value = phone.next
+            advanceTimeBy(3_000)
+            assertEquals(ShareWay.Ours, phone.way.value)
+            assertFalse(engine.cableStuck.value)
+        }
+        // it goes past each time: twice, and no more
+        first { engine, phone ->
+            phone.cableWay = ShareWay.Other
+            phone.helper.value = phone.next
+            advanceTimeBy(13_000)
+            assertEquals(2, phone.done.count { it == "cable out" })
+            assertTrue(engine.cableStuck.value)
+            advanceTimeBy(3_600_000)
+            assertEquals(2, phone.done.count { it == "cable out" })
+            // another one, much later, has its own two
+            phone.usb(false)
+            advanceTimeBy(61_000)
+            assertFalse(engine.cableStuck.value)
+            phone.cableWay = null
+            phone.goes(ShareWay.None)
+            phone.others.value = true
+            phone.cable.value = "rndis0"
+            phone.goes(ShareWay.Other)
+            advanceTimeBy(1_000)
+            assertEquals(ShareWay.Ours, phone.way.value)
+        }
+        // Android 16 and newer: said at once, asked once
+        first { engine, phone ->
+            phone.takesCables = false
+            phone.helper.value = phone.next
+            advanceTimeBy(3_000)
+            assertTrue(engine.cableStuck.value)
+            assertEquals(ShareWay.Other, phone.way.value)
+            assertEquals(0, phone.lost)
+        }
+        // our network does not come
+        first { engine, phone ->
+            phone.networkComes = false
+            phone.helper.value = phone.next
+            advanceTimeBy(17_000)
+            assertTrue(engine.cableStuck.value)
+            phone.networkComes = true
+            advanceTimeBy(40_000)
+            assertEquals(ShareWay.Ours, phone.way.value)
+        }
+        // the helper dies between «out» and «in»
+        first { _, phone ->
+            phone.onBack = { phone.next.die() }
+            phone.helper.value = phone.next
+            advanceTimeBy(5_000)
+            assertEquals(1, phone.lost)
+        }
+    }
+
+    /** A hotspot beside a computer that goes past the VPN would go out where the computer does: that one is taken in first. */
+    @Test
+    fun theCableIsTakenInBeforeTheHotspot() {
+        car { engine, phone ->
+            phone.usb(true)
+            phone.cable()
+            phone.goes(ShareWay.Other)
+            phone.obstacle = null
+            phone.next = Hands(phone)
+            engine.on()
+            advanceTimeBy(4_000)
+            assertTrue("${engine.state.value}", engine.state.value is ShareState.On)
+            assertEquals(listOf("helper", "cable out", "network off", "network", "core", "cable in", "on"), phone.done)
+        }
+        // in the VPN, with a helper that did not make the network: it is made anew, and the computer never goes past
+        car { engine, phone ->
+            phone.usb(true)
+            advanceTimeBy(100)
+            phone.cable()
+            phone.obstacle = null
+            phone.next = Hands(phone)
+            engine.on()
+            advanceTimeBy(4_000)
+            assertTrue("${engine.state.value}", engine.state.value is ShareState.On)
+            assertEquals(listOf("helper", "cable out", "network off", "network", "core", "cable in", "on"), phone.done)
+            assertEquals(emptyList<Long>(), phone.past)
+        }
+        // the tap is taken back in the middle: the computer is put back all the same
+        car { engine, phone ->
+            phone.usb(true)
+            phone.cable()
+            phone.obstacle = null
+            phone.next = Hands(phone)
+            phone.coreTakes = 5_000
+            engine.on()
+            advanceTimeBy(2_000)
+            assertEquals("network", phone.done.last())
+            engine.off()
+            advanceTimeBy(100)
+            assertTrue("cable in" in phone.done)
         }
     }
 

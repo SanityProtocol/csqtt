@@ -69,6 +69,10 @@ class ShareStartTest {
         ask("waitForHelper") { assertFalse(ShareManager.waitForHelper(0, flowOf(0), flowOf(null))) }
         ask("wifiIsShared") { ShareManager.wifiIsShared(emptyList()) }
         ask("offers") { ShareManager.offers(enabled = true, proxy = false, hears = true) }
+        ask("cableOf") { ShareManager.cableOf(emptyList()) }
+        ask("getCableLook") { assertEquals(CableLook.Off, ShareManager.cableLook.first()) }
+        ask("getCablePast") { assertFalse(ShareManager.cablePast.first()) }
+        ask("cableOn") { assertFalse(ShareManager.cableOn()) }
         ask("othersAreShared") { ShareManager.othersAreShared(emptyList()) }
         ask("goesPast") { ShareManager.goesPast(true, ShareState.Off(), vpn = true, enabled = true, paired = true) }
         ask("vpnEnds") { ShareManager.vpnEnds() }
@@ -89,6 +93,8 @@ class ShareStartTest {
             assertEquals(name, true, ShareManager.othersAreShared(listOf("wlan1", name)))
         }
         assertEquals(false, ShareManager.othersAreShared(listOf("wlan1", "ap0")))
+        for (name in listOf("rndis0", "usb0", "ncm0")) assertEquals(name, ShareManager.cableOf(listOf("wlan1", "bt-pan", name)))
+        assertEquals("none but a cable's is taken out and in", null, ShareManager.cableOf(listOf("wlan1", "bt-pan", "eth0", "avf_tap_fixed")))
         assertEquals(true, ShareManager.wifiIsShared(listOf("ncm0", "wlan2")))
         assertEquals(false, ShareManager.wifiIsShared(emptyList()))
     }

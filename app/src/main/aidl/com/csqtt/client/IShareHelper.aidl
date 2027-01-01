@@ -44,4 +44,13 @@ interface IShareHelper {
 
     /** The access point's state by Android's WIFI_AP_STATE_ numbers; -1, this phone does not say. */
     int accessPoint();
+
+    /**
+     * The computer at the cable, by its interface's name: out of what the phone shares, or back in. Its USB mode stays. False:
+     * the phone did not: none does from Android 16 on.
+     */
+    boolean cable(String name, boolean shared);
+
+    /** Switches the phone's USB tethering on, as the system's own switch does. False: the phone refused. */
+    boolean cableOn();
 }

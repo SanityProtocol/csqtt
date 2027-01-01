@@ -15,6 +15,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -40,6 +41,7 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.csqtt.client.CableLook
 import com.csqtt.client.R
 import com.csqtt.client.ShareManager
 import com.csqtt.client.ShareNet
@@ -74,6 +76,7 @@ import com.google.zxing.EncodeHintType
 import com.google.zxing.qrcode.decoder.ErrorCorrectionLevel
 import com.google.zxing.qrcode.encoder.ByteMatrix
 import com.google.zxing.qrcode.encoder.Encoder
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 
 private const val PASSWORD_DRAFT = "share-net:password"
@@ -89,6 +92,7 @@ internal fun ShareSheet(close: () -> Unit) {
     val stops by store.shareStopWhenIdle.collectAsStateWithLifecycle(initialValue = null)
     // null until the store has answered, which is not «none was typed»
     val typed by remember(store) { store.shareNet }.collectAsStateWithLifecycle(initialValue = null)
+    val cable by ShareManager.cableLook.collectAsStateWithLifecycle(initialValue = null)
     val netCopied = stringResource(R.string.share_net_copied)
     val passwordCopied = stringResource(R.string.share_password_copied)
     val leave = {
@@ -97,7 +101,7 @@ internal fun ShareSheet(close: () -> Unit) {
     }
     Sheet(onDismiss = leave, title = stringResource(R.string.share_title), subtitle = shareSubtitle(state)) {
         ShareSheetBody(
-            state, typed, stops,
+            state, typed, stops, cable,
             ShareSheetActs(
                 stops = { on -> TunnelManager.scope.launch { store.saveShareStopWhenIdle(on) } },
                 setting = { SharePages.openHotspot(context) },
@@ -112,6 +116,10 @@ internal fun ShareSheet(close: () -> Unit) {
                 },
                 copyName = { if (copyPlain(context, it)) messages.show(netCopied) },
                 copyPassword = { if (context.copySensitive("CSQTT", it)) messages.show(passwordCopied) },
+                cable = {
+                    // a phone that does not let csqtt: its own page has the switch
+                    TunnelManager.scope.launch(Dispatchers.Main) { if (!ShareManager.cableOn()) SharePages.openHotspot(context) }
+                },
                 keep = { net -> TunnelManager.scope.launch { store.saveShareNet(net) } },
             ),
         )
@@ -138,10 +146,11 @@ internal class ShareSheetActs(
     val copyName: (String) -> Unit = {},
     val copyPassword: (String) -> Unit = {},
     val keep: (ShareNet) -> Unit = {},
+    val cable: () -> Unit = {},
 )
 
 @Composable
-internal fun ShareSheetBody(state: ShareState, typed: TypedNet?, stops: Boolean?, acts: ShareSheetActs) {
+internal fun ShareSheetBody(state: ShareState, typed: TypedNet?, stops: Boolean?, cable: CableLook?, acts: ShareSheetActs) {
     var fixing by rememberSaveable { mutableStateOf(false) }
     val given = (state as? ShareState.On)?.let(::phoneNet)
     val net = given ?: typed?.net
@@ -171,6 +180,10 @@ internal fun ShareSheetBody(state: ShareState, typed: TypedNet?, stops: Boolean?
         // the fields' own text has the way there already
         state is ShareState.On && given == null -> Unit
         else -> LinkRow(stringResource(R.string.share_change), stringResource(R.string.share_change_sub), Icons.external, acts.setting)
+    }
+    cable?.let {
+        HorizontalDivider(color = Csq.colors.lineSoft)
+        CableRow(it, acts)
     }
     if (state is ShareState.Off) Btn(stringResource(R.string.share_title), acts.on, Modifier.fillMaxWidth(), kind = BtnKind.Primary, icon = Icons.hotspot)
     else Btn(stringResource(R.string.share_stop), acts.off, Modifier.fillMaxWidth(), enabled = state != ShareState.Stopping)
@@ -263,6 +276,36 @@ private fun NetRow(label: String, value: String, copy: String, mono: Boolean = f
             )
         }
         IconBtn(Icons.copy, copy, onCopy, small = true, tint = Csq.colors.muted)
+    }
+}
+
+/** A computer at the phone's cable: switched on here, or said where it goes. */
+@Composable
+private fun CableRow(look: CableLook, acts: ShareSheetActs) {
+    val colors = Csq.colors
+    val (says, tone) = when (look) {
+        CableLook.Off -> R.string.share_cable_row_off to colors.muted
+        CableLook.Plain -> R.string.share_cable_row_plain to colors.muted
+        CableLook.Coming -> R.string.share_cable_row_coming to colors.muted
+        CableLook.Vpn -> R.string.share_cable_row_vpn to colors.ok
+        CableLook.Past -> R.string.share_cable_row_past to colors.warn
+    }
+    val tap = when (look) {
+        CableLook.Off -> acts.cable
+        CableLook.Past -> acts.setting
+        else -> null
+    }
+    Row(
+        Modifier.fillMaxWidth().defaultMinSize(minHeight = 48.dp).then(if (tap != null) Modifier.clickable(role = Role.Button, onClick = tap) else Modifier)
+            .semantics(mergeDescendants = true) {}.padding(vertical = 8.dp),
+        verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        Icon(Icons.computer, contentDescription = null, modifier = Modifier.size(20.dp), tint = tone)
+        Column(Modifier.weight(1f)) {
+            Text(stringResource(R.string.share_cable_row), style = Type.body, color = colors.text)
+            Text(stringResource(says), style = Type.sub, color = tone)
+        }
+        if (look == CableLook.Past) Icon(Icons.external, contentDescription = null, modifier = Modifier.size(18.dp), tint = colors.muted)
     }
 }
 

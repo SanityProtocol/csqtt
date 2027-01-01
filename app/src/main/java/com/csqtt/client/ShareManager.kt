@@ -37,6 +37,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
@@ -73,6 +74,9 @@ internal object ShareManager {
 
     /** See [ShareWorld.others]. */
     private val others = MutableStateFlow(false)
+
+    /** See [ShareWorld.cable]. */
+    private val cable = MutableStateFlow<String?>(null)
 
     /** Android tells csqtt the way out ([listen]). */
     private val hears = MutableStateFlow(false)
@@ -140,6 +144,27 @@ internal object ShareManager {
             combine(hotspotOn, network, way, hears) { on, ours, way, hears -> on == true && (way == ShareWay.Other || ours == null && !hears) },
             state, phone.vpn, store.shareEnabled, store.shareKeyKept, ::goesPast,
         ).distinctUntilChanged()
+    }
+
+    /** The computer at the cable, for the sheet's row. */
+    val cableLook: Flow<CableLook> by lazy {
+        if (!supported) flowOf(CableLook.Off)
+        else combine(combine(cable, network, ::Pair), way, phone.vpn, engine.cableStuck) { (cable, ours), way, vpn, stuck -> cableLook(cable != null, ours != null, way, vpn, stuck) }.distinctUntilChanged()
+    }
+
+    /** It goes past the VPN and csqtt cannot help it; a hotspot that does so beside it is told of instead. */
+    val cablePast: Flow<Boolean> by lazy {
+        if (!supported) flowOf(false)
+        else combine(combine(cableLook, hotspotOn) { look, on -> look == CableLook.Past && on != true }, state, phone.vpn, store.shareEnabled, store.shareKeyKept, ::goesPast)
+            .distinctUntilChanged()
+    }
+
+    /** The phone's «USB-модем», by the helper. False: the user has to switch it on. */
+    suspend fun cableOn(): Boolean {
+        if (!supported) return false
+        helper.value?.takeIf { it.alive.value }?.cableOn() ?: return false
+        // the phone may end the helper at the switch, and its answer with it: what counts is that the cable is shared
+        return withTimeoutOrNull(CABLE_ON_MS) { cable.first { it != null } } != null
     }
 
     internal fun goesPast(outOfOurs: Boolean, state: ShareState, vpn: Boolean, enabled: Boolean, paired: Boolean) =
@@ -442,6 +467,8 @@ internal object ShareManager {
                     val on = wifiIsShared(shared)
                     hotspotOn.value = on
                     others.value = othersAreShared(shared)
+                    cable.value = cableOf(shared)
+                    if (cable.value == null) ShareNews.cableGone()
                     // here and not where it is shown: the screen may be away as it goes
                     if (!on) ShareNews.hotspotGone()
                 }
@@ -449,6 +476,9 @@ internal object ShareManager {
             runCatching { watchNetworks() }
             runCatching { listen() }.onFailure { say("deaf", "Телефон не говорит, куда ведёт точка доступа") }
             launch { ShareNews.watch(app, past) }
+            launch { ShareNews.watchCable(app, cablePast) }
+            // with the VPN's next start it is said anew
+            launch { phone.vpn.collect { if (!it) ShareNews.cableGone() } }
             bringHelperBack(
                 lacks = combine(phone.runAsked, idle, helper, phoneNetworks) { asked, idle, hands, _ -> if (asked && idle && hands == null) wifi() else null },
                 waits = { maxOf(AGAIN_AFTER_MS, AGAIN_EVERY_MS - (sinceByItself() ?: AGAIN_EVERY_MS)) },
@@ -553,6 +583,7 @@ internal object ShareManager {
     /** Of the interfaces the phone shares its internet on, one is a Wi-Fi hotspot's: their names differ by phone, a cable's and Bluetooth's do not. */
     internal fun wifiIsShared(interfaces: List<String>): Boolean = interfaces.any { !isOther(it) }
     internal fun othersAreShared(interfaces: List<String>): Boolean = interfaces.any(::isOther)
+    internal fun cableOf(interfaces: List<String>): String? = interfaces.firstOrNull { name -> ShareHelper.CABLE_NAMES.any(name::startsWith) }
     private fun isOther(name: String) = OTHER_SHARES.any { name.startsWith(it) }
 
     private fun granted(permission: String) = ContextCompat.checkSelfPermission(app, permission) == PackageManager.PERMISSION_GRANTED
@@ -607,6 +638,10 @@ internal object ShareManager {
             else -> null
         }
         override suspend fun name(): Pair<String, String>? = ask { it.name() }?.let { it[0] to it[1] }
+        override suspend fun cable(name: String, shared: Boolean): Boolean = (ask { it.cable(name, shared) } == true).also {
+            if (!it) say("cable_refused", "Телефон не дал ${if (shared) "вернуть" else "переключить"} компьютер по кабелю")
+        }
+        suspend fun cableOn(): Boolean? = ask { it.cableOn() }
         suspend fun share() = ask { it.share(CsqttConstants.Vpn.MTU_NO_SPLIT) }
         suspend fun unshare() { ask { it.unshare() } }
         suspend fun settle(): Int? = ask { it.settle() }
@@ -642,6 +677,7 @@ internal object ShareManager {
         override val hotspotOn: StateFlow<Boolean?> get() = ShareManager.hotspotOn
         override val way: StateFlow<ShareWay> get() = ShareManager.way
         override val others: StateFlow<Boolean> get() = ShareManager.others
+        override val cable: StateFlow<String?> get() = ShareManager.cable
         override val phoneNetworks: StateFlow<Set<Any>> get() = ShareManager.phoneNetworks
         override val stopWhenIdle: Flow<Boolean> get() = store.shareStopWhenIdle
 
@@ -770,6 +806,16 @@ internal object ShareManager {
                 alarms.cancel(wake)
                 runCatching { app.unregisterReceiver(receiver) }
             }
+        }
+
+        override fun cableTaken() {
+            say("cable", "Компьютер по кабелю направлен в VPN")
+            ShareNews.cableTaken()
+        }
+
+        override fun cableLost() {
+            say("cable", "Компьютер по кабелю остался без интернета: «USB-модем» нужно включить снова", error = true)
+            ShareNews.cableLost(app)
         }
 
         private var sharedSince = false
@@ -923,6 +969,7 @@ internal object ShareManager {
     /** The last one: Android's own virtual machine, its Linux terminal. */
     private val OTHER_SHARES = listOf("usb", "rndis", "ncm", "bt-pan", "eth", "avf_tap")
     private const val START_MS = 25_000L
+    private const val CABLE_ON_MS = 5_000L
     private const val NETWORK_MS = 10_000L
     private const val ORDER_MS = 1_000L
     private const val LOOK_MS = 100L

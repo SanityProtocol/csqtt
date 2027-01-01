@@ -34,6 +34,22 @@ class ShareScreensTest {
         // a hotspot left on in our network is no sharing; the one of a csqtt that died goes past the VPN
         assertEquals(ShareLook.Off, shareLook(ShareState.Off(left = true), outside = false))
         assertEquals(ShareLook.Outside, shareLook(ShareState.Lost(), outside = false))
+        assertEquals(ShareLook.CableOutside, shareLook(ShareState.Off(), outside = false, cable = true))
+        assertEquals(ShareLook.Outside, shareLook(ShareState.Off(), outside = true, cable = true))
+        assertEquals(ShareLook.Turning, shareLook(ShareState.Starting, outside = false, cable = true))
+    }
+
+    /** The rows of the plan's table. */
+    @Test
+    fun whereAComputerAtTheCableGoes() {
+        fun look(cable: Boolean = true, stands: Boolean = true, way: ShareWay = ShareWay.Ours, vpn: Boolean = true, stuck: Boolean = false) = cableLook(cable, stands, way, vpn, stuck)
+        assertEquals(CableLook.Off, look(cable = false, way = ShareWay.Other, stuck = true))
+        assertEquals(CableLook.Plain, look(vpn = false, way = ShareWay.Other, stuck = true))
+        assertEquals(CableLook.Vpn, look())
+        assertEquals("one on its way out of the VPN is not said to be in it", CableLook.Coming, look(stands = false))
+        assertEquals(CableLook.Coming, look(way = ShareWay.Other))
+        assertEquals(CableLook.Coming, look(way = ShareWay.None, stuck = true))
+        assertEquals(CableLook.Past, look(way = ShareWay.Other, stuck = true))
     }
 
     private fun said(vararg states: ShareState, trial: Boolean = false) = ShareTeller().let { teller -> states.map { teller.next(it, trial) } }

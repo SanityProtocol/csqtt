@@ -26,6 +26,9 @@ class ShareHotspotTest {
         override val hotspotOn = MutableStateFlow<Boolean?>(null)
         override val way = MutableStateFlow(ShareWay.None)
         override val phoneNetworks = MutableStateFlow<Set<Any>>(setOf("home"))
+        override val cable = MutableStateFlow<String?>(null)
+        override fun cableTaken() = Unit
+        override fun cableLost() = Unit
         override val others = MutableStateFlow(false)
         override val stopWhenIdle = MutableStateFlow(true)
         val next = Hands(this)
@@ -114,6 +117,7 @@ class ShareHotspotTest {
         }
 
         override suspend fun stop() = phone.end()
+        override suspend fun cable(name: String, shared: Boolean) = false
         override suspend fun idle() = alive.value && phone.ap == Ap.Off
         override suspend fun name() = phone.name to "пароль"
     }

@@ -28,6 +28,7 @@ import androidx.lifecycle.compose.LifecycleResumeEffect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.csqtt.client.AppReleaseInfo
 import com.csqtt.client.AppUpdates
+import com.csqtt.client.CableLook
 import com.csqtt.client.R
 import com.csqtt.client.ShareManager
 import com.csqtt.client.ShareState
@@ -147,12 +148,13 @@ private fun Closes(before: String? = null, main: Boolean = false) {
     val running by TunnelManager.running.collectAsStateWithLifecycle()
     val proxy by TunnelManager.proxyShown.collectAsStateWithLifecycle()
     val sharing by ShareManager.state.collectAsStateWithLifecycle()
+    val cable by ShareManager.cableLook.collectAsStateWithLifecycle(initialValue = null)
     val back = if (!running) null else stringResource(if (proxy) R.string.update_proxy_back else R.string.update_vpn_back)
     Text(
         listOfNotNull(before, stringResource(R.string.update_closes), back).joinToString(" "),
         style = if (main) Type.body else Type.sub, color = if (main) Csq.colors.text else Csq.colors.muted,
     )
-    if (sharing !is ShareState.Off) Text(stringResource(R.string.update_share_off), style = Type.sub, color = Csq.colors.warn)
+    if (sharing !is ShareState.Off || cable == CableLook.Vpn) Text(stringResource(R.string.update_share_off), style = Type.sub, color = Csq.colors.warn)
 }
 
 @Composable

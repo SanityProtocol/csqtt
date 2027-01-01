@@ -333,6 +333,32 @@ class ShareScreensUiTest {
         }
     }
 
+    /** A computer at the cable: its row stands in the sheet always, and what it lacks is asked for with the way there. */
+    @Test
+    fun theComputerAtTheCable() {
+        @Suppress("UNCHECKED_CAST")
+        val cable = ShareManager::class.java.getDeclaredField("cable").apply { isAccessible = true }.get(ShareManager) as MutableStateFlow<String?>
+        try {
+            ActivityScenario.launch(MainActivity::class.java).use { scenario ->
+                show(ShareState.On(0, "сеть", "12345678"))
+                compose.waitUntil(10_000) { iconIsThere() && iconSays() == "Раздаётся, никто не подключён" }
+                icon.performTouchInput { longClick() }
+                wait("Компьютер по кабелю")
+                assertTrue(shown("нажмите, чтобы включить «USB-модем»"))
+                cable.value = "rndis0"
+                wait("выходит в интернет, VPN выключен")
+                cable.value = null
+                wait("нажмите, чтобы включить «USB-модем»")
+                scenario.open { ShareNews.cableLost(it) }
+                wait("Компьютер по кабелю без интернета")
+                assertTrue(shown("Включите «USB-модем» в настройках телефона."))
+                assertTrue(shown("Открыть настройку"))
+            }
+        } finally {
+            cable.value = null
+        }
+    }
+
     /** One that goes past the VPN is said once, and no more as it is over. */
     @Test
     fun aHotspotPastTheVpnIsANotificationWhileTheAppIsAway() = runBlocking {

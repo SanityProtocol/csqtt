@@ -15,6 +15,8 @@ import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.filterNotNull
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.flatMapLatest
+import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.transformLatest
 import kotlinx.coroutines.flow.update
@@ -98,6 +100,11 @@ internal interface ShareHands {
     suspend fun idle(): Boolean?
     /** The hotspot's name and password. */
     suspend fun name(): Pair<String, String>?
+    /**
+     * Takes the computer at the cable's [name] out of what the phone shares, or back in; its USB mode stays as it is. False: the
+     * phone did not, as none does from Android 16 on.
+     */
+    suspend fun cable(name: String, shared: Boolean): Boolean
 }
 
 internal interface ShareWorld {
@@ -114,6 +121,8 @@ internal interface ShareWorld {
     val way: StateFlow<ShareWay>
     /** The phone shares its internet by cable or Bluetooth. */
     val others: StateFlow<Boolean>
+    /** The cable's interface while the phone shares its internet on it. */
+    val cable: StateFlow<String?>
     /** The phone's networks with internet, VPNs and ours aside: as they change another one may stand before ours. */
     val phoneNetworks: StateFlow<Set<Any>>
     /** «Останавливать, если никто не подключён» */
@@ -135,6 +144,10 @@ internal interface ShareWorld {
     /** Returns [ms] later, behind a dark screen too. */
     suspend fun sleepThrough(ms: Long)
     fun changed(state: ShareState)
+    /** A computer that went past the VPN goes through it now. */
+    fun cableTaken()
+    /** It was taken out, and the phone did not take it back: it has no internet. */
+    fun cableLost()
 }
 
 @OptIn(ExperimentalCoroutinesApi::class)
@@ -153,7 +166,7 @@ internal class ShareEngine(private val world: ShareWorld) {
     private var past = false
 
     /** The helper our network was made with, or could not be: another one takes the phone's preference for it back. */
-    private var madeWith: ShareHands? = null
+    private val madeWith = MutableStateFlow<ShareHands?>(null)
 
     /** The phone's networks ours was seen to stand before. */
     private var madeAmong: Set<Any>? = null
@@ -163,6 +176,15 @@ internal class ShareEngine(private val world: ShareWorld) {
 
     /** The core has the network for what the phone shares by cable or Bluetooth. */
     private var serving = false
+
+    /** A computer at the cable goes past the VPN, while no hotspot is on. */
+    private val astray = combine(world.cable, world.way, world.vpn, world.hotspotOn) { cable, way, vpn, on ->
+        cable != null && way == ShareWay.Other && vpn && on != true
+    }.distinctUntilChanged()
+
+    private val mutableCableStuck = MutableStateFlow(false)
+    /** Such a computer stays there: no helper is there to take it in, or it came to nothing. */
+    val cableStuck: StateFlow<Boolean> = mutableCableStuck
 
     fun on() = wish.update { if (it == Wish.TakeIn) it else Wish.Share }
     fun off() { wish.value = Wish.Off }
@@ -199,7 +221,7 @@ internal class ShareEngine(private val world: ShareWorld) {
 
     /** Returns after each change it made. */
     private suspend fun rest() {
-        val goes = firstOf({ leftHotspotOff(); false }, { onByHand(); false }, { runOver(); true }, { makeReady() }, { serveOthers(); true })
+        val goes = firstOf({ leftHotspotOff(); false }, { onByHand(); false }, { runOver(); true }, { makeReady() }, { serveOthers(); true }, { takeCable() })
         if (!goes) return
         // here, as nothing makes one meanwhile
         closeNetwork()
@@ -295,7 +317,7 @@ internal class ShareEngine(private val world: ShareWorld) {
                 hands?.takeIf { asked && it.alive.value }?.let { it to among }
             }
             val now = combine(here, world.network) { now, stands ->
-                now?.takeIf { it.first !== madeWith || it.second != madeAmong || !stands }
+                now?.takeIf { it.first !== madeWith.value || it.second != madeAmong || !stands }
             }.filterNotNull().first()
             val (hands, among) = now
             // another luck
@@ -304,15 +326,17 @@ internal class ShareEngine(private val world: ShareWorld) {
             val free = firstOf(
                 {
                     delay(READY_AFTER_MS)
-                    // what is shared already keeps the way out it began with
-                    combine(hands.hotspot, world.hotspotOn, world.others) { view, on, others -> !view.on && on != true && !others }.first { it }
+                    // a hotspot that is on keeps the way out it began with. A computer at the cable is taken in by [takeCable]; one that
+                    // is in our network is left there, and with the VPN off it is the phone's own business
+                    val others = combine(world.others, world.way, world.vpn) { others, way, vpn -> !others || vpn && way != ShareWay.Ours }
+                    combine(hands.hotspot, world.hotspotOn, others) { view, on, free -> !view.on && on != true && free }.first { it }
                     hands.idle() != false
                 },
                 { here.first { it != now }; false },
                 { hands.alive.first { !it }; false },
             )
             if (!free) continue
-            if (hands === madeWith && world.network.value && world.standsFirst()) {
+            if (hands === madeWith.value && world.network.value && world.standsFirst()) {
                 madeAmong = among
                 continue
             }
@@ -324,7 +348,7 @@ internal class ShareEngine(private val world: ShareWorld) {
                 if (stands) hands.name()?.let { named = it }
             } finally {
                 // broken off by something else that happened: it is made another time
-                madeWith = hands.takeIf { stands }
+                madeWith.value = hands.takeIf { stands }
                 madeAmong = among
             }
             if (stands) {
@@ -340,8 +364,84 @@ internal class ShareEngine(private val world: ShareWorld) {
 
     private suspend fun closeNetwork() {
         world.closeNetwork()
-        madeWith = null
+        madeWith.value = null
     }
+
+    /**
+     * A computer that was at the cable before our network stood keeps the way out it began with. Out of what the phone shares and
+     * back in, it goes through ours, with the address it has. [CABLE_TRIES] times at most, each a break of its internet; after
+     * [CABLE_CALM_MS] without one gone astray the count is new.
+     */
+    private suspend fun takeCable(): Nothing {
+        world.helper.flatMapLatest { hands -> hands?.alive?.map { hands.takeIf { _ -> it } } ?: flowOf(null) }.collectLatest { hands ->
+            mutableCableStuck.value = hands == null
+            if (hands == null) awaitCancellation()
+            var tries = 0
+            suspend fun takeIn(name: String) = withContext(NonCancellable) {
+                if (!hands.cable(name, false)) return@withContext false
+                putBack(hands, name)
+                true
+            }
+            while (true) {
+                val strays = firstOf({ astray.first { it } }, { if (tries == 0 && !cableStuck.value) awaitCancellation(); delay(CABLE_CALM_MS); false })
+                if (!strays) {
+                    tries = 0
+                    mutableCableStuck.value = false
+                    continue
+                }
+                val stands = tries < CABLE_TRIES && firstOf(
+                    { combine(world.network, madeWith) { stands, with -> stands && with === hands }.first { it } },
+                    { astray.first { !it }; false },
+                    { delay(CABLE_WAIT_MS); false },
+                )
+                if (!stands) {
+                    if (!astray.first()) continue
+                    mutableCableStuck.value = true
+                    // a network that comes late takes it in yet
+                    if (tries < CABLE_TRIES) firstOf({ astray.first { !it } }, { world.network.first { it } }) else astray.first { !it }
+                    continue
+                }
+                tries++
+                val name = world.cable.value ?: continue
+                if (!takeIn(name)) tries = CABLE_TRIES
+                else if (withTimeoutOrNull(CABLE_WAY_MS) { world.way.first { it == ShareWay.Ours } } != null) world.cableTaken()
+            }
+        }
+        awaitCancellation()
+    }
+
+    /** The cable's name, if it was there and the phone took it out. */
+    private suspend fun cableOut(hands: ShareHands): String? = world.cable.value?.takeIf { hands.cable(it, false) }
+
+    private suspend fun putBack(hands: ShareHands, name: String) {
+        if (hands.cable(name, true)) return
+        // a helper that died on it may have done it all the same, and Android's word of either is a moment behind
+        delay(CABLE_WORD_MS)
+        if (world.cable.value == null) world.cableLost()
+    }
+
+    /**
+     * Our network made anew while a computer may be at the cable: it is taken out first and comes back into the new one, before
+     * any hotspot, which goes out where the cable does. Without internet for these seconds, and never past the VPN.
+     */
+    private suspend fun makeAnew(hands: ShareHands, trial: Boolean): ShareEnd? {
+        var cable: String? = null
+        try {
+            withContext(NonCancellable) { cable = cableOut(hands) }
+            closeNetwork()
+            madeWith.value = hands
+            if (!world.openNetwork()) return ShareEnd.NoNetwork
+            // before the hotspot: the first packet of a guest finds the core
+            if (!trial && !world.giveCore()) return ShareEnd.NoCore
+        } finally {
+            cable?.let { withContext(NonCancellable) { putBack(hands, it) } }
+        }
+        if (cable != null) withTimeoutOrNull(CABLE_WAY_MS) { world.way.first { it == ShareWay.Ours } }
+        return null
+    }
+
+    /** What the phone shares by cable or Bluetooth goes out through our network. */
+    private fun othersAreIn() = world.network.value && world.others.value && world.way.value == ShareWay.Ours
 
     /**
      * Android says «off» for a moment as a hotspot's interface appears, and the phone's settings switch a hotspot off and on
@@ -419,11 +519,10 @@ internal class ShareEngine(private val world: ShareWorld) {
     private suspend fun through(hands: ShareHands, trial: Boolean): ShareEnd? {
         // a hotspot keeps the way out it began with: one that is on is switched off first
         if ((hands.hotspot.value.on || hands.idle() == false) && !switchOff(hands)) return ShareEnd.StillOn
-        world.closeNetwork()
-        madeWith = hands
-        if (!world.openNetwork()) return ShareEnd.NoNetwork
-        // before the hotspot: the first packet of a guest finds the core
-        if (!trial && !world.giveCore()) return ShareEnd.NoCore
+        // a computer that is in our network stays there, and the hotspot joins it
+        if (hands === madeWith.value && othersAreIn()) {
+            if (!trial && !world.giveCore()) return ShareEnd.NoCore
+        } else makeAnew(hands, trial)?.let { return it }
         return switchOn(hands, trial)
     }
 
@@ -501,11 +600,7 @@ internal class ShareEngine(private val world: ShareWorld) {
         var last: ShareWay? = null
         repeat(WAY_TRIES) { attempt ->
             // the way was chosen by the order the phone keeps its networks in: the same network would meet the same one
-            if (attempt > 0) {
-                world.closeNetwork()
-                if (!world.openNetwork()) return ShareEnd.NoNetwork
-                if (!trial && !world.giveCore()) return ShareEnd.NoCore
-            }
+            if (attempt > 0) makeAnew(hands, trial)?.let { return it }
             mayBeOn = true
             world.keepMayBeOn(true)
             // a phone that refuses on 5 GHz may start on 2.4
@@ -601,7 +696,17 @@ internal class ShareEngine(private val world: ShareWorld) {
                 return
             }
         }
-        if (living() == null && world.runAsked.value) world.dropCore() else closeNetwork()
+        when {
+            living() == null && world.runAsked.value -> world.dropCore()
+            // a computer at the cable goes on through the VPN
+            living() != null && world.vpn.value && othersAreIn() -> serving = true
+            else -> {
+                // Android 13 leaves a computer with the way out it had, after that one is gone: it is given the phone's own
+                val cable = if (hands != null && world.network.value) cableOut(hands) else null
+                closeNetwork()
+                cable?.let { putBack(hands!!, it) }
+            }
+        }
         show(ShareState.Off(why))
     }
 
@@ -622,6 +727,13 @@ internal class ShareEngine(private val world: ShareWorld) {
         /** The first pause after a network that does not stand first; each next one is twice as long. */
         private const val READY_AGAIN_MS = 10_000L
         private const val LOOK_MS = 250L
+        private const val CABLE_TRIES = 2
+        /** Android says where a computer goes within a second. */
+        private const val CABLE_WAY_MS = 5_000L
+        /** For our network to stand. */
+        private const val CABLE_WAIT_MS = 15_000L
+        private const val CABLE_CALM_MS = 60_000L
+        private const val CABLE_WORD_MS = 2_000L
     }
 }
 

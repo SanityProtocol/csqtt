@@ -14,13 +14,34 @@ internal sealed interface ShareLook {
     data class On(val devices: Int?) : ShareLook
     /** A hotspot is on whose devices go past the VPN. */
     data object Outside : ShareLook
+    /** The same of a computer at the cable. */
+    data object CableOutside : ShareLook
 }
 
-internal fun shareLook(state: ShareState, outside: Boolean): ShareLook = when (state) {
+internal fun shareLook(state: ShareState, outside: Boolean, cable: Boolean = false): ShareLook = when (state) {
     is ShareState.On -> ShareLook.On(state.devices)
     ShareState.Starting, is ShareState.ByHand, ShareState.Stopping -> ShareLook.Turning
     is ShareState.Lost -> ShareLook.Outside
-    is ShareState.Off -> if (outside) ShareLook.Outside else ShareLook.Off
+    is ShareState.Off -> if (outside) ShareLook.Outside else if (cable) ShareLook.CableOutside else ShareLook.Off
+}
+
+/** The row of a computer at the cable. */
+internal enum class CableLook {
+    /** «USB-модем» is off. */
+    Off,
+    /** It is on and the VPN is not: the phone's own internet, as the phone itself has. */
+    Plain,
+    Vpn, Past,
+    /** It is being taken into the VPN. */
+    Coming,
+}
+
+internal fun cableLook(cable: Boolean, stands: Boolean, way: ShareWay, vpn: Boolean, stuck: Boolean): CableLook = when {
+    !cable -> CableLook.Off
+    !vpn -> CableLook.Plain
+    way == ShareWay.Ours && stands -> CableLook.Vpn
+    way == ShareWay.Other && stuck -> CableLook.Past
+    else -> CableLook.Coming
 }
 
 /** What is said, once, of a change: a short message or a question. */
@@ -28,6 +49,10 @@ internal enum class ShareWord {
     Shared, ByHand, ByHandAlone, Idle, HotspotOff, NeedsWifi, SetUp, NotStarted, Stopped, NotAllowed,
     /** The hotspot is on without csqtt's hand on it: its devices have no internet, or go past the VPN. */
     Left, LeftPast,
+    /** A computer at the cable that went past the VPN goes through it now. */
+    CableTaken,
+    /** It was left without internet. */
+    CableLost,
 }
 
 /** One sharing after another, each change in its order: what to say of it, null for nothing. */
