@@ -669,7 +669,7 @@ object ShareHelper {
     /** What csqtt's child works by: its own network, the preference for it, the hotspot and «USB-модем», and csqtt's provider. */
     private val LOAN = arrayOf(
         "android.permission.MANAGE_TEST_NETWORKS", "android.permission.CONNECTIVITY_USE_RESTRICTED_NETWORKS", "android.permission.NETWORK_SETTINGS",
-        "android.permission.TETHER_PRIVILEGED", "android.permission.OVERRIDE_WIFI_CONFIG", "android.permission.ACCESS_CONTENT_PROVIDERS_EXTERNALLY",
+        "android.permission.TETHER_PRIVILEGED", "android.permission.ACCESS_CONTENT_PROVIDERS_EXTERNALLY",
     )
     private const val INSTRUMENT_NO_RESTART = 1 shl 3
     private const val TETHERING_WIFI = 0
