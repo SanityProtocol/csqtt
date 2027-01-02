@@ -21,8 +21,8 @@ internal enum class HomeLayout(val stored: String) {
 }
 
 /**
- * The corner control of «Одно подключение» (the operator, 2026-11-27): that layout has no list, so its card is the way
- * to another connection. [Switch] opens «Профили»; with a single connection there is nothing to switch to and the
+ * The choice of a connection in «Одно подключение» (the operator, 2026-11-27): that layout has no list, so an icon is the
+ * way to another one. [Switch] opens «Профили»; with a single connection there is nothing to switch to and the
  * control is [Add], which opens «Добавить профиль».
  */
 internal enum class HomePick { Switch, Add }

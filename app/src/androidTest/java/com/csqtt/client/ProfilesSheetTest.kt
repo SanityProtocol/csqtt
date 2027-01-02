@@ -296,7 +296,7 @@ class ProfilesSheetTest {
     }
 
     /**
-     * P3 B3 (the operator, 2026-11-27): «Одно подключение» has no list, so the icon in its card's corner is the way to
+     * P3 B3 (the operator, 2026-11-27): «Одно подключение» has no list, so one of its icons is the way to
      * another connection — the switch with two or more, which opens the sheet, and «+» with one, which opens «Добавить
      * профиль». A pick made for this layout is named by a short message: the card never names its connection.
      */

@@ -4,7 +4,7 @@ import org.junit.Assert.assertEquals
 import org.junit.Test
 
 /**
- * P3 B3 (the operator, 2026-11-27): the corner control of «Одно подключение» is the switch with two or more
+ * P3 B3 (the operator, 2026-11-27): the choice of a connection in «Одно подключение» is the switch with two or more
  * connections and «+» with one.
  */
 class HomePickTest {

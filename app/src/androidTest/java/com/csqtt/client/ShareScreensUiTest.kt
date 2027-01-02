@@ -19,6 +19,7 @@ import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performTextInput
 import androidx.compose.ui.test.performTouchInput
+import androidx.compose.ui.test.swipeLeft
 import androidx.compose.ui.unit.DpRect
 import androidx.compose.ui.unit.dp
 import androidx.test.core.app.ActivityScenario
@@ -134,9 +135,20 @@ class ShareScreensUiTest {
                 val at = icon.getUnclippedBoundsInRoot()
                 val touches = at.left < before.right && before.left < at.right && at.top < before.bottom && before.top < at.bottom
                 assertFalse("$layout: the icon stands over the C", touches)
-                val gear = compose.onNode(hasContentDescription("Настройки")).getUnclippedBoundsInRoot()
-                assertEquals("$layout: under the gear", (gear.left + gear.right).value / 2, (at.left + at.right).value / 2, 1f)
-                assertTrue("$layout: below the header", at.top >= gear.bottom - 4.dp)
+                if (layout == HomeLayout.List) {
+                    val gear = compose.onNode(hasContentDescription("Настройки")).getUnclippedBoundsInRoot()
+                    assertEquals("$layout: under the gear", (gear.left + gear.right).value / 2, (at.left + at.right).value / 2, 1f)
+                    assertTrue("$layout: below the header", at.top >= gear.bottom - 4.dp)
+                } else {
+                    assertTrue("$layout: under the C, in the row at the bottom", at.top > before.bottom)
+                    // what is said of the sharing lies on the row: swiped aside it goes, and the tab under it stays
+                    val words = "VPN раздаётся. Чтобы настроить, удерживайте значок"
+                    (context.applicationContext as CsqttApplication).owners.messages.show(words, "Настроить") {}
+                    wait(words)
+                    compose.onNode(hasText(words)).performTouchInput { swipeLeft() }
+                    compose.waitUntil(2_000) { compose.onAllNodes(hasText(words)).fetchSemanticsNodes().isEmpty() }
+                    assertEquals("$layout: the swipe went to the tabs", before, c())
+                }
             }
         }
     }

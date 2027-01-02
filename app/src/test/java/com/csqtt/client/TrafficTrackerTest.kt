@@ -58,6 +58,9 @@ class TrafficTrackerTest {
     fun formatting() {
         assertEquals("", formatTraffic(null))
         assertEquals("всего 1.0 МБ", formatTraffic(TrafficSnapshot(totalDown = 1024 * 1024)))
+        // where the total does not fit beside the speeds; without a speed it is all there is to say
+        assertEquals("всего 1.0 МБ", formatTraffic(TrafficSnapshot(totalDown = 1024 * 1024), total = false))
+        assertEquals("↓ 2 КБ/с ↑ 1 КБ/с", formatTraffic(TrafficSnapshot(downBytesPerSecond = 2048, upBytesPerSecond = 1024, totalDown = 1024 * 1024, hasSpeed = true), total = false))
         assertEquals(
             "↓ 2 КБ/с ↑ 512 Б/с · всего 3.00 ГБ",
             formatTraffic(

@@ -4,6 +4,7 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.RowScope
@@ -27,6 +28,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -43,6 +45,7 @@ import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.dp
@@ -52,7 +55,8 @@ import com.csqtt.client.ui.design.Type
 
 /**
  * The app's header (§8.4): the wordmark with the running version beside it, «сборка SanityProtocol» under them, and the
- * screen's few actions on the right.
+ * screen's few actions on the right. In large letters that line is left out where it would take two (the operator,
+ * 2027-01-02: «Maybe hide the unnecessary information so that it fits?»).
  */
 @Composable
 internal fun Header(version: String, modifier: Modifier = Modifier, actions: @Composable RowScope.() -> Unit) {
@@ -62,7 +66,14 @@ internal fun Header(version: String, modifier: Modifier = Modifier, actions: @Co
         horizontalArrangement = Arrangement.spacedBy(8.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(5.dp)) {
+        val build = stringResource(R.string.brand_build)
+        val measurer = rememberTextMeasurer()
+        val density = LocalDensity.current
+        BoxWithConstraints(Modifier.weight(1f)) {
+          val fits = remember(build, measurer, density, constraints.maxWidth) {
+              with(density) { fontScale <= 1f || BuildStart.roundToPx() + measurer.measure(build, Type.caption, maxLines = 1, softWrap = false).size.width <= constraints.maxWidth }
+          }
+          Column(verticalArrangement = Arrangement.spacedBy(5.dp)) {
             Row(horizontalArrangement = Arrangement.spacedBy(4.dp), verticalAlignment = Alignment.Bottom) {
                 Image(
                     painterResource(R.drawable.ic_csqtt_logo), contentDescription = stringResource(R.string.brand_name),
@@ -73,11 +84,15 @@ internal fun Header(version: String, modifier: Modifier = Modifier, actions: @Co
                     maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.padding(bottom = 1.dp),
                 )
             }
-            Text(stringResource(R.string.brand_build), style = Type.caption, color = colors.muted, modifier = Modifier.padding(start = 3.dp))
+            if (fits) Text(build, style = Type.caption, color = colors.muted, modifier = Modifier.padding(start = BuildStart))
+          }
         }
         Row(horizontalArrangement = Arrangement.spacedBy(2.dp), verticalAlignment = Alignment.CenterVertically, content = actions)
     }
 }
+
+/** How far «сборка SanityProtocol» stands in from the wordmark's box: under its first letter. */
+private val BuildStart = 3.dp
 
 /** What a tab's badge shows and what TalkBack says for it («2 новые ошибки», «нужен ваш выбор»). */
 internal class TabBadge(val text: String, val warn: Boolean, val description: String)

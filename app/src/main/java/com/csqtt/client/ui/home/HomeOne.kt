@@ -14,11 +14,14 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.FlowRowScope
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
@@ -32,6 +35,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
@@ -64,8 +68,11 @@ import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.TextMeasurer
 import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.unit.Constraints
+import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.util.lerp
@@ -83,6 +90,7 @@ import com.csqtt.client.R
 import com.csqtt.client.StartStage
 import com.csqtt.client.StatusTone
 import com.csqtt.client.Tap
+import com.csqtt.client.TrafficSnapshot
 import com.csqtt.client.TunnelManager
 import com.csqtt.client.WifiCopy
 import com.csqtt.client.formatTraffic
@@ -121,13 +129,38 @@ private val UnderButton = 14.dp
  */
 private val Rest = 292.dp
 
+private val CardSide = 20.dp
+private val CardTop = 20.dp
+private val CardBottom = 22.dp
+
+/** The room over and under the card, in which its shadow is drawn. */
+private val OverCard = 10.dp
+private val UnderCard = 26.dp
+
+/** The speeds at their longest, alone and with the total: what fits is asked of these, so it does not change with the numbers. */
+private val LongTraffic = (999.99 * (1L shl 30)).toLong().let { all ->
+    val speed = (99.9 * (1L shl 20)).toLong()
+    TrafficSnapshot(downBytesPerSecond = speed, upBytesPerSecond = speed, totalDown = all, hasSpeed = true)
+}
+
 /**
- * And its height with all a connection says: the speeds, and the streams while they are news — a line each, 16 sp
- * under [LineGap]. On a screen too low to hold that under the centred place, the card at rest sits that much higher,
- * so that a connection still does not move the button. (386 dp until the ping's line went: the main screen has no ping
- * until the lists get theirs — the operator, 2026-12-01.)
+ * Whether the total stands beside the speeds. In large letters it is left out where the line would take two (the operator,
+ * 2027-01-02: «Maybe hide the unnecessary information so that it fits?»); the notification has it. [width]: the line's.
  */
-private val Full = 344.dp
+private fun Density.hasTotal(measurer: TextMeasurer, width: Int): Boolean =
+    fontScale <= 1f || measurer.measure(formatTraffic(LongTraffic), Line, maxLines = 1, softWrap = false).size.width <= width
+
+/**
+ * And its height with all a connection says: the status, the time, the speeds, and the streams while they are news. On a
+ * screen too low to hold that under the centred place, the card at rest sits that much higher, so that a connection still
+ * does not move the button. Measured: in large letters the lines are higher, and there are more of them. [width]: the page's.
+ */
+private fun Density.fullHeight(measurer: TextMeasurer, width: Int): Int {
+    val line = Constraints(maxWidth = (width - 2 * CardSide.roundToPx()).coerceAtLeast(0))
+    val traffic = formatTraffic(LongTraffic, total = hasTotal(measurer, line.maxWidth))
+    val text = listOf("0" to Status, "00:00:00" to Timer, traffic to Line, "0" to Line).sumOf { (words, style) -> measurer.measure(words, style, constraints = line).size.height }
+    return (OverCard + CardTop + LogoSize + LineGap * 3 + CardBottom + UnderCard).roundToPx() + text
+}
 
 /** «Прокси» on the C: how far it hangs under the C's place, and the room from there to the status, in each layout. */
 private val BadgeUnderOne = 12.dp
@@ -138,16 +171,31 @@ private val UnderBadge = 8.dp
 private val BadgeRoomOne = BadgeUnderOne + UnderBadge
 private val BadgeRoomList = BadgeUnderList + UnderBadge - UnderButton
 
-/** What the icon of «Раздать VPN» takes, over the card or beside it. */
+/** What the icon of «Раздать VPN» takes beside the card, on a phone held on its side. */
 private val ShareRoom = 50.dp
 
-/** The header's own width between its margins, whose last icon the one of «Раздать VPN» stands under. */
+/** The header's width with its margins, and between them. */
+private val PageWidth = 720.dp
 private val HeaderWidth = 680.dp
+
+/** What Home's row of icons takes over the bars: the card ends above it. */
+private val HomeIconsRoom = 84.dp
+
+/** A place in that row: a button of 44 dp in the middle of a touch of 48. */
+private val IconPlace = 48.dp
+
+/**
+ * Whether Home has its row of icons at the bottom (the operator, 2027-01-01): in «Одно подключение», on a phone held
+ * upright. On its side there is no height for it, and the list has no room at its bottom.
+ */
+@Composable
+private fun homeHasIconRow(layout: HomeLayout): Boolean =
+    layout == HomeLayout.One && LocalConfiguration.current.run { screenWidthDp <= screenHeightDp }
 
 /**
  * «Одно подключение», Home's default layout (the operator, 2026-11-26): the screen the app had, as it was — the logo
- * button in its card, centred between the header and the bar, the status in its state's colour, the timer, the traffic,
- * the streams while they are news. What it tells or asks is said in the card, as lines.
+ * button in its card, centred between the header and the row of icons, the status in its state's colour, the timer, the
+ * traffic, the streams while they are news. What it tells or asks is said in the card, as lines.
  *
  * How it moves (the operator, 2026-11-27, HomeMotion): no room is kept for a line that is not said. The card is placed
  * where it is centred at rest and stays there, so the button is under the finger through a connection; a line opens its
@@ -157,16 +205,16 @@ private val HeaderWidth = 680.dp
 @Composable
 internal fun HomeOne(view: HomeView) {
     val colors = Csq.colors
-    // the icon of «Раздать VPN» stands over the card; on a phone held on its side, beside it
-    val aside = LocalConfiguration.current.run { screenWidthDp > screenHeightDp }
-    val overCard = if (view.shareRoom && !aside) ShareRoom else 0.dp
+    val row = homeHasIconRow(HomeLayout.One)
     val badge = if (view.proxy) BadgeRoomOne else 0.dp
+    val measurer = rememberTextMeasurer()
 
-    Box(Modifier.fillMaxSize().padding(horizontal = 20.dp), contentAlignment = Alignment.TopCenter) {
+    Box(Modifier.fillMaxSize(), contentAlignment = Alignment.TopCenter) {
       Box(
           Modifier
-              .widthIn(max = if (view.shareRoom && aside) HeaderWidth else 720.dp)
-              .padding(end = if (view.shareRoom && aside) ShareRoom else 0.dp)
+              .padding(horizontal = 20.dp)
+              .widthIn(max = if (view.shareRoom && !row) HeaderWidth else PageWidth)
+              .padding(end = if (view.shareRoom && !row) ShareRoom else 0.dp)
               // where the card at rest is centred — higher on a screen too low for a connected card under that place; a
               // card with still more to say goes up as far as it must, and then scrolls
               .layout { measurable, constraints ->
@@ -174,14 +222,14 @@ internal fun HomeOne(view: HomeView) {
                       val card = measurable.measure(constraints.copy(minHeight = 0))
                       return@layout layout(card.width, card.height) { card.place(0, 0) }
                   }
-                  val room = constraints.maxHeight
-                  val least = overCard.roundToPx().coerceAtMost(room)
-                  val card = measurable.measure(constraints.copy(minHeight = 0, maxHeight = room - least))
-                  val top = ((room - (Rest + badge).roundToPx()) / 2).coerceAtMost(room - maxOf(card.height, (Full + badge).roundToPx())).coerceAtLeast(least)
+                  val room = (constraints.maxHeight - if (row) HomeIconsRoom.roundToPx() else 0).coerceAtLeast(0)
+                  val card = measurable.measure(constraints.copy(minHeight = 0, maxHeight = room))
+                  val full = fullHeight(measurer, constraints.maxWidth) + badge.roundToPx()
+                  val top = ((room - (Rest + badge).roundToPx()) / 2).coerceAtMost(room - maxOf(card.height, full)).coerceAtLeast(0)
                   layout(card.width, room) { card.place(0, top) }
               }
               .verticalScroll(rememberScrollState())
-              .padding(top = 10.dp, bottom = 26.dp),
+              .padding(top = OverCard, bottom = UnderCard),
       ) {
         Column(
             modifier = Modifier
@@ -189,19 +237,42 @@ internal fun HomeOne(view: HomeView) {
                 .clip(CardShape)
                 .background(colors.surface)
                 .border(1.dp, colors.lineSoft, CardShape)
-                .padding(start = 20.dp, top = 20.dp, end = 20.dp, bottom = 22.dp)
+                .padding(start = CardSide, top = CardTop, end = CardSide, bottom = CardBottom)
                 .fillMaxWidth(),
             horizontalAlignment = Alignment.CenterHorizontally,
         ) {
             CardInside(view, HomeLayout.One)
         }
         // in the card's corner and beside the clipped card, not inside it; 8 dp from its edges, as on the canvas
-        CornerPick(Modifier.align(Alignment.TopEnd).padding(top = 6.dp, end = 6.dp))
+        if (!row) PickIcon(Modifier.align(Alignment.TopEnd).padding(top = 6.dp, end = 6.dp))
       }
-      view.shareIcon?.let { icon ->
+      if (row) {
+          HomeIcons(view, Modifier.align(Alignment.BottomCenter))
+      } else view.shareIcon?.let { icon ->
           // under the header's gear: its middle on the gear's own
-          Box(Modifier.widthIn(max = HeaderWidth).fillMaxWidth(), contentAlignment = Alignment.TopEnd) { icon(Modifier.offset(y = 2.dp)) }
+          Box(Modifier.padding(horizontal = 20.dp).widthIn(max = HeaderWidth).fillMaxWidth(), contentAlignment = Alignment.TopEnd) { icon(Modifier.offset(y = 2.dp)) }
       }
+    }
+}
+
+/**
+ * Home's icons, at the bottom right (the operator, 2027-01-01): «Раздать VPN» at the edge, the choice of a connection
+ * beside it. A computer at the cable stands between the two while it is there (2027-01-02, «Before sharing») and moves
+ * the choice one place. The buttons are 16 dp from the screen's edge and 28 dp over the bars.
+ */
+@Composable
+private fun HomeIcons(view: HomeView, modifier: Modifier) {
+    Row(
+        modifier.widthIn(max = PageWidth).fillMaxWidth().padding(end = 14.dp, bottom = 26.dp),
+        horizontalArrangement = Arrangement.End, verticalAlignment = Alignment.CenterVertically,
+    ) {
+        PickIcon(Modifier)
+        // not known yet whether sharing is offered: its place is kept, so the choice does not jump a moment after the start
+        val icon = view.shareIcon
+        val density = LocalDensity.current
+        // the count of devices beside the icon grows as the tabs' labels do: larger, it would end past the screen's edge
+        if (icon != null) CompositionLocalProvider(LocalDensity provides Density(density.density, density.fontScale.coerceAtMost(1.3f))) { icon(Modifier) }
+        else if (view.shareRoom) Spacer(Modifier.size(IconPlace))
     }
 }
 
@@ -720,12 +791,12 @@ private fun Notes(moves: Boolean, content: @Composable ColumnScope.() -> Unit) {
 }
 
 /**
- * The way to another connection (the operator, 2026-11-27): this layout has no list, so one bare icon in the card's
- * corner, as the header's are, opens «Профили» — or, with a single connection, «Добавить профиль». Never the
- * connection's name: it can be long. Nothing is drawn until the store has said how many connections there are.
+ * The way to another connection (the operator, 2026-11-27): this layout has no list, so one bare icon, as the header's
+ * are, opens «Профили» — or, with a single connection, «Добавить профиль». Never the connection's name: it can be long.
+ * Nothing is drawn until the store has said how many connections there are.
  */
 @Composable
-private fun CornerPick(modifier: Modifier) {
+private fun PickIcon(modifier: Modifier) {
     val nav = LocalNav.current
     val entries by LocalStore.current.profileEntries.collectAsStateWithLifecycle(initialValue = null)
     when (homePick(entries ?: return)) {
@@ -749,11 +820,14 @@ private fun NoteLine(text: AnnotatedString, color: Color, modifier: Modifier = M
 private fun Traffic(modifier: Modifier = Modifier) {
     val traffic by TunnelManager.traffic.collectAsStateWithLifecycle()
     // the last report stays while the line fades out of a run that ended
-    val last = remember { Ref<String>() }
-    formatTraffic(traffic).takeIf { it.isNotEmpty() }?.let { last.value = it }
-    val text = last.value ?: return
-    Box(modifier.fillMaxWidth().graphicsLayer(), contentAlignment = Alignment.TopCenter) {
-        Text(text, style = Line, color = Csq.colors.muted, textAlign = TextAlign.Center)
+    val last = remember { Ref<TrafficSnapshot>() }
+    traffic?.let { last.value = it }
+    val said = last.value ?: return
+    val measurer = rememberTextMeasurer()
+    val density = LocalDensity.current
+    BoxWithConstraints(modifier.fillMaxWidth().graphicsLayer(), contentAlignment = Alignment.TopCenter) {
+        val total = remember(measurer, density, constraints.maxWidth) { density.hasTotal(measurer, constraints.maxWidth) }
+        Text(formatTraffic(said, total), style = Line, color = Csq.colors.muted, textAlign = TextAlign.Center)
     }
 }
 

@@ -74,8 +74,9 @@ internal fun openShareSetup(nav: NavModel, anew: Boolean = true) {
 }
 
 /**
- * «Раздать VPN» on «Главная», under the gear, in both layouts (the operator, 2026-12-23): a tap switches the sharing on and
- * off, a long one opens its sheet. [start] is the C's own start: a sharing asked for with the VPN off switches that on first.
+ * «Раздать VPN» on «Главная», in both layouts (the operator, 2026-12-23): under the gear in the list, in the row at the
+ * bottom in «Одно подключение» (2027-01-01). A tap switches the sharing on and off, a long one opens its sheet. [start] is
+ * the C's own start: a sharing asked for with the VPN off switches that on first.
  */
 @Composable
 internal fun HomeShareIcon(start: HomeStart, modifier: Modifier = Modifier) {

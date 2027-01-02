@@ -76,12 +76,16 @@ internal fun formatBytes(bytes: Long): String {
     }
 }
 
-/** «↓ 1.2 МБ/с ↑ 300 КБ/с · всего 120.0 МБ»; only the totals until a speed is known; empty before any traffic. */
-internal fun formatTraffic(snapshot: TrafficSnapshot?): String {
+/**
+ * «↓ 1.2 МБ/с ↑ 300 КБ/с · всего 120.0 МБ»; only the totals until a speed is known; empty before any traffic. [total]
+ * false: no total beside the speeds.
+ */
+internal fun formatTraffic(snapshot: TrafficSnapshot?, total: Boolean = true): String {
     if (snapshot == null) return ""
-    val total = "всего ${formatBytes(snapshot.totalDown + snapshot.totalUp)}"
-    if (!snapshot.hasSpeed) return total
-    return "↓ ${formatBytes(snapshot.downBytesPerSecond)}/с ↑ ${formatBytes(snapshot.upBytesPerSecond)}/с · $total"
+    val all = "всего ${formatBytes(snapshot.totalDown + snapshot.totalUp)}"
+    if (!snapshot.hasSpeed) return all
+    val speeds = "↓ ${formatBytes(snapshot.downBytesPerSecond)}/с ↑ ${formatBytes(snapshot.upBytesPerSecond)}/с"
+    return if (total) "$speeds · $all" else speeds
 }
 
 /**
