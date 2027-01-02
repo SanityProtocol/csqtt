@@ -96,7 +96,7 @@ internal object PanelSsh {
                 Way.Failed("not listening")
             }
         } catch (error: Exception) {
-            say("через SSH не вышло (${reason(kind(error))})")
+            say("через SSH не вышло (${reason(SshFailures.classify(error))})")
             Way.Failed(error.javaClass.simpleName)
         }
     }
@@ -113,10 +113,6 @@ internal object PanelSsh {
     fun served(webPort: Int) { held?.instead?.add(webPort) }
 
     private fun say(words: String) { TunnelDial.core?.say("panel_ssh", "[СЕТЬ] ${TunnelDial.PANEL}: $words", noVpn = false) }
-
-    /** A sign-in that ran out of time or was cut off is no word of the server on the password. */
-    private fun kind(error: Exception): SshFailure =
-        SshFailures.classify(error).let { if (it == SshFailure.AUTH && SshFailures.cutShort(error)) SshFailure.TIMEOUT else it }
 
     /** Never the error's own words: they name the server's address. */
     private fun reason(kind: SshFailure): String = when (kind) {
@@ -149,7 +145,7 @@ internal object PanelSsh {
         val link = try {
             signIn(access, pins)
         } catch (error: Exception) {
-            val pause = if (kind(error) == SshFailure.AUTH) REFUSED_MS else FAILED_MS
+            val pause = if (SshFailures.classify(error) == SshFailure.AUTH) REFUSED_MS else FAILED_MS
             refusal = Refusal(access, now() + pause, error)
             throw error
         }

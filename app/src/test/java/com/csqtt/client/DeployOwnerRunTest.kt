@@ -1029,6 +1029,28 @@ class DeployOwnerRunTest {
         assertTrue(said(third).ok)
     }
 
+    /** As sshj reports it: the login was sent, and the server may have counted it. */
+    private fun cutSignIn(kind: SshFailure) = SshError(kind, "sign in as root: Exhausted available authentication methods",
+        net.schmizz.sshj.userauth.UserAuthException(if (kind == SshFailure.TIMEOUT) java.util.concurrent.TimeoutException("Timeout expired")
+        else net.schmizz.sshj.transport.TransportException("Broken transport; encountered EOF")), signingIn = true)
+
+    @Test
+    fun `a sign-in cut short is said as that, and not repeated beyond the engine's own second try`() {
+        val owner = checked(Reports.report(more = Reports.ours("0a1b2c", 1)))
+        for ((kind, words) in listOf(SshFailure.TIMEOUT to "Сервер не ответил вовремя. Сервер занят", SshFailure.CLOSED to "Соединение оборвалось. ")) {
+            server.open = { throw cutSignIn(kind) }
+            assertTrue(owner.run(3, RunRequest(Work.Restart, ours)))
+            assertEquals(RunEnd.NOT_STARTED, ended(owner).end.kind)
+            assertTrue(ended(owner).end.cause, ended(owner).end.cause.startsWith(words))
+            owner.closeResult(3)
+        }
+        server.open = {}
+        var signIns = 0
+        server.attach = { _, _ -> signIns++; throw cutSignIn(SshFailure.TIMEOUT) }
+        assertTrue(owner.run(3, RunRequest(Work.Restart, ours)))
+        assertEquals(RunEnd.LOST to 1, ended(owner).end.kind to signIns)
+    }
+
     @Test
     fun `a refused sign-in is never tried again, and a changed host key is the user's question`() {
         val owner = checked(Reports.report(more = Reports.ours("0a1b2c", 1)))

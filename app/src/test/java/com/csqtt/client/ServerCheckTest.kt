@@ -104,6 +104,13 @@ class ServerCheckTest {
 
     @Test
     fun `a session lost after the sign-in is said where the check stood, never as a server that does not answer`() {
+        // cut in the sign-in itself: on its own row, and no word of a server that is off or of a password to correct
+        val signIn = CheckProgress(login, byKey = false, CheckStage.Connecting, lost = SshFailure.TIMEOUT)
+        assertTrue(signIn.failed)
+        assertEquals(listOf(RowState.Failed) + List(5) { RowState.Pending }, checkRows(signIn).map { it.state })
+        assertEquals("Сервер не ответил вовремя", checkRows(signIn)[0].fact)
+        assertEquals("Сервер занят или связь с ним медленная. Проверьте снова.", checkHelp(signIn))
+        assertFalse(checkAsksForAccess(signIn))
         val sudo = CheckProgress(login, byKey = true, CheckStage.Elevating, lost = SshFailure.CLOSED)
         assertTrue(sudo.failed)
         assertEquals(

@@ -24,6 +24,12 @@ class SshFailureTest {
             NoRouteToHostException("No route to host") to SshFailure.NO_ROUTE,
             SocketTimeoutException("connect timed out") to SshFailure.TIMEOUT,
             UserAuthException("Exhausted available authentication methods") to SshFailure.AUTH,
+            // sshj reports a login cut short as a refused one; a server that hangs up after too many passwords did refuse
+            UserAuthException("Exhausted available authentication methods", UserAuthException(java.util.concurrent.TimeoutException("Timeout expired")))
+                to SshFailure.TIMEOUT,
+            UserAuthException("Exhausted available authentication methods", UserAuthException(TransportException("Broken transport; encountered EOF")))
+                to SshFailure.CLOSED,
+            UserAuthException(TransportException(DisconnectReason.NO_MORE_AUTH_METHODS_AVAILABLE, "Too many authentication failures")) to SshFailure.AUTH,
             TransportException(DisconnectReason.HOST_KEY_NOT_VERIFIABLE, "Could not verify `ssh-ed25519` host key")
                 to SshFailure.HOST_KEY_CHANGED,
             TransportException(DisconnectReason.KEY_EXCHANGE_FAILED, "no common kex") to SshFailure.KEX,

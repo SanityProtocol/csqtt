@@ -186,6 +186,20 @@ class DeployOwnerTest {
         owner.check(3)
         assertEquals(PrivilegeFailure.SUDO_PASSWORD_WRONG, (owner.states.value[3] as VpsState.Failed).progress.privilege)
 
+        // the sign-in cut short: no refused password, and no server that does not answer
+        for ((cut, words) in listOf(SshFailure.TIMEOUT to "Сервер не ответил вовремя", SshFailure.CLOSED to "Соединение оборвалось")) {
+            answer = { throw SshError(cut, "sign in as deploy: Exhausted available authentication methods", signingIn = true) }
+            owner.check(3)
+            val short = (owner.states.value[3] as VpsState.Failed).progress
+            assertNull(short.ssh)
+            assertEquals(cut to CheckStage.Connecting, short.lost to short.stage)
+            assertTrue(log.all.last(), log.all.last().startsWith("ERR $words"))
+        }
+        // a login that is refused in the sign-in is said as ever
+        answer = { throw SshError(SshFailure.AUTH, "sign in as deploy: Exhausted available authentication methods", signingIn = true) }
+        owner.check(3)
+        assertEquals(SshFailure.AUTH, (owner.states.value[3] as VpsState.Failed).progress.ssh)
+
         // the session lost after the sign-in: the server had answered, and it is said where the check stood
         answer = { throw SshError(SshFailure.TIMEOUT, "the command ran past its deadline") }
         val lost = owner(check = Checker { _, _, stage, _ ->

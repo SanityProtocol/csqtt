@@ -310,9 +310,9 @@ class SshSession private constructor(private val client: SSHClient, private val 
                 } catch (error: Exception) {
                     runCatching { client.disconnect() }
                     runCatching { client.close() }
-                    val kind = SshFailures.classify(error)
-                    // a refused login is never retried; a link that dropped during the handshake is, once
-                    val failure = SshError(kind, "sign in as ${target.user}: ${error.message}", error)
+                    val kind = if (passwordRefused(client, target)) SshFailure.AUTH else SshFailures.classify(error)
+                    // a refused login is never retried; one cut short, which the server may have counted, is, once
+                    val failure = SshError(kind, "sign in as ${target.user}: ${error.message}", error, signingIn = true)
                     lastError = failure
                     if (kind.retryable && attempt < tries) {
                         Thread.sleep(RETRY_PAUSE_MS)
@@ -362,6 +362,13 @@ class SshSession private constructor(private val client: SSHClient, private val 
                 }
             }
         }
+
+        /**
+         * The server refused the password itself, whatever became of keyboard-interactive after it (fail2ban drops the packets
+         * from there on): it still lists the method it refused. One that takes no passwords at all does not list it.
+         */
+        private fun passwordRefused(client: SSHClient, target: SshTarget): Boolean =
+            target.auth is SshAuth.Password && "password" in client.userAuth.allowedMethods
 
         /** Parses the key (and its certificate) now, with no network: SshError(KEY_FORMAT or KEY_PASSPHRASE) otherwise. */
         fun loadKey(key: SshAuth.Key): KeyProvider {

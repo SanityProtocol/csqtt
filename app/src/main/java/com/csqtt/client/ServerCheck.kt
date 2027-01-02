@@ -57,7 +57,7 @@ internal enum class RootWay(val text: String) { Root("root"), Sudo("через s
 
 /**
  * A check as far as it went. [login] is who signs in where («deploy@198.51.100.20:22»), [byKey] how. A failure ends it
- * where it happened: [ssh] before the sign-in was through, [privilege], the session lost after the sign-in ([lost],
+ * where it happened: [ssh] before the sign-in was through, [privilege], the link lost once the server had answered ([lost],
  * at the [stage] it had reached), a report cut short ([broken]), or a complete report ([box]) the environment stops.
  */
 internal data class CheckProgress(
@@ -106,7 +106,7 @@ internal object ServerTexts {
         }
     }
 
-    /** The session was lost after the sign-in: the server did answer, so nothing here says it is down or unreachable. */
+    /** The link was lost in the sign-in or after it: the server did answer, so nothing here says it is down or unreachable. */
     fun lost(kind: SshFailure): Said = when (kind) {
         SshFailure.TIMEOUT -> Said("Сервер не ответил вовремя", "Сервер занят или связь с ним медленная. Проверьте снова.")
         else -> Said("Соединение оборвалось", "Связь с сервером прервалась посреди проверки. Проверьте снова.")
@@ -403,13 +403,14 @@ internal fun checkRows(progress: CheckProgress): List<CheckRow> {
     val how = if (progress.byKey) "ключ" else "пароль"
     val box = progress.box
     val rows = ArrayList<CheckRow>(6)
+    val lostAt = progress.lost?.let { ServerTexts.lost(it).fact }
     rows += when {
         progress.ssh != null -> CheckRow(CheckRowId.Ssh, RowState.Failed, ServerTexts.ssh(progress.ssh, progress.login).fact)
+        lostAt != null && progress.stage == CheckStage.Connecting -> CheckRow(CheckRowId.Ssh, RowState.Failed, lostAt)
         progress.stage == CheckStage.Connecting -> CheckRow(CheckRowId.Ssh, RowState.Active, progress.login)
         else -> CheckRow(CheckRowId.Ssh, RowState.Done, "${progress.login} · $how")
     }
     val notRoot = box?.stops?.firstOrNull { ServerTexts.rowOf(it.finding) == CheckRowId.Root }
-    val lostAt = progress.lost?.let { ServerTexts.lost(it).fact }
     rows += when {
         progress.ssh != null || progress.stage == CheckStage.Connecting -> CheckRow(CheckRowId.Root, RowState.Pending)
         progress.privilege != null -> CheckRow(CheckRowId.Root, RowState.Failed, ServerTexts.privilege(progress.privilege, progress.login).fact)

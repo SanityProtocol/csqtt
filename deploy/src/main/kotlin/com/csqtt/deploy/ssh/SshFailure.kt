@@ -54,7 +54,9 @@ enum class SshFailure(val retryable: Boolean) {
     OTHER(false),
 }
 
-class SshError(val kind: SshFailure, val detail: String, cause: Throwable? = null) : IOException("$kind: $detail", cause)
+/** [signingIn]: it failed in the sign-in, after the server had greeted and agreed on keys, so it is no server that does not answer. */
+class SshError(val kind: SshFailure, val detail: String, cause: Throwable? = null, val signingIn: Boolean = false) :
+    IOException("$kind: $detail", cause)
 
 object SshFailures {
     /** The kind of [error], from the error or the first cause in its chain that says more. */
@@ -69,9 +71,19 @@ object SshFailures {
         return SshFailure.OTHER
     }
 
-    /** Whether a sign-in ended because its time ran out or the link went: sshj reports both as a refused one. */
-    fun cutShort(error: Throwable): Boolean = generateSequence(error) { it.cause }.take(8)
-        .any { it is java.util.concurrent.TimeoutException || it is SSHException && it !is UserAuthException && it.disconnectReason in LINK_GONE }
+    /**
+     * A sign-in that ended because its time ran out (TIMEOUT) or the link went (CLOSED), with the login already sent: sshj
+     * reports both as a refused one. Null for everything else, the server's own refusal included.
+     */
+    fun cutSignIn(error: Throwable): SshFailure? {
+        val chain = generateSequence(error) { it.cause }.take(8).toList()
+        return when {
+            chain.none { it is UserAuthException } -> null
+            chain.any { it is java.util.concurrent.TimeoutException } -> SshFailure.TIMEOUT
+            chain.any { it is SSHException && it !is UserAuthException && it.disconnectReason in LINK_GONE } -> SshFailure.CLOSED
+            else -> null
+        }
+    }
 
     // (a server that hangs up after too many passwords gives a reason of its own)
     private val LINK_GONE = setOf(DisconnectReason.UNKNOWN, DisconnectReason.CONNECTION_LOST)
@@ -81,7 +93,7 @@ object SshFailures {
         return when {
             error is SshError -> error.kind
             error is HostKeyChanged -> SshFailure.HOST_KEY_CHANGED
-            error is UserAuthException -> SshFailure.AUTH
+            error is UserAuthException -> cutSignIn(error) ?: SshFailure.AUTH
             error is UnknownHostException -> SshFailure.DNS
             error is NoRouteToHostException -> SshFailure.NO_ROUTE
             error is ConnectException -> SshFailure.REFUSED

@@ -1055,9 +1055,9 @@ internal class DeployOwner(
                 }
             }
         } catch (error: SshError) {
-            // before the sign-in was through it is the connection's failure; after it the server had answered, and the
-            // failure is said where the check stood
-            if (progress.stage == CheckStage.Connecting) {
+            // before the server answered, or by its refusal, it is the connection's failure; after that the server had answered,
+            // and the failure is said where the check stood: a sign-in cut short on the sign-in's own row
+            if (progress.stage == CheckStage.Connecting && !(error.signingIn && error.kind.retryable)) {
                 failed(progress.copy(ssh = error.kind), "${ServerTexts.ssh(error.kind, progress.login).fact} (${error.detail})")
             } else {
                 failed(progress.copy(lost = error.kind), "${ServerTexts.lost(error.kind).fact} (${error.detail})")
@@ -1383,7 +1383,11 @@ internal class DeployOwner(
         // it for the report too, §0 item 26c's b3)
         val said = error.message ?: error.javaClass.simpleName
         return when (error) {
-            is SshError -> Words(ServerTexts.ssh(error.kind, login).let { "${it.fact}. ${it.help}" }, said)
+            is SshError -> {
+                // (a server that greeted and then ran out of time is not one that is off or shut)
+                val answered = error.signingIn && error.kind == SshFailure.TIMEOUT
+                Words((if (answered) ServerTexts.lost(error.kind) else ServerTexts.ssh(error.kind, login)).let { "${it.fact}. ${it.help}" }, said)
+            }
             is PrivilegeError -> Words(ServerTexts.privilege(error.kind, login).let { "${it.fact}. ${it.help}" }, said)
             is HostKeyChanged -> Words("SSH-ключ сервера изменился. Проверьте сервер снова: приложение спросит, доверять ли новому ключу", said)
             is ReadBackFailed -> Words("Настройки подключения с сервера прочитать не удалось", error.reason)
@@ -1590,9 +1594,10 @@ internal class DeployOwner(
                 run.box?.let { runCatching { it.close() } }
                 run.box = null
                 if (synchronized(lock) { live !== run }) return
-                // a refused sign-in is never tried again (fail2ban counts them); a link that dropped is, a few times
+                // a refused sign-in is never tried again (fail2ban counts them), and one that got no answer not beyond the
+                // engine's own second try (the server may have counted it); a link that dropped is, a few times
                 val pauses = if (record.request.work == Work.SwgInstall || record.request.work == Work.SwgUninstall) swgRetryPausesMs else retryPausesMs
-                val again = error is SshError && error.kind.retryable && failures < pauses.size
+                val again = error is SshError && error.kind.retryable && SshFailures.cutSignIn(error) == null && failures < pauses.size
                 if (!again) return lost(run, record, words(error, access, RunCauses.IN_LOGS))
                 update(run) { it.dropped() }
                 delay(pauses[failures++])

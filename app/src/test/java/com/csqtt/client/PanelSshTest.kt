@@ -200,24 +200,19 @@ class PanelSshTest {
         assertEquals(4, signedIn.get())
     }
 
-    /** sshj reports a login that ran out of time, or whose link went, as a refused one. */
+    /** As the engine gives a login that ran out of time, or whose link went (SignInTest). */
     @Test
     fun `a sign-in cut short is no refused password`() {
-        for (cause in listOf(java.util.concurrent.TimeoutException("Timeout expired"), net.schmizz.sshj.transport.TransportException("Broken transport; encountered EOF"))) {
+        for (cut in listOf(SshFailure.TIMEOUT, SshFailure.CLOSED)) {
             PanelSsh.reset()
             signedIn.set(0)
-            PanelSsh.signIn = { _, _ ->
-                signedIn.incrementAndGet()
-                throw SshError(SshFailure.AUTH, "sign in", net.schmizz.sshj.userauth.UserAuthException("Exhausted available authentication methods", net.schmizz.sshj.userauth.UserAuthException(cause)))
-            }
+            PanelSsh.signIn = { _, _ -> signedIn.incrementAndGet(); throw SshError(cut, "sign in", signingIn = true) }
             failed; failed
             assertEquals(1, signedIn.get())
             clock += 10_001
             failed
-            assertEquals("tried again after ten seconds: $cause", 2, signedIn.get())
+            assertEquals("tried again after ten seconds: $cut", 2, signedIn.get())
         }
-        val hungUp = net.schmizz.sshj.transport.TransportException(net.schmizz.sshj.common.DisconnectReason.NO_MORE_AUTH_METHODS_AVAILABLE, "Too many authentication failures")
-        assertEquals("the server's own word", false, com.csqtt.deploy.ssh.SshFailures.cutShort(net.schmizz.sshj.userauth.UserAuthException(hungUp)))
     }
 
     /** An account moved to one server while another one's list is opened: the first answer still comes. */
