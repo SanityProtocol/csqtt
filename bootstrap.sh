@@ -408,13 +408,37 @@ runs() {  # runs <id> <what>: it is up now
 	else systemctl is-active --quiet "sanity-csqtt-$1.service"; fi
 }
 
+# one_port <id>: the servers of ours with this one's UDP or panel port, itself among them: "<id> <1: it starts by itself>" a line.
+# Two that start take the port from each other, and which of them works is chosen in the app
+one_port() {
+	op_its=$(ports_of "$1")
+	for op_d in "$STATE"/*; do
+		op_id=${op_d##*/}
+		[ -z "$(comm -12 <(sort <<<"$op_its") <(ports_of "$op_id" | sort))" ] || say "$op_id $(starts "$op_id")"
+	done
+}
+ports_of() {
+	cat "/etc/systemd/system/sanity-csqtt-$1.service" "$STATE/$1/docker" 2>/dev/null | sed -n 's/^ExecStart=//p' | head -n 1 |
+		grep -oE -- '--(listen|web-port) [^ ]+' | sed 's/.*[: ]\([0-9]*\)$/\1/'
+}
+starts() {
+	if [ -f "$STATE/$1/docker" ]; then [ "$(docker inspect -f '{{.HostConfig.RestartPolicy.Name}}' "sanity-csqtt-$1" 2>/dev/null)" = no ] && echo 0 || echo 1
+	elif systemctl is-enabled --quiet "sanity-csqtt-$1.service" || systemctl is-active --quiet "sanity-csqtt-$1.service"; then echo 1
+	else echo 0; fi
+}
+
 cmd_update() {
 	up_list=$(ours)
 	up_todo=''
 	while read -r up_id up_what up_ver; do
 		case $up_what in
 		server | docker)
-			if older "$VERSION" "$up_ver"; then say "sqc-$up_id: стоит более новая версия, $up_ver"
+			up_port=$(one_port "$up_id")
+			if [ "$(grep -c . <<<"$up_port")" -gt 1 ] && ! grep -qx "$up_id 1" <<<"$up_port"; then
+				say "sqc-$up_id: выключен, на его порту работает другой сервер. Не обновляется"
+			elif [ "$(grep -c ' 1$' <<<"$up_port")" -gt 1 ]; then
+				say "sqc-$up_id: на одном порту с$(grep ' 1$' <<<"$up_port" | grep -v "^$up_id " | sed 's/^/ sqc-/; s/ 1$//' | tr -d '\n'), они мешают друг другу. Выберите в приложении, какой оставить, потом обновите"
+			elif older "$VERSION" "$up_ver"; then say "sqc-$up_id: стоит более новая версия, $up_ver"
 			elif [ "$up_ver" = "$VERSION" ] && runs "$up_id" "$up_what"; then say "sqc-$up_id: уже $VERSION"
 			else say "sqc-$up_id: $up_ver → $VERSION"; up_todo="$up_todo $up_id"; fi ;;
 		esac
