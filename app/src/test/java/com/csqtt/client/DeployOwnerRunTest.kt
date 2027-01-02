@@ -404,7 +404,7 @@ class DeployOwnerRunTest {
         assertTrue(owner.run(3, RunRequest(Work.Restart, ours, profile = 6)))
         val end = ended(owner).end
         assertTrue(end.ok)
-        end.outside!!.let { assertTrue(it, it.contains("UDP 41111 не отвечает снаружи")) }
+        end.outside!!.let { assertTrue(it.text, it.text.contains("UDP 41111 не отвечает снаружи") && !it.panel) }
         assertEquals("the profile on that server is the one written, as it is: not installed anew", listOf(Triple(3, 6 as Int?, false)), writes.records)
         assertTrue(log.all.toString(), log.all.any { it.startsWith("ERR Снаружи не отвечает") })
         // «Проверить снова»: a read-back and the question from outside, nothing started
@@ -415,6 +415,54 @@ class DeployOwnerRunTest {
         assertFalse(ended(owner).rechecking)
         assertEquals(startedBefore, server.started.size)
         assertEquals("kept with the result", null, (owner().states.value[3] as VpsState.Ended).end.outside)
+    }
+
+    /** Card p3-panel-not-opened: the server answers and its panel does not: said as that, hidden for good, said anew by the next run. */
+    @Test
+    fun `a panel that alone did not open is said as that, and its note can be hidden`() {
+        fun owner(panel: PanelAnswer, udp: Boolean = true) = checked(Reports.report(more = Reports.ours("0a1b2c", 1))).also { it.outside = { OutsideCheck(udp, panel) } }
+        val restart = RunRequest(Work.Restart, ours, profile = 6)
+        val closed = owner(PanelAnswer.NoAnswer("соединение отклонено"))
+        assertTrue(closed.run(3, restart))
+        val said = OutsideNote(
+            "Сервер отвечает, подключению это не мешает. С этого телефона не открылась только панель (203.0.113.5, TCP 41222).", panel = true,
+            hint = "Если панель нужна, откройте этот порт в файрволе хостера. Через включённый VPN она может открываться и так.",
+        )
+        assertEquals("Панель не открылась" to said, ended(closed).end.outside!!.let { it.title to it })
+        assertTrue(log.all.toString(), log.all.any { it == "ERR Панель не открылась: ${said.text}" } && log.all.any { it.endsWith("соединение отклонено") })
+        assertFalse(log.all.toString(), log.all.any { "Снаружи не отвечает" in it })
+        // «Скрыть»: gone here and in the next process, the result itself stays
+        closed.hideOutside(3)
+        assertNull(ended(closed).end.outside)
+        val next = owner()
+        assertEquals(true to null, ended(next).end.let { it.ok to it.outside })
+        // the next run that finds it says it again
+        next.outside = { OutsideCheck(true, PanelAnswer.NoAnswer("соединение есть, ответа нет", connected = true)) }
+        next.closeResult(3)
+        next.check(3)
+        assertTrue(next.run(3, restart))
+        assertEquals("a port that took the connection is not closed by a firewall",
+            said.copy(hint = "Через включённый VPN она может открываться и так."), ended(next).end.outside)
+        // a check that could not ask keeps the title it was pressed under
+        next.outside = { error("нет сети") }
+        next.recheckOutside(3)
+        ended(next).end.outside!!.let { assertTrue(it.text, it.panel && it.text.startsWith("Проверить не удалось: ")) }
+        next.outside = { OutsideCheck(true, PanelAnswer.Status(200)) }
+        next.recheckOutside(3)
+        assertNull(ended(next).end.outside)
+
+        // what the panel answered with, its name not found, and the server's own silence, which cannot be hidden
+        for ((answer, words) in listOf(PanelAnswer.WrongCertificate to "Панель отвечает с другим сертификатом.", PanelAnswer.Status(502) to "Панель ответила HTTP 502.")) {
+            val other = owner(answer)
+            assertTrue(other.run(3, restart))
+            assertEquals(OutsideNote("Сервер отвечает, подключению это не мешает. $words", panel = true), ended(other).end.outside)
+        }
+        val silent = owner(PanelAnswer.NoAnswer("соединение отклонено"), udp = false)
+        assertTrue(silent.run(3, restart))
+        val before = ended(silent).end.outside!!
+        assertTrue(before.text, !before.panel && before.text.endsWith("не отвечают снаружи: откройте оба порта в файрволе хостера"))
+        silent.hideOutside(3)
+        assertEquals(before, ended(silent).end.outside)
     }
 
     @Test

@@ -393,8 +393,9 @@ internal fun ResultCard(entry: VpsEntry, state: VpsState.Ended) {
             // (no «Подключиться» here: the server's own card under the result has it, by the phone's state — §0 item 26, R1)
         }
     }
-    end.outside?.takeIf { end.ok }?.let { cause ->
-        NoteCard(Icons.warning, colors.warn, stringResource(R.string.server_outside_title), "$cause. ${stringResource(R.string.server_outside_text)}") {
+    end.outside?.takeIf { end.ok }?.let { note ->
+        NoteCard(Icons.warning, colors.warn, note.title, if (note.panel) note.text else "${note.text}. ${stringResource(R.string.server_outside_text)}", note.hint) {
+            if (note.panel) Btn(stringResource(R.string.server_outside_hide), { deploy.hideOutside(entry.index) }, small = true)
             Btn(stringResource(R.string.server_check_again), { deploy.recheckOutside(entry.index) }, small = true, busy = state.rechecking)
         }
     }

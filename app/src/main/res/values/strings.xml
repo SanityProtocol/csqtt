@@ -1478,7 +1478,7 @@
     <string name="server_result_copied">Отчёт скопирован</string>
     <string name="server_result_log">Журнал</string>
     <string name="server_result_to_list">К серверам</string>
-    <string name="server_outside_title">Снаружи не отвечает</string>
+    <string name="server_outside_hide">Скрыть</string>
     <string name="server_outside_text">Сервер работает, но с интернета до него не достучаться</string>
     <string name="server_confirm_will">Будет</string>
     <string name="server_confirm_unchanged">Не изменится</string>

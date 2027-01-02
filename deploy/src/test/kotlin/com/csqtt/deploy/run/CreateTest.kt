@@ -480,6 +480,34 @@ class CreateTest {
             acceptor.join(5_000)
         }
         val closed = ServerSocket(0).use { it.localPort }
-        assertTrue(Outside.panel("127.0.0.1", closed, "/", null, 2_000) is PanelAnswer.NoAnswer)
+        assertEquals(PanelAnswer.NoAnswer("соединение отклонено"), Outside.panel("127.0.0.1", closed, "/", null, 2_000))
+        assertFalse(Outside.tcp("127.0.0.1", closed))
+        // three tries: a panel that lets two connections fall and answers the third is open; one that lets all fall took the connection
+        ServerSocket(0, 4, InetAddress.getLoopbackAddress()).use { server ->
+            val falls = java.util.concurrent.atomic.AtomicInteger(2)
+            val taken = java.util.concurrent.atomic.AtomicInteger()
+            thread(isDaemon = true) {
+                while (true) {
+                    val socket = try { server.accept() } catch (_: Exception) { return@thread }
+                    taken.incrementAndGet()
+                    try {
+                        if (falls.getAndDecrement() > 0) socket.close()
+                        else (context.socketFactory.createSocket(socket, null, true) as javax.net.ssl.SSLSocket).use { tls ->
+                            tls.useClientMode = false
+                            tls.getInputStream().bufferedReader().readLine()
+                            tls.getOutputStream().write("HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n".toByteArray())
+                        }
+                    } catch (_: Exception) {
+                    }
+                }
+            }
+            assertEquals(PanelAnswer.Status(200), Outside.panel("127.0.0.1", server.localPort, "/", sha256Hex(cert.encoded), 5_000))
+            assertEquals(3, taken.get())
+            falls.set(3)
+            val cut = Outside.panel("127.0.0.1", server.localPort, "/", null, 5_000)
+            assertTrue(cut.toString(), cut is PanelAnswer.NoAnswer && cut.connected)
+            assertEquals(6, taken.get())
+            assertTrue(Outside.tcp("127.0.0.1", server.localPort))
+        }
     }
 }

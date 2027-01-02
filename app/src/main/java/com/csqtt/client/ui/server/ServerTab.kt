@@ -709,7 +709,7 @@ private fun CheckCard(index: Int, progress: CheckProgress, sinceMs: Long?, tookM
 /** A card that tells of one thing and offers what to do about it: a title, its text, its buttons at the right. */
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-internal fun NoteCard(icon: ImageVector, tint: Color, title: String, text: String, actions: (@Composable () -> Unit)? = null) {
+internal fun NoteCard(icon: ImageVector, tint: Color, title: String, text: String, hint: String = "", actions: (@Composable () -> Unit)? = null) {
     val colors = Csq.colors
     Column(
         Modifier.fillMaxWidth().clip(Shape.card).background(colors.surface).border(1.dp, tint, Shape.card).padding(horizontal = 16.dp, vertical = 14.dp),
@@ -720,6 +720,7 @@ internal fun NoteCard(icon: ImageVector, tint: Color, title: String, text: Strin
             Column(Modifier.weight(1f)) {
                 Text(title, style = Type.bodyStrong, color = colors.text)
                 if (text.isNotEmpty()) Text(text, style = Type.sub, color = colors.text)
+                if (hint.isNotEmpty()) Text(hint, style = Type.sub, color = colors.muted, modifier = Modifier.padding(top = 6.dp))
             }
         }
         if (actions != null) {
@@ -806,7 +807,7 @@ private fun Found(entry: VpsEntry, box: ServerBox, profiles: List<ServerProfile>
         val (title, text) = ServerTexts.issue(issue)
         NoteCard(
             Icons.warning, Csq.colors.warn, title, text,
-            if (issue.repairable) ({ Btn(stringResource(R.string.server_issue_fix), { nav.open(Routes.runConfirm(entry.index, Routes.CONFIRM_FIX, issue.code)) }, small = true) }) else null,
+            actions = if (issue.repairable) ({ Btn(stringResource(R.string.server_issue_fix), { nav.open(Routes.runConfirm(entry.index, Routes.CONFIRM_FIX, issue.code)) }, small = true) }) else null,
         )
     }
     // swgPanel here (card p3-create-swg, F-ServerNode): one card that holds its node's servers, which are no cards of their own

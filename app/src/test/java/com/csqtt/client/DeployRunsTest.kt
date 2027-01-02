@@ -455,7 +455,7 @@ class DeployRunsTest {
     fun `what is kept of a run reads back as it was written, and nothing is read from a damaged file`() {
         val request = RunRequest(Work.Remove, "sanity-csqtt-0a1b2c.service", seed = -42, profile = 6, dropProfiles = listOf(6, 9))
         val end = RunEnd(
-            request, "sanity-csqtt-0a1b2c.service", "ok", tookMs = 61_000, profile = 6, profileName = "Хельсинки", outside = "UDP 41111 не отвечает",
+            request, "sanity-csqtt-0a1b2c.service", "ok", tookMs = 61_000, profile = 6, profileName = "Хельсинки", outside = OutsideNote("UDP 41111 не отвечает"),
             notes = listOf("Профиль «Хельсинки» удалён из приложения"), instance = "0a1b2c", version = "2.6.0", runId = "20261202-0a0a",
             steps = listOf(RunStep("Удаление", RowState.Done), RunStep("Список установок", RowState.Failed, "нет связи")), log = listOf("a|b", "строка \"два\""), resumable = true,
             detail = "AUTH: sign in as root: denied", action = "remove",
@@ -463,6 +463,11 @@ class DeployRunsTest {
         val record = RunRecord(request, end.name, 1_795_501_700_000, "20261202-0a0a", RunRecord.CERTIFICATE, "0a1b2c", certificate = true, fresh = true,
             version = "2.6.0", action = "remove", end = end, report = "CSQTT_END|0\n", checkedAt = Reports.NOW, closed = true)
         assertEquals(record, RunRecord.decode(record.encode()))
+        val panel = record.copy(end = end.copy(outside = OutsideNote("Не открылась только панель.", panel = true, hint = "Откройте порт.")))
+        assertEquals(panel, RunRecord.decode(panel.encode()))
+        // an end 2.6.1 stored has the note's words alone, and is said as it was
+        val before = org.json.JSONObject(panel.encode()).apply { getJSONObject("end").apply { put("outside", "панель не отвечает снаружи"); remove("outside_panel"); remove("outside_hint") } }.toString()
+        assertEquals("Снаружи не отвечает" to OutsideNote("панель не отвечает снаружи"), RunRecord.decode(before)!!.end!!.outside!!.let { it.title to it })
         // an end an older build stored: no detail, no action
         val older = org.json.JSONObject(record.encode()).apply { getJSONObject("end").apply { remove("detail"); remove("action") } }.toString()
         assertEquals("" to "", RunRecord.decode(older)!!.end!!.let { it.detail to it.action })
@@ -690,7 +695,7 @@ class DeployRunsTest {
         assertTrue(ok.saidOnce(heed = false, listed = true))
         assertTrue("the user's own «Отменить»", ok.copy(kind = "failed-cleaned", cause = "cancelled").saidOnce(heed = false, listed = true))
         assertFalse("a note to read («Сертификат … не запрошен»)", ok.saidOnce(heed = true, listed = true))
-        assertFalse("«Снаружи не отвечает»", ok.copy(outside = "UDP 41111 не отвечает снаружи").saidOnce(heed = false, listed = true))
+        assertFalse("«Снаружи не отвечает»", ok.copy(outside = OutsideNote("UDP 41111 не отвечает снаружи")).saidOnce(heed = false, listed = true))
         assertFalse("no list read again", ok.saidOnce(heed = false, listed = false))
         for (kind in listOf("failed-rolled-back", "failed-cleaned", "failed-not-rolled-back", RunEnd.NOT_STARTED, RunEnd.INTERRUPTED, RunEnd.LOST)) {
             assertFalse(kind, ok.copy(kind = kind, cause = "x").saidOnce(heed = false, listed = true))
@@ -713,9 +718,10 @@ class DeployRunsTest {
         assertEquals("Установка прервана" to "Albania · шаг «Загрузка сервера на VPS»", RunTexts.question(cut, "Albania"))
         assertEquals(Tone.Warn, RunTexts.questionTone(cut))
         assertEquals("Связь с сервером потеряна" to "Albania", RunTexts.question(RunEnd(RunRequest(Work.Restart, ours), ours, RunEnd.LOST), "Albania"))
-        val outside = RunEnd(RunRequest(Work.Restart, ours), ours, "ok", outside = "UDP 41111 не отвечает снаружи")
+        val outside = RunEnd(RunRequest(Work.Restart, ours), ours, "ok", outside = OutsideNote("UDP 41111 не отвечает снаружи"))
         assertEquals("Перезапущен" to "Albania · снаружи не отвечает", RunTexts.question(outside, "Albania"))
         assertEquals(Tone.Warn, RunTexts.questionTone(outside))
+        assertEquals("Albania · панель не открылась", RunTexts.question(outside.copy(outside = OutsideNote("x", panel = true)), "Albania").second)
         for ((title, text) in listOf(update, refused, cut, outside).map { RunTexts.question(it, "Albania") }) {
             assertFalse(text, "$title $text".contains("Чтение настроек") || "$title $text".contains(".service"))
         }

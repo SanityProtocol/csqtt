@@ -13,6 +13,7 @@ import com.csqtt.deploy.run.BackupSeal
 import com.csqtt.deploy.run.BoxRepair
 import com.csqtt.deploy.run.CertAnswer
 import com.csqtt.deploy.run.CertFiles
+import com.csqtt.deploy.run.Connection
 import com.csqtt.deploy.run.Core
 import com.csqtt.deploy.run.CoreRelease
 import com.csqtt.deploy.run.CreateRun
@@ -24,7 +25,9 @@ import com.csqtt.deploy.run.LeRun
 import com.csqtt.deploy.run.Maintenance
 import com.csqtt.deploy.run.NameFacts
 import com.csqtt.deploy.run.MoveRun
+import com.csqtt.deploy.run.OutsideCheck
 import com.csqtt.deploy.run.OwnCert
+import com.csqtt.deploy.run.PanelAnswer
 import com.csqtt.deploy.run.Rootfs
 import com.csqtt.deploy.run.RootfsChoice
 import com.csqtt.deploy.run.RunInfo
@@ -588,13 +591,49 @@ internal data class RunProgress(
 }
 
 /**
+ * What the check from outside found wrong, as its card, «Логи» and the report say it. [panel]: the panel alone did not open,
+ * and the note can be hidden; else the server itself was silent — as is every note an older build kept, which has its [text]
+ * alone. [hint]: what to do about it, in the card's smaller words.
+ */
+internal data class OutsideNote(val text: String, val panel: Boolean = false, val hint: String = "") {
+    val title: String get() = if (panel) "Панель не открылась" else "Снаружи не отвечает"
+
+    companion object {
+        private const val ANSWERS = "Сервер отвечает, подключению это не мешает."
+
+        fun of(check: OutsideCheck, asked: Connection): OutsideNote? {
+            val cause = check.cause(asked) ?: return null
+            val panel = check.panel
+            return when {
+                !check.panelOnly -> OutsideNote(cause)
+                panel is PanelAnswer.NoAnswer && check.unresolved == null -> OutsideNote(
+                    "$ANSWERS С этого телефона не открылась только панель (${asked.panelHost}, TCP ${asked.webPort}).", panel = true,
+                    // (a port that took the connection is open)
+                    hint = (if (panel.connected) "" else "Если панель нужна, откройте этот порт в файрволе хостера. ") +
+                        "Через включённый VPN она может открываться и так.",
+                )
+                else -> OutsideNote("$ANSWERS ${cause.replaceFirstChar { it.uppercase() }}.", panel = true)
+            }
+        }
+
+        /** A new swgPanel's own panel: only its port was asked, so nothing is said of a server. */
+        fun swgPanel(address: String, port: Int) =
+            OutsideNote("С этого телефона не открылась панель ($address, TCP $port).", panel = true, hint = "Откройте этот порт в файрволе хостера.")
+
+        /** «Проверить снова» that could not ask: [why], under the title of the note it was pressed in. */
+        fun notAsked(why: String, before: OutsideNote?) =
+            if (before?.panel == true) OutsideNote("Проверить не удалось: $why", panel = true) else OutsideNote("проверить не удалось: $why")
+    }
+}
+
+/**
  * What a run ended in. [kind] is the engine's result kind — ok, failed-cleaned, failed-rolled-back,
  * failed-not-rolled-back — or one of the app's own: [NOT_STARTED] (nothing was started: a refusal, a sign-in that
  * failed), [INTERRUPTED] (the run's unit ended with no result: a reboot, a kill), [LOST] (the link was lost and the
  * run may still go on). [step] and [cause] are the engine's own words — for one of the app's own kinds, the app's own
  * sentence; a card shows [RunTexts.shownCause], never [cause] itself (§0 item 26c). [detail]: the engine's words behind the
  * app's sentences of this end (its cause, a note's), for «Скопировать отчёт» and «Логи» alone; "" when there are none.
- * [outside]: why the server does not answer from outside, null when it does or was not asked. [instance]: the instance
+ * [outside]: what did not answer from outside, null when all did, nothing was asked or the note was hidden. [instance]: the instance
  * that was read back (for «Проверить снова»). [action]: run.sh's action of the plan the run carried (RunRecord.action —
  * `create` for a create and a move, `update`, `restore`…); "" for an end with no plan, and in one an older build stored.
  */
@@ -608,7 +647,7 @@ internal data class RunEnd(
     val profile: Int? = null,
     val profileName: String = "",
     val profileMade: Boolean = false,
-    val outside: String? = null,
+    val outside: OutsideNote? = null,
     val notes: List<String> = emptyList(),
     val instance: String = "",
     val version: String = "",
@@ -758,11 +797,12 @@ internal data class RunRecord(
             .put("notes", JSONArray(notes)).put("log", JSONArray(log)).put("resumable", resumable).put("connects", connects).put("detail", detail)
             .put("action", action)
             .put("steps", JSONArray(steps.map { JSONObject().put("title", it.title).put("state", it.state.name).put("fact", it.fact ?: JSONObject.NULL) }))
-            .apply { outside?.let { put("outside", it) } }
+            .apply { outside?.let { put("outside", it.text).put("outside_panel", it.panel).put("outside_hint", it.hint) } }
 
         private fun end(o: JSONObject, request: RunRequest, name: String) = RunEnd(
             request, name, o.getString("kind"), o.optString("step"), o.optString("cause"), o.optLong("took"), o.optInt("profile", -1).takeIf { it >= 0 },
-            o.optString("profile_name"), o.optBoolean("profile_made"), if (o.has("outside")) o.getString("outside") else null,
+            o.optString("profile_name"), o.optBoolean("profile_made"),
+            if (o.has("outside")) OutsideNote(o.getString("outside"), o.optBoolean("outside_panel"), o.optString("outside_hint")) else null,
             o.optJSONArray("notes").strings(), o.optString("instance"), o.optString("version"), o.optString("run"),
             o.optJSONArray("steps").let { steps ->
                 if (steps == null) emptyList() else (0 until steps.length()).map { at ->
@@ -1088,7 +1128,7 @@ internal object RunTexts {
             !end.ok && end.step.isNotEmpty() -> phase(end.step) ?: end.step
             else -> null
         }
-        val what = if (end.outside != null) "снаружи не отвечает" else step?.let { "шаг «$it»" }
+        val what = end.outside?.title?.replaceFirstChar { it.lowercase() } ?: step?.let { "шаг «$it»" }
         return (if (failed) "Не удалось ${verb(end.request.work)}" else title(end)) to listOfNotNull(vps.ifEmpty { null }, what).joinToString(" · ")
     }
 
@@ -1233,7 +1273,7 @@ internal object RunTexts {
         appendLine("Итог: ${end.kind}" + (if (end.step.isNotEmpty()) " · шаг ${end.step}" else "") + (if (end.runId.isNotEmpty()) " · ${end.runId}" else ""))
         if (end.cause.isNotEmpty()) appendLine("Причина: ${end.cause}")
         if (end.detail.isNotEmpty()) appendLine("Подробно: ${end.detail}")
-        end.outside?.let { appendLine("Снаружи: $it") }
+        end.outside?.let { appendLine("${it.title}: ${it.text}") }
         end.notes.forEach { appendLine(it) }
         if (end.steps.isNotEmpty()) appendLine()
         end.steps.forEach { appendLine("${mark(it.state)} ${it.title}" + (it.fact?.let { fact -> " — $fact" } ?: "")) }
@@ -1261,7 +1301,7 @@ internal val RunEnd.repeats: Boolean get() = request.work == Work.SwgInstall || 
 /**
  * A good end, said once and gone (§0 item 26, change 2; R2): it ended well — or by the user's own «Отменить» — with no
  * note the user must read ([heed]: «Сертификат Let's Encrypt не запрошен», «профиль не записан»; «Сертификат … получен»
- * is none), no «Снаружи не отвечает», and the list read again ([listed]). Anything else stands on «Сервер» as its card.
+ * is none), nothing that did not answer from outside, and the list read again ([listed]). Anything else stands on «Сервер» as its card.
  */
 internal fun RunEnd.saidOnce(heed: Boolean, listed: Boolean): Boolean = (ok || cancelled) && !heed && outside == null && listed
 

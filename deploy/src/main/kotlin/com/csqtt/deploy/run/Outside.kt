@@ -20,7 +20,7 @@ import java.security.SecureRandom
 import java.security.cert.CertificateException
 import java.security.cert.X509Certificate
 import javax.net.ssl.SSLContext
-import javax.net.ssl.SSLHandshakeException
+import javax.net.ssl.SSLException
 import javax.net.ssl.SSLSocket
 import javax.net.ssl.X509TrustManager
 
@@ -33,7 +33,8 @@ sealed interface PanelAnswer {
     /** Something answered with another certificate: not this server's panel, or something in the way. */
     data object WrongCertificate : PanelAnswer
 
-    data class NoAnswer(val reason: String) : PanelAnswer
+    /** No HTTP answer, and why. [connected]: a connection was made all the same, so no firewall keeps the port closed. */
+    data class NoAnswer(val reason: String, val connected: Boolean = false) : PanelAnswer
 }
 
 /**
@@ -42,6 +43,9 @@ sealed interface PanelAnswer {
  */
 data class OutsideCheck(val udp: Boolean, val panel: PanelAnswer?, val unresolved: String? = null) {
     val ok: Boolean get() = udp && (panel == null || (panel is PanelAnswer.Status && panel.ok))
+
+    /** The server answers, so phones connect to it, and its panel alone did not open. */
+    val panelOnly: Boolean get() = udp && !ok
 
     /** Why the instance is not reachable from outside, in the user's words; null when it is. */
     fun cause(connection: Connection): String? = when {
@@ -52,6 +56,9 @@ data class OutsideCheck(val udp: Boolean, val panel: PanelAnswer?, val unresolve
                 "откройте оба порта в файрволе хостера"
         !udp -> "${connection.host}, UDP ${connection.udpPort} не отвечает снаружи: откройте порт в файрволе хостера"
         panel is PanelAnswer.WrongCertificate -> "панель отвечает с другим сертификатом"
+        // (a port that took the connection is open: what came after it is the cause)
+        panel is PanelAnswer.NoAnswer && panel.connected ->
+            "панель (${connection.panelHost}, TCP ${connection.webPort}) не отвечает снаружи: ${panel.reason}"
         panel is PanelAnswer.NoAnswer ->
             "панель (${connection.panelHost}, TCP ${connection.webPort}) не отвечает снаружи: откройте порт в файрволе хостера"
         panel is PanelAnswer.Status && !panel.ok -> "панель ответила HTTP ${panel.code}"
@@ -165,13 +172,47 @@ object Outside {
         return Bytes().u8(22).u8(0xfe).u8(0xfd).u16(0).u16(0).u16(0).u16(0).u16(handshake.size).raw(handshake).array()
     }
 
+    /** A panel is asked [TRIES] times, [PAUSE_MS] apart, each waiting [CONNECT_MS] for the connection: 8 s for a closed port. */
+    private const val TRIES = 3
+    private const val CONNECT_MS = 2_000
+    private const val PAUSE_MS = 1_000L
+
+    /** No try starts later than this: one that connected and then waited its [panel] `timeoutMs` out was the last. */
+    private const val LAST_TRY_MS = 7_000L
+
+    /** [ask] until its answer is one that [ends] it, or the tries or their time are over; the last answer. */
+    private fun <T> tried(ends: (T) -> Boolean, ask: () -> T): T {
+        val until = System.nanoTime() + LAST_TRY_MS * 1_000_000L
+        repeat(TRIES - 1) {
+            val answer = ask()
+            if (ends(answer) || System.nanoTime() + PAUSE_MS * 1_000_000L > until) return answer
+            Thread.sleep(PAUSE_MS)
+        }
+        return ask()
+    }
+
+    /** Whether [port] takes a connection from here (a new swgPanel's panel), asked as [panel] is. */
+    fun tcp(host: String, port: Int): Boolean = tried({ it }) {
+        try {
+            java.net.Socket().use { it.connect(InetSocketAddress(addressOf(host), port), CONNECT_MS) }
+            true
+        } catch (_: Exception) {
+            false
+        }
+    }
+
     /**
      * GET of the panel's path over TLS, the certificate checked against [pinSha256] (the read-back's): the HTTP status, or
      * why there was none. No credential is sent; with no pin (the box's certificate was not readable) any certificate does,
-     * since all this asks is whether the panel answers from outside.
+     * since all this asks is whether the panel answers from outside. Only silence is asked again.
      */
     fun panel(host: String, port: Int, path: String, pinSha256: String?, timeoutMs: Int = 8_000,
-        all: (String) -> Array<InetAddress> = InetAddress::getAllByName): PanelAnswer {
+        all: (String) -> Array<InetAddress> = InetAddress::getAllByName): PanelAnswer =
+        tried({ it !is PanelAnswer.NoAnswer }) { askPanel(host, port, path, pinSha256, timeoutMs, all) }
+
+    private fun askPanel(host: String, port: Int, path: String, pinSha256: String?, timeoutMs: Int,
+        all: (String) -> Array<InetAddress>): PanelAnswer {
+        var connected = false
         var pinMismatch = false
         val trust = object : X509TrustManager {
             override fun checkClientTrusted(chain: Array<out X509Certificate>?, authType: String?) =
@@ -190,7 +231,8 @@ object Outside {
         return try {
             val context = SSLContext.getInstance("TLS").apply { init(null, arrayOf(trust), SecureRandom()) }
             (context.socketFactory.createSocket() as SSLSocket).use { socket ->
-                socket.connect(InetSocketAddress(addressOf(host, all), port), timeoutMs)
+                socket.connect(InetSocketAddress(addressOf(host, all), port), minOf(CONNECT_MS, timeoutMs))
+                connected = true
                 socket.soTimeout = timeoutMs
                 socket.startHandshake()
                 val hostHeader = if (':' in host) "[$host]:$port" else "$host:$port"
@@ -198,16 +240,24 @@ object Outside {
                     .toByteArray(Charsets.US_ASCII))
                 socket.outputStream.flush()
                 val line = socket.inputStream.bufferedReader(Charsets.ISO_8859_1).readLine()
-                    ?: return PanelAnswer.NoAnswer("the connection closed with no answer")
+                    ?: return PanelAnswer.NoAnswer("соединение закрыто без ответа", connected = true)
                 val code = Regex("^HTTP/\\d(?:\\.\\d)? (\\d{3})").find(line)?.groupValues?.get(1)?.toInt()
-                    ?: return PanelAnswer.NoAnswer("not an HTTP answer")
+                    ?: return PanelAnswer.NoAnswer("ответ не HTTP", connected = true)
                 PanelAnswer.Status(code)
             }
-        } catch (error: SSLHandshakeException) {
-            if (pinMismatch) PanelAnswer.WrongCertificate else PanelAnswer.NoAnswer(error.message ?: "TLS failed")
         } catch (error: IOException) {
-            if (pinMismatch) PanelAnswer.WrongCertificate else PanelAnswer.NoAnswer(error.message ?: error.javaClass.simpleName)
+            if (pinMismatch) PanelAnswer.WrongCertificate else PanelAnswer.NoAnswer(why(error, connected), connected)
         }
+    }
+
+    /** Why there was no answer, for «Логи». Before the connection never the system's own words: they name the phone's address. */
+    private fun why(error: IOException, connected: Boolean): String = when {
+        !connected && error is SocketTimeoutException -> "соединения нет, порт молчит"
+        !connected && error.message.orEmpty().contains("refused", ignoreCase = true) -> "соединение отклонено"
+        !connected -> "соединения нет (${error.javaClass.simpleName})"
+        error is SocketTimeoutException -> "соединение есть, ответа нет"
+        error is SSLException -> "TLS не установлен (${error.message ?: error.javaClass.simpleName})"
+        else -> "соединение оборвалось (${error.message ?: error.javaClass.simpleName})"
     }
 
     private class Bytes {

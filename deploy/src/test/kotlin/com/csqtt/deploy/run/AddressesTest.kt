@@ -339,6 +339,8 @@ class AddressesTest {
                 assertEquals("127.0.0.2, UDP ${udp.localPort} не отвечает снаружи: откройте порт в файрволе хостера", silent.copy(panel = null).cause(swapped))
                 assertEquals("панель (127.0.0.1, TCP ${panel.localPort}) не отвечает снаружи: откройте порт в файрволе хостера",
                     silent.copy(udp = true).cause(swapped))
+                assertEquals("панель (127.0.0.1, TCP ${panel.localPort}) не отвечает снаружи: ответ не HTTP",
+                    OutsideCheck(true, PanelAnswer.NoAnswer("ответ не HTTP", connected = true)).cause(swapped))
                 // a panel behind the user's own proxy is not asked at all, whatever its address
                 assertEquals(OutsideCheck(true, null), Outside.check(connection("127.0.0.1", udp.localPort, "127.0.0.1", panel.localPort, "127.0.0.1")))
             }

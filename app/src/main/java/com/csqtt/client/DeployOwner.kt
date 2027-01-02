@@ -25,6 +25,7 @@ import com.csqtt.deploy.run.NameFacts
 import com.csqtt.deploy.run.OwnCert
 import com.csqtt.deploy.run.Outside
 import com.csqtt.deploy.run.OutsideCheck
+import com.csqtt.deploy.run.PanelAnswer
 import com.csqtt.deploy.run.ReadBack
 import com.csqtt.deploy.run.ReadBackFailed
 import com.csqtt.deploy.run.RenameRefused
@@ -550,8 +551,15 @@ internal class DeployOwner(
     internal var outsideUdp: (host: String, port: Int, password: String) -> Boolean = { h, p, pw -> Outside.udp(h, p, password = pw) }
 
     /** A new master's panel from outside (card p3-create-swg, F-NodeInstalling's last step): its port takes a connection from here. */
-    internal var outsideTcp: (host: String, port: Int) -> Boolean = { h, p ->
-        runCatching { java.net.Socket().use { it.connect(java.net.InetSocketAddress(h, p), 5_000); true } }.getOrDefault(false)
+    internal var outsideTcp: (host: String, port: Int) -> Boolean = { h, p -> Outside.tcp(h, p) }
+
+    /** What [outside] finds wrong of [connection]; why its panel gave no answer goes into «Логи» alone. */
+    private fun askedOutside(connection: Connection): OutsideNote? {
+        val check = outside(connection)
+        (check.panel as? PanelAnswer.NoAnswer)?.takeIf { check.unresolved == null }?.let {
+            log.error("Проверка снаружи: панель (${connection.panelHost}, TCP ${connection.webPort}): ${it.reason}")
+        }
+        return OutsideNote.of(check, connection)
     }
 
     /** How long a lost link is waited on before each try to make it again; a test waits no time. */
@@ -1706,9 +1714,9 @@ internal class DeployOwner(
             }
             if (connection != null) {
                 update(run) { it.step(RunTexts.OUTSIDE) }
-                val cause = runCatching { outside(connection).cause(connection) }.getOrElse {
+                val note = runCatching { askedOutside(connection) }.getOrElse {
                     log.error("Проверка снаружи: ${it.message ?: it.javaClass.simpleName}")
-                    "проверить не удалось — подробности ${RunCauses.IN_LOGS}"
+                    OutsideNote("проверить не удалось — подробности ${RunCauses.IN_LOGS}")
                 }
                 val written = writes.record(
                     index, request.profile,
@@ -1727,7 +1735,7 @@ internal class DeployOwner(
                 )
                 if (written == null) run.note("Профиль не записан: свободных мест для профилей нет") else update(run) { it.copy(written = written) }
                 end = end.copy(
-                    outside = cause, profile = written?.profile, profileName = written?.name.orEmpty(), profileMade = written?.made == true,
+                    outside = note, profile = written?.profile, profileName = written?.name.orEmpty(), profileMade = written?.made == true,
                     instance = record.readBack,
                 )
             }
@@ -1781,7 +1789,7 @@ internal class DeployOwner(
         if (end.ok) log.ok(line) else log.error(line)
         // (the engine's words behind the end's own: an ok end has no report to carry them)
         if (end.detail.isNotEmpty()) log.error("Подробно: ${end.detail}")
-        end.outside?.let { log.error("Снаружи не отвечает: $it") }
+        end.outside?.let { log.error("${it.title}: ${it.text}") }
     }
 
     /** The run's unit ended with no result — a reboot, a kill: kept as that, with what can be done about it. */
@@ -1991,26 +1999,37 @@ internal class DeployOwner(
         }
         scope.launch {
             var access: VpsAccess? = null
-            val cause = try {
+            val note = try {
                 access = access(index) ?: error("доступ к этому VPS не найден")
                 when (state.end.request.work) {
                     // a new master: its panel's port from the phone; a server made through the panel: this phone's device
                     // on it, asked again (it answers the same), checked as at the end (the review's O8)
-                    Work.SwgInstall -> state.end.request.swg?.master?.let { m -> if (outsideTcp(m.address, m.port)) null else "${m.address}, TCP ${m.port}" }
+                    Work.SwgInstall -> state.end.request.swg?.master?.let { m -> if (outsideTcp(m.address, m.port)) null else OutsideNote.swgPanel(m.address, m.port) }
                     Work.SwgCreate, Work.SwgConnect -> swgOutsideAgain(index, access, state.end)
-                    else -> opener.open(access, pins) { _, _ -> }.use { box -> box.readBack(state.end.instance, access.host.trim()).let { outside(it).cause(it) } }
+                    else -> opener.open(access, pins) { _, _ -> }.use { box -> askedOutside(box.readBack(state.end.instance, access.host.trim())) }
                 }
             } catch (error: Exception) {
-                "проверить не удалось: ${RunCauses.low(logged(words(error, access, RunCauses.IN_LOGS), "Проверка снаружи"))}"
+                OutsideNote.notAsked(RunCauses.low(logged(words(error, access, RunCauses.IN_LOGS), "Проверка снаружи")), state.end.outside)
             }
             synchronized(lock) {
                 val current = shown.value[index] as? VpsState.Ended ?: return@synchronized
                 if (current.end != state.end) return@synchronized
-                val end = current.end.copy(outside = cause)
-                kept(index)?.takeIf { it.end != null }?.let { keep(index, it.copy(end = end)) }
-                set(index, current.copy(end = end, rechecking = false))
+                outsideNow(index, current, note)
             }
         }
+    }
+
+    /** «Скрыть»: this result's note about the panel goes, for the next process too; the next run or check that finds it says it anew. */
+    fun hideOutside(index: Int) = synchronized(lock) {
+        val state = shown.value[index] as? VpsState.Ended ?: return
+        if (state.end.outside?.panel == true) outsideNow(index, state, null)
+    }
+
+    /** The result with [note] in place of the one it had, shown and kept; under [lock]. */
+    private fun outsideNow(index: Int, state: VpsState.Ended, note: OutsideNote?) {
+        val end = state.end.copy(outside = note)
+        kept(index)?.takeIf { it.end != null }?.let { keep(index, it.copy(end = end)) }
+        set(index, state.copy(end = end, rechecking = false))
     }
 
     // ── «Вход без пароля» (P3 B4b-2; APP-PLAN §6.3, P2 B2; the operator, 2026-12-03) ─────────────────────────────────
@@ -2806,12 +2825,12 @@ internal class DeployOwner(
                 if (deviceOnly || state == "running" || state == "failed") break
                 delay(SWG_LOOK_MS)
             } while (now() < until)
-            var outside: String? = null
+            var outside: OutsideNote? = null
             when (state) {
                 "running" -> {
                     update(run) { it.step(RunTexts.OUTSIDE) }
                     val answered = runCatching { outsideUdp(device.host, device.port, device.password) }.getOrDefault(false)
-                    if (!answered) outside = "${device.host}, UDP ${device.port}"
+                    if (!answered) outside = OutsideNote("${device.host}, UDP ${device.port}")
                 }
                 // the node's own words: an end of its own, never «Установлено» (the review's O18)
                 "failed" -> return finish(run, box, access, record, ended("failed-not-rolled-back", RunTexts.SWG_WAIT,
@@ -2880,7 +2899,7 @@ internal class DeployOwner(
     }
 
     /** «Проверить снова» of a server made through a panel: this phone's device on it asked again, and checked from outside. */
-    private suspend fun swgOutsideAgain(index: Int, access: VpsAccess, end: RunEnd): String? {
+    private suspend fun swgOutsideAgain(index: Int, access: VpsAccess, end: RunEnd): OutsideNote? {
         val opened = mutableListOf<Box>()
         try {
             val box = opener.open(access, pins) { _, _ -> }.also { opened += it }
@@ -2894,22 +2913,22 @@ internal class DeployOwner(
             val ask = found.ask!!
             val dev = SwgApi.device(found.way!!, panel.token, ask.node, ask.iface, SwgPanels.label(), emptyList())
             val device = (dev as? SwgAnswer.Ok)?.let { SwgDevice.of(it.data) } ?: error(SwgWords.answer(dev, panel.url))
-            return if (outsideUdp(device.host, device.port, device.password)) null else "${device.host}, UDP ${device.port}"
+            return if (outsideUdp(device.host, device.port, device.password)) null else OutsideNote("${device.host}, UDP ${device.port}")
         } finally {
             opened.forEach { runCatching { it.close() } }
         }
     }
 
     /** A swg run's end, beside finish's own (card p3-create-swg): a master's login moved or dropped; a removal's leftovers. */
-    private suspend fun swgSettle(run: Live, index: Int, record: RunRecord, end: RunEnd, box: Box): String? {
-        var outside: String? = null
+    private suspend fun swgSettle(run: Live, index: Int, record: RunRecord, end: RunEnd, box: Box): OutsideNote? {
+        var outside: OutsideNote? = null
         when (record.request.work) {
             Work.SwgInstall -> {
                 // «Проверка снаружи» of a new master: its panel takes a connection from the phone (a hoster's firewall in front)
                 record.request.swg?.master?.takeIf { end.ok }?.let { m ->
                     update(run) { it.step(RunTexts.OUTSIDE) }
                     // (said in the card, as a standalone server's silent port is)
-                    if (!outsideTcp(m.address, m.port)) outside = "${m.address}, TCP ${m.port}"
+                    if (!outsideTcp(m.address, m.port)) outside = OutsideNote.swgPanel(m.address, m.port)
                 }
                 // a master's login: kept as the panel's on ok (also «installed, not working»: the panel holds it already); any
                 // other end keeps it pending, so «Повторить» finishes the install with the same password
