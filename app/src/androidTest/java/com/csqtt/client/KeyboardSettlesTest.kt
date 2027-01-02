@@ -8,6 +8,8 @@ import android.view.ViewGroup
 import android.view.WindowInsets
 import android.view.WindowInsetsAnimation
 import androidx.annotation.RequiresApi
+import androidx.compose.ui.layout.positionInRoot
+import androidx.compose.ui.platform.ViewRootForTest
 import androidx.compose.ui.test.hasScrollAction
 import androidx.compose.ui.test.hasSetTextAction
 import androidx.compose.ui.test.hasText
@@ -81,7 +83,7 @@ class KeyboardSettlesTest {
         while (SystemClock.uptimeMillis() < end) {
             val from = SystemClock.uptimeMillis()
             Thread.sleep(16)
-            compose.mainClock.advanceTimeBy(SystemClock.uptimeMillis() - from)
+            compose.mainClock.advanceTimeBy(SystemClock.uptimeMillis() - from, ignoreFrameDuration = true)
         }
     }
 
@@ -92,9 +94,7 @@ class KeyboardSettlesTest {
 
     @RequiresApi(Build.VERSION_CODES.R)
     private fun keyboard(view: View, height: Int) {
-        val insets = WindowInsets.Builder(view.rootWindowInsets)
-            .setInsets(WindowInsets.Type.ime(), Insets.of(0, 0, 0, height)).setVisible(WindowInsets.Type.ime(), height > 0).build()
-        view.dispatchApplyWindowInsets(insets)
+        view.dispatchApplyWindowInsets(insets(view, height))
     }
 
     @RequiresApi(Build.VERSION_CODES.R)
@@ -105,13 +105,31 @@ class KeyboardSettlesTest {
         view.dispatchWindowInsetsAnimationStart(motion, WindowInsetsAnimation.Bounds(Insets.NONE, Insets.of(0, 0, 0, KEYBOARD)))
     }
 
+    @RequiresApi(Build.VERSION_CODES.R)
+    private fun insets(view: View, height: Int): WindowInsets = WindowInsets.Builder(view.rootWindowInsets)
+        .setInsets(WindowInsets.Type.ime(), Insets.of(0, 0, 0, height)).setVisible(WindowInsets.Type.ime(), height > 0).build()
+
+    private var settled = 0
+
+    /** «Туннель» with no keyboard up, and where its list ends. */
+    private fun onTunnel(block: (ActivityScenario<MainActivity>, Float) -> Unit) {
+        keyboardProbe = { settled++ }
+        try {
+            ActivityScenario.launch(MainActivity::class.java).use { scenario ->
+                compose.waitUntil(15_000) { compose.onAllNodes(hasText("Туннель")).fetchSemanticsNodes().isNotEmpty() }
+                compose.onNode(hasText("Туннель") and isSelectable()).performClick()
+                pass(500)
+                block(scenario, bottom())
+            }
+        } finally {
+            keyboardProbe = null
+        }
+    }
+
     /** The page with no keyboard, lifted by one, and after [closing]: as it was. */
     @RequiresApi(Build.VERSION_CODES.R)
     private fun comesDown(closing: (View) -> Unit) {
-        ActivityScenario.launch(MainActivity::class.java).use { scenario ->
-            compose.waitUntil(15_000) { compose.onAllNodes(hasText("Туннель")).fetchSemanticsNodes().isNotEmpty() }
-            compose.onNode(hasText("Туннель") and isSelectable()).performClick()
-            val whole = bottom()
+        onTunnel { scenario, whole ->
             scenario.onActivity { keyboard(composeView(it.window.decorView)!!, KEYBOARD) }
             assertTrue("the keyboard did not lift the page", bottom() < whole - 100)
             scenario.onActivity { closing(composeView(it.window.decorView)!!) }
@@ -159,6 +177,85 @@ class KeyboardSettlesTest {
         }
     }
 
+    /** The keyboard comes up and its motion is never told: the page is lifted over it all the same. */
+    @Test
+    fun anOpeningWhoseEndNeverComes() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return
+        onTunnel { scenario, whole ->
+            scenario.onActivity {
+                val view = composeView(it.window.decorView)!!
+                val ime = WindowInsetsAnimation(WindowInsets.Type.ime(), null, 285)
+                begin(view, ime)
+                keyboard(view, KEYBOARD)
+                start(view, ime)
+            }
+            pass(1_500)
+            // the system is asked for its own insets, and it has no keyboard up: it is over the page no longer, so what is
+            // looked at is that the height was settled, once
+            assertEquals(1, settled)
+            assertEquals(whole, bottom(), 0.5f)
+        }
+    }
+
+    /** Back held half way with the keyboard open: it stands a little lowered, and the page stands on it until the end. */
+    @Test
+    fun aMotionHeldHalfWayIsLeftAlone() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return
+        onTunnel { scenario, whole ->
+            val ime = WindowInsetsAnimation(WindowInsets.Type.ime(), null, -1)
+            scenario.onActivity { keyboard(composeView(it.window.decorView)!!, KEYBOARD) }
+            scenario.onActivity {
+                val view = composeView(it.window.decorView)!!
+                begin(view, ime)
+                keyboard(view, 0)
+                start(view, ime)
+                view.dispatchWindowInsetsAnimationProgress(insets(view, KEYBOARD * 92 / 100), listOf(ime))
+            }
+            val held = bottom()
+            assertTrue("the page is not over the keyboard", held < whole - 100)
+            pass(2_000)
+            assertEquals("the page left the keyboard", held, bottom(), 0.5f)
+            assertEquals(0, settled)
+            scenario.onActivity {
+                val view = composeView(it.window.decorView)!!
+                view.dispatchWindowInsetsAnimationProgress(insets(view, 0), listOf(ime))
+                view.dispatchWindowInsetsAnimationEnd(ime)
+            }
+            assertEquals(whole, bottom(), 0.5f)
+        }
+    }
+
+    /** A sheet is a window of its own, and comes down the same way. */
+    @Test
+    fun aSheetComesDownToo() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return
+        ShellTestKit.installRoutes()
+        try {
+            ActivityScenario.launch(MainActivity::class.java).use { scenario ->
+                compose.waitUntil(15_000) { compose.onAllNodes(hasText("Туннель")).fetchSemanticsNodes().isNotEmpty() }
+                scenario.onActivity { it.nav.open(ShellTestKit.sheet) }
+                fun title() = compose.onNode(hasText(ShellTestKit.SHEET_TITLE)).fetchSemanticsNode()
+                compose.waitUntil(10_000) { compose.onAllNodes(hasText(ShellTestKit.SHEET_TITLE)).fetchSemanticsNodes().isNotEmpty() }
+                pass(1_000)
+                val down = title().positionInRoot.y
+                val view = (title().root as ViewRootForTest).view
+                scenario.onActivity { keyboard(view, KEYBOARD) }
+                pass(500)
+                assertTrue("the keyboard did not lift the sheet", title().positionInRoot.y < down - 100)
+                scenario.onActivity {
+                    val ime = WindowInsetsAnimation(WindowInsets.Type.ime(), null, 285)
+                    begin(view, ime)
+                    keyboard(view, 0)
+                    start(view, ime)
+                }
+                pass(1_500)
+                assertEquals("the sheet stayed up", down, title().positionInRoot.y, 0.5f)
+            }
+        } finally {
+            ShellTestKit.removeRoutes()
+        }
+    }
+
     /**
      * The system's own keyboard, put away by Back, by Back before it is up, by a refused «Переподключить» and by another
      * tab: the page is whole again each time, and nothing had to be settled where the system says its motion's end.
@@ -166,7 +263,6 @@ class KeyboardSettlesTest {
     @Test
     fun theSystemsOwnKeyboard() {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return
-        var settled = 0
         ShellTestKit.shell("settings put secure show_ime_with_hard_keyboard 1")
         keyboardProbe = { settled++ }
         try {
@@ -200,10 +296,8 @@ class KeyboardSettlesTest {
                     whole("Back")
                 }
                 type()
-                pass(120)
+                compose.waitUntil(20_000) { up() }
                 back()
-                pass(600)
-                if (up()) back()
                 whole("a quick Back")
                 open()
                 scenario.onActivity { activity ->

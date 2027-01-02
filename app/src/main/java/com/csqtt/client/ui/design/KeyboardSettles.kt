@@ -18,19 +18,19 @@ import androidx.compose.ui.platform.LocalView
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.collectLatest
 
-/** How long the keyboard's height may stand short of where Android says it goes: its motion moves it with every frame. */
-private const val STANDS_STILL_MS = 600L
+/** How long the keyboard's height may wait for its motion to begin once Android has said where it goes. */
+private const val WAITS_MS = 600L
 
 /** Set by KeyboardSettlesTest only: told of every height that had to be settled. */
 @VisibleForTesting
 internal var keyboardProbe: (() -> Unit)? = null
 
 /**
- * A page lifted over the keyboard comes down with it on every system. While the keyboard moves, Compose takes its height
- * from the motion alone and the final one from the motion's end; where a system never says the end, says it of a motion
- * with no length, or ends another bar's motion first, the old height stays and the page stays cut. Here the height that
- * stands still away from its target is settled. One per window whose content is lifted over the keyboard; it does
- * nothing while the two agree, so nothing where the end comes as it should.
+ * A page lifted over the keyboard goes where the keyboard went though its motion was never told. While a motion is under
+ * way Compose takes the height from its frames and the final one from its end; where a system says no frame and no end, or
+ * the end of a motion with no length, the old height stays and the page stays cut at it. Here a height that has not moved
+ * at all since its target changed is settled. One that has moved is left alone: Back held half way keeps the keyboard
+ * between the two for as long as the finger does. One per window in which something is typed.
  */
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
@@ -40,9 +40,17 @@ internal fun KeyboardSettles() {
     val height = WindowInsets.ime
     val target = WindowInsets.imeAnimationTarget
     LaunchedEffect(view, density, height, target) {
+        var seen = height.getBottom(density)
+        var aim = target.getBottom(density)
+        var from = seen
         snapshotFlow { height.getBottom(density) to target.getBottom(density) }.collectLatest { (now, goes) ->
-            if (now == goes) return@collectLatest
-            delay(STANDS_STILL_MS)
+            if (goes != aim) {
+                aim = goes
+                from = seen
+            }
+            seen = now
+            if (now == goes || now != from) return@collectLatest
+            delay(WAITS_MS)
             settle(view)
         }
     }
