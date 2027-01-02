@@ -480,6 +480,62 @@ pub enum RxOutcome {
     Drained,
 }
 
+/// How long a start waits for the server before it to let its port go.
+const UDP_PORT_WAIT: Duration = Duration::from_secs(3);
+
+/// The server's UDP socket, bound alone (card p3-move-twice). With SO_REUSEADDR on both, Linux gives every packet to the
+/// newest socket: a second server on the port took the first one's clients before its panel's port stopped it, at each of its
+/// restarts. Without it on either of them the second bind fails, an older server's too. The option is set only beside a socket
+/// at a more exact address (systemd-resolved's 127.0.0.53:53), which takes none of ours.
+async fn bind_server_udp(domain: Domain, listen: SocketAddr) -> Result<Socket> {
+    let deadline = tokio::time::Instant::now() + UDP_PORT_WAIT;
+    loop {
+        let socket = Socket::new(domain, Type::DGRAM, Some(Protocol::UDP)).context("create UDP socket")?;
+        match socket.bind(&listen.into()) {
+            Ok(()) => return Ok(socket),
+            Err(error) if error.kind() == std::io::ErrorKind::AddrInUse => {
+                if !udp_port_held(listen) {
+                    socket.set_reuse_address(true)?;
+                    match socket.bind(&listen.into()) {
+                        Ok(()) => return Ok(socket),
+                        Err(error) if error.kind() != std::io::ErrorKind::AddrInUse => return Err(error).with_context(|| format!("bind {listen}")),
+                        Err(_) => {}
+                    }
+                }
+                if tokio::time::Instant::now() >= deadline {
+                    anyhow::bail!("UDP {} is held by another server", listen.port());
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            Err(error) => return Err(error).with_context(|| format!("bind {listen}")),
+        }
+    }
+}
+
+/// Another socket has [listen]'s port for the same addresses. Tables that cannot be read count as held: the port is in use.
+fn udp_port_held(listen: SocketAddr) -> bool {
+    let tables: Vec<String> = ["/proc/net/udp", "/proc/net/udp6"].iter().filter_map(|path| std::fs::read_to_string(path).ok()).collect();
+    tables.is_empty() || tables.iter().any(|table| holds_udp(table, listen))
+}
+
+/// A row of /proc/net/udp[6] on [listen]'s port at a wildcard or at the same address; one at a more exact address keeps its own
+/// packets and takes none of ours.
+fn holds_udp(table: &str, listen: SocketAddr) -> bool {
+    table.lines().skip(1).filter_map(|line| line.split_whitespace().nth(1)?.split_once(':')).any(|(address, port)| {
+        u16::from_str_radix(port, 16).ok() == Some(listen.port())
+            && (address.bytes().all(|byte| byte == b'0') || Some(address.to_ascii_uppercase()) == proc_address(listen.ip()))
+    })
+}
+
+/// An address as the kernel prints it there: its 32-bit words, each in the machine's own byte order.
+fn proc_address(ip: IpAddr) -> Option<String> {
+    let bytes = match ip {
+        IpAddr::V4(ip) => ip.octets().to_vec(),
+        IpAddr::V6(ip) => ip.octets().to_vec(),
+    };
+    bytes.chunks(4).map(|word| Some(format!("{:08X}", u32::from_ne_bytes(word.try_into().ok()?)))).collect()
+}
+
 impl TokioIo {
     pub async fn new(listen: SocketAddr, tun_iface: &str, tun_addr: &str) -> Result<Self> {
         let udp_datagram_mode = configured_udp_datagram_mode();
@@ -489,9 +545,7 @@ impl TokioIo {
         } else {
             Domain::IPV6
         };
-        let raw_socket =
-            Socket::new(domain, Type::DGRAM, Some(Protocol::UDP)).context("create UDP socket")?;
-        raw_socket.set_reuse_address(true)?;
+        let raw_socket = bind_server_udp(domain, listen).await?;
         raw_socket.set_recv_buffer_size(UDP_RECV_BUFFER_BYTES)?;
         raw_socket.set_send_buffer_size(UDP_SEND_BUFFER_BYTES)?;
         let ipv4_pktinfo_enabled = listen.is_ipv4()
@@ -505,9 +559,6 @@ impl TokioIo {
         if listen.is_ipv4() && !ipv4_pktinfo_enabled {
             eprintln!("[DATAPLANE] IP_PKTINFO unavailable; UDP source address symmetry disabled");
         }
-        raw_socket
-            .bind(&listen.into())
-            .with_context(|| format!("bind {listen}"))?;
         raw_socket
             .set_nonblocking(true)
             .context("set UDP nonblocking mode")?;
@@ -2010,6 +2061,47 @@ mod tests {
         let kernel_us = UDP_SEND_BUFFER_BYTES as u128 * 8 * 1_000_000 / BITS_PER_SECOND;
         assert!(queue_us <= 5_300_000);
         assert!(kernel_us <= 8_500_000);
+    }
+
+    fn bind_reusing(at: SocketAddr) -> io::Result<Socket> {
+        let socket = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))?;
+        socket.set_reuse_address(true)?;
+        socket.bind(&at.into())?;
+        Ok(socket)
+    }
+
+    fn port_of(socket: &Socket) -> u16 {
+        socket.local_addr().unwrap().as_socket().unwrap().port()
+    }
+
+    #[tokio::test]
+    async fn a_second_server_on_the_port_takes_nothing_from_the_first() {
+        let any = |port| SocketAddr::from(([0, 0, 0, 0], port));
+        let first = bind_server_udp(Domain::IPV4, any(0)).await.unwrap();
+        let port = port_of(&first);
+        let refused = bind_server_udp(Domain::IPV4, any(port)).await.unwrap_err().to_string();
+        assert_eq!(refused, format!("UDP {port} is held by another server"));
+        // one built before this card asks for SO_REUSEADDR: it does not get in either
+        assert_eq!(bind_reusing(any(port)).unwrap_err().kind(), io::ErrorKind::AddrInUse);
+        // an older server that has the port keeps it
+        drop(first);
+        let old = bind_reusing(any(port)).unwrap();
+        assert!(bind_server_udp(Domain::IPV4, any(port)).await.is_err());
+        // one that is closing is waited for
+        let waiting = tokio::spawn(async move { bind_server_udp(Domain::IPV4, any(port)).await });
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        drop(old);
+        assert!(waiting.await.unwrap().is_ok());
+    }
+
+    #[tokio::test]
+    async fn a_server_on_every_address_starts_beside_a_more_exact_socket() {
+        // port 53 beside systemd-resolved's 127.0.0.53, which asks for SO_REUSEADDR as well
+        let resolved = bind_reusing(SocketAddr::from(([127, 0, 0, 53], 0))).unwrap();
+        let port = port_of(&resolved);
+        bind_server_udp(Domain::IPV4, SocketAddr::from(([0, 0, 0, 0], port))).await.unwrap();
+        // at that same address it is the other's
+        assert!(bind_server_udp(Domain::IPV4, SocketAddr::from(([127, 0, 0, 53], port))).await.is_err());
     }
 
     #[tokio::test]
