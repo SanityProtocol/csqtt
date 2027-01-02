@@ -11614,6 +11614,7 @@ const PANEL_HTML: &str = concat!(
                 b.classList.toggle('warn', b.dataset.filter === 'expired' && fresh.length > 0);
                 b.setAttribute('aria-pressed', on);
             });
+            expiredShown = Math.max(0, ...fresh.map((x) => x.expires));
             document.getElementById('clientsExpiredNote').hidden = clientsFilter !== 'expired' || !fresh.length;
             document.getElementById('clientsExpiredCount').textContent = 'Срок истёк у ' + countText(fresh.length, 'ключа', 'ключей', 'ключей');
             container.classList.toggle('list', clientsFilter === 'on');
@@ -11627,11 +11628,11 @@ const PANEL_HTML: &str = concat!(
             return true;
         }
         // those whose term ended by then are no news any more: the note goes, nobody is deleted, the list stays as it is
-        let expiredSeen = 0;
+        let expiredSeen = 0, expiredShown = 0;     // hidden up to this end; the latest end the note counts as it was drawn
         async function hideExpired() {
-            const until = Math.max(...(window.clientsData || []).filter(termOver).map((x) => x.expires));
-            const r = await api("/api/clients/expired-seen", { method: "POST", body: JSON.stringify({ until }) });
-            if (!r.ok) { showToast('Не удалось скрыть', 'error'); return; }
+            const until = expiredShown;
+            const r = await api("/api/clients/expired-seen", { method: "POST", body: JSON.stringify({ until }) }).catch(() => null);
+            if (!r || !r.ok) { showToast('Не удалось скрыть', 'error'); return; }
             expiredSeen = until;
             renderMainClientsCards();
         }
@@ -11721,6 +11722,7 @@ const PANEL_HTML: &str = concat!(
         async function loadClients() {
             if (clientsInFlight) return;
             clientsInFlight = true;
+            const seenBefore = expiredSeen;
             try {
                 // the server's «Привязка к устройству» and its rule are what a key and a group have by default: read with them, and only they, so that
                 // nothing typed in «Настройки» is lost
@@ -11730,7 +11732,7 @@ const PANEL_HTML: &str = concat!(
                     const settings = await rS.json();
                     renderBindSwitch(settings.bind_devices);
                     readServerRules(settings);
-                    expiredSeen = settings.expired_seen;
+                    if (expiredSeen === seenBefore) expiredSeen = settings.expired_seen; // else hidden while this was read
                 }
                 const a = await rC.json() || [];
                 window.clientsData = a;
