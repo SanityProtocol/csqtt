@@ -238,6 +238,7 @@ class InstanceActionsTest {
         assertEquals(TunnelLook("Подключено", Tone.Ok, busy = false, on = true), TunnelLook.of(ConnectionState.Connected(3)))
         assertEquals(TunnelLook("Подключение…", Tone.Accent, busy = true, on = true), TunnelLook.of(ConnectionState.Connecting))
         assertEquals(TunnelLook("Пауза", Tone.Warn, busy = false, on = true), TunnelLook.of(ConnectionState.PausedForWork))
+        assertEquals(TunnelLook("Нужна капча", Tone.Warn, busy = false, on = true), TunnelLook.of(ConnectionState.CaptchaNeeded))
         assertEquals("a stop under way is still on the card", true, TunnelLook.of(ConnectionState.Stopping).on)
         assertFalse(TunnelLook.of(ConnectionState.Idle).on)
         assertFalse(TunnelLook.of(ConnectionState.Failed("x")).on)

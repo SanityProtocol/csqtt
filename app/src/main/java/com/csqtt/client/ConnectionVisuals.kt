@@ -8,7 +8,7 @@ import androidx.annotation.StringRes
  */
 internal enum class Disc { Off, Busy, On, Dim, Warn, Paused }
 
-/** The colour of the status in both layouts, the classic panel's own (P3-PLAN §1.3a). */
+/** The colour of the status in both layouts, the classic panel's own (P3-PLAN §1.3a) but for the captcha's. */
 internal enum class StatusTone { Accent, Warn, Danger, Muted }
 
 /** What a tap on the C does. [Resume]: a pause ends (P3 B4b-2: for every pause; «Отключить VPN» is a button under it). */
@@ -67,9 +67,10 @@ internal fun connectionVisuals(
         ConnectionState.PausedOnWifi, ConnectionState.PausedForWork ->
             ConnectionVisuals(state.label, Disc.Paused, StatusTone.Warn, R.string.home_hint_resume, Tap.Resume)
         ConnectionState.Stopping -> ConnectionVisuals(state.label, Disc.Dim, StatusTone.Warn, null, Tap.Nothing)
-        // the C opens the captcha, it never stops the run that waits for it: «Отключить» is in the notification
+        // the C opens the captcha, it never stops the run that waits for it: «Отключить» is in the notification. Amber, as
+        // its disc: it waits for the user, red is for what failed (the operator, 2027-01-02)
         ConnectionState.CaptchaNeeded ->
-            ConnectionVisuals(state.label, Disc.Warn, StatusTone.Danger, null, Tap.Captcha)
+            ConnectionVisuals(state.label, Disc.Warn, StatusTone.Warn, null, Tap.Captcha)
     }
 }
 

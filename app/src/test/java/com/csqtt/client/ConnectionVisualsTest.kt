@@ -48,7 +48,7 @@ class ConnectionVisualsTest {
             mapOf(
                 "Idle" to StatusTone.Muted, "Preparing" to StatusTone.Accent, "Connecting" to StatusTone.Accent,
                 "Connected" to StatusTone.Accent, "Failed" to StatusTone.Danger, "ServerNotResponding" to StatusTone.Danger,
-                "CaptchaNeeded" to StatusTone.Danger, "Reconnecting" to StatusTone.Warn,
+                "CaptchaNeeded" to StatusTone.Warn, "Reconnecting" to StatusTone.Warn,
                 "WaitingForNetwork" to StatusTone.Warn, "WaitingForServer" to StatusTone.Warn, "PausedOnWifi" to StatusTone.Warn,
                 "PausedForWork" to StatusTone.Warn,
                 "Stopping" to StatusTone.Warn,
