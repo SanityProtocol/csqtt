@@ -735,13 +735,19 @@ internal object ShareManager {
     fun coreStarted(): Job? = link?.takeIf { it.carried }?.let { link -> scope.launch { link.again(resolvers.value) } }
 
     /**
+     * Android is leading who is in our network over to the phone's own internet. Its DNS for what the phone shares looks through all the
+     * phone's interfaces meanwhile and dies of any that vanishes: the computer then has no internet, until «USB-модем» is switched off and on.
+     */
+    private val leads = MutableStateFlow(false)
+
+    /**
      * The VPN's interface is about to close. A computer at the phone's cable is in our network: that one goes first, as Android
-     * 13 looks for another way out while the VPN goes, and never again for a network of ours that goes later.
+     * 13 looks for another way out while the VPN goes, and never again for a network of ours that goes later; and it has to be there ([leads]).
      */
     fun vpnEnds() {
         // a VPN that ends unasked: the network goes after it, and the main thread is not held up
-        if (!supported || !others.value || hotspotOn.value == true || network.value == null || phone.vpn.value) return
-        runBlocking { withTimeoutOrNull(OTHERS_LEAVE_MS) { network.first { it == null } } }
+        if (!supported || !others.value || hotspotOn.value == true || network.value == null && !leads.value || phone.vpn.value) return
+        runBlocking { withTimeoutOrNull(OTHERS_LEAVE_MS) { combine(network, leads) { ours, leads -> ours == null && !leads }.first { it } } }
     }
 
     /** The resolvers the tunnel uses now: the guests' names go to them. */
@@ -924,6 +930,7 @@ internal object ShareManager {
             val ours = ShareManager.network.value
             // and who is in it: of the last to leave Android says nothing while the empty card is there
             val used = ours != null && upstream.value == ours && (others.value || hotspotOn.value == true)
+            leads.value = used
             setOfNotNull(maker, ShareManager.helper.value, lender.value).forEach { it.unshare() }
             maker = null
             runCatching { connectivity.unregisterNetworkCallback(callback) }
@@ -932,12 +939,13 @@ internal object ShareManager {
             card = null
             // the core and a start of it are done with this network at once
             tun?.letGo()
-            // with these go the interfaces. Android is only now leading a computer at the cable away from them, and its DNS for
-            // what the phone shares dies of one that vanishes in the middle of that: the computer then has no internet.
-            // Android says that it chose another way, and not that its DNS knows: a fixed while on top
+            // with these go the interfaces: not while Android leads anybody away, and not together with the VPN's own, which goes
+            // between ([vpnEnds]). Android says that it chose another way, and not that its DNS knows: a fixed while on top, twice
             leading = scope.launch {
                 if (used) {
                     withTimeoutOrNull(OTHER_WAY_MS) { upstream.first { it == null || it != ours } }
+                    delay(LEADS_AWAY_MS)
+                    leads.value = false
                     delay(LEADS_AWAY_MS)
                 }
                 tun?.close()
@@ -1159,7 +1167,7 @@ internal object ShareManager {
     private const val USB_STATE = "android.hardware.usb.action.USB_STATE"
     private const val NETWORK_MS = 10_000L
     private const val OTHER_WAY_MS = 5_000L
-    private const val LEADS_AWAY_MS = 1_000L
+    private const val LEADS_AWAY_MS = 700L
     private const val LOOK_MS = 100L
     private const val PUT_BACK_MS = 1_000L
     private const val ANSWER_MS = 30_000L
@@ -1173,6 +1181,6 @@ internal object ShareManager {
     private const val SETTLE_MS = 5_000L
     private const val AWAKE_MS = 30_000L
     private const val LEFT_MS = 5_000L
-    private const val OTHERS_LEAVE_MS = 1_000L
+    private const val OTHERS_LEAVE_MS = 2_500L
     private const val JUST_PAIRED_MS = 15_000L
 }

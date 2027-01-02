@@ -118,7 +118,8 @@ class TunVpnService : VpnService() {
                 stopRequested = true
                 serviceScope.launch {
                     vpnMutex.withLock { stopVpn() }
-                    stopSelf()
+                    // a start that came meanwhile waits behind the lock for this service
+                    if (stopRequested) stopSelf()
                 }
             }
         }
@@ -403,7 +404,7 @@ class TunVpnService : VpnService() {
     private fun stopVpn() {
         sendJob?.cancel()
         sendJob = null
-        ShareManager.vpnEnds()
+        if (synchronized(interfaceLock) { vpnInterface != null }) ShareManager.vpnEnds()
         synchronized(interfaceLock) {
             try {
                 vpnInterface?.close()
