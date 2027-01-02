@@ -1293,6 +1293,10 @@ action_create() {
 			run_result failed-cleaned "$cr_mv_ctr is not the stock $cr_mv_role container" "update the app"
 		aside_check
 		aside_from "$(plan resume_of)"
+		# a run that continues none and finds the stock container running: it serves again since the move that was cut off, and its
+		# record is no longer how it is. This run leaves it as it finds it, whether it ends here or after its switch
+		[ -z "$cr_mv_ctr" ] || [ "$(plan resume)" = 1 ] || [ "$(docker inspect -f '{{.State.Running}}' "$cr_mv_ctr" 2>/dev/null)" != true ] ||
+			rm -f "$MV_STOCK$cr_mv_ctr"
 		[ ! -f "$cr_state/moved" ] || mv_settle
 		# a stock container gone since the inspection (another phone's move took it) is no move to make: a unit's is run_recheck's
 		# expect_unit (P2 B13b)
@@ -1522,9 +1526,7 @@ action_create() {
 		# from an earlier move cut off); the policy set to `no` and the container stopped is its half of the switch (ours runs with
 		# `unless-stopped`): a reboot after ours runs starts ours alone, one before leaves neither running and both startable,
 		# which «Продолжить» settles
-		# (a run that continues none finds it running: it serves again since that cut, and that is how this one leaves it if it fails)
-		if [ -n "$cr_mv_ctr" ] && { [ ! -s "$MV_STOCK$cr_mv_ctr" ] || { [ "$(plan resume)" != 1 ] &&
-			[ "$(docker inspect -f '{{.State.Running}}' "$cr_mv_ctr" 2>/dev/null)" = true ]; }; }; then
+		if [ -n "$cr_mv_ctr" ] && [ ! -s "$MV_STOCK$cr_mv_ctr" ]; then
 			cr_mv_pol=$(docker inspect -f '{{.HostConfig.RestartPolicy.Name}}' "$cr_mv_ctr" 2>/dev/null)
 			[ -n "$cr_mv_pol" ] || cr_fail "cannot read $cr_mv_ctr's restart policy" "check again"
 			cr_mv_cran=0
