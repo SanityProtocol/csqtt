@@ -1569,6 +1569,8 @@ async fn settings_get(State(state): State<WebState>) -> impl IntoResponse {
         "vk_links_checked": crate::teams_links::vk_links(&db.vk_hashes).into_iter()
             .filter_map(|link| Some((link, state.app.vk.vk_checked_at(link)?))).collect::<std::collections::BTreeMap<_, _>>(),
         "vk_calls": db.vk_calls(),
+        // a moment that is still to come was noted by a clock that ran ahead: it hides nobody
+        "expired_seen": if db.expired_seen > now() { 0 } else { db.expired_seen },
         // card p3-link-titles: «Название подключения», the template in force (`{client}` = «Имя клиента»)
         "link_title": db.link_title_template(),
         "device_limit": db.server_device_limit(),
@@ -4576,14 +4578,6 @@ struct BatchPasswordsRequest {
     passwords: Vec<String>,
 }
 
-#[derive(Deserialize)]
-struct BatchDeleteRequest {
-    passwords: Vec<String>,
-    /// only those of them whose term is over at this moment: one prolonged since the list was read stays
-    #[serde(default)]
-    only_expired: bool,
-}
-
 async fn api_clients_batch_reset_traffic(
     State(state): State<WebState>,
     Json(req): Json<BatchPasswordsRequest>,
@@ -4620,16 +4614,31 @@ async fn api_clients_batch_reset_traffic(
         .into_response()
 }
 
+/// «Скрыть» over the keys whose term is over: the page names the latest end it showed, so one that ended since then is still told.
+#[derive(Deserialize)]
+struct ExpiredSeen {
+    until: i64,
+}
+
+async fn api_clients_expired_seen(State(state): State<WebState>, Json(seen): Json<ExpiredSeen>) -> Response {
+    let revision = {
+        let mut db = state.app.db.write().await;
+        db.expired_seen = seen.until.clamp(0, now());
+        state.app.db_persistence.submit(db.clone())
+    };
+    match wait_for_persistence(&state, revision).await {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(response) => response,
+    }
+}
+
 async fn api_clients_batch_delete(
     State(state): State<WebState>,
-    Json(mut req): Json<BatchDeleteRequest>,
+    Json(req): Json<BatchPasswordsRequest>,
 ) -> Response {
     let mut deleted = 0usize;
     let revision = {
         let mut db = state.app.db.write().await;
-        if req.only_expired {
-            req.passwords.retain(|key| db.passwords.get(key).is_some_and(is_expired));
-        }
         for pwd in &req.passwords {
             if db.passwords.remove(pwd).is_some() {
                 state.app.derived_keys.remove(pwd);
@@ -6695,6 +6704,7 @@ fn web_router(app: &Arc<App>) -> Router {
             post(api_clients_batch_reset_traffic),
         )
         .route("/api/clients/batch-delete", post(api_clients_batch_delete))
+        .route("/api/clients/expired-seen", post(api_clients_expired_seen))
         .route("/api/clients/batch-group", post(api_clients_batch_group))
         .route("/api/groups/{id}/clients", get(group_clients_get))
         .route("/api/diagnostics/dpi", get(api_diagnostics_dpi))
@@ -8904,7 +8914,7 @@ const PANEL_HTML: &str = concat!(
                     <button type="button" data-filter="on" onclick="filterClients(this.dataset.filter)"></button>
                     <button type="button" data-filter="expired" onclick="filterClients(this.dataset.filter)"></button>
                 </div>
-                <div class="note" id="clientsExpiredNote" hidden><svg class="ic" aria-hidden="true"><use href="#i-clock"></use></svg><span class="grow"><span class="t b" id="clientsExpiredCount"></span><span class="s">Они не подключаются, но остаются здесь, пока вы их не продлите или не удалите.</span></span><button class="btn btn-sm danger" type="button" onclick="askDeleteExpired()">Удалить все</button></div>
+                <div class="note" id="clientsExpiredNote" hidden><svg class="ic" aria-hidden="true"><use href="#i-clock"></use></svg><span class="grow"><span class="t b" id="clientsExpiredCount"></span><span class="s">Они не подключаются, пока вы их не продлите. Если скрыть, напомним, когда срок истечёт у кого-то ещё.</span></span><button class="btn btn-sm" type="button" onclick="hideExpired()">Скрыть</button></div>
                 <div id="clientsCards" class="client-cards-grid"></div>
             </div>
         </div>
@@ -10303,9 +10313,6 @@ const PANEL_HTML: &str = concat!(
                     <span class="api-desc">Массовое удаление клиентов</span>
                 </div>
                 <div class="api-card-body">
-                    <p style="font-size: 12px; color: var(--text-muted); margin-bottom: 8px;">
-                        С <code>"only_expired": true</code> удаляет из перечисленных только те, у которых срок уже истёк.
-                    </p>
                     <pre class="api-code-block"><code>{ "passwords": ["p1", "p2"] }</code></pre>
                 </div>
             </div>
@@ -11598,17 +11605,17 @@ const PANEL_HTML: &str = concat!(
         }
         // returns whether the list below is this one's
         function renderFilteredClients(container, query) {
-            const all = window.clientsData || [], over = all.filter(termOver);
+            const all = window.clientsData || [], over = all.filter(termOver), fresh = over.filter((x) => x.expires > expiredSeen);
             const counts = { '': ['Все', all.length], on: ['Подключены', all.filter(CLIENT_FILTERS.on.has).length], expired: ['Срок истёк', over.length] };
             document.querySelectorAll('#clientsFilter button').forEach(b => {
                 const [name, n] = counts[b.dataset.filter], on = b.dataset.filter === clientsFilter;
                 b.textContent = `${name} · ${n}`;
                 b.classList.toggle('on', on);
-                b.classList.toggle('warn', b.dataset.filter === 'expired' && n > 0);
+                b.classList.toggle('warn', b.dataset.filter === 'expired' && fresh.length > 0);
                 b.setAttribute('aria-pressed', on);
             });
-            document.getElementById('clientsExpiredNote').hidden = clientsFilter !== 'expired' || !over.length;
-            document.getElementById('clientsExpiredCount').textContent = 'Срок истёк у ' + countText(over.length, 'ключа', 'ключей', 'ключей');
+            document.getElementById('clientsExpiredNote').hidden = clientsFilter !== 'expired' || !fresh.length;
+            document.getElementById('clientsExpiredCount').textContent = 'Срок истёк у ' + countText(fresh.length, 'ключа', 'ключей', 'ключей');
             container.classList.toggle('list', clientsFilter === 'on');
             if (!clientsFilter) return false;
             const { has, none } = CLIENT_FILTERS[clientsFilter];
@@ -11619,18 +11626,14 @@ const PANEL_HTML: &str = concat!(
                 : clientsFilter === 'on' ? `<div class="cells">${found.map(renderOnlineRow).join('')}</div>` : found.map(renderClientCard).join('');
             return true;
         }
-        function askDeleteExpired() {
-            const over = (window.clientsData || []).filter(termOver), n = over.length;
-            if (!n) return;
-            const names = over.slice(0, 10).map(x => x.name || 'Клиент').join(', ') + (n > 10 ? ` и ещё ${n - 10}` : '');
-            showConfirm(`Удалить ${countText(n, 'ключ', 'ключа', 'ключей')} с истёкшим сроком?`,
-                `${names}. Вернуть их будет нельзя. Если какой-то из них только что продлили, он останется.`,
-                'Удалить', 'btn-danger', async () => {
-                    const r = await api("/api/clients/batch-delete", { method: "POST", body: JSON.stringify({ passwords: over.map(x => x.password), only_expired: true }) });
-                    if (r.ok) showToast('Удалено ключей: ' + (await r.json()).deleted);
-                    else showToast('Не удалось удалить', 'error');
-                    loadClients();
-                });
+        // those whose term ended by then are no news any more: the note goes, nobody is deleted, the list stays as it is
+        let expiredSeen = 0;
+        async function hideExpired() {
+            const until = Math.max(...(window.clientsData || []).filter(termOver).map((x) => x.expires));
+            const r = await api("/api/clients/expired-seen", { method: "POST", body: JSON.stringify({ until }) });
+            if (!r.ok) { showToast('Не удалось скрыть', 'error'); return; }
+            expiredSeen = until;
+            renderMainClientsCards();
         }
 
         function renderMainClientsCards() {
@@ -11727,6 +11730,7 @@ const PANEL_HTML: &str = concat!(
                     const settings = await rS.json();
                     renderBindSwitch(settings.bind_devices);
                     readServerRules(settings);
+                    expiredSeen = settings.expired_seen;
                 }
                 const a = await rC.json() || [];
                 window.clientsData = a;
@@ -16404,7 +16408,7 @@ pub(crate) mod tests {
                 "/api/call-links",
                 "/api/call-links/check",
                 "/api/clients",
-                "/api/clients/batch-delete",
+                "/api/clients/expired-seen",
                 "/api/clients/{}",
                 "/api/clients/{}/extend",
                 "/api/clients/{}/new-password",
@@ -16690,7 +16694,7 @@ pub(crate) mod tests {
                 "activateProxy",
                 "addRestore",
                 "applyHubDeviceLimitDirect",
-                "askDeleteExpired",
+                "hideExpired",
                 "askNewGroupSubLink",
                 "askNewPassword",
                 "askNewSubLink",

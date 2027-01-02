@@ -37,6 +37,7 @@ fn full() -> Database {
         ice_lock_off: true,
         dtls_only_off: true,
         net_dns_off: true,
+        expired_seen: 20,
         ice_count_since: 21,
         ice_count_seen: 22,
         main_old_app_at: Some(23),
@@ -216,7 +217,7 @@ fn a_file_brings_back_everything_and_without_a_password_says_what_it_leaves_out(
 /// [full] with nobody's own binding, as every store before card p3-bind-per-key.
 /// [full] as the kept files have it: they are older than the rule for everyone and the ready list of apps.
 fn before_the_common_rule() -> Database {
-    let mut db = Database { default_routing_rule_id: String::new(), ..full() };
+    let mut db = Database { default_routing_rule_id: String::new(), expired_seen: 0, ..full() };
     db.routing_rules.values_mut().for_each(|rule| rule.template_apps = false);
     db
 }

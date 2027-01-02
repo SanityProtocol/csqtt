@@ -94,17 +94,25 @@ async fn a_key_past_its_term_is_prolonged_from_now_and_an_untouched_term_is_kept
     gone(app);
 }
 
+/// «Скрыть» over those whose term is over: nobody is deleted, and the moment is kept with the server's own settings.
 #[tokio::test]
-async fn deleting_the_expired_keys_spares_one_prolonged_since_the_page_was_read() {
-    let app = with(vec![key("old", now() - 1), key("prolonged", now() + DAY), key("other", now() - 1), key("never", 0)]).await;
-    let body = serde_json::json!({"passwords": ["key-old", "key-prolonged", "key-never", "key-nobody"], "only_expired": true});
-    let (status, answer) = ask(&app, "POST", "/api/clients/batch-delete", body).await;
-    assert_eq!(status, StatusCode::OK);
-    assert_eq!(serde_json::from_str::<serde_json::Value>(&answer).unwrap()["deleted"], 1);
-    let left: Vec<String> = app.db.read().await.passwords.keys().cloned().collect();
-    assert_eq!(left, ["key-never", "key-other", "key-prolonged"], "nor one the page did not name");
-    let (_, answer) = ask(&app, "POST", "/api/clients/batch-delete", serde_json::json!({"passwords": ["key-never"]})).await;
-    assert_eq!(serde_json::from_str::<serde_json::Value>(&answer).unwrap()["deleted"], 1, "without the word, as before");
+async fn hiding_the_expired_keys_keeps_the_moment_and_every_key() {
+    let (first, second) = (now() - 2 * DAY, now() - 5);
+    let app = with(vec![key("old", first), key("other", second), key("never", 0)]).await;
+    let seen = async || told(&app, "/api/settings").await["expired_seen"].as_i64().unwrap();
+    let hide = async |until: i64| ask(&app, "POST", "/api/clients/expired-seen", serde_json::json!({ "until": until })).await.0;
+    assert_eq!(seen().await, 0);
+    assert_eq!(hide(first).await, StatusCode::NO_CONTENT);
+    assert_eq!(seen().await, first, "one that ended later is still told");
+    assert_eq!(crate::model::load_database(&app.config_dir).unwrap().expired_seen, first, "over a restart too");
+    assert_eq!(hide(second).await, StatusCode::NO_CONTENT);
+    assert_eq!((seen().await, app.db.read().await.passwords.len()), (second, 3));
+    // a page whose clock runs ahead, and a server whose clock did: nobody who is yet to end is hidden
+    assert_eq!(hide(now() + 30 * DAY).await, StatusCode::NO_CONTENT);
+    let kept = app.db.read().await.expired_seen;
+    assert!(kept > second && kept <= now(), "{kept}");
+    app.db.write().await.expired_seen = now() + 30 * DAY;
+    assert_eq!(seen().await, 0);
     gone(app);
 }
 

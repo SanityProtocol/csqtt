@@ -524,6 +524,10 @@ pub struct Database {
     /// that does: the panel says so while that is under 7 days old
     #[serde(default, skip_serializing_if = "is_zero")]
     pub words_since: i64,
+    /// csqttPanel: of the keys whose term is over the owner has seen those that ended by this second and hid the note (meta row
+    /// `expired_seen`); 0 = never. Of the page alone: no key is touched by it.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub expired_seen: i64,
     /// Card p3-controls-server, in memory only: when a (key, device) was unbound (`UNBOUND_REST_SECS`)
     #[serde(skip)]
     pub unbound_at: std::collections::HashMap<(String, u128), i64>,
@@ -2140,6 +2144,7 @@ fn write_database_snapshot(connection: &mut Connection, db: &Database) -> Result
         ("strict_apps", db.strict_apps.then(|| "1".to_owned())),
         ("bind_devices", db.bind_devices.then(|| "1".to_owned())),
         ("client_set", db.client_set.stored()),
+        ("expired_seen", (db.expired_seen != 0).then(|| db.expired_seen.to_string())),
         ("words_since", (db.words_since != 0).then(|| db.words_since.to_string())),
         // card p3-address-rest: only where the node says from when its rules are; else the rest is 2 minutes, in memory
         (
@@ -2530,6 +2535,7 @@ fn read_database_snapshot(config_dir: &Path) -> Result<Database> {
                 "strict_apps" => db.strict_apps = value == "1",
                 "bind_devices" => db.bind_devices = value == "1",
                 "client_set" => db.client_set = crate::owner_controls::ClientSet::from_stored(&value),
+                "expired_seen" => db.expired_seen = value.parse().unwrap_or(0),
                 "words_since" => db.words_since = value.parse().unwrap_or(0),
                 "given_back" => {
                     let rows: Vec<([u8; 4], (i64, String))> = serde_json::from_str(&value).unwrap_or_default();

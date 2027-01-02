@@ -228,34 +228,42 @@ pub async fn made(app: &Arc<crate::App>, wanted: &Wanted) -> Result<String, Stri
 }
 
 async fn teams_made(app: &Arc<crate::App>) -> Result<String, String> {
-    let full = || format!("У сервера уже {MOST} ссылок VK Teams: сначала уберите одну.");
+    teams_asked(app).await.map_err(|why| match why {
+        "full" => format!("У сервера уже {MOST} ссылок VK Teams: сначала уберите одну."),
+        "no_answer" => "Ссылка не создана: VK Teams не ответил. Попробуйте ещё раз.".to_owned(),
+        "wait" => format!("Ссылка не создана: VK Teams просит подождать. Попробуйте через {} мин.", app.vk.guests_wait().as_secs().div_ceil(60).max(1)),
+        "no_disk" => NOT_WRITTEN.to_owned(),
+        _ => "Ссылка не создана: VK Teams отказал. Попробуйте позже.".to_owned(),
+    })
+}
+
+/// One more VK Teams link for the server's own; else the reason as one word, for whoever words it himself (the swg panel).
+pub(crate) async fn teams_asked(app: &Arc<crate::App>) -> Result<String, &'static str> {
     if stored(&app.db.read().await.teams_links).len() >= MOST {
-        return Err(full());
+        return Err("full");
     }
-    let wait = app.vk.guests_wait();
-    if wait > PRESS_WAITS {
-        return Err(format!("Ссылка не создана: VK Teams просит подождать. Попробуйте через {} мин.", wait.as_secs().div_ceil(60)));
+    if app.vk.guests_wait() > PRESS_WAITS {
+        return Err("wait");
     }
     let link = app.vk.teams_link_made().await.map_err(|fail| {
         eprintln!("[VK TEAMS] Ссылка по кнопке не создана: {fail}");
         match fail {
-            GuestFail::NoAnswer(_) => "Ссылка не создана: VK Teams не ответил. Попробуйте ещё раз.",
-            GuestFail::Refused(Refusal::RateLimited(_) | Refusal::Captcha) => "Ссылка не создана: VK Teams просит подождать. Попробуйте через минуту.",
-            GuestFail::Refused(_) => "Ссылка не создана: VK Teams отказал. Попробуйте позже.",
+            GuestFail::NoAnswer(_) => "no_answer",
+            GuestFail::Refused(Refusal::RateLimited(_) | Refusal::Captcha) => "wait",
+            GuestFail::Refused(_) => "refused",
         }
-        .to_owned()
     })?;
     let revision = {
         let mut db = app.db.write().await;
         let mut links = stored(&db.teams_links);
         if links.len() >= MOST {
-            return Err(full());
+            return Err("full");
         }
         links.push(link.clone());
         db.teams_links = links.join(",");
         app.db_persistence.submit(db.clone())
     };
-    written(app.db_persistence.wait(revision).await)?;
+    written(app.db_persistence.wait(revision).await).map_err(|_| "no_disk")?;
     Ok(link)
 }
 
@@ -380,10 +388,12 @@ pub async fn removed(app: &Arc<crate::App>, link: &str) -> Result<(), String> {
     written(app.db_persistence.wait(revision).await)
 }
 
+const NOT_WRITTEN: &str = "Не записано на диск сервера: после его перезапуска изменение пропадёт.";
+
 fn written(result: anyhow::Result<()>) -> Result<(), String> {
     result.map_err(|error| {
         eprintln!("[SETTINGS] Ссылки сервера не записаны: {error:#}");
-        "Не записано на диск сервера: после его перезапуска изменение пропадёт.".to_owned()
+        NOT_WRITTEN.to_owned()
     })
 }
 

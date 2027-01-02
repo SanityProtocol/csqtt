@@ -67,7 +67,8 @@ pub struct Gives {
 
 /// Card p3-links-server: a link the panel asks this server to make with its own account, for the panel to hand out, never the
 /// server's own. `kind`: `dion`, a new room; `vk` (card p3-vk-link), a call of its VK account; `vk-check`, no new link but what VK
-/// says of each of `links`, [CHECK_MOST] at most.
+/// says of each of `links`, [CHECK_MOST] at most. Two are about the server's OWN VK Teams links (card p3-swg-own-links), as
+/// csqttPanel's buttons: `teams`, one more of them; `teams-remove`, the one link of `links` taken out, and answered as `url`.
 #[derive(Clone, Default, serde::Deserialize)]
 pub struct Make {
     pub id: String,
@@ -94,7 +95,8 @@ pub fn make_of(value: Option<&serde_json::Value>) -> Option<Make> {
 /// The row `made_link`: the last wish and its answer. Without `url` and `err` it is asked and not answered yet; it is on the
 /// disk before Dion or VK is asked, so a restart in between finds it and answers `restarted` — a room or a call may exist then,
 /// and a second one is never asked for by itself. `err` is a word for the panel to put in its own language: `no_answer`, `wait`,
-/// `refused`, `restarted`, `no_disk`, `kind` (this server cannot make such a link); Dion's `sign_in`; VK's `account` (none, or
+/// `refused`, `restarted`, `no_disk`, `kind` (this server cannot make such a link), `full` (it holds as many VK Teams links as a phone
+/// takes) and `way` (it keeps them only under «По ссылкам»); Dion's `sign_in`; VK's `account` (none, or
 /// VK did not take it) and `confirm` (VK asks its owner to confirm it). A check's answer is `states`, a letter a link ([VkServer::vk_links_checked]),
 /// with `err` beside it when VK cut it short.
 #[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -259,8 +261,16 @@ impl Held {
             }
             return;
         }
-        if !matches!(make.kind.as_str(), "dion" | "vk" | "vk-check") {
+        if !matches!(make.kind.as_str(), "dion" | "vk" | "vk-check" | "teams" | "teams-remove") {
             return self.answer(app, make, Asked { id: make.id.clone(), err: "kind".into(), ..Asked::default() }).await;
+        }
+        // a removal done twice is one removal: a restart in the middle of it does it again, nothing to say on the disk first
+        if make.kind == "teams-remove" {
+            let (url, err) = match make.links.as_slice() {
+                [link] => crate::teams_links::removed(app, link).await.map_or((String::new(), "no_disk"), |()| (link.clone(), "")),
+                _ => (String::new(), "refused"),
+            };
+            return self.answer(app, make, Asked { id: make.id.clone(), url, err: err.into(), ..Asked::default() }).await;
         }
         if !self.keep(app, Asked { id: make.id.clone(), ..Asked::default() }).await {
             return self.answer(app, make, Asked { id: make.id.clone(), err: "no_disk".into(), ..Asked::default() }).await;
@@ -274,6 +284,12 @@ impl Held {
             // nothing asked at all: the reason alone
             let states = if says.contains(['a', 'd']) || cut.is_none() { says } else { String::new() };
             return self.answer(app, make, Asked { states, err: cut.map_or("", |no| no.why).into(), ..asked }).await;
+        }
+        if make.kind == "teams" {
+            let by_links = app.db.read().await.vk_calls == crate::model::VK_CALLS_HASHES;
+            let done = if by_links { crate::teams_links::teams_asked(app).await } else { Err("way") };
+            let (url, err) = done.map_or_else(|why| (String::new(), why), |url| (url, ""));
+            return self.answer(app, make, Asked { id: make.id.clone(), url, err: err.into(), ..Asked::default() }).await;
         }
         let (url, err) = if make.kind == "vk" {
             match app.vk.vk_link_made().await {
@@ -299,6 +315,8 @@ impl Held {
         let (module, made, not) = match make.kind.as_str() {
             "vk-check" => ("VK", "Ссылки VK проверены (swg)", "Ссылки VK проверены не все (swg)"),
             "vk" => ("VK", "Ссылка VK создана (swg)", "Ссылка для swg не создана"),
+            "teams" => ("VK", "Ссылка VK Teams сервера создана (swg)", "Ссылка VK Teams сервера не создана (swg)"),
+            "teams-remove" => ("VK", "Ссылка VK Teams сервера убрана (swg)", "Ссылка VK Teams сервера не убрана (swg)"),
             _ => ("DION", "Комната Dion создана (swg)", "Ссылка для swg не создана"),
         };
         let (level, message) = if answer.err.is_empty() { ("INFO", made.to_owned()) } else { ("WARNING", format!("{not}: {}", answer.err)) };
@@ -655,7 +673,7 @@ mod tests {
         Held::of(&app).await.look(&app, &wish("m4")).await;
         assert_eq!(app.db.read().await.swg_made_link, r#"{"id":"m4","err":"restarted"}"#);
         assert_eq!(rooms(), 2, "nothing asked again");
-        held.look(&app, &Gives { make: make_of(Some(&serde_json::json!({"id": "m5", "kind": "teams"}))), ..Gives::default() }).await;
+        held.look(&app, &Gives { make: make_of(Some(&serde_json::json!({"id": "m5", "kind": "conference"}))), ..Gives::default() }).await;
         assert_eq!(app.db.read().await.swg_made_link, r#"{"id":"m5","err":"kind"}"#);
         for bad in [serde_json::json!("dion"), serde_json::json!({"kind": "dion"}), serde_json::json!({"id": "", "kind": "dion"}), serde_json::Value::Null] {
             assert!(make_of(Some(&bad)).is_none(), "{bad}");
@@ -706,6 +724,54 @@ mod tests {
         Held::of(&app).await.look(&app, &wish("v3")).await;
         assert_eq!(app.db.read().await.swg_made_link, r#"{"id":"v3","err":"restarted"}"#);
         assert_eq!(calls(), 1);
+        let _ = std::fs::remove_dir_all(&app.config_dir);
+    }
+
+    /// Card p3-swg-own-links: the server's own VK Teams links at the panel's word, as its owner's buttons in csqttPanel.
+    #[tokio::test]
+    async fn a_wish_for_one_more_of_the_servers_own_links_and_for_one_less() {
+        let script = Arc::new(Script::default());
+        let app = crate::teams_links::tests::app_on(&script);
+        let wish = |id: &str, kind: &str, links: &[&str]| Gives { make: make_of(Some(&serde_json::json!({"id": id, "kind": kind, "links": links}))), ..Gives::default() };
+        let row = async || app.db.read().await.swg_made_link.clone();
+        let own = async || crate::teams_links::stored(&app.db.read().await.teams_links);
+        let started = || script.guest_steps("vchat.startConversation");
+        let mut held = Held::of(&app).await;
+        held.look(&app, &wish("t1", "teams", &[])).await;
+        assert_eq!((row().await.as_str(), started()), (r#"{"id":"t1","err":"way"}"#, 0), "no such links but under «По ссылкам»");
+        app.db.write().await.vk_calls = crate::model::VK_CALLS_HASHES.into();
+        // one id, one link, whatever comes again
+        held.look(&app, &wish("t2", "teams", &[])).await;
+        held.look(&app, &wish("t2", "teams", &[])).await;
+        Held::of(&app).await.look(&app, &wish("t2", "teams", &[])).await;
+        let links = own().await;
+        assert_eq!((links.len(), started()), (1, 1));
+        assert_eq!(row().await, format!(r#"{{"id":"t2","url":"{}"}}"#, links[0]));
+        // the server went down before VK's answer: a link may have been made, so no other is asked for
+        app.db.write().await.swg_made_link = r#"{"id":"t3"}"#.into();
+        Held::of(&app).await.look(&app, &wish("t3", "teams", &[])).await;
+        assert_eq!((row().await.as_str(), started()), (r#"{"id":"t3","err":"restarted"}"#, 1));
+        let mut held = Held::of(&app).await;
+        for n in 2..=6 {
+            held.look(&app, &wish(&format!("more{n}"), "teams", &[])).await;
+        }
+        held.look(&app, &wish("t4", "teams", &[])).await;
+        assert_eq!((row().await.as_str(), own().await.len(), started()), (r#"{"id":"t4","err":"full"}"#, 6, 6));
+        // one less: that one alone, answered by its own link; gone already is done too
+        let all = own().await;
+        for id in ["r1", "r2"] {
+            held.look(&app, &wish(id, "teams-remove", &[&all[2]])).await;
+            assert_eq!(row().await, format!(r#"{{"id":"{id}","url":"{}"}}"#, all[2]));
+            assert_eq!(own().await, [&all[..2], &all[3..]].concat());
+        }
+        for (id, links) in [("r3", vec![]), ("r4", vec![all[0].as_str(), all[1].as_str()])] {
+            held.look(&app, &wish(id, "teams-remove", &links)).await;
+            assert_eq!((row().await, own().await.len()), (format!(r#"{{"id":"{id}","err":"refused"}}"#), 5), "one link at a time");
+        }
+        // VK's own word for why not
+        script.guest_answer("vchat.startConversation", Some((200, serde_json::json!({"error_code": 9, "error_msg": "flood control"}))));
+        held.look(&app, &wish("t5", "teams", &[])).await;
+        assert_eq!((row().await.as_str(), own().await.len()), (r#"{"id":"t5","err":"wait"}"#, 5));
         let _ = std::fs::remove_dir_all(&app.config_dir);
     }
 
