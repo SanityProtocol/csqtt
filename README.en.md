@@ -150,9 +150,9 @@ up on it. The phone needs Android 13 or newer; no root.
   debugging; it shows there how to let it do this itself. If CSQTT cannot turn the hotspot off itself after the screen was
   locked, set “Default USB configuration” in the developer options to “Charging only” or “No data transfer”.
 - **A computer on a cable** goes through the VPN too: turn on USB tethering in the phone's settings or in CSQTT (long press
-  on the icon → «Компьютер по кабелю», Computer on a cable). Turn on the VPN first, then USB tethering. The other way
-  round, CSQTT on Android 13–15 tries to bring the computer into the VPN itself. On Android 16 and newer, or if that did
-  not work, turn USB tethering off and on again. Not every Mac can take a phone's internet over a cable.
+  on the icon → «Компьютер по кабелю», Computer on a cable). If the computer was there before the VPN, CSQTT brings
+  it into the VPN itself: its internet stops for a few seconds. If that does not work, CSQTT says what to do. Not every Mac
+  can take a phone's internet over a cable.
 - **After a restart** the phone has to join a known Wi-Fi network once. Some phones turn wireless debugging off then:
   CSQTT asks you to turn it on again, with no code this time.
 - **In the car.** Sharing goes on when you plug in a cable. But on some phones, while it is plugged in, you have to turn
@@ -162,6 +162,8 @@ up on it. The phone needs Android 13 or newer; no root.
 - **If CSQTT closes while sharing,** the hotspot may stay on, and its devices then reach the internet without the VPN.
   CSQTT warns you once it is running again; it does not turn the hotspot off by itself. If you stopped CSQTT in the
   phone's settings (Force stop), there is no warning until you open it: turn the hotspot off yourself.
+- **«CSQTT: раздача VPN»** (CSQTT: sharing the VPN) in the phone's list of apps is a part of this feature, with no icon and no
+  permissions. It is removed when you turn «Раздать VPN» off. If it stays after you delete CSQTT, delete it too.
 
 The icon can be removed: «Настройки» (Settings) → «Раздать VPN» (Share VPN).
 
