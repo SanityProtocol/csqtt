@@ -865,8 +865,8 @@ internal fun PingButton(rows: List<ProfileEntry>) {
 }
 
 /**
- * The round (+) after «Пинг» on a list's heading: «Добавить профиль». The one filled control of «Профили» on «Главная»
- * (the operator, 2026-11-25), and the same control beside the sheet's «Пинг» (the operator, 2026-12-17, csqtt 2.6.1 item 7).
+ * The round (+) after «Пинг» on a list's heading: «Добавить профиль», on «Главная» and in the sheet (the operator,
+ * 2026-12-17, csqtt 2.6.1 item 7). In the colours of «Пинг»: filled, it stood out too much (the operator, 2027-01-01).
  */
 @Composable
 internal fun AddProfileButton() {
@@ -874,11 +874,11 @@ internal fun AddProfileButton() {
     val colors = Csq.colors
     val add = stringResource(R.string.profiles_add)
     Box(
-        Modifier.minimumInteractiveComponentSize().size(36.dp).clip(CircleShape).background(colors.accent)
+        Modifier.minimumInteractiveComponentSize().size(36.dp).clip(CircleShape).background(colors.accentSoft)
             .clickable(role = Role.Button) { nav.open(Routes.addProfile()) }
             .semantics { contentDescription = add },
         contentAlignment = Alignment.Center,
     ) {
-        Icon(Icons.plus, contentDescription = null, modifier = Modifier.size(18.dp), tint = colors.onAccent)
+        Icon(Icons.plus, contentDescription = null, modifier = Modifier.size(18.dp), tint = colors.accentText)
     }
 }
