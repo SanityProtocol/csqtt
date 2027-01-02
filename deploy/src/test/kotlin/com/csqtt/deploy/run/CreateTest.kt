@@ -481,7 +481,8 @@ class CreateTest {
         }
         val closed = ServerSocket(0).use { it.localPort }
         assertEquals(PanelAnswer.NoAnswer("соединение отклонено"), Outside.panel("127.0.0.1", closed, "/", null, 2_000))
-        assertFalse(Outside.tcp("127.0.0.1", closed))
+        assertEquals(PanelAnswer.NoAnswer("соединение отклонено"), Outside.tcp("127.0.0.1", closed))
+        assertEquals(PanelAnswer.NoAnswer("домен не найден", noName = true), Outside.tcp("no-such-host.invalid", closed))
         // three tries: a panel that lets two connections fall and answers the third is open; one that lets all fall took the connection
         ServerSocket(0, 4, InetAddress.getLoopbackAddress()).use { server ->
             val falls = java.util.concurrent.atomic.AtomicInteger(2)
@@ -507,7 +508,7 @@ class CreateTest {
             val cut = Outside.panel("127.0.0.1", server.localPort, "/", null, 5_000)
             assertTrue(cut.toString(), cut is PanelAnswer.NoAnswer && cut.connected)
             assertEquals(6, taken.get())
-            assertTrue(Outside.tcp("127.0.0.1", server.localPort))
+            assertNull(Outside.tcp("127.0.0.1", server.localPort))
         }
     }
 }

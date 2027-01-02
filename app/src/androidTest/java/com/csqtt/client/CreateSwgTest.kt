@@ -190,7 +190,7 @@ class CreateSwgTest {
     private val deploy get() = (context.applicationContext as CsqttApplication).owners.deploy
     private lateinit var carriedBefore: () -> Version
     private lateinit var coreBefore: (String) -> Core?
-    private lateinit var tcpBefore: (String, Int) -> Boolean
+    private lateinit var tcpBefore: (String, Int) -> com.csqtt.deploy.run.PanelAnswer.NoAnswer?
     private val server = Server(MASTER)
     private var vps = -1
 
@@ -203,7 +203,7 @@ class CreateSwgTest {
         deploy.core = { Core(ByteArray(8), "2.6.0") }
         deploy.outsideUdp = { _, _, _ -> true }
         tcpBefore = deploy.outsideTcp
-        deploy.outsideTcp = { _, _ -> true }
+        deploy.outsideTcp = { _, _ -> null }
         deploy.opener = server
         deploy.checker = Checker { access, pins, stage, _ -> server.open(access, pins, stage).inspect(emptyList()) }
         deploy.form.value = null

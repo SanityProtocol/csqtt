@@ -446,7 +446,7 @@ class DeployOwnerRunTest {
         // a check that could not ask keeps the title it was pressed under
         next.outside = { error("нет сети") }
         next.recheckOutside(3)
-        ended(next).end.outside!!.let { assertTrue(it.text, it.panel && it.text.startsWith("Проверить не удалось: ")) }
+        ended(next).end.outside!!.let { assertTrue(it.text, it.panel && it.text.startsWith("Проверить не удалось: ") && it.text.endsWith(".")) }
         next.outside = { OutsideCheck(true, PanelAnswer.Status(200)) }
         next.recheckOutside(3)
         assertNull(ended(next).end.outside)

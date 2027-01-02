@@ -617,12 +617,13 @@ internal data class OutsideNote(val text: String, val panel: Boolean = false, va
         }
 
         /** A new swgPanel's own panel: only its port was asked, so nothing is said of a server. */
-        fun swgPanel(address: String, port: Int) =
-            OutsideNote("С этого телефона не открылась панель ($address, TCP $port).", panel = true, hint = "Откройте этот порт в файрволе хостера.")
+        fun swgPanel(address: String, port: Int, answer: PanelAnswer.NoAnswer) =
+            if (answer.noName) OutsideNote("Домен $address не найден.", panel = true)
+            else OutsideNote("С этого телефона не открылась панель ($address, TCP $port).", panel = true, hint = "Откройте этот порт в файрволе хостера.")
 
         /** «Проверить снова» that could not ask: [why], under the title of the note it was pressed in. */
         fun notAsked(why: String, before: OutsideNote?) =
-            if (before?.panel == true) OutsideNote("Проверить не удалось: $why", panel = true) else OutsideNote("проверить не удалось: $why")
+            if (before?.panel == true) OutsideNote(RunTexts.sentences(listOf("Проверить не удалось: $why")), panel = true) else OutsideNote("проверить не удалось: $why")
     }
 }
 

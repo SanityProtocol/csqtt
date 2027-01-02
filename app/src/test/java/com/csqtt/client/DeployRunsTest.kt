@@ -9,6 +9,7 @@ import com.csqtt.deploy.plan.Proposer
 import com.csqtt.deploy.run.Core
 import com.csqtt.deploy.run.CreateRun
 import com.csqtt.deploy.run.Credentials
+import com.csqtt.deploy.run.PanelAnswer
 import com.csqtt.deploy.run.RunInfo
 import com.csqtt.deploy.run.RunPlan
 import org.junit.Assert.assertEquals
@@ -465,6 +466,10 @@ class DeployRunsTest {
         assertEquals(record, RunRecord.decode(record.encode()))
         val panel = record.copy(end = end.copy(outside = OutsideNote("Не открылась только панель.", panel = true, hint = "Откройте порт.")))
         assertEquals(panel, RunRecord.decode(panel.encode()))
+        // a new swgPanel: nobody asked a server, and a name that leads nowhere is no firewall's doing
+        assertEquals(OutsideNote("С этого телефона не открылась панель (203.0.113.7, TCP 443).", panel = true, hint = "Откройте этот порт в файрволе хостера."),
+            OutsideNote.swgPanel("203.0.113.7", 443, PanelAnswer.NoAnswer("соединение отклонено")))
+        assertEquals(OutsideNote("Домен panel.example.net не найден.", panel = true), OutsideNote.swgPanel("panel.example.net", 443, PanelAnswer.NoAnswer("домен не найден", noName = true)))
         // an end 2.6.1 stored has the note's words alone, and is said as it was
         val before = org.json.JSONObject(panel.encode()).apply { getJSONObject("end").apply { put("outside", "панель не отвечает снаружи"); remove("outside_panel"); remove("outside_hint") } }.toString()
         assertEquals("Снаружи не отвечает" to OutsideNote("панель не отвечает снаружи"), RunRecord.decode(before)!!.end!!.outside!!.let { it.title to it })

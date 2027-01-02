@@ -16,6 +16,7 @@ import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.PortUnreachableException
 import java.net.SocketTimeoutException
+import java.net.UnknownHostException
 import java.security.SecureRandom
 import java.security.cert.CertificateException
 import java.security.cert.X509Certificate
@@ -33,8 +34,9 @@ sealed interface PanelAnswer {
     /** Something answered with another certificate: not this server's panel, or something in the way. */
     data object WrongCertificate : PanelAnswer
 
-    /** No HTTP answer, and why. [connected]: a connection was made all the same, so no firewall keeps the port closed. */
-    data class NoAnswer(val reason: String, val connected: Boolean = false) : PanelAnswer
+    /** No HTTP answer, and why. [connected]: a connection was made all the same, so no firewall keeps the port closed.
+     *  [noName]: the address is a name nothing resolves from here, so no port was asked at all. */
+    data class NoAnswer(val reason: String, val connected: Boolean = false, val noName: Boolean = false) : PanelAnswer
 }
 
 /**
@@ -73,7 +75,7 @@ object Outside {
             try {
                 addressOf(host, all)
                 false
-            } catch (_: java.net.UnknownHostException) {
+            } catch (_: UnknownHostException) {
                 true
             }
         }
@@ -191,15 +193,18 @@ object Outside {
         return ask()
     }
 
-    /** Whether [port] takes a connection from here (a new swgPanel's panel), asked as [panel] is. */
-    fun tcp(host: String, port: Int): Boolean = tried({ it }) {
+    /** Why [port] takes no connection from here (a new swgPanel's panel), asked as [panel] is; null when it does. */
+    fun tcp(host: String, port: Int): PanelAnswer.NoAnswer? = tried({ it == null }) {
         try {
             java.net.Socket().use { it.connect(InetSocketAddress(addressOf(host), port), CONNECT_MS) }
-            true
-        } catch (_: Exception) {
-            false
+            null
+        } catch (error: Exception) {
+            noAnswer(error, connected = false)
         }
     }
+
+    private fun noAnswer(error: Exception, connected: Boolean) =
+        PanelAnswer.NoAnswer(why(error, connected), connected, noName = error is UnknownHostException)
 
     /**
      * GET of the panel's path over TLS, the certificate checked against [pinSha256] (the read-back's): the HTTP status, or
@@ -246,12 +251,13 @@ object Outside {
                 PanelAnswer.Status(code)
             }
         } catch (error: IOException) {
-            if (pinMismatch) PanelAnswer.WrongCertificate else PanelAnswer.NoAnswer(why(error, connected), connected)
+            if (pinMismatch) PanelAnswer.WrongCertificate else noAnswer(error, connected)
         }
     }
 
     /** Why there was no answer, for «Логи». Before the connection never the system's own words: they name the phone's address. */
-    private fun why(error: IOException, connected: Boolean): String = when {
+    private fun why(error: Exception, connected: Boolean): String = when {
+        error is UnknownHostException -> "домен не найден"
         !connected && error is SocketTimeoutException -> "соединения нет, порт молчит"
         !connected && error.message.orEmpty().contains("refused", ignoreCase = true) -> "соединение отклонено"
         !connected -> "соединения нет (${error.javaClass.simpleName})"

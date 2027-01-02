@@ -550,15 +550,19 @@ internal class DeployOwner(
     /** A swgPanel server's check from outside (card p3-create-swg): its UDP port alone — it has no panel of its own. */
     internal var outsideUdp: (host: String, port: Int, password: String) -> Boolean = { h, p, pw -> Outside.udp(h, p, password = pw) }
 
-    /** A new master's panel from outside (card p3-create-swg, F-NodeInstalling's last step): its port takes a connection from here. */
-    internal var outsideTcp: (host: String, port: Int) -> Boolean = { h, p -> Outside.tcp(h, p) }
+    /** A new master's panel from outside (card p3-create-swg, F-NodeInstalling's last step): why its port takes no connection from here. */
+    internal var outsideTcp: (host: String, port: Int) -> PanelAnswer.NoAnswer? = { h, p -> Outside.tcp(h, p) }
+
+    private fun noPanel(host: String, port: Int, answer: PanelAnswer.NoAnswer) = log.error("Проверка снаружи: панель ($host, TCP $port): ${answer.reason}")
+
+    /** A new master's panel asked from outside; what is wrong with it, if anything. */
+    private fun masterOutside(host: String, port: Int): OutsideNote? =
+        outsideTcp(host, port)?.let { noPanel(host, port, it); OutsideNote.swgPanel(host, port, it) }
 
     /** What [outside] finds wrong of [connection]; why its panel gave no answer goes into «Логи» alone. */
     private fun askedOutside(connection: Connection): OutsideNote? {
         val check = outside(connection)
-        (check.panel as? PanelAnswer.NoAnswer)?.takeIf { check.unresolved == null }?.let {
-            log.error("Проверка снаружи: панель (${connection.panelHost}, TCP ${connection.webPort}): ${it.reason}")
-        }
+        (check.panel as? PanelAnswer.NoAnswer)?.takeIf { check.unresolved == null }?.let { noPanel(connection.panelHost, connection.webPort, it) }
         return OutsideNote.of(check, connection)
     }
 
@@ -2004,7 +2008,7 @@ internal class DeployOwner(
                 when (state.end.request.work) {
                     // a new master: its panel's port from the phone; a server made through the panel: this phone's device
                     // on it, asked again (it answers the same), checked as at the end (the review's O8)
-                    Work.SwgInstall -> state.end.request.swg?.master?.let { m -> if (outsideTcp(m.address, m.port)) null else OutsideNote.swgPanel(m.address, m.port) }
+                    Work.SwgInstall -> state.end.request.swg?.master?.let { m -> masterOutside(m.address, m.port) }
                     Work.SwgCreate, Work.SwgConnect -> swgOutsideAgain(index, access, state.end)
                     else -> opener.open(access, pins) { _, _ -> }.use { box -> askedOutside(box.readBack(state.end.instance, access.host.trim())) }
                 }
@@ -2928,7 +2932,7 @@ internal class DeployOwner(
                 record.request.swg?.master?.takeIf { end.ok }?.let { m ->
                     update(run) { it.step(RunTexts.OUTSIDE) }
                     // (said in the card, as a standalone server's silent port is)
-                    if (!outsideTcp(m.address, m.port)) outside = OutsideNote.swgPanel(m.address, m.port)
+                    outside = masterOutside(m.address, m.port)
                 }
                 // a master's login: kept as the panel's on ok (also «installed, not working»: the panel holds it already); any
                 // other end keeps it pending, so «Повторить» finishes the install with the same password
