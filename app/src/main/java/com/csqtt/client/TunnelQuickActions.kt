@@ -253,6 +253,7 @@ internal suspend fun toggleTunnelFromQuickAction(context: Context, said: (String
         QuickTap.START -> Unit
     }
     val openMain = Intent(context, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+    ShareManager.vpnMayBeAsked()
     if (ProxyMode.vpnQuestion(connectionStore(context).proxyMode.first()) { VpnService.prepare(context) } != null) {
         said("нет разрешения на VPN — открыто приложение")
         context.showRaisedToast("Откройте CSQTT и выдайте VPN-разрешение", Toast.LENGTH_LONG)

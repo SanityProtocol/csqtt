@@ -53,6 +53,7 @@ class ShareStartTest {
         ask("off") { ShareManager.off() }
         ask("tryPhone") { ShareManager.tryPhone(); assertNull(ShareManager.trial.value) }
         ask("forgetTrial") { ShareManager.forgetTrial() }
+        ask("vpnMayBeAsked") { ShareManager.vpnMayBeAsked() }
         ask("facts") { assertFalse(ShareManager.facts().paired) }
         ask("missing") { assertEquals(ShareStep.DeveloperOptions, ShareManager.missing()) }
         ask("enable") { ShareManager.enable(true); ShareManager.enable(false) }

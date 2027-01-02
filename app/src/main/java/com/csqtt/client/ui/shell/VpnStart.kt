@@ -22,6 +22,7 @@ import com.csqtt.client.ProfileScope
 import com.csqtt.client.ProxyMode
 import com.csqtt.client.R
 import com.csqtt.client.SettingsStore
+import com.csqtt.client.ShareManager
 import com.csqtt.client.TunnelManager
 import com.csqtt.client.TunnelStart
 import com.csqtt.client.connectionStore
@@ -85,7 +86,10 @@ internal fun rememberVpnStart(): VpnStart {
     val consentAsk = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) {
         afterConsent.value?.let { after ->
             afterConsent.value = null
-            if (vpnConsent(context) == null) goOn(after) else messages.show(vpnDenied)
+            TunnelManager.scope.launch(Dispatchers.Main) {
+                ShareManager.vpnMayBeAsked()
+                if (vpnConsent(context) == null) goOn(after) else messages.show(vpnDenied)
+            }
         }
     }
     val askVpnAnd = remember(consentAsk, goOn) {
@@ -93,6 +97,7 @@ internal fun rememberVpnStart(): VpnStart {
             TunnelManager.scope.launch(Dispatchers.Main) {
                 // a VPN run that reconnects holds the VPN already
                 val holds = after == AfterConsent.Reconnect && !TunnelManager.proxyRun
+                ShareManager.vpnMayBeAsked()
                 val consent = if (holds) null else ProxyMode.vpnQuestion(store.proxyMode.first()) { vpnConsent(context) }
                 if (consent == null) {
                     goOn(after)

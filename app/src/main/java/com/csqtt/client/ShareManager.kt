@@ -76,6 +76,12 @@ internal object ShareManager {
 
     @Volatile
     private var lent = false
+
+    /**
+     * The rights are being lent. Until the debugging has a right to a VPN Android refuses csqtt its own, and on some phones only csqtt's
+     * child can give it that one: a VPN that starts waits for the end of this ([vpnMayBeAsked]).
+     */
+    private val borrowing = MutableStateFlow(false)
     private val ownStarts = Mutex()
     private val network = MutableStateFlow<Network?>(null)
     private val hotspotOn = MutableStateFlow<Boolean?>(null)
@@ -258,11 +264,14 @@ internal object ShareManager {
     )
 
     /** USB debugging was switched on for the helper: whether it is still on. */
-    val usbDebugging: Told get() = if (supported) told(Settings.Global.ADB_ENABLED) else Told.Off
+    val usbDebugging: Told get() = if (!supported) Told.Off else told(Settings.Global.ADB_ENABLED).let { if (it == Told.Unknown && adbIsOn()) Told.On else it }
 
-    /** Where the phone does not say: the helper runs by its debugging, and that by the developer options. */
+    /** Android tells every app what its USB port does, with a cable and without one, and the debugging is named there while it is on. */
+    private fun adbIsOn() = runCatching { app.registerReceiver(null, IntentFilter("android.hardware.usb.action.USB_STATE")) }.getOrNull()?.getBooleanExtra("adb", false) == true
+
+    /** Where the phone does not say: the helper runs by its debugging, and any debugging by the developer options. */
     private fun developer(): Told = told(Settings.Global.DEVELOPMENT_SETTINGS_ENABLED)
-        .let { if (it == Told.Unknown && helper.value?.alive?.value == true) Told.On else it }
+        .let { if (it == Told.Unknown && (helper.value?.alive?.value == true || usbDebugging == Told.On)) Told.On else it }
 
     /** Wireless debugging: the port it announced ([watchDebugging]) tells what the phone does not. */
     fun wireless(): Told = if (!supported) Told.Off else told(WIRELESS).let { if (it == Told.Unknown && debuggingPort?.let(ShareAdb::taken) == true) Told.On else it }
@@ -335,10 +344,10 @@ internal object ShareManager {
         }
     }
 
-    /** What was lent, and csqtt's child, which is nothing without it. */
+    /** What was lent, and csqtt's child, which is nothing without it: what it set by the loan it puts back first. */
     private suspend fun giveBack() {
         lent = false
-        helper.value?.takeIf { it.own }?.quit()
+        helper.value?.takeIf { it.own }?.forget()
         ShareLoan.giveBack()
     }
 
@@ -494,7 +503,7 @@ internal object ShareManager {
         idle = idle,
         granted = granted(Manifest.permission.WRITE_SECURE_SETTINGS),
         // «not known» is no «on» (the operator, 2026-12-31): the user may have switched it off, and the helper's start would switch it on again
-        debugging = told(Settings.Global.DEVELOPMENT_SETTINGS_ENABLED) == Told.On && usbDebugging == Told.On,
+        debugging = developer() == Told.On && usbDebugging == Told.On,
         sameWifi = sameWifi,
         since = sinceByItself(),
     )
@@ -648,11 +657,29 @@ internal object ShareManager {
 
     /** Null: csqtt shares by itself from here on; else what stood in the way, in the phone's words. */
     private suspend fun borrow(from: HelperLink): String? {
-        from.lend()?.let { return it }
-        lent = true
-        if (!startOwn()) return "own process did not start"
+        borrowing.value = true
+        try {
+            from.lend()?.let {
+                // one that died with its answer may have lent them
+                giveBack()
+                return it
+            }
+            lent = true
+            if (!startOwn()) {
+                // it may be the right to a VPN that it did not get
+                giveBack()
+                return "own process did not start"
+            }
+        } finally {
+            borrowing.value = false
+        }
         say("lent", "Телефон передал CSQTT управление раздачей: кабель её больше не прерывает")
         return null
+    }
+
+    /** Before each question to Android whether csqtt may run a VPN: see [borrowing]. */
+    suspend fun vpnMayBeAsked() {
+        withTimeoutOrNull(ARRIVAL_MS) { borrowing.first { !it } }
     }
 
     /** Sharing may be set up before the user ever allowed csqtt a VPN, and nothing is lent until then: asked again with each run, while nobody is behind the phone. */
@@ -785,7 +812,8 @@ internal object ShareManager {
             else -> null
         }
         override suspend fun name(): Pair<String, String>? = ask { it.name() }?.let { it[0] to it[1] }
-        override suspend fun cable(name: String, shared: Boolean): Boolean = (ask { it.cable(name, shared) } == true).also {
+        // later ones have no such call: [cableAgain] stands in for it
+        override suspend fun cable(name: String, shared: Boolean): Boolean = Build.VERSION.SDK_INT <= Build.VERSION_CODES.VANILLA_ICE_CREAM && (ask { it.cable(name, shared) } == true).also {
             if (!it) say("cable_refused", "Телефон не дал ${if (shared) "вернуть" else "переключить"} компьютер по кабелю")
         }
         // the phone ends the debugging's own process as the cable's mode changes, in the middle of it
@@ -818,6 +846,9 @@ internal object ShareManager {
         private var maker: HelperLink? = null
         /** See [IShareHelper.card]. */
         private var card: ParcelFileDescriptor? = null
+
+        /** The network of before is on its way out, and its interfaces are still there. */
+        private var leading: Job? = null
 
         // a run of «Только прокси» has no VPN to share
         override val vpn = combine(TunnelManager.running, TunnelManager.stopping, TunnelManager.autoPausedForWifi, TunnelManager.front) { running, stopping, paused, front ->
@@ -860,6 +891,8 @@ internal object ShareManager {
                     ShareManager.network.compareAndSet(network, null)
                 }
             }
+            // Android 14 and 15 would share the empty card of before, and not the new one
+            leading?.join()
             if (runCatching { connectivity.requestNetwork(request, callback) }.isFailure) return false
             held = callback
             maker = hands
@@ -888,13 +921,28 @@ internal object ShareManager {
         override suspend fun closeNetwork() = withContext(NonCancellable) {
             val callback = held ?: return@withContext
             held = null
+            val ours = ShareManager.network.value
+            // and who is in it: of the last to leave Android says nothing while the empty card is there
+            val used = ours != null && upstream.value == ours && (others.value || hotspotOn.value == true)
             setOfNotNull(maker, ShareManager.helper.value, lender.value).forEach { it.unshare() }
             maker = null
             runCatching { connectivity.unregisterNetworkCallback(callback) }
-            link?.close()
+            val (tun, empty) = link to card
             link = null
-            card?.let { runCatching { it.close() } }
             card = null
+            // the core and a start of it are done with this network at once
+            tun?.letGo()
+            // with these go the interfaces. Android is only now leading a computer at the cable away from them, and its DNS for
+            // what the phone shares dies of one that vanishes in the middle of that: the computer then has no internet.
+            // Android says that it chose another way, and not that its DNS knows: a fixed while on top
+            leading = scope.launch {
+                if (used) {
+                    withTimeoutOrNull(OTHER_WAY_MS) { upstream.first { it == null || it != ours } }
+                    delay(LEADS_AWAY_MS)
+                }
+                tun?.close()
+                empty?.let { runCatching { it.close() } }
+            }
             ShareManager.network.value = null
         }
 
@@ -1110,6 +1158,8 @@ internal object ShareManager {
     private const val CABLE_NEWS_MS = 60_000L
     private const val USB_STATE = "android.hardware.usb.action.USB_STATE"
     private const val NETWORK_MS = 10_000L
+    private const val OTHER_WAY_MS = 5_000L
+    private const val LEADS_AWAY_MS = 1_000L
     private const val LOOK_MS = 100L
     private const val PUT_BACK_MS = 1_000L
     private const val ANSWER_MS = 30_000L

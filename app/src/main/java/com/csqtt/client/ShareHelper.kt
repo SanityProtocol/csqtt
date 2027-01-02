@@ -1,6 +1,7 @@
 package com.csqtt.client
 
 import android.annotation.SuppressLint
+import android.app.AppOpsManager
 import android.content.AttributionSource
 import android.content.ComponentName
 import android.content.Context
@@ -67,7 +68,12 @@ object ShareHelper {
             @Suppress("DEPRECATION")
             Looper.prepareMainLooper()
             val system = systemContext()
-            if (own) check(isLent(system)) { "not lent" }
+            if (own) {
+                check(isLent(system)) { "not lent" }
+                // or no VPN of csqtt's would start while the loan lasts
+                if (!lenderMayVpn(system)) setLenderVpn(system, AppOpsManager.MODE_ALLOWED)
+                check(lenderMayVpn(system)) { "no right to a VPN" }
+            }
             Helper(system, own).begin()
             Looper.loop()
         } catch (error: Throwable) {
@@ -78,6 +84,16 @@ object ShareHelper {
 
     /** Android takes the loan back with no word of it where csqtt's screen stood still for seconds. */
     private fun isLent(system: Context) = LOAN.all { system.checkPermission(it, Process.myPid(), Process.myUid()) == PackageManager.PERMISSION_GRANTED }
+
+    /** While the loan lasts Android asks the debugging's own user about csqtt's VPN too. */
+    private fun lenderMayVpn(system: Context) =
+        system.getSystemService(AppOpsManager::class.java).unsafeCheckOpNoThrow(VPN_OP, Process.SHELL_UID, SHELL_PACKAGE) == AppOpsManager.MODE_ALLOWED
+
+    /** By uid, or the phone's list of VPN apps shows «Shell». */
+    private fun setLenderVpn(system: Context, mode: Int) {
+        val ops = system.getSystemService(AppOpsManager::class.java)
+        ops.hidden("setUidMode", String::class.java, Int::class.java, Int::class.java).invoke(ops, VPN_OP, Process.SHELL_UID, mode)
+    }
 
     private fun systemContext(): Context {
         val type = Class.forName("android.app.ActivityThread")
@@ -613,11 +629,11 @@ object ShareHelper {
         }
 
         override fun lend() = asked("lend") {
-            // while the loan lasts Android asks the debugging's own user about csqtt's VPN too, which may have none: no VPN would start.
-            // By uid, or the phone's list of VPN apps shows «Shell». Never before the user allowed csqtt itself a VPN.
-            check(mayVpn(BuildConfig.APPLICATION_ID)) { "no right to a VPN" }
-            run("appops", "set", "--uid", SHELL_PACKAGE, VPN_RIGHT, "allow")
-            check(mayVpn(SHELL_PACKAGE)) { "the right to a VPN is not lent" }
+            // never before the user allowed csqtt itself a VPN
+            check(run("appops", "get", BuildConfig.APPLICATION_ID, "ACTIVATE_VPN").contains("ACTIVATE_VPN: allow")) { "no right to a VPN" }
+            // some phones do not let their debugging do it: csqtt's child does, and puts it back, with the one right more ([main], [forget]).
+            // Asked each time: that it is allowed already may be the child's doing
+            val allowed = attempt("vpn right") { setLenderVpn(system, AppOpsManager.MODE_ALLOWED) } && lenderMayVpn(system)
             val activities = activities()
             val loan = ComponentName(BuildConfig.APPLICATION_ID, ShareLoan::class.java.name)
             // Android asks for a connection of the debugging's own; nobody ever uses it
@@ -625,11 +641,9 @@ object ShareHelper {
             val started = activities.javaClass.methods.first { it.name == "startInstrumentation" }
                 .invoke(activities, loan, null, INSTRUMENT_NO_RESTART, Bundle(), null, connection, 0, null)
             check(started == true) { "not started" }
-            activities.hidden("startDelegateShellPermissionIdentity", Int::class.java, Array<String>::class.java).invoke(activities, appUid(), LOAN)
+            activities.hidden("startDelegateShellPermissionIdentity", Int::class.java, Array<String>::class.java).invoke(activities, appUid(), if (allowed) LOAN else LOAN + SETS_RIGHTS)
             Unit
         }
-
-        private fun mayVpn(name: String) = run("appops", "get", name, VPN_RIGHT).contains("$VPN_RIGHT: allow")
 
         // ---- the phone's debugging ----
 
@@ -656,10 +670,10 @@ object ShareHelper {
             end()
         }
 
-        /** What [settle] and [lend] changed on the phone; the loan itself is over by then. */
+        /** What [settle] and [lend] changed on the phone; csqtt's child, whose loan is over right after, what it set itself. */
         private fun takeBack() {
-            attempt("vpn right back") { run("appops", "set", "--uid", SHELL_PACKAGE, VPN_RIGHT, "default") }
-            attempt("expiry back") { run("settings", "delete", "global", EXPIRY) }
+            attempt("vpn right back") { if (lenderMayVpn(system)) setLenderVpn(system, AppOpsManager.MODE_DEFAULT) }
+            if (!own) attempt("expiry back") { run("settings", "delete", "global", EXPIRY) }
         }
 
         /** One of the fixed commands above, its output. */
@@ -702,6 +716,7 @@ object ShareHelper {
         "android.permission.MANAGE_TEST_NETWORKS", "android.permission.CONNECTIVITY_USE_RESTRICTED_NETWORKS", "android.permission.NETWORK_SETTINGS",
         "android.permission.TETHER_PRIVILEGED", "android.permission.ACCESS_CONTENT_PROVIDERS_EXTERNALLY",
     )
+    private const val SETS_RIGHTS = "android.permission.MANAGE_APP_OPS_MODES"
     private const val INSTRUMENT_NO_RESTART = 1 shl 3
     private const val TETHERING_WIFI = 0
     private const val TETHERING_USB = 1
@@ -728,5 +743,5 @@ object ShareHelper {
     private const val WIRELESS_DEBUGGING = "adb_wifi_enabled"
     private const val EXPIRY = "adb_allowed_connection_time"
     private const val SHELL_PACKAGE = "com.android.shell"
-    private const val VPN_RIGHT = "ACTIVATE_VPN"
+    private const val VPN_OP = "android:activate_vpn"
 }

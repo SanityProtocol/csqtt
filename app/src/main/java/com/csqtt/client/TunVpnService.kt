@@ -186,6 +186,7 @@ class TunVpnService : VpnService() {
                 )
             }
 
+            ShareManager.vpnMayBeAsked()
             if (VpnService.prepare(this) != null) {
                 failVpn("разрешение Android VPN не выдано")
                 return
