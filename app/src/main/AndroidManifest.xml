@@ -42,12 +42,6 @@
     <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
     <uses-permission android:name="android.permission.UPDATE_PACKAGES_WITHOUT_USER_ACTION" />
 
-    <!-- «Раздать VPN»: what Android lends the debugging's rights to (ShareLoan). From Android 14 on, and on 13 with the updates of
-         spring 2023, the debugging alone may start it. By its whole name: the build completes no short one here -->
-    <instrumentation
-        android:name="com.csqtt.client.ShareLoan"
-        android:targetPackage="${applicationId}" />
-
     <application
         android:name=".CsqttApplication"
         android:allowBackup="false"

@@ -14,3 +14,5 @@
 
 # «Раздать VPN»: Android's app_process starts this class by its name, which is a constant of the core (rust-client adb.rs)
 -keep class com.csqtt.client.ShareHelper { public static void main(java.lang.String[]); }
+# named by a package of its own (share-loan/)
+-keep class com.csqtt.client.ShareLoan { public <init>(); }

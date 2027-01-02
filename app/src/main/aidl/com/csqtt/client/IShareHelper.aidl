@@ -56,10 +56,11 @@ interface IShareHelper {
 
     /**
      * Lends csqtt's running process the rights this one works by, so that its own child ([ShareHelper], started by csqtt) can do
-     * all of the above: a cable ends the debugging's processes, and not csqtt's. They last until csqtt's process ends. False: the
-     * phone did not. csqtt gives them back itself ([ShareLoan]).
+     * all of the above: a cable ends the debugging's processes, and not csqtt's. They last until csqtt's process ends, or csqtt
+     * gives them back itself ([ShareLoan]). [install]: the package they go by may be installed, which a phone may ask the user about.
+     * See ShareHelper.LENT_*.
      */
-    boolean lend();
+    int lend(boolean install);
 
     /** «USB-модем» off and on again. By csqtt's child alone. False: nothing was switched. */
     boolean cableAgain();

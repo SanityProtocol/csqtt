@@ -621,6 +621,7 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
         private val SHARE_KEY = stringPreferencesKey("share_key")
         /** The hotspot's name and password as the user typed them, on a phone that does not give them. */
         private val SHARE_NET = stringPreferencesKey("share_net")
+        private val SHARE_LOAN_REFUSED = booleanPreferencesKey("share_loan_refused")
         private val SHARE_WIFIS = stringSetPreferencesKey("share_wifis")
 
         /** «Скрыть» on «Сервер»: what is left of removed servers and not shown, as «VPS's slot|installation's name». */
@@ -1274,7 +1275,7 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
                 // carries them only when asked
                 WIFI_PAUSE, WIFI_NO_PAUSE, WIFI_UNKNOWN,
                 // this phone's: whether it can share, its own debugging's key, and a hotspot that may be on
-                SHARE_ENABLED, SHARE_KEY, SHARE_NET, SHARE_WIFIS, SHARE_HOTSPOT_BOOT,
+                SHARE_ENABLED, SHARE_KEY, SHARE_NET, SHARE_WIFIS, SHARE_LOAN_REFUSED, SHARE_HOTSPOT_BOOT,
                 // this phone's too: another app on it was set up with them
                 PROXY_MODE, PROXY_PORT, PROXY_PASSWORD,
                 // and how «Сервер» is looked at on it
@@ -4329,7 +4330,17 @@ class SettingsStore internal constructor(context: Context, private val scope: Pr
     internal val shareKeyKept: Flow<Boolean> = dataStore.data.map { it[SHARE_KEY] != null }.distinctUntilChanged()
 
     suspend fun saveShareEnabled(enabled: Boolean) {
-        dataStore.edit { it[SHARE_ENABLED] = enabled }
+        dataStore.edit {
+            it[SHARE_ENABLED] = enabled
+            it.remove(SHARE_LOAN_REFUSED)
+        }
+    }
+
+    /** The phone did not install the package the debugging's rights are lent by. Forgotten as «Раздать VPN» is switched off or on. */
+    internal suspend fun shareLoanRefused(): Boolean = dataStore.data.first()[SHARE_LOAN_REFUSED] == true
+
+    internal suspend fun refuseShareLoan() {
+        dataStore.edit { it[SHARE_LOAN_REFUSED] = true }
     }
 
     suspend fun saveShareStopWhenIdle(stops: Boolean) {

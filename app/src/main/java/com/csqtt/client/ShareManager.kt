@@ -346,8 +346,9 @@ internal object ShareManager {
      * The user took csqtt's right to a VPN back in the phone's settings. While the loan lasts Android would not ask for it again: it goes
      * too, and is asked for anew once csqtt is allowed a VPN ([borrowWithVpn]).
      */
-    private fun watchVpnRight() = app.getSystemService(AppOpsManager::class.java)?.startWatchingMode("android:activate_vpn", app.packageName) { _, _ ->
-        scope.launch {
+    // named for csqtt's package, Android would tell of every right of csqtt's and of this one of everybody: [lend] sets the debugging's own
+    private fun watchVpnRight() = app.getSystemService(AppOpsManager::class.java)?.startWatchingMode("android:activate_vpn", null) { _, whose ->
+        if (whose == app.packageName) scope.launch {
             starts.withLock {
                 if (!lent) return@withLock
                 giveBack()
@@ -376,17 +377,21 @@ internal object ShareManager {
     }
 
     /** The helper lives, or is started; else what stands in the way. [attended]: somebody asked for it and is there. */
-    suspend fun wakeHelper(attended: Boolean = true): ShareEnd? = starts.withLock {
-        when {
-            !supported || !store.shareEnabled.first() -> ShareEnd.NotSetUp
-            // nobody asked for a sharing: who watches over csqtt's death is brought back beside the child
-            helper.value?.alive?.value == true -> if (attended || lender.value != null) null else bring(Start(attended)).takeIf { lender.value == null }
-            store.shareKey() != null && comesBack() -> null
-            lent && startOwn() -> null
-            lender.value?.takeIf { it.alive.value }?.also { helper.compareAndSet(null, it) } != null -> null
-            // its own child may be there where the debugging's process was ended by what it set up
-            else -> bring(Start(attended)).takeIf { helper.value?.alive?.value != true }.also { if (it == ShareEnd.NeedsWifi) sayNoHelper() }
-        }
+    suspend fun wakeHelper(attended: Boolean = true): ShareEnd? {
+        if (!supported || !store.shareEnabled.first()) return ShareEnd.NotSetUp
+        // another start may be under way, of who watches over csqtt's death: a tap does not wait for it
+        if (attended && helper.value?.alive?.value == true) return null
+        return starts.withLock { bringOne(attended) }
+    }
+
+    private suspend fun bringOne(attended: Boolean): ShareEnd? = when {
+        !store.shareEnabled.first() -> ShareEnd.NotSetUp
+        helper.value?.alive?.value == true -> if (attended || lender.value != null) null else bring(Start(attended)).takeIf { lender.value == null }
+        store.shareKey() != null && comesBack() -> null
+        lent && startOwn() -> null
+        lender.value?.takeIf { it.alive.value }?.also { helper.compareAndSet(null, it) } != null -> null
+        // its own child may be there where the debugging's process was ended by what it set up
+        else -> bring(Start(attended)).takeIf { helper.value?.alive?.value != true }.also { if (it == ShareEnd.NeedsWifi) sayNoHelper() }
     }
 
     private suspend fun bring(start: Start): ShareEnd? {
@@ -637,12 +642,19 @@ internal object ShareManager {
         if (helper.value?.takeIf { it.own }?.alive?.value == true) return phone.held()
         // the engine makes the network anew for each helper: it is shown the one that stays
         if (borrow(taken)) return
-        say("lent", "Телефон не передал CSQTT управление раздачей: им занят помощник")
+        say(
+            "lent",
+            if (store.shareLoanRefused()) "Телефон не установил «CSQTT: раздача VPN»: раздачей занят помощник, и кабель её прерывает"
+            else "Телефон не передал CSQTT управление раздачей: им занят помощник",
+        )
         if (taken.alive.value) helper.value = taken
     }
 
     private suspend fun borrow(from: HelperLink): Boolean {
-        if (!from.lend()) return false
+        // a phone that did not install the package is not asked again: it may show the user a window each time
+        val answer = from.lend(install = !store.shareLoanRefused())
+        if (answer == ShareHelper.LENT_REFUSED) store.refuseShareLoan()
+        if (answer != ShareHelper.LENT) return false
         lent = true
         return startOwn().also { if (it) say("lent", "Телефон передал CSQTT управление раздачей: кабель её больше не прерывает") }
     }
@@ -788,7 +800,7 @@ internal object ShareManager {
         suspend fun unshare() { ask { it.unshare() } }
         suspend fun hold(tun: ParcelFileDescriptor, name: String) { ask { it.hold(tun, name) } }
         private suspend fun expect(band24: Boolean) { ask { it.expect(band24) } }
-        suspend fun lend(): Boolean = ask { it.lend() } == true
+        suspend fun lend(install: Boolean): Int? = ask { it.lend(install) }
         suspend fun settle(): Int? = ask { it.settle() }
         suspend fun wirelessOff() { ask { it.wirelessOff() } }
         suspend fun forget() = dismiss { it.forget() }

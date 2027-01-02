@@ -272,7 +272,9 @@ object ShareHelper {
             }
         }
 
-        private fun appUid(): Int = runCatching { system.packageManager.getPackageUid(BuildConfig.APPLICATION_ID, 0) }.getOrDefault(-1)
+        private fun appUid(): Int = uid(BuildConfig.APPLICATION_ID)
+
+        private fun uid(name: String): Int = runCatching { system.packageManager.getPackageUid(name, 0) }.getOrDefault(-1)
 
         // ---- csqtt: found, lost, found again ----
 
@@ -475,7 +477,7 @@ object ShareHelper {
          */
         private fun makeCard(): ParcelFileDescriptor? {
             if (CARD == TETHERING_ETHERNET) {
-                // Android shares whatever card is there, and ends that with ours: one the phone goes out by or shares already is not for taking
+                // Android shares the card that was there first: the user's own adapter is not for taking
                 if (NetworkInterface.getNetworkInterfaces().asSequence().any { it.name.startsWith("eth") }) return null
                 val ethernet = system.getSystemService("ethernet") ?: return null
                 ethernet.hidden("setIncludeTestInterfaces", Boolean::class.java).invoke(ethernet, true)
@@ -613,21 +615,28 @@ object ShareHelper {
             softAp().let { config -> config.ssid?.let { arrayOf(it, config.passphrase.orEmpty()) } }
         }
 
-        override fun lend(): Boolean = asked("lend") {
+        override fun lend(install: Boolean): Int = asked("lend") {
             // while the loan lasts Android asks the debugging's own user about csqtt's VPN too, which may have none: no VPN would start.
             // By uid, or the phone's list of VPN apps shows «Shell». Never before the user allowed csqtt itself a VPN.
-            if (!mayVpn(BuildConfig.APPLICATION_ID)) return@asked false
+            if (!mayVpn(BuildConfig.APPLICATION_ID)) return@asked LENT_NOT
             run("appops", "set", "--uid", SHELL_PACKAGE, VPN_RIGHT, "allow")
-            if (!mayVpn(SHELL_PACKAGE)) return@asked false
+            if (!mayVpn(SHELL_PACKAGE)) return@asked LENT_NOT
+            if (uid(LOAN_PACKAGE) < 0 && !(install && installLoan())) return@asked LENT_REFUSED
             val activities = activities()
-            val loan = ComponentName(BuildConfig.APPLICATION_ID, ShareLoan::class.java.name)
+            val loan = ComponentName(LOAN_PACKAGE, ShareLoan::class.java.name)
             // Android asks for a connection of the debugging's own; nobody ever uses it
             val connection = Class.forName("android.app.UiAutomationConnection").getConstructor().newInstance()
             val started = activities.javaClass.methods.first { it.name == "startInstrumentation" }
                 .invoke(activities, loan, null, INSTRUMENT_NO_RESTART, Bundle(), null, connection, 0, null)
-            if (started != true) return@asked false
+            if (started != true) return@asked LENT_NOT
             activities.hidden("startDelegateShellPermissionIdentity", Int::class.java, Array<String>::class.java).invoke(activities, appUid(), LOAN)
-            true
+            LENT
+        }
+
+        /** The package the loan goes by: no code, no icon, no rights. */
+        private fun installLoan(): Boolean {
+            val apk = ShareHelper::class.java.classLoader?.getResourceAsStream("assets/$LOAN_PACKAGE.apk")?.use { it.readBytes() } ?: return false
+            return attempt("loan's package") { run("pm", "install", "--user", "0", "-S", apk.size.toString(), input = apk) } && uid(LOAN_PACKAGE) >= 0
         }
 
         private fun mayVpn(name: String) = run("appops", "get", name, VPN_RIGHT).contains("$VPN_RIGHT: allow")
@@ -659,17 +668,24 @@ object ShareHelper {
 
         /** What [settle] and [lend] changed on the phone; the loan itself is over by then. */
         private fun takeBack() {
+            if (uid(LOAN_PACKAGE) >= 0) attempt("loan's package") { run("pm", "uninstall", "--user", "0", LOAN_PACKAGE) }
             attempt("vpn right back") { run("appops", "set", "--uid", SHELL_PACKAGE, VPN_RIGHT, "default") }
             attempt("expiry back") { run("settings", "delete", "global", EXPIRY) }
         }
 
         /** One of the fixed commands above, its output. */
-        private fun run(vararg command: String): String {
+        private fun run(vararg command: String, input: ByteArray = byteArrayOf()): String {
             val process = ProcessBuilder(*command).redirectErrorStream(true).start()
-            process.outputStream.close()
-            val text = process.inputStream.bufferedReader().readText().trim()
-            check(process.waitFor(10, TimeUnit.SECONDS) && process.exitValue() == 0) { "${command.first()}: $text" }
-            return text
+            // a phone that asks the user about an installation is not waited for
+            val late = Runnable { process.destroy() }.also { main.postDelayed(it, COMMAND_MS) }
+            try {
+                process.outputStream.use { it.write(input) }
+                val text = process.inputStream.bufferedReader().readText().trim()
+                check(process.waitFor() == 0) { "${command.joinToString(" ")}: $text" }
+                return text
+            } finally {
+                main.removeCallbacks(late)
+            }
         }
 
         override fun succeed() = asked("succeed") {
@@ -698,12 +714,20 @@ object ShareHelper {
         }
     }
 
+    /** [IShareHelper.lend]: done; not now; or the phone has not installed the package it goes by. */
+    const val LENT = 0
+    const val LENT_NOT = 1
+    const val LENT_REFUSED = 2
+
     /** What csqtt's child works by: its own network, the preference for it, the hotspot and «USB-модем», and csqtt's provider. */
     private val LOAN = arrayOf(
         "android.permission.MANAGE_TEST_NETWORKS", "android.permission.CONNECTIVITY_USE_RESTRICTED_NETWORKS", "android.permission.NETWORK_SETTINGS",
         "android.permission.TETHER_PRIVILEGED", "android.permission.ACCESS_CONTENT_PROVIDERS_EXTERNALLY",
     )
+    private const val LOAN_PACKAGE = BuildConfig.APPLICATION_ID + ".loan"
     private const val INSTRUMENT_NO_RESTART = 1 shl 3
+    /** Less than a start waits for its helper: a phone that looks at the installation longer finishes it, and the next run finds it there. */
+    private const val COMMAND_MS = 15_000L
     private const val TETHERING_WIFI = 0
     private const val TETHERING_USB = 1
     /** USB in the older form and in the newer, NCM. */
