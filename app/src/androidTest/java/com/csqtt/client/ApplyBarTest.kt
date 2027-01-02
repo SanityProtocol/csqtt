@@ -414,10 +414,10 @@ class ApplyBarTest {
         }
     }
 
-    /** Where the message strip ends: the block that is read out, with [MESSAGE] in it, and the strip's 12 dp under it. */
+    /** Where the message strip ends: the block that is read out, with [MESSAGE] in it, is the strip whole. */
     private fun messageBottom(): Float = compose.onNode(
         SemanticsMatcher.keyIsDefined(SemanticsProperties.LiveRegion) and hasAnyChild(hasText(MESSAGE)), useUnmergedTree = true,
-    ).fetchSemanticsNode().boundsInRoot.bottom + 12 * context.resources.displayMetrics.density
+    ).fetchSemanticsNode().boundsInRoot.bottom
 
     private fun top(text: String): Float = compose.onAllNodes(hasText(text)).onFirst().fetchSemanticsNode().boundsInRoot.top
 

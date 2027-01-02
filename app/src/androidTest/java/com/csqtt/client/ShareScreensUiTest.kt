@@ -3,10 +3,12 @@ package com.csqtt.client
 import android.app.PendingIntent
 import android.content.Intent
 import android.os.SystemClock
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.semantics.getOrNull
 import androidx.compose.ui.test.assert
 import androidx.compose.ui.test.assertIsEnabled
+import androidx.compose.ui.test.click
 import androidx.compose.ui.test.getUnclippedBoundsInRoot
 import androidx.compose.ui.test.hasClickAction
 import androidx.compose.ui.test.hasContentDescription
@@ -178,6 +180,49 @@ class ShareScreensUiTest {
             assertFalse(iconIsThere())
             runBlocking { store.saveShareEnabled(true) }
             compose.waitUntil(10_000) { iconIsThere() }
+        }
+    }
+
+    /** A message lies on the row of icons for seconds: a hold or a tap there is the icon's, and at the end with its button the button's. */
+    @Test
+    fun theIconUnderAMessageIsHeldAndTapped() {
+        runBlocking { store.saveHomeLayout(HomeLayout.One) }
+        val messages = (context.applicationContext as CsqttApplication).owners.messages
+        ActivityScenario.launch(MainActivity::class.java).use {
+            compose.waitUntil(10_000) { iconIsThere() }
+            show(ShareState.On(2, "Мой телефон", "k7mw4qzt"))
+            compose.waitUntil(5_000) { iconSays() == "Раздаётся, подключено 2 устройства" }
+            /** Shows a message, and gives the part of the icon's height it lies on, from the icon's top: the icon stands out over a short one. */
+            fun over(button: String?, pressed: () -> Unit = {}): ClosedFloatingPointRange<Float> {
+                messages.show("Сообщение", button, pressed)
+                wait("Сообщение")
+                val strip = compose.onNode(hasText("Сообщение")).getUnclippedBoundsInRoot()
+                val at = icon.getUnclippedBoundsInRoot()
+                assertTrue("the message does not lie on the icon: the test proves nothing", strip.top < (at.top + at.bottom) / 2 && (at.top + at.bottom) / 2 < strip.bottom)
+                val whole = at.bottom - at.top
+                return ((strip.top - at.top) / whole).coerceAtLeast(0f)..((strip.bottom - at.top) / whole).coerceAtMost(1f)
+            }
+            over(null)
+            icon.performTouchInput { longClick() }
+            wait("Мой телефон")
+            compose.onNode(hasContentDescription("Закрыть")).performClick()
+            gone("Мой телефон")
+
+            // wherever it lies on the icon the button's end of the strip is the button's: the sharing is not switched off beside its word
+            for (part in listOf(0.1f, 0.5f, 0.9f)) {
+                var pressed = 0
+                val on = over("Настроить") { pressed++ }
+                val y = on.start + (on.endInclusive - on.start) * part
+                icon.performTouchInput { click(Offset(centerX, height * y)) }
+                compose.waitForIdle()
+                assertEquals("tapped at $y of the icon, $part of what the button covers ($on)", 1, pressed)
+                assertEquals("the icon under the button was tapped", "Раздаётся, подключено 2 устройства", iconSays())
+            }
+
+            // the choice beside it, which opens «Профили»
+            over(null)
+            compose.onNode(hasContentDescription("Выбрать подключение") or hasContentDescription("Добавить подключение")).performClick()
+            compose.waitUntil(5_000) { shown("Профили") || shown("Вручную") }
         }
     }
 

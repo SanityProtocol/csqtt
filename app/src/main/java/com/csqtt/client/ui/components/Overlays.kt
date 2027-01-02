@@ -6,11 +6,16 @@ import androidx.compose.animation.core.VectorConverter
 import androidx.compose.animation.core.animate
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.LocalIndication
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.gestures.detectDragGestures
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.detectVerticalDragGestures
+import androidx.compose.foundation.gestures.waitForUpOrCancellation
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.PressInteraction
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxScope
@@ -18,17 +23,21 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.RowScope
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.defaultMinSize
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.foundation.layout.wrapContentHeight
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListScope
 import androidx.compose.foundation.rememberScrollState
@@ -65,8 +74,18 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
 import androidx.compose.ui.input.nestedscroll.NestedScrollSource
 import androidx.compose.ui.input.nestedscroll.nestedScroll
+import androidx.compose.ui.input.pointer.PointerEvent
+import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.pointer.PointerInputScope
+import androidx.compose.ui.input.pointer.SuspendingPointerInputModifierNode
+import androidx.compose.ui.input.pointer.changedToUpIgnoreConsumed
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.input.pointer.positionChangeIgnoreConsumed
 import androidx.compose.ui.input.pointer.util.VelocityTracker
+import androidx.compose.ui.node.DelegatingNode
+import androidx.compose.ui.node.ModifierNodeElement
+import androidx.compose.ui.node.PointerInputModifierNode
+import androidx.compose.ui.platform.InspectorInfo
 import androidx.compose.ui.platform.LocalAccessibilityManager
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalDensity
@@ -79,6 +98,7 @@ import androidx.compose.ui.semantics.dismiss
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.Velocity
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
@@ -421,6 +441,29 @@ private val DrawnBack = 100.dp
 private val SwipeFade = 200.dp
 
 /**
+ * As [pointerInput], but what lies under it is touched too: a message stands over icons and rows for seconds, and a tap or a
+ * hold on it is theirs, as if it were not there. They hear a touch before it in the main pass and after it in the initial one,
+ * so what the message takes for itself it takes in the initial pass.
+ */
+private class SharedTouches(private val block: suspend PointerInputScope.() -> Unit) : ModifierNodeElement<SharedTouchesNode>() {
+    override fun create() = SharedTouchesNode(block)
+    override fun update(node: SharedTouchesNode) = Unit
+    override fun InspectorInfo.inspectableProperties() { name = "sharedTouches" }
+
+    // the first gesture is the message's for as long as it stands ([swipedAway] remembers it)
+    override fun equals(other: Any?) = other is SharedTouches
+    override fun hashCode() = 1
+}
+
+private class SharedTouchesNode(block: suspend PointerInputScope.() -> Unit) : DelegatingNode(), PointerInputModifierNode {
+    private val touches = delegate(SuspendingPointerInputModifierNode(block))
+
+    override fun onPointerEvent(pointerEvent: PointerEvent, pass: PointerEventPass, bounds: IntSize) = touches.onPointerEvent(pointerEvent, pass, bounds)
+    override fun onCancelPointerInput() = touches.onCancelPointerInput()
+    override fun sharePointerInputWithSiblings() = true
+}
+
+/**
  * Swiped left, right, up or down, a message goes (the operator, 2027-01-02): it follows the finger and fades on its way;
  * let go too early, or drawn back, it returns to its place. [onAway]: it is gone. TalkBack has the same as an action.
  */
@@ -430,30 +473,50 @@ private fun Modifier.swipedAway(onAway: () -> Unit): Modifier {
     val scope = rememberCoroutineScope()
     var at by remember { mutableStateOf(Offset.Zero) }
     // the finger is followed outside the offset: under a moving place its speed would be read wrong
-    return pointerInput(Unit) {
+    return then(SharedTouches {
         val speed = VelocityTracker()
         var glide: Job? = null
         fun glideTo(target: Offset) {
             glide = scope.launch { animate(Offset.VectorConverter, at, target, animationSpec = tween(150)) { now, _ -> at = now } }
         }
-        detectDragGestures(
-            onDragStart = { glide?.cancel(); speed.resetTracking() },
-            onDragCancel = { glideTo(Offset.Zero) },
-            onDragEnd = {
-                val (x, y) = speed.calculateVelocity()
-                val far = at.getDistance()
-                val onward = if (far > 0) (at.x * x + at.y * y) / far else 0f
-                if (far >= SwipeAway.toPx() && onward > -DrawnBack.toPx() || onward >= FlingAway.toPx()) {
-                    glideTo(at * ((far + SwipeFade.toPx()) / far))
-                    glide?.invokeOnCompletion { away() }
-                } else glideTo(Offset.Zero)
-            },
-        ) { change, by ->
-            speed.addPosition(change.uptimeMillis, change.position)
-            change.consume()
-            at += by
+        fun letGo() {
+            val (x, y) = speed.calculateVelocity()
+            val far = at.getDistance()
+            val onward = if (far > 0) (at.x * x + at.y * y) / far else 0f
+            if (far >= SwipeAway.toPx() && onward > -DrawnBack.toPx() || onward >= FlingAway.toPx()) {
+                glideTo(at * ((far + SwipeFade.toPx()) / far))
+                glide?.invokeOnCompletion { away() }
+            } else glideTo(Offset.Zero)
         }
-    }
+        awaitEachGesture {
+            val finger = awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
+            var way = Offset.Zero
+            // until the finger has moved past the slop the touch is not the message's, and nothing is taken
+            var drawn = false
+            var lifted = false
+            try {
+                while (!lifted) {
+                    val change = awaitPointerEvent(PointerEventPass.Initial).changes.firstOrNull { it.id == finger.id } ?: break
+                    lifted = change.changedToUpIgnoreConsumed()
+                    if (!lifted) {
+                        val by = change.positionChangeIgnoreConsumed()
+                        way += by
+                        if (drawn) {
+                            speed.addPosition(change.uptimeMillis, change.position)
+                            at += by
+                        } else if (way.getDistance() > viewConfiguration.touchSlop) {
+                            drawn = true
+                            glide?.cancel()
+                            speed.resetTracking()
+                        }
+                    }
+                    if (drawn) change.consume()
+                }
+            } finally {
+                if (drawn) if (lifted) letGo() else glideTo(Offset.Zero)
+            }
+        }
+    })
         // one with its text, as a screen reader stops at it; the button stays its own
         .semantics(mergeDescendants = true) { dismiss { away(); true } }
         .graphicsLayer {
@@ -466,8 +529,32 @@ private fun Modifier.swipedAway(onAway: () -> Unit): Modifier {
 }
 
 /**
+ * A message's button, before what lies under the message ([SharedTouches]): the touch is taken at once, and a swipe that begins
+ * on it takes it back. The click itself is a [clickable]'s, for a keyboard and a screen reader.
+ */
+@Composable
+private fun Modifier.messageButton(onClick: () -> Unit): Modifier {
+    val click by rememberUpdatedState(onClick)
+    val look = remember { MutableInteractionSource() }
+    return pointerInput(Unit) {
+        awaitEachGesture {
+            val down = awaitFirstDown(pass = PointerEventPass.Initial)
+            down.consume()
+            val press = PressInteraction.Press(down.position)
+            look.tryEmit(press)
+            val up = waitForUpOrCancellation(PointerEventPass.Initial)
+            up?.consume()
+            look.tryEmit(if (up != null) PressInteraction.Release(press) else PressInteraction.Cancel(press))
+            if (up != null) click()
+        }
+    }.clickable(interactionSource = look, indication = LocalIndication.current, role = Role.Button) { click() }
+}
+
+/**
  * The app's short messages, over the tab bar, where a system toast would cover it. The message is the owner's
- * ([Messages]), so it is the same one on every tab; TalkBack reads it when it appears. It can be swiped away.
+ * ([Messages]), so it is the same one on every tab; TalkBack reads it when it appears. It can be swiped away;
+ * a tap or a hold on it is for what it lies on, except on its own button, whose end of the strip is the button's whole: beside
+ * its word a finger would do what the hidden icon does.
  */
 @Composable
 internal fun MessageHost(messages: Messages, modifier: Modifier = Modifier) {
@@ -492,16 +579,19 @@ internal fun MessageHost(messages: Messages, modifier: Modifier = Modifier) {
             .swipedAway { messages.dismiss(shown.id) }
             .shadow(6.dp, Shape.message)
             .background(Ink.messageBg, Shape.message)
-            .padding(horizontal = 16.dp, vertical = 12.dp)
+            .height(IntrinsicSize.Min)
             .semantics { liveRegion = LiveRegionMode.Polite },
-        horizontalArrangement = Arrangement.spacedBy(12.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        Text(shown.text, style = Type.message, color = Color.White, modifier = Modifier.weight(1f))
+        Text(
+            shown.text, style = Type.message, color = Color.White,
+            modifier = Modifier.weight(1f).padding(start = 16.dp, top = 12.dp, end = if (shown.action == null) 16.dp else 0.dp, bottom = 12.dp),
+        )
         shown.action?.let { action ->
             Text(
                 action, style = Type.messageAction, color = Ink.messageAction,
-                modifier = Modifier.clickable(role = Role.Button) { messages.act(shown.id) },
+                modifier = Modifier.fillMaxHeight().messageButton { messages.act(shown.id) }
+                    .padding(start = 12.dp, end = 16.dp).wrapContentHeight(),
             )
         }
     } }

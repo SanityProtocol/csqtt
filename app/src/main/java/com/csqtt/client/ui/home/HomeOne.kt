@@ -249,6 +249,8 @@ internal fun HomeOne(view: HomeView) {
     val under = underTime(view.proxy)
     val full = remember(density, measurer, under) { ConnectedHeight(density, measurer, under) }
     val standing = remember { StandingNotes() }
+    // where Home moves, the card glides to its new place with the note that comes or goes; on a turn of the phone it is there at once
+    val glided = key(LocalConfiguration.current.screenWidthDp) { turningDp(with(density) { standing.height(view.notices).toDp() }, view.moves, "standing") }
 
     Box(Modifier.fillMaxSize(), contentAlignment = Alignment.TopCenter) {
       Box(
@@ -265,7 +267,8 @@ internal fun HomeOne(view: HomeView) {
                   }
                   val room = (constraints.maxHeight - if (row) HomeIconsRoom.roundToPx() else 0).coerceAtLeast(0)
                   val card = measurable.measure(constraints.copy(minHeight = 0, maxHeight = room))
-                  val most = full.at(constraints.maxWidth) + badge.roundToPx() + standing.height(view.notices)
+                  val notes = if (view.moves) glided.value.roundToPx() else standing.height(view.notices)
+                  val most = full.at(constraints.maxWidth) + badge.roundToPx() + notes
                   val top = ((room - (Rest + badge).roundToPx()) / 2).coerceAtMost(room - maxOf(card.height, most)).coerceAtLeast(0)
                   layout(card.width, room) { card.place(0, top) }
               }

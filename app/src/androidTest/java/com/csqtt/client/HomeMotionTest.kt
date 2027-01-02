@@ -156,7 +156,7 @@ class HomeMotionTest {
         }
     }
 
-    /** On the bench's screen and text size; with a text so large that the connected card is higher than its reserve, it moves. */
+    /** On the bench's screen and text size; low screens, large text and notes that stand in the card are HomeIconRowTest's. */
     @Test
     fun theButtonOfOneConnectionIsWhereItWasInEveryStateOfAConnection() {
         runBlocking { store.saveHomeLayout(HomeLayout.One) }

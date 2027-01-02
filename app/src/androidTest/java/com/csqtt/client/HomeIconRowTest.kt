@@ -86,6 +86,7 @@ class HomeIconRowTest {
     private var stage by mutableStateOf<StartStage?>(null)
     private var notices by mutableStateOf(emptyList<HomeNotice>())
     private var note by mutableStateOf<ProxyNote?>(null)
+    private var moves by mutableStateOf(false)
     private var before: String? = null
 
     @Suppress("UNCHECKED_CAST")
@@ -131,7 +132,7 @@ class HomeIconRowTest {
                         if (header) Header("2.6.1", Modifier.padding(horizontal = 16.dp)) { repeat(2) { Spacer(Modifier.size(48.dp)) } }
                         HomeOne(
                             HomeView(
-                                state, connectionVisuals(state), stage = stage, notices = notices, actions = actions, moves = false, loaded = true,
+                                state, connectionVisuals(state), stage = stage, notices = notices, actions = actions, moves = moves, loaded = true,
                                 shareRoom = sharing != Sharing.NotOffered,
                                 shareIcon = if (sharing == Sharing.Offered) { modifier -> HomeShareIcon(start, modifier) } else null,
                                 proxy = proxy, proxyNote = note,
@@ -247,6 +248,29 @@ class HomeIconRowTest {
                 assertTrue("the C moved from ${rest.top} to $now at ${one.width}x${one.height}, ${one.font}, proxy $violet, case $case: $next", abs(now - rest.top) < 1f)
             }
             assertTrue("the C reaches into the row", rest.fromBottom >= 84)
+        }
+    }
+
+    /** A note that goes takes the card to its new place with its own motion, and one that comes does: never in one frame. */
+    @Test
+    fun theCardGlidesWhenANoteComesOrGoes() {
+        page = Page(360, 440, 1f)
+        show()
+        moves = true
+        compose.waitForIdle()
+        val alone = place(C).top
+        for (there in listOf(true, false)) {
+            val from = place(C).top
+            compose.mainClock.autoAdvance = false
+            notices = if (there) listOf(HomeNotice.NotificationsOff) else emptyList()
+            val tops = mutableListOf(from)
+            repeat(30) { compose.mainClock.advanceTimeByFrame(); tops += place(C).top }
+            compose.mainClock.autoAdvance = true
+            val to = place(C).top
+            assertTrue("the note moved nothing: the test proves less ($from, $to)", abs(to - from) > 4f)
+            val step = tops.zipWithNext { a, b -> abs(b - a) }.max()
+            assertTrue("the C jumped by $step of ${abs(to - from)}: $tops", step < abs(to - from) * 0.6f)
+            if (!there) assertEquals("the C is not back in its place", alone, to, 1f)
         }
     }
 
