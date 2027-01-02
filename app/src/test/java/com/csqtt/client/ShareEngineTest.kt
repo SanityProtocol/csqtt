@@ -1263,6 +1263,27 @@ class ShareEngineTest {
             assertEquals(0, phone.done.count { it == "usb off and on" })
             assertFalse(engine.cableStuck.value)
         }
+        // the VPN goes off while that is waited for: the computer's internet is the phone's own business again
+        first { _, phone ->
+            phone.takesCables = false
+            phone.switchesUsb = true
+            phone.helper.value = phone.next
+            advanceTimeBy(4_000)
+            phone.vpn.value = false
+            advanceTimeBy(60_000)
+            assertEquals(0, phone.done.count { it == "usb off and on" })
+        }
+        // a tap is answered at once, before «USB-модем» is switched and in the middle of it
+        for (at in listOf(4_000L, 8_000L)) first { engine, phone ->
+            phone.takesCables = false
+            phone.switchesUsb = true
+            phone.helper.value = phone.next
+            advanceTimeBy(at)
+            assertEquals(if (at < 5_000) 0 else 1, phone.done.count { it == "usb off and on" })
+            engine.on()
+            runCurrent()
+            assertEquals(ShareState.Starting, engine.state.value)
+        }
         // our network does not come
         first { engine, phone ->
             phone.networkComes = false

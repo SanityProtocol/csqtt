@@ -79,6 +79,7 @@ class ShareStartTest {
         ask("goesPast") { ShareManager.goesPast(true, ShareState.Off(), vpn = true, enabled = true, paired = true) }
         ask("vpnEnds") { ShareManager.vpnEnds() }
         ask("helpsAgain") { assertFalse(ShareManager.helpsAgain()) }
+        ask("helpsSoon") { assertFalse(ShareManager.helpsSoon()) }
         ask("asksForWay") { ShareManager.asksForWay(running = true, starting = false, stopping = false, paused = false, offered = true) }
         assertEquals(emptyMap<String, String>(), asked.filterValues { it.isNotEmpty() })
         // a member that comes later is asked here too

@@ -44,6 +44,14 @@ class AfterRestart : BroadcastReceiver() {
             TunnelManager.scope.launch { SettingsStore(app).connectAfterRestart.collect { runCatching { enable(app, it) } } }
         }
 
+        /** Another app on the phone ended csqtt, and its run with it ([ShareLoan]). */
+        fun endedByAnother(app: Context) {
+            TunnelManager.scope.launch {
+                val store = SettingsStore(app)
+                if (store.tunnelWasRunning.first()) connect(app, store, ANOTHER)
+            }
+        }
+
         private fun enable(app: Context, on: Boolean) = app.packageManager.setComponentEnabledSetting(
             ComponentName(app, AfterRestart::class.java),
             if (on) PackageManager.COMPONENT_ENABLED_STATE_ENABLED else PackageManager.COMPONENT_ENABLED_STATE_DEFAULT,
@@ -70,6 +78,7 @@ class AfterRestart : BroadcastReceiver() {
         /** What ended the run, said in «Логи»: the phone's restart, and the two of the app's update, whose run comes back whatever the switch says. */
         internal const val PHONE = "Телефон перезагрузился"
         internal const val UPDATE = "CSQTT обновился"
+        internal const val ANOTHER = "Другое приложение остановило CSQTT"
         internal const val PERMISSION = "Android закрыл CSQTT из-за разрешения на установку"
 
         /**

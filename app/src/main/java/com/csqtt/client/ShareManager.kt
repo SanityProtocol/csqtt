@@ -3,6 +3,7 @@ package com.csqtt.client
 import android.Manifest
 import android.annotation.SuppressLint
 import android.app.AlarmManager
+import android.app.AppOpsManager
 import android.app.PendingIntent
 import android.content.BroadcastReceiver
 import android.content.Context
@@ -186,19 +187,22 @@ internal object ShareManager {
     suspend fun cableOn(): Boolean {
         if (!supported) return false
         // Android says yes to a phone with no computer at it too
-        val usb = app.registerReceiver(null, IntentFilter(USB_STATE))
-        if (usb?.getBooleanExtra("connected", false) == false) return false
+        if (!wired()) return false
         // null: the phone may end the helper at the switch, and its answer with it. What counts is that the cable is shared
         if (helper.value?.takeIf { it.alive.value }?.let { it.cableOn() != false } != true) return false
         return withTimeoutOrNull(CABLE_ON_MS) { cable.first { it != null } } != null
     }
 
+    private fun wired() = app.registerReceiver(null, IntentFilter(USB_STATE))?.getBooleanExtra("connected", false) != false
+
     internal fun goesPast(outOfOurs: Boolean, state: ShareState, vpn: Boolean, enabled: Boolean, paired: Boolean) =
         outOfOurs && vpn && enabled && paired && (state is ShareState.Off || state is ShareState.ByHand && state.strayed)
 
-    /** Switched off and on again the hotspot, or «USB-модем», would be shared; with no helper (after an update) one comes by itself in between. */
-    suspend fun helpsAgain(): Boolean = supported &&
-        (helper.value?.alive?.value == true || network.value != null && phone.isTaken() || mayStart(idle = true, sameWifi = wifi()?.let { isKnown(it) } == true))
+    /** Switched off and on again the hotspot would be shared. */
+    suspend fun helpsAgain(): Boolean = supported && (helper.value?.alive?.value == true || network.value != null && phone.isTaken())
+
+    /** There is no helper (after an update), and one comes by itself some seconds after what the phone shares was switched off. */
+    suspend fun helpsSoon(): Boolean = supported && mayStart(idle = true, sameWifi = wifi()?.let { isKnown(it) } == true)
 
     /** Devices stand behind the phone, by any of its ways to share: they would reach the debugging's port. */
     private val guests = combine(hotspotOn, others) { on, others -> on == true || others }
@@ -326,9 +330,30 @@ internal object ShareManager {
         if (cable.value != null && way.value == ShareWay.Ours) withTimeoutOrNull(CABLE_ON_MS) { combine(network, cable) { ours, cable -> ours == null && cable != null }.first { it } }
         // a start on its way ends first; a helper that comes later is sent away as it arrives
         starts.withLock {
-            lent = false
-            helper.value?.takeIf { it.own }?.quit()
+            giveBack()
             lender.value?.forget()
+        }
+    }
+
+    /** What was lent, and csqtt's child, which is nothing without it. */
+    private suspend fun giveBack() {
+        lent = false
+        helper.value?.takeIf { it.own }?.quit()
+        ShareLoan.giveBack()
+    }
+
+    /**
+     * The user took csqtt's right to a VPN back in the phone's settings. While the loan lasts Android would not ask for it again: it goes
+     * too, and is asked for anew once csqtt is allowed a VPN ([borrowWithVpn]).
+     */
+    private fun watchVpnRight() = app.getSystemService(AppOpsManager::class.java)?.startWatchingMode("android:activate_vpn", app.packageName) { _, _ ->
+        scope.launch {
+            starts.withLock {
+                if (!lent) return@withLock
+                giveBack()
+                helper.first { it?.own != true }
+                helper.compareAndSet(null, lender.value?.takeIf { it.alive.value })
+            }
         }
     }
 
@@ -354,9 +379,11 @@ internal object ShareManager {
     suspend fun wakeHelper(attended: Boolean = true): ShareEnd? = starts.withLock {
         when {
             !supported || !store.shareEnabled.first() -> ShareEnd.NotSetUp
-            helper.value?.alive?.value == true -> null
+            // nobody asked for a sharing: who watches over csqtt's death is brought back beside the child
+            helper.value?.alive?.value == true -> if (attended || lender.value != null) null else bring(Start(attended)).takeIf { lender.value == null }
             store.shareKey() != null && comesBack() -> null
             lent && startOwn() -> null
+            lender.value?.takeIf { it.alive.value }?.also { helper.compareAndSet(null, it) } != null -> null
             // its own child may be there where the debugging's process was ended by what it set up
             else -> bring(Start(attended)).takeIf { helper.value?.alive?.value != true }.also { if (it == ShareEnd.NeedsWifi) sayNoHelper() }
         }
@@ -446,8 +473,14 @@ internal object ShareManager {
     private suspend fun startByItself(sameWifi: Boolean): Boolean {
         val since = sinceByItself()
         if (!mayStart(idle.first(), sameWifi)) return since != null && since < AGAIN_EVERY_MS
+        val before = startedByItself
         startedByItself = SystemClock.elapsedRealtime()
         val failed = wakeHelper(attended = false) ?: return true
+        if (guests.first()) {
+            // broken off by what the user switched on meanwhile: as if it had not been
+            startedByItself = before
+            return true
+        }
         say("again", "Помощник сам не запустился: ${failed.log}")
         return false
     }
@@ -487,6 +520,7 @@ internal object ShareManager {
         app = context.applicationContext
         scope.launch { engine.run() }
         scope.launch { borrowWithVpn() }
+        runCatching { watchVpnRight() }
         // the Wi-Fi pause is looked at again as sharing begins and ends
         scope.launch {
             var held = false
@@ -522,7 +556,7 @@ internal object ShareManager {
             // with the VPN's next start it is said anew
             launch { phone.vpn.collect { if (!it) ShareNews.cableGone() } }
             bringHelperBack(
-                lacks = combine(phone.runAsked, idle, helper, phoneNetworks) { asked, idle, hands, _ -> if (asked && idle && hands == null) wifi() else null },
+                lacks = combine(phone.runAsked, idle, lender, phoneNetworks) { asked, idle, hands, _ -> if (asked && idle && hands == null) wifi() else null },
                 waits = { maxOf(AGAIN_AFTER_MS, AGAIN_EVERY_MS - (sinceByItself() ?: AGAIN_EVERY_MS)) },
                 known = ::isKnown,
                 start = { startByItself(sameWifi = true) },
@@ -600,7 +634,7 @@ internal object ShareManager {
         taken.attach()
         lender.value = taken
         before?.quit()
-        if (helper.value?.takeIf { it.own }?.alive?.value == true) return
+        if (helper.value?.takeIf { it.own }?.alive?.value == true) return phone.held()
         // the engine makes the network anew for each helper: it is shown the one that stays
         if (borrow(taken)) return
         say("lent", "Телефон не передал CSQTT управление раздачей: им занят помощник")
@@ -655,7 +689,10 @@ internal object ShareManager {
         scope.launch {
             delay(AGAIN_AFTER_MS)
             if (lent && startOwn()) return@launch
-            helper.compareAndSet(null, lender.value?.takeIf { it.alive.value })
+            val from = lender.value?.takeIf { it.alive.value } ?: return@launch
+            // Android took the loan back: asked for once more
+            if (lived >= OWN_LIVES_MS && borrow(from)) return@launch
+            helper.compareAndSet(null, from)
         }
     }
 
@@ -725,6 +762,7 @@ internal object ShareManager {
 
         override suspend fun start(band24: Boolean): Int {
             answers.tryReceive()
+            lender.value?.takeIf { it !== this }?.expect(band24)
             ask { it.start(band24) } ?: return -1
             val code = withTimeoutOrNull(START_MS) { answers.receive() } ?: -1
             if (code != 0) say("refused", "Телефон не включил точку доступа${if (band24) " на 2,4 ГГц" else ""} (код $code)")
@@ -748,6 +786,8 @@ internal object ShareManager {
         suspend fun share() = ask { it.share(CsqttConstants.Vpn.MTU_NO_SPLIT) }
         suspend fun card() = ask { it.card() }
         suspend fun unshare() { ask { it.unshare() } }
+        suspend fun hold(tun: ParcelFileDescriptor, name: String) { ask { it.hold(tun, name) } }
+        private suspend fun expect(band24: Boolean) { ask { it.expect(band24) } }
         suspend fun lend(): Boolean = ask { it.lend() } == true
         suspend fun settle(): Int? = ask { it.settle() }
         suspend fun wirelessOff() { ask { it.wirelessOff() } }
@@ -765,6 +805,8 @@ internal object ShareManager {
     private class Phone : ShareWorld {
         private val connectivity = app.getSystemService(ConnectivityManager::class.java)
         private var held: ConnectivityManager.NetworkCallback? = null
+        /** Who made the network: another helper may have the work by the time it goes. */
+        private var maker: HelperLink? = null
         /** See [IShareHelper.card]. */
         private var card: ParcelFileDescriptor? = null
 
@@ -811,11 +853,20 @@ internal object ShareManager {
             }
             if (runCatching { connectivity.requestNetwork(request, callback) }.isFailure) return false
             held = callback
+            maker = hands
             link = hands.share()?.let(::ShareLink)
             if (link == null || withTimeoutOrNull(NETWORK_MS) { network.first { it } } == null) return false
             card = hands.card()
             if (!isTaken()) say("card", "Телефон не подготовил раздачу: точка доступа может пойти мимо VPN")
+            held()
             return true
+        }
+
+        /** The debugging's process is to hold what csqtt's child made: both others die with csqtt, and its guests are not to go past the VPN. */
+        suspend fun held() {
+            val watcher = lender.value?.takeIf { it !== maker } ?: return
+            val name = ShareManager.network.value?.let { runCatching { connectivity.getLinkProperties(it) }.getOrNull() }?.interfaceName ?: return
+            link?.let { watcher.hold(it.tun, name) }
         }
 
         /** Android 13 looks for the way out again by itself. */
@@ -828,7 +879,8 @@ internal object ShareManager {
         override suspend fun closeNetwork() = withContext(NonCancellable) {
             val callback = held ?: return@withContext
             held = null
-            ShareManager.helper.value?.unshare()
+            setOfNotNull(maker, ShareManager.helper.value, lender.value).forEach { it.unshare() }
+            maker = null
             runCatching { connectivity.unregisterNetworkCallback(callback) }
             link?.close()
             link = null
@@ -886,6 +938,8 @@ internal object ShareManager {
         }
 
         override fun cableLost() {
+            // pulled out meanwhile: nobody is there
+            if (!wired()) return
             say("cable", "Компьютер по кабелю остался без интернета: «USB-модем» нужно включить снова", error = true)
             ShareNews.cableLost(app)
         }

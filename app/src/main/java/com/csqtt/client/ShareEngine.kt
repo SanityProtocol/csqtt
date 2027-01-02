@@ -215,7 +215,8 @@ internal class ShareEngine(private val world: ShareWorld) {
             show(ShareState.Lost())
         }
         while (true) {
-            val wished = firstOf({ wish.first { it != Wish.Off } }, { rest(); null }) ?: continue
+            // shown at once: what is under way with a computer at the cable is ended first
+            val wished = firstOf({ wish.first { it != Wish.Off }.also { show(ShareState.Starting) } }, { rest(); null }) ?: continue
             show(ShareState.Starting)
             val why = firstOf({ share(wished) }, { wish.first { it == Wish.Off }; null })
             // from here on a tap asks for a new sharing; one made during the trial is still to be done
@@ -394,12 +395,14 @@ internal class ShareEngine(private val world: ShareWorld) {
             mutableCableStuck.value = hands == null
             if (hands == null) awaitCancellation()
             var tries = 0
-            suspend fun takeIn() = withContext(NonCancellable) {
-                val name = cableOut(hands)
-                if (name != null) putBack(hands, name)
-                val went = name != null || cableIsFast.value && again(hands)
-                sayLost()
-                went
+            suspend fun takeIn(): Boolean {
+                val went = withContext(NonCancellable) {
+                    val name = cableOut(hands)
+                    if (name != null) putBack(hands, name)
+                    sayLost()
+                    name != null
+                }
+                return went || cableIsFast.value && again(hands)
             }
             while (true) {
                 val strays = firstOf({ astray.first { it } }, { if (tries == 0 && !cableStuck.value) awaitCancellation(); delay(CABLE_CALM_MS); false })
@@ -433,18 +436,23 @@ internal class ShareEngine(private val world: ShareWorld) {
     }
 
     /**
-     * The computer sees its cable pulled out and put in: some seconds without internet, and never twice for one. Android 17 finds it the
-     * way through our network by itself: that is waited for first.
+     * The computer sees its cable pulled out and put in: some seconds without internet. Android 17 finds it the way through our
+     * network by itself: that is waited for first.
      */
     private suspend fun again(hands: ShareHands): Boolean {
         if (withTimeoutOrNull(CABLE_WAY_MS) { world.way.first { it == ShareWay.Ours } } != null) return true
-        if (world.cable.value == null || !hands.cableAgain()) return false
-        withTimeoutOrNull(CABLE_AGAIN_MS) {
-            world.cable.first { it == null }
-            world.cable.first { it != null }
+        // pulled out, or the VPN is off by now
+        if (!astray.first()) return false
+        return withContext(NonCancellable) {
+            if (!hands.cableAgain()) return@withContext false
+            withTimeoutOrNull(CABLE_AGAIN_MS) {
+                world.cable.first { it == null }
+                world.cable.first { it != null }
+            }
+            if (world.cable.value == null) cableIsLost = true
+            sayLost()
+            true
         }
-        if (world.cable.value == null) cableIsLost = true
-        return true
     }
 
     /** The cable's name, if it was there and the phone took it out. */

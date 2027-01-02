@@ -14,7 +14,7 @@ import kotlinx.coroutines.withContext
  * descriptor and the resolvers a guest's names go to, in one message on a connection of its own. The core serves the
  * network for as long as that connection is open. A second message takes over before the first connection closes.
  */
-internal class ShareLink(private val tun: ParcelFileDescriptor) {
+internal class ShareLink(val tun: ParcelFileDescriptor) {
     private val turn = Mutex()
     private var socket: LocalSocket? = null
 

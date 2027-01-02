@@ -98,7 +98,11 @@ internal object ShareNews {
         }
     }
 
-    suspend fun cableText() = if (ShareManager.helpsAgain()) R.string.share_cable_again else R.string.share_cable_off
+    suspend fun cableText() = when {
+        ShareManager.helpsAgain() -> R.string.share_cable_again
+        ShareManager.helpsSoon() -> R.string.share_cable_again_soon
+        else -> R.string.share_cable_off
+    }
 
     /** While the phone changes its network it goes nowhere for a moment: that is no end of it. */
     @OptIn(ExperimentalCoroutinesApi::class)

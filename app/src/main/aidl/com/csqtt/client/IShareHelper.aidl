@@ -57,11 +57,11 @@ interface IShareHelper {
     /**
      * Lends csqtt's running process the rights this one works by, so that its own child ([ShareHelper], started by csqtt) can do
      * all of the above: a cable ends the debugging's processes, and not csqtt's. They last until csqtt's process ends. False: the
-     * phone did not.
+     * phone did not. csqtt gives them back itself ([ShareLoan]).
      */
     boolean lend();
 
-    /** «USB-модем» off and on again. By csqtt's child alone. False: the phone refused. */
+    /** «USB-модем» off and on again. By csqtt's child alone. False: nothing was switched. */
     boolean cableAgain();
 
     /**
@@ -69,4 +69,13 @@ interface IShareHelper {
      * this process. Null: none was made.
      */
     @nullable ParcelFileDescriptor card();
+
+    /**
+     * For the debugging's process while csqtt's child has the work: the child's network, by its interface's name, is held here too, as
+     * the child dies with csqtt. Until [unshare].
+     */
+    void hold(in ParcelFileDescriptor network, String name);
+
+    /** To the same process: the child's [start] comes next. */
+    void expect(boolean band24);
 }

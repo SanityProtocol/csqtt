@@ -9,7 +9,6 @@ import android.content.pm.PackageManager
 import android.net.ConnectivityManager
 import android.net.LinkProperties
 import android.net.Network
-import android.net.NetworkCapabilities
 import android.net.NetworkRequest
 import android.net.NetworkSpecifier
 import android.net.wifi.SoftApConfiguration
@@ -29,6 +28,7 @@ import java.lang.reflect.InvocationTargetException
 import java.lang.reflect.Method
 import java.lang.reflect.Proxy
 import java.net.InetAddress
+import java.net.NetworkInterface
 import java.util.concurrent.ArrayBlockingQueue
 import java.util.concurrent.Executor
 import java.util.concurrent.Executors
@@ -63,12 +63,12 @@ object ShareHelper {
     fun main(args: Array<String>) {
         try {
             val own = Process.myUid() != Process.SHELL_UID
+            // the debugging of some phones is root's
+            check(!own || Process.isApplicationUid(Process.myUid())) { "uid ${Process.myUid()}" }
             @Suppress("DEPRECATION")
             Looper.prepareMainLooper()
             val system = systemContext()
-            if (own) LOAN.forEach { right ->
-                check(system.checkPermission(right, Process.myPid(), Process.myUid()) == PackageManager.PERMISSION_GRANTED) { "not lent: $right" }
-            }
+            if (own) check(isLent(system)) { "not lent" }
             Helper(system, own).begin()
             Looper.loop()
         } catch (error: Throwable) {
@@ -76,6 +76,9 @@ object ShareHelper {
         }
         Runtime.getRuntime().halt(1)
     }
+
+    /** Android takes the loan back with no word of it where csqtt's screen stood still for seconds. */
+    private fun isLent(system: Context) = LOAN.all { system.checkPermission(it, Process.myPid(), Process.myUid()) == PackageManager.PERMISSION_GRANTED }
 
     private fun systemContext(): Context {
         val type = Class.forName("android.app.ActivityThread")
@@ -126,8 +129,6 @@ object ShareHelper {
         private var ours = false
         /** csqtt's own word switches the hotspot off: the sharing is over. */
         private var stopped = false
-        /** csqtt's child has the work: this process watches over csqtt's death alone. */
-        private var lent = false
         /** To end once the hotspot is off. */
         private var leaving = false
         /** The hotspot's settings before we set 2.4 GHz. */
@@ -206,8 +207,11 @@ object ShareHelper {
             if (orphaned) {
                 cablesOff()
                 orphanOver()
-            // the preference is the phone's one, and csqtt's child needs it
-            } else if (shared == null && !serves() && !(lent && app != null)) attempt("preference off") { prefer(false) }
+            } else if (app == null) {
+                // the preference is the phone's one: while csqtt lives its word alone changes it
+                if (shared == null && !serves()) attempt("preference off") { prefer(false) }
+            // csqtt's child puts it back
+            } else if (shared?.made == false) bandBefore = null
         }
 
         /** A computer at the cable is in our network. */
@@ -231,7 +235,7 @@ object ShareHelper {
             bandBefore?.let { before ->
                 attempt("band back") {
                     val now = softAp()
-                    if (bands(now).let { it.size() == 1 && it.keyAt(0) == BAND_2GHZ }) {
+                    if (isBand24(now)) {
                         save(changed(now) { it.hidden("setChannels", SparseIntArray::class.java).invoke(it, bands(before)) })
                     }
                 }
@@ -255,6 +259,8 @@ object ShareHelper {
         private inline fun <T> asked(what: String, action: () -> T): T {
             if (Binder.getCallingUid() != appUid()) throw SecurityException("csqtt only")
             val caller = clearCallingIdentity()
+            // nothing works without the rights, and csqtt is to see that: another takes over
+            if (own && !isLent(system)) Runtime.getRuntime().halt(1)
             try {
                 return action()
             } catch (error: Throwable) {
@@ -340,7 +346,7 @@ object ShareHelper {
             // csqtt removed from the phone: nothing is left to serve
             main.postDelayed({
                 if (appUid() < 0) {
-                    attempt("expiry back") { run("settings", "delete", "global", EXPIRY) }
+                    takeBack()
                     Runtime.getRuntime().halt(0)
                 }
             }, 60_000L)
@@ -363,14 +369,14 @@ object ShareHelper {
         }
 
         /**
-         * The shared network, held from both sides: csqtt and this process each keep its descriptor and a request for it, and
-         * its lifetime is a binder of the system's own, which does not die. So whichever of the two dies, the guests stay in
-         * the network until the hotspot is off; when both are gone, so is the network.
+         * The shared network, held from all sides: csqtt and its helpers each keep its descriptor and a request for it, and
+         * its lifetime is a binder of the system's own, which does not die. So whichever of them dies, the guests stay in
+         * the network until the hotspot is off; when all are gone, so is the network.
          */
         private inner class Shared(val tun: ParcelFileDescriptor) : ConnectivityManager.NetworkCallback() {
-            /** Android told to make it: it is there, or comes. */
+            /** Android told by this process to make it: it is there, or comes. */
             @Volatile
-            var asked = false
+            var made = false
             private val network = ArrayBlockingQueue<Network>(1)
             var card: ParcelFileDescriptor? = null
 
@@ -382,10 +388,11 @@ object ShareHelper {
              */
             fun end() {
                 card?.let { card ->
-                    attempt("card off") { tetheringOff(CARD) }
+                    // the newer form goes with its card; its type may stand for another's by now, as Android's Linux terminal
+                    if (CARD == TETHERING_ETHERNET) attempt("card off") { tetheringOff(CARD) }
                     attempt("card") { card.close() }
                 }
-                val named = if (asked) network.poll(NAMED_MS, TimeUnit.MILLISECONDS) else null
+                val named = if (made) network.poll(NAMED_MS, TimeUnit.MILLISECONDS) else null
                 named?.let { attempt("teardown") { tests.hidden("teardownTestNetwork", Network::class.java).invoke(tests, it) } }
                 attempt("request") { connectivity.unregisterNetworkCallback(this) }
                 attempt("descriptor") { tun.close() }
@@ -408,8 +415,6 @@ object ShareHelper {
 
         override fun share(mtu: Int): ParcelFileDescriptor = asked("share") {
             synchronized(this) {
-                // csqtt's child did not come: the work is this process'
-                lent = false
                 release()
                 val addressType = Class.forName("android.net.LinkAddress")
                 val address = addressType.getDeclaredConstructor(String::class.java).apply { isAccessible = true }.newInstance("$ADDRESS/32")
@@ -426,7 +431,7 @@ object ShareHelper {
                     properties.hidden("setLinkAddresses", Collection::class.java).invoke(properties, listOf(address))
                     // before the network: one nobody asks for is taken down after 5 s
                     ask(name, next)
-                    next.asked = true
+                    next.made = true
                     tests.hidden("setupTestNetwork", LinkProperties::class.java, Boolean::class.java, IBinder::class.java)
                         .invoke(tests, properties, false, service("activity"))
                     prefer(true)
@@ -441,6 +446,27 @@ object ShareHelper {
             }
         }
 
+        override fun hold(network: ParcelFileDescriptor, name: String) = asked("hold") {
+            synchronized(this) {
+                release()
+                val next = Shared(network)
+                try {
+                    ask(name, next)
+                    shared = next
+                } catch (error: Throwable) {
+                    next.end()
+                    throw error
+                }
+            }
+        }
+
+        override fun expect(band24: Boolean) = asked("expect") {
+            synchronized(this) {
+                sent = true
+                bandBefore = if (band24) softAp().takeUnless { isBand24(it) } else null
+            }
+        }
+
         /**
          * An empty network card, «shared» with nobody but the phone itself. Android looks for the way out of a hotspot or a computer as the
          * first of them comes, and since 14 does not look again: it then knows of no network yet, is told of them one by one in an order
@@ -449,9 +475,8 @@ object ShareHelper {
          */
         private fun makeCard(): ParcelFileDescriptor? {
             if (CARD == TETHERING_ETHERNET) {
-                // Android shares whatever card is there: one the phone itself goes out by is not for taking
-                @Suppress("DEPRECATION")
-                if (connectivity.allNetworks.any { connectivity.getNetworkCapabilities(it)?.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) == true }) return null
+                // Android shares whatever card is there, and ends that with ours: one the phone goes out by or shares already is not for taking
+                if (NetworkInterface.getNetworkInterfaces().asSequence().any { it.name.startsWith("eth") }) return null
                 val ethernet = system.getSystemService("ethernet") ?: return null
                 ethernet.hidden("setIncludeTestInterfaces", Boolean::class.java).invoke(ethernet, true)
             }
@@ -482,7 +507,8 @@ object ShareHelper {
         override fun unshare() = asked("unshare") {
             synchronized(this) {
                 sent = false
-                bandBack()
+                // csqtt's child puts back what it changed
+                if (shared?.made == false) bandBefore = null else bandBack()
                 release()
                 attempt("preference off") { prefer(false) }
                 Unit
@@ -539,8 +565,12 @@ object ShareHelper {
             if (!own || types.isEmpty()) return@asked false
             val answer = ArrayBlockingQueue<Boolean>(1)
             tetheringOff(types.first())
-            startTethering(types.first()) { answer.offer(it == 0) }
-            answer.poll(CABLE_ON_S, TimeUnit.SECONDS) == true
+            // from here on the computer has no internet, whatever the phone says
+            attempt("cable on again") {
+                startTethering(types.first()) { answer.offer(it == 0) }
+                answer.poll(CABLE_ON_S, TimeUnit.SECONDS)
+            }
+            true
         }
 
         /** [card]: the interface to share, and with the phone alone. [answer]: 0, or Android's TETHER_ERROR code. */
@@ -569,6 +599,8 @@ object ShareHelper {
         /** Each band with its channel, 0 where Android picks it. */
         private fun bands(config: SoftApConfiguration): SparseIntArray = config.hidden("getChannels").invoke(config) as SparseIntArray
 
+        private fun isBand24(config: SoftApConfiguration) = bands(config).let { it.size() == 1 && it.keyAt(0) == BAND_2GHZ }
+
         private fun changed(config: SoftApConfiguration, change: (Any) -> Unit): SoftApConfiguration {
             val type = Class.forName("android.net.wifi.SoftApConfiguration\$Builder")
             val builder = type.getConstructor(SoftApConfiguration::class.java).newInstance(config)
@@ -595,7 +627,6 @@ object ShareHelper {
                 .invoke(activities, loan, null, INSTRUMENT_NO_RESTART, Bundle(), null, connection, 0, null)
             if (started != true) return@asked false
             activities.hidden("startDelegateShellPermissionIdentity", Int::class.java, Array<String>::class.java).invoke(activities, appUid(), LOAN)
-            synchronized(this) { lent = true }
             true
         }
 
@@ -622,13 +653,14 @@ object ShareHelper {
         }
 
         override fun forget() = asked("forget") {
-            if (lent) attempt("loan back") {
-                val back = activities().javaClass.methods.first { it.name == "stopDelegateShellPermissionIdentity" }
-                if (back.parameterCount == 0) back.invoke(activities()) else back.invoke(activities(), appUid())
-                run("appops", "set", "--uid", SHELL_PACKAGE, VPN_RIGHT, "default")
-            }
-            attempt("expiry back") { run("settings", "delete", "global", EXPIRY) }
+            takeBack()
             end()
+        }
+
+        /** What [settle] and [lend] changed on the phone; the loan itself is over by then. */
+        private fun takeBack() {
+            attempt("vpn right back") { run("appops", "set", "--uid", SHELL_PACKAGE, VPN_RIGHT, "default") }
+            attempt("expiry back") { run("settings", "delete", "global", EXPIRY) }
         }
 
         /** One of the fixed commands above, its output. */
@@ -659,7 +691,7 @@ object ShareHelper {
                 // process its guests would go past the VPN
                 leaving = orphaned && (on || serves())
                 if (leaving) return
-                if (shared != null && !on && !serves()) attempt("preference off") { prefer(false) }
+                if (shared?.made == true && !on && !serves()) attempt("preference off") { prefer(false) }
             }
             // after this call's answer is on its way
             main.postDelayed({ Runtime.getRuntime().halt(0) }, 200L)

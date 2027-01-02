@@ -1870,6 +1870,7 @@
     <string name="share_cable_taken">Компьютер по кабелю теперь выходит через VPN</string>
     <string name="share_cable_past">Компьютер по кабелю выходит без VPN</string>
     <string name="share_cable_again">Выключите «USB-модем» в настройках телефона и включите снова.</string>
+    <string name="share_cable_again_soon">Выключите «USB-модем» в настройках телефона, подождите 10 секунд и включите снова.</string>
     <string name="share_cable_off">Выключите «USB-модем» в настройках телефона.</string>
     <string name="share_cable_lost">Компьютер по кабелю без интернета</string>
     <string name="share_cable_lost_text">Включите «USB-модем» в настройках телефона.</string>
