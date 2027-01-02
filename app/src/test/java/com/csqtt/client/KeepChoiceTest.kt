@@ -118,6 +118,10 @@ class KeepChoiceTest {
         val udp = box.entries.first { it.installation.name == b }.installation.claims.udpPort!!
         val off = InstanceViews.of(box, 3, host, listOf(ServerProfile(6, "Мой сервер", host, udp, 3))).single { it.key == a }
         assertEquals(listOf(6), Confirmations.of(box, off, Action.START, 1, host)!!.request.tunnelProfiles)
+        // a kept store has no profile of its own: the one it takes the port from has
+        val kept = off.copy(profiles = emptyList())
+        assertEquals(listOf(6), kept.beside.map { it.index })
+        assertEquals(listOf(6), Confirmations.of(box, kept, Action.START, 1, host)!!.onServer.map { it.index })
         val removal = Confirmations.of(box, off, Action.REMOVE, 1, host)!!
         assertEquals(emptyList<Int>(), removal.request.tunnelProfiles)
         assertEquals(emptyList<Any>(), removal.onServer)

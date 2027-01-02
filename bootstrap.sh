@@ -434,9 +434,14 @@ ports_of() {  # ports_of <id, or csqtt, csqtt25>: "udp 46000" and "tcp 46002"
 }
 starts() {  # starts <id, or csqtt, csqtt25>: it runs, tries to, or will with the box (Docker starts one stopped by hand only under `always`)
 	case $1 in csqtt*) st_name=$1 ;; *) st_name=sanity-csqtt-$1 ;; esac
-	# (one left by a move that was cut off waits for its marker and never starts)
-	st_mark=$(sed -n 's|^ConditionPathExists=\(.*/moved\)$|\1|p' "/etc/systemd/system/$st_name.service" 2>/dev/null)
-	[ -z "$st_mark" ] || [ -e "$st_mark" ] || return 1
+	# (of the two a move that was cut off holds apart, one never starts: its marker says which)
+	st_mark=$(cat "/etc/systemd/system/$st_name.service" "/etc/systemd/system/$st_name.service.d/sanity-move.conf" 2>/dev/null |
+		sed -n 's|^ConditionPathExists=\(.*/moved\)$|\1|p' | head -n 1)
+	case $st_mark in
+	'') ;;
+	!*) [ ! -e "${st_mark#!}" ] || return 1 ;;
+	*) [ -e "$st_mark" ] || return 1 ;;
+	esac
 	case "$(systemctl is-enabled "$st_name.service" 2>/dev/null) $(systemctl is-active "$st_name.service" 2>/dev/null)" in
 	"enabled "* | *" active" | *" activating") return 0 ;;
 	esac

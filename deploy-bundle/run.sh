@@ -1522,7 +1522,9 @@ action_create() {
 		# from an earlier move cut off); the policy set to `no` and the container stopped is its half of the switch (ours runs with
 		# `unless-stopped`): a reboot after ours runs starts ours alone, one before leaves neither running and both startable,
 		# which «Продолжить» settles
-		if [ -n "$cr_mv_ctr" ] && [ ! -s "$MV_STOCK$cr_mv_ctr" ]; then
+		# (a run that continues none finds it running: it serves again since that cut, and that is how this one leaves it if it fails)
+		if [ -n "$cr_mv_ctr" ] && { [ ! -s "$MV_STOCK$cr_mv_ctr" ] || { [ "$(plan resume)" != 1 ] &&
+			[ "$(docker inspect -f '{{.State.Running}}' "$cr_mv_ctr" 2>/dev/null)" = true ]; }; }; then
 			cr_mv_pol=$(docker inspect -f '{{.HostConfig.RestartPolicy.Name}}' "$cr_mv_ctr" 2>/dev/null)
 			[ -n "$cr_mv_pol" ] || cr_fail "cannot read $cr_mv_ctr's restart policy" "check again"
 			cr_mv_cran=0

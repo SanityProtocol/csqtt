@@ -14,6 +14,7 @@ import com.csqtt.deploy.inspect.ProtocolLine
 import com.csqtt.deploy.inspect.Runtime
 import com.csqtt.deploy.inspect.Verdict
 import com.csqtt.deploy.plan.Action
+import com.csqtt.deploy.plan.Contest
 import com.csqtt.deploy.plan.BoxIssue
 import com.csqtt.deploy.plan.Compatibility
 import com.csqtt.deploy.plan.Entry
@@ -517,6 +518,8 @@ internal data class InstanceView(
     val entry: Entry,
     /** The profile the check proved out of date against this server («профиль устарел»), if one. */
     val stale: ServerProfile? = null,
+    /** The profiles of the servers a start of this one switches off (Contest): the phone may be on one of them. */
+    val beside: List<ServerProfile> = emptyList(),
 ) {
     /** What is wrong with it, in a word; null where nothing is: a server that works is a green dot, and no word (the operator, 2027-01-01). */
     val word: Pair<String, Tone>? get() = if (live) qualifier else state
@@ -612,6 +615,7 @@ internal object InstanceViews {
         val drift = drift(box, vps, profiles, on)
         return box.entries.map { entry ->
             view(entry, box, on[entry.installation.name].orEmpty(), drift?.takeIf { it.first === entry }?.second, panelHolder(entry, vps, vpsHost, profiles))
+                .copy(beside = Contest.rivals(entry.installation, box.classification).flatMap { on[it.name].orEmpty() }.distinct())
         }.let { views ->
             // two that would read the same are told apart by their ports, and only they (the operator, 2027-01-01)
             val alike = views.groupingBy { Triple(it.title, it.sub, it.tag) }.eachCount()
