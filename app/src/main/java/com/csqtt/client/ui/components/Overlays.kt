@@ -78,10 +78,11 @@ import androidx.compose.ui.input.pointer.PointerEvent
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.PointerInputScope
 import androidx.compose.ui.input.pointer.SuspendingPointerInputModifierNode
-import androidx.compose.ui.input.pointer.changedToUpIgnoreConsumed
+import androidx.compose.ui.input.pointer.changedToUp
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.positionChangeIgnoreConsumed
 import androidx.compose.ui.input.pointer.util.VelocityTracker
+import androidx.compose.ui.input.pointer.util.addPointerInputChange
 import androidx.compose.ui.node.DelegatingNode
 import androidx.compose.ui.node.ModifierNodeElement
 import androidx.compose.ui.node.PointerInputModifierNode
@@ -490,6 +491,7 @@ private fun Modifier.swipedAway(onAway: () -> Unit): Modifier {
         }
         awaitEachGesture {
             val finger = awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
+            speed.addPointerInputChange(finger)
             var way = Offset.Zero
             // until the finger has moved past the slop the touch is not the message's, and nothing is taken
             var drawn = false
@@ -497,17 +499,19 @@ private fun Modifier.swipedAway(onAway: () -> Unit): Modifier {
             try {
                 while (!lifted) {
                     val change = awaitPointerEvent(PointerEventPass.Initial).changes.firstOrNull { it.id == finger.id } ?: break
-                    lifted = change.changedToUpIgnoreConsumed()
+                    lifted = change.changedToUp()
+                    // a touch the system takes over, for its back gesture say, ends as a lift that is consumed already
+                    if (!lifted && !change.pressed) break
+                    speed.addPointerInputChange(change)
                     if (!lifted) {
                         val by = change.positionChangeIgnoreConsumed()
                         way += by
-                        if (drawn) {
-                            speed.addPosition(change.uptimeMillis, change.position)
-                            at += by
-                        } else if (way.getDistance() > viewConfiguration.touchSlop) {
+                        if (drawn) at += by
+                        else if (way.getDistance() > viewConfiguration.touchSlop) {
                             drawn = true
                             glide?.cancel()
-                            speed.resetTracking()
+                            // what is past the slop counts: a quick flick has few moves
+                            at += way * (1 - viewConfiguration.touchSlop / way.getDistance())
                         }
                     }
                     if (drawn) change.consume()

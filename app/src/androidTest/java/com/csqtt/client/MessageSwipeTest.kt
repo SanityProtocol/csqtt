@@ -130,6 +130,37 @@ class MessageSwipeTest {
         assertNotNull("drawn back it went", messages.current.value)
     }
 
+    /** The system's back gesture begins at the screen's edge, where a message does: it takes the touch over after the first moves. */
+    @Test
+    fun aTouchTheSystemTakesOverLeavesTheMessage() {
+        show()
+        messages.show("Сообщение", "Отменить") {}
+        compose.waitForIdle()
+        val before = compose.onNode(words).getUnclippedBoundsInRoot()
+        compose.onNode(words).performTouchInput {
+            down(center)
+            repeat(5) { moveBy(Offset(16.dp.toPx(), 0f), 16) }
+            cancel()
+        }
+        compose.waitForIdle()
+        assertNotNull("it went with a gesture that was not its own", messages.current.value)
+        assertEquals("it did not come back", before, compose.onNode(words).getUnclippedBoundsInRoot())
+    }
+
+    @Test
+    fun aQuickFlickOfThreeMovesSendsItAway() {
+        show()
+        messages.show("Сообщение")
+        compose.waitForIdle()
+        compose.onNode(words).performTouchInput {
+            down(center)
+            repeat(3) { moveBy(Offset(15.dp.toPx(), 0f), 16) }
+            up()
+        }
+        compose.waitForIdle()
+        assertNull("a flick left it", messages.current.value)
+    }
+
     @Test
     fun aScreenReaderCanSendItAway() {
         show()
