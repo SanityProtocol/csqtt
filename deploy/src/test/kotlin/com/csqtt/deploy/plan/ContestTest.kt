@@ -11,6 +11,7 @@ import com.csqtt.deploy.run.Maintenance
 import com.csqtt.deploy.run.MoveRun
 import com.csqtt.deploy.wire.LineCodec
 import com.csqtt.deploy.wire.Report
+import java.io.File
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -149,9 +150,35 @@ class ContestTest {
     @Test
     fun aMoveThatWasCutOffIsNoFight() {
         fun List<String>.moving() = map { if ("|unit|" in it) "$it|moving=1" else it }
-        val (c, _) = box(stock().moving(), ours("aaaaaa", 1, "inactive").moving())
-        assertEquals(emptyList<Any>(), Contest.groups(c))
-        assertEquals(emptyList<Any>(), Contest.rivals(c.named("csqtt.service"), c))
+        // cut before its switch the stock server serves and ours cannot start; after it, the other way round
+        for (lines in listOf(stock() + ours("aaaaaa", 1, "inactive").moving(), stock("inactive").moving() + ours("aaaaaa", 1))) {
+            val (c, _) = box(lines)
+            assertEquals(emptyList<Any>(), Contest.groups(c))
+        }
+        // the one that can start is still chosen from, whether «Продолжить» was pressed or not: here against one set aside before
+        val (c, _) = box(stock("inactive").moving(), ours("aaaaaa", 1), ours("bbbbbb", 2, "inactive", enabled = false))
+        assertEquals(listOf("sanity-csqtt-aaaaaa.service"), Contest.rivals(c.named("bbbbbb"), c).map { it.name })
+    }
+
+    @Test
+    fun theInspectionTellsWhichOfAMoveCannotStart() {
+        val text = File("../deploy-bundle/inspect.sh").readText()
+        val body = text.substringAfter("iu_moving=''\n").substringBefore("\t\tcsqtt_emit INV unit")
+        val dir = java.nio.file.Files.createTempDirectory("moving").toFile()
+        val units = File(dir, "units").apply { mkdirs() }
+        File(units, "sanity-csqtt-aaaaaa.service").writeText("[Unit]\nConditionPathExists=${dir.path}/moved\n")
+        File(units, "csqtt.service.d").mkdirs()
+        File(units, "csqtt.service.d/sanity-move.conf").writeText("[Unit]\nConditionPathExists=!${dir.path}/moved\n")
+        File(units, "sanity-csqtt-bbbbbb.service").writeText("[Unit]\nDescription=x\n")
+        fun moving(): String {
+            val script = "for iu in csqtt.service sanity-csqtt-aaaaaa.service sanity-csqtt-bbbbbb.service; do iu_moving=''\n" +
+                body.replace("/etc/systemd/system", units.path) + "printf '%s ' \"\${iu_moving:-0}\"; done\n"
+            return ProcessBuilder("sh", "-c", script).redirectErrorStream(true).start().inputStream.bufferedReader().readText().trim()
+        }
+        assertEquals("before its switch", "0 1 0", moving())
+        File(dir, "moved").writeText("")
+        assertEquals("after it", "1 0 0", moving())
+        dir.deleteRecursively()
     }
 
     @Test

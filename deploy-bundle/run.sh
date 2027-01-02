@@ -1534,12 +1534,14 @@ action_create() {
 		# box until the marker is there, also one an earlier choice switched off: a power cut in between leaves one that serves)
 		if aside_any; then
 			[ -z "$cr_mv_unit" ] || aside_keep unit "$cr_mv_unit" || cr_fail "cannot write $RUN_DIR/aside"
-			[ -z "$cr_mv_ctr" ] || aside_note container "$cr_mv_ctr" || cr_fail "cannot write $RUN_DIR/aside"
+			[ -z "$cr_mv_ctr" ] || aside_keep container "$cr_mv_ctr" || cr_fail "cannot write $RUN_DIR/aside"
 		fi
 		aside_take || cr_fail "another server on this port would not stop" "stop it, then try again"
 		cr_mv_stopped=1
 		[ -z "$cr_mv_unit" ] || run_cmd systemctl stop "$cr_mv_unit"
-		fr_stop_containers move_ || cr_fail "the stock container $cr_mv_ctr would not stop" "stop it, then try again"
+		# (beside others set aside its policy goes with the marker below: until then it is the one that starts with the box)
+		if aside_any && [ -n "$cr_mv_ctr" ]; then run_cmd docker stop -t 15 "$cr_mv_ctr"; else fr_stop_containers move_; fi ||
+			cr_fail "the stock container $cr_mv_ctr would not stop" "stop it, then try again"
 		[ -z "$(fr_outside "$cr_mv_role")" ] || cr_fail "the stock $cr_mv_role server runs outside its unit" "stop it, then try again"
 		# its store, consistent now it is stopped, read through a symlinked config dir (M-131), with its certificate (the
 		# panel's pin stays) and an overrides file it had not consumed (B6)
@@ -1550,6 +1552,7 @@ action_create() {
 		cr_had=$(inst_store_read "$cr_mv_store" "$RUN_DIR/core" | awk -F'|' '$1 == "CSQTT_RB" && $2 == "clients" {print $3}')
 		[ -n "$cr_had" ] || cr_fail "the clients of $cr_mv_store cannot be read" "check again"
 		sync
+		fr_stop_containers move_ || cr_fail "the stock container $cr_mv_ctr would not stop" "stop it, then try again"
 		# the switch: one rename moves the box from theirs to ours
 		: >"$cr_state/moved.new" && mv -f "$cr_state/moved.new" "$cr_state/moved" && sync || cr_fail "cannot switch"
 	elif [ $cr_docker = 0 ]; then
@@ -2402,7 +2405,7 @@ action_restart() {
 		: >"$RUN_DIR/switching"
 		# (the main password its store keeps, an env's no longer set over it at the start: card p3-server-envpass)
 		inst_env_main_out "$in_state" "$in_root/current/csqtt-server" >/dev/null
-		aside_keep container "$rt_ctr" || rt_fail "cannot write $RUN_DIR/aside"
+		aside_keep container "$rt_ctr" || run_result failed-cleaned "cannot write $RUN_DIR/aside" "check the box's disk"
 		aside_take || rt_fail "another server on this port would not stop"
 		# on the build `current` names: a container of another image (an update cut between its flip and its container) is
 		# made again, never restarted on the build before (B13c review F6)
@@ -2427,7 +2430,7 @@ action_restart() {
 		run_phase switch 50
 		: >"$RUN_DIR/switching"
 		inst_env_main_out "$in_state" "$in_root/current/csqtt-server" >/dev/null
-		aside_keep unit "$in_unit" || rt_fail "cannot write $RUN_DIR/aside"
+		aside_keep unit "$in_unit" || run_result failed-cleaned "cannot write $RUN_DIR/aside" "check the box's disk"
 		aside_take || rt_fail "another server on this port would not stop"
 		run_cmd systemctl enable "$in_unit"
 		run_cmd systemctl restart "$in_unit" || rt_fail "$in_unit did not start: $(inst_start_lines "$in_unit")"

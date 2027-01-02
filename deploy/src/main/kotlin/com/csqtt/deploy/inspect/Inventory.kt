@@ -59,7 +59,7 @@ data class UnitView(val id: String, val load: String, val active: String, val su
     val flags: ServerFlags, val pre: List<String>, val envFiles: List<String>,
     /** The status of an ExecStartPre that failed: 20–22 network-up's, 23–24 tun-recover's (21: forwarding off, slim). */
     val preStatus: Int?,
-    /** A move of ours that is not finished holds it back: of it and the one it changes places with only one can start. */
+    /** It cannot start now: a move of ours that is not finished holds it back, and the one it changes places with is the one that can. */
     val moving: Boolean = false)
 
 data class Ctr(val id: String, val name: String, val image: String, val state: String, val pid: Int?, val restarts: Int?,

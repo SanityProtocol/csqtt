@@ -1401,8 +1401,9 @@ internal object Confirmations {
         val move = plan.proposal != null
         val installed = install.build?.version?.takeIf { it.isNotBlank() }
         val shown = InstanceViews.shownAction(offer, box.carried)
-        // (a profile dials a port: of two servers on it, it is the one that runs the phone is on)
-        val mine = if (install.state != InstallState.RUNNING && box.entries.any { it.installation !== install && it.installation.state == InstallState.RUNNING &&
+        // a profile dials a port: of two servers on it, it is the one that runs the phone is on
+        // (a removal takes the profile of this one alone; any other run may stop the one the phone is on)
+        val mine = if (work.removes && install.state != InstallState.RUNNING && box.entries.any { it.installation !== install && it.installation.state == InstallState.RUNNING &&
                 it.installation.claims.udpPort == install.claims.udpPort }) emptyList() else view.profiles
         val request = RunRequest(work, install.name, seed, profile = view.recordProfile?.index, tunnelProfiles = mine.map { it.index },
             aside = Contest.rivals(install, box.classification).map { it.name })

@@ -43,16 +43,17 @@ internal object KeepChoice {
         val action = STARTS.firstOrNull { a -> view.entry.offers.any { it.action == a } }
         val works = if (install.state == InstallState.RUNNING) listOfNotNull("работает", install.uptimeSeconds?.let(ServerTexts::uptime)).joinToString(" ")
         else "сейчас не работает"
+        val settled = install.state == InstallState.RUNNING && Contest.rivals(install, box.classification).isEmpty()
         return KeepRow(
             view.key, view.title, install.clients?.let { "$it ${ServerTexts.plural(it, "клиент", "клиента", "клиентов")}" },
             listOfNotNull(
                 works,
-                "обновится до ${box.carried}".takeIf { action != null && install.owner != Owner.OURS },
+                "обновится до ${box.carried}".takeIf { action != null && !settled && install.owner != Owner.OURS },
                 "число клиентов не прочиталось".takeIf { install.clients == null },
                 view.note.takeIf { action == null },
             ).joinToString(" · "),
             action,
-            settled = install.state == InstallState.RUNNING && Contest.rivals(install, box.classification).isEmpty(),
+            settled,
         )
     }
 }

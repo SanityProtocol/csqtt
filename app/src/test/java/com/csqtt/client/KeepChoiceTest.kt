@@ -84,6 +84,15 @@ class KeepChoiceTest {
     fun `the one that works alone is kept with nothing to run`() {
         val off = two("inactive", enabled = false)
         assertEquals(listOf(false, true), KeepChoice.rows(off, views(off), a).map { it.settled })
+        // nothing is updated by that answer, so the row promises no update
+        val stock = Reports.box(Reports.fixture("v253main-systemd-noble").lines().let { lines ->
+            val body = lines.filter { it.startsWith("CSQTT_") && !it.startsWith("CSQTT_END") } +
+                Reports.ours("aaaaaa", 1, "inactive").map { it.replace("0.0.0.0:41111 --web-port 41222", "0.0.0.0:46000 --web-port 46002").replace("file_state=enabled", "file_state=disabled") }
+            body.joinToString("\n") + "\nCSQTT_END|${body.size}\n"
+        })
+        val works = KeepChoice.rows(stock, views(stock), a).single { it.key == "csqtt.service" }
+        assertTrue(works.settled)
+        assertFalse(works.line, "обновится" in works.line)
         assertTrue("two that fight: each answer runs", two("activating").let { KeepChoice.rows(it, views(it), a) }.none { it.settled })
     }
 
@@ -101,6 +110,17 @@ class KeepChoiceTest {
         // one nobody was told of is never switched off
         val refused = runCatching { planned(seen, asked.request.copy(aside = emptyList())) }.exceptionOrNull()
         assertTrue(refused.toString(), "Выберите, какой сервер оставить" in refused?.message.orEmpty())
+    }
+
+    @Test
+    fun `a start that stops the phone's own server offers to pause the tunnel, a removal leaves its profile`() {
+        val box = two("inactive", enabled = false)
+        val udp = box.entries.first { it.installation.name == b }.installation.claims.udpPort!!
+        val off = InstanceViews.of(box, 3, host, listOf(ServerProfile(6, "Мой сервер", host, udp, 3))).single { it.key == a }
+        assertEquals(listOf(6), Confirmations.of(box, off, Action.START, 1, host)!!.request.tunnelProfiles)
+        val removal = Confirmations.of(box, off, Action.REMOVE, 1, host)!!
+        assertEquals(emptyList<Int>(), removal.request.tunnelProfiles)
+        assertEquals(emptyList<Any>(), removal.onServer)
     }
 
     @Test
