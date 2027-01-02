@@ -108,12 +108,35 @@ class MessageSwipeTest {
         assertNull(messages.current.value)
     }
 
+    /** A finger drawn to the right by 80 dp, then by [back] dp a step the other way for eight steps, and lifted. */
+    private fun drawAndTurn(back: Float) {
+        messages.show("Сообщение")
+        compose.waitForIdle()
+        compose.onNode(words).performTouchInput {
+            down(center)
+            repeat(20) { moveBy(Offset(4.dp.toPx(), 0f), 16) }
+            repeat(8) { moveBy(Offset(-back.dp.toPx(), 0f), 16) }
+            up()
+        }
+        compose.waitForIdle()
+    }
+
+    @Test
+    fun aFingerThatRollsAsItIsLiftedLetsItGoAndOneThatDrawsItBackKeepsIt() {
+        show()
+        drawAndTurn(back = 0.4f)
+        assertNull("it came back though it was drawn far", messages.current.value)
+        drawAndTurn(back = 4f)
+        assertNotNull("drawn back it went", messages.current.value)
+    }
+
     @Test
     fun aScreenReaderCanSendItAway() {
         show()
         messages.show("Сообщение")
         compose.waitForIdle()
-        compose.onNode(SemanticsMatcher.keyIsDefined(SemanticsActions.Dismiss)).performSemanticsAction(SemanticsActions.Dismiss)
+        // on the node that has the words: that is where a screen reader stops
+        compose.onNode(words and SemanticsMatcher.keyIsDefined(SemanticsActions.Dismiss)).performSemanticsAction(SemanticsActions.Dismiss)
         compose.waitForIdle()
         assertNull(messages.current.value)
     }

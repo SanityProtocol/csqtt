@@ -1,6 +1,9 @@
 package com.csqtt.client.ui.home
 
+import androidx.compose.runtime.mutableStateMapOf
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.withStyle
@@ -151,15 +154,49 @@ private fun Density.hasTotal(measurer: TextMeasurer, width: Int): Boolean =
     fontScale <= 1f || measurer.measure(formatTraffic(LongTraffic), Line, maxLines = 1, softWrap = false).size.width <= width
 
 /**
- * And its height with all a connection says: the status, the time, the speeds, and the streams while they are news. On a
- * screen too low to hold that under the centred place, the card at rest sits that much higher, so that a connection still
- * does not move the button. Measured: in large letters the lines are higher, and there are more of them. [width]: the page's.
+ * And its height with all a connection says: the status, the time, the line under it, and the streams while they are news.
+ * On a screen too low to hold that under the centred place, the card at rest sits that much higher, so that a connection
+ * still does not move the button. Measured: in large letters the lines are higher, and there are more of them. [under]: what
+ * the line under the time says besides the speeds ([underTime]); the longest of it counts.
  */
-private fun Density.fullHeight(measurer: TextMeasurer, width: Int): Int {
-    val line = Constraints(maxWidth = (width - 2 * CardSide.roundToPx()).coerceAtLeast(0))
-    val traffic = formatTraffic(LongTraffic, total = hasTotal(measurer, line.maxWidth))
-    val text = listOf("0" to Status, "00:00:00" to Timer, traffic to Line, "0" to Line).sumOf { (words, style) -> measurer.measure(words, style, constraints = line).size.height }
-    return (OverCard + CardTop + LogoSize + LineGap * 3 + CardBottom + UnderCard).roundToPx() + text
+private class ConnectedHeight(private val density: Density, private val measurer: TextMeasurer, private val under: List<AnnotatedString>) {
+    private var measuredFor = -1
+    private var height = 0
+
+    /** For a page [width] wide, measured once: it is asked for at every layout, and while a line opens that is every frame. */
+    fun at(width: Int): Int {
+        if (width != measuredFor) with(density) {
+            val line = Constraints(maxWidth = (width - 2 * CardSide.roundToPx()).coerceAtLeast(0))
+            fun high(words: AnnotatedString, style: TextStyle) = measurer.measure(words, style, constraints = line).size.height
+            val traffic = AnnotatedString(formatTraffic(LongTraffic, total = hasTotal(measurer, line.maxWidth)))
+            height = (OverCard + CardTop + LogoSize + LineGap * 3 + CardBottom + UnderCard).roundToPx() +
+                high(AnnotatedString("0"), Status) + high(AnnotatedString("00:00:00"), Timer) + (under + traffic).maxOf { high(it, Line) } + high(AnnotatedString("0"), Line)
+            measuredFor = width
+        }
+        return height
+    }
+}
+
+/** What stands under the time before the speeds or in their place: the stages of a start, a proxy's lines, the wait for the server. */
+@Composable
+private fun underTime(proxy: Boolean): List<AnnotatedString> {
+    val stages = StartStage.entries.map { AnnotatedString(stageText(it, proxy)) }
+    val waits = hintText(if (proxy) R.string.proxy_hint_server_waiting else R.string.home_hint_server_waiting)
+    val notes = if (proxy) listOf(ProxyNote.Waits, ProxyNote.NewPort(65_535), ProxyNote.NewPassword).map { proxyWords(it).first } else emptyList()
+    return stages + waits + notes
+}
+
+/** The notes a connection leaves standing in the card: each one's height counts at rest as it does connected. */
+private val HomeNotice.stands: Boolean
+    get() = this == HomeNotice.NotificationsOff || this is HomeNotice.Outcome || this is HomeNotice.ServerQuestion || this is HomeNotice.ServerMessage
+
+/** The heights of the notes that [stands], as they were last laid out. */
+internal class StandingNotes {
+    private val heights = mutableStateMapOf<HomeNotice, Int>()
+
+    fun measured(notice: HomeNotice): Modifier = if (notice.stands) Modifier.onSizeChanged { heights[notice] = it.height } else Modifier
+
+    fun height(notices: List<HomeNotice>): Int = notices.sumOf { if (it.stands) heights[it] ?: 0 else 0 }
 }
 
 /** «Прокси» on the C: how far it hangs under the C's place, and the room from there to the status, in each layout. */
@@ -208,6 +245,10 @@ internal fun HomeOne(view: HomeView) {
     val row = homeHasIconRow(HomeLayout.One)
     val badge = if (view.proxy) BadgeRoomOne else 0.dp
     val measurer = rememberTextMeasurer()
+    val density = LocalDensity.current
+    val under = underTime(view.proxy)
+    val full = remember(density, measurer, under) { ConnectedHeight(density, measurer, under) }
+    val standing = remember { StandingNotes() }
 
     Box(Modifier.fillMaxSize(), contentAlignment = Alignment.TopCenter) {
       Box(
@@ -224,8 +265,8 @@ internal fun HomeOne(view: HomeView) {
                   }
                   val room = (constraints.maxHeight - if (row) HomeIconsRoom.roundToPx() else 0).coerceAtLeast(0)
                   val card = measurable.measure(constraints.copy(minHeight = 0, maxHeight = room))
-                  val full = fullHeight(measurer, constraints.maxWidth) + badge.roundToPx()
-                  val top = ((room - (Rest + badge).roundToPx()) / 2).coerceAtMost(room - maxOf(card.height, full)).coerceAtLeast(0)
+                  val most = full.at(constraints.maxWidth) + badge.roundToPx() + standing.height(view.notices)
+                  val top = ((room - (Rest + badge).roundToPx()) / 2).coerceAtMost(room - maxOf(card.height, most)).coerceAtLeast(0)
                   layout(card.width, room) { card.place(0, top) }
               }
               .verticalScroll(rememberScrollState())
@@ -241,7 +282,7 @@ internal fun HomeOne(view: HomeView) {
                 .fillMaxWidth(),
             horizontalAlignment = Alignment.CenterHorizontally,
         ) {
-            CardInside(view, HomeLayout.One)
+            CardInside(view, HomeLayout.One, standing)
         }
         // in the card's corner and beside the clipped card, not inside it; 8 dp from its edges, as on the canvas
         if (!row) PickIcon(Modifier.align(Alignment.TopEnd).padding(top = 6.dp, end = 6.dp))
@@ -319,13 +360,15 @@ internal val HomeNotice.ofTheState: Boolean
  * lines, and its C is bare; «Список» says only those of the state, and its C is a round button.
  */
 @Composable
-internal fun ColumnScope.CardInside(view: HomeView, layout: HomeLayout) {
+internal fun ColumnScope.CardInside(view: HomeView, layout: HomeLayout, standing: StandingNotes? = null) {
     val colors = Csq.colors
     val state = view.state
     val one = layout == HomeLayout.One
     val on = state.powerIsOn || state is ConnectionState.Stopping
     val streams = rememberStreams(state)
     val said = if (one) view.notices else view.notices.filter { it.ofTheState }
+
+    fun measured(notice: HomeNotice): Modifier = standing?.measured(notice) ?: Modifier
 
     val disc = view.visuals.disc
     Box(contentAlignment = Alignment.BottomCenter) {
@@ -360,7 +403,7 @@ internal fun ColumnScope.CardInside(view: HomeView, layout: HomeLayout) {
             // these two close the card, after the figures: here they take no room
             if (notice !is HomeNotice.NotificationsOff && notice !is HomeNotice.Outcome) {
                 Column(
-                    Modifier.padding(top = LineGap),
+                    measured(notice).padding(top = LineGap),
                     horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(LineGap),
                 ) {
                     when (notice) {
@@ -527,7 +570,7 @@ internal fun ColumnScope.CardInside(view: HomeView, layout: HomeLayout) {
         when (now) {
             is ProxyNote -> ProxyLine(now, view.actions, Modifier.padding(top = LineGap))
             is StartStage -> Text(
-                stringResource(if (view.proxy && now == StartStage.Vpn) R.string.proxy_stage else now.text), style = Line, color = colors.muted, textAlign = TextAlign.Center,
+                stageText(now, view.proxy), style = Line, color = colors.muted, textAlign = TextAlign.Center,
                 modifier = Modifier.padding(top = LineGap),
             )
             is Int -> NoteLine(hintText(if (view.proxy) R.string.proxy_hint_server_waiting else now), colors.muted, Modifier.padding(top = LineGap))
@@ -544,10 +587,10 @@ internal fun ColumnScope.CardInside(view: HomeView, layout: HomeLayout) {
                 HomeNotice.NotificationsOff -> Text(
                     stringResource(R.string.home_notifications_off), style = Line, color = colors.danger,
                     textAlign = TextAlign.Center,
-                    modifier = Modifier.padding(top = LineGap).clickable(role = Role.Button, onClick = view.actions.notificationSettings),
+                    modifier = measured(notice).padding(top = LineGap).clickable(role = Role.Button, onClick = view.actions.notificationSettings),
                 )
                 // a failure in the error colour; skipped nodes of a refresh that worked as a warning
-                is HomeNotice.Outcome -> {
+                is HomeNotice.Outcome -> Column(measured(notice), horizontalAlignment = Alignment.CenterHorizontally) {
                     NoteLine(
                         notice.text,
                         when {
@@ -584,20 +627,31 @@ private fun ProxyBadge(lit: Boolean, moves: Boolean, modifier: Modifier) {
     ) { Text(stringResource(R.string.proxy_badge), style = Type.chip.copy(fontWeight = FontWeight.SemiBold), color = word) }
 }
 
-/** The line under «Подключено» of a proxy no app has logged in to: all of it is the way to what it asks for. */
 @Composable
-private fun ProxyLine(note: ProxyNote, actions: HomeActions, modifier: Modifier) {
+private fun stageText(stage: StartStage, proxy: Boolean): String =
+    stringResource(if (proxy && stage == StartStage.Vpn) R.string.proxy_stage else stage.text)
+
+/** What a proxy no app has logged in to says under «Подключено», and the way in it. */
+@Composable
+private fun proxyWords(note: ProxyNote): Pair<AnnotatedString, String> {
     val (text, way) = when (note) {
         ProxyNote.Waits -> stringResource(R.string.proxy_note_waits) to stringResource(R.string.proxy_note_how)
         is ProxyNote.NewPort -> stringResource(R.string.proxy_note_port, note.port) to stringResource(R.string.proxy_copy_all)
         ProxyNote.NewPassword -> stringResource(R.string.proxy_note_password) to stringResource(R.string.proxy_copy_all)
     }
     val ink = proxyInk(Csq.colors).text
+    return buildAnnotatedString {
+        append("$text ")
+        withStyle(SpanStyle(color = ink, fontWeight = FontWeight.SemiBold)) { append(way) }
+    } to way
+}
+
+/** That line: all of it is the way to what it asks for. */
+@Composable
+private fun ProxyLine(note: ProxyNote, actions: HomeActions, modifier: Modifier) {
+    val (words, way) = proxyWords(note)
     NoteLine(
-        buildAnnotatedString {
-            append("$text ")
-            withStyle(SpanStyle(color = ink, fontWeight = FontWeight.SemiBold)) { append(way) }
-        },
+        words,
         Csq.colors.muted,
         modifier.clickable(role = Role.Button, onClickLabel = way, onClick = if (note == ProxyNote.Waits) actions.proxyGuide else actions.copyProxy),
     )

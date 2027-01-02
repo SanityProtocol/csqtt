@@ -71,7 +71,7 @@ class HomeIconRowTest {
         val UPRIGHT = listOf(Page(412, 700, 1f), Page(360, 440, 1f), Page(360, 440, 2f))
 
         /** Where the card has room to spare, where it only just has, and where it has none, in small letters and in large. */
-        val ROOMS = UPRIGHT + listOf(Page(360, 470, 1f), Page(360, 500, 1.3f), Page(412, 560, 2f), Page(412, 620, 1.5f))
+        val ROOMS = UPRIGHT + listOf(Page(360, 470, 1f), Page(360, 500, 1.3f), Page(412, 560, 2f), Page(412, 620, 1.5f), Page(360, 560, 1.15f), Page(360, 540, 1.3f), Page(360, 600, 2f))
     }
 
     @get:Rule
@@ -83,6 +83,9 @@ class HomeIconRowTest {
     private var state by mutableStateOf<ConnectionState>(ConnectionState.Idle)
     private var proxy by mutableStateOf(false)
     private var header by mutableStateOf(false)
+    private var stage by mutableStateOf<StartStage?>(null)
+    private var notices by mutableStateOf(emptyList<HomeNotice>())
+    private var note by mutableStateOf<ProxyNote?>(null)
     private var before: String? = null
 
     @Suppress("UNCHECKED_CAST")
@@ -128,10 +131,10 @@ class HomeIconRowTest {
                         if (header) Header("2.6.1", Modifier.padding(horizontal = 16.dp)) { repeat(2) { Spacer(Modifier.size(48.dp)) } }
                         HomeOne(
                             HomeView(
-                                state, connectionVisuals(state), stage = null, notices = emptyList(), actions = actions, moves = false, loaded = true,
+                                state, connectionVisuals(state), stage = stage, notices = notices, actions = actions, moves = false, loaded = true,
                                 shareRoom = sharing != Sharing.NotOffered,
                                 shareIcon = if (sharing == Sharing.Offered) { modifier -> HomeShareIcon(start, modifier) } else null,
-                                proxy = proxy,
+                                proxy = proxy, proxyNote = note,
                             ),
                         )
                     }
@@ -207,33 +210,47 @@ class HomeIconRowTest {
         assertTrue("both forms at once", !there(PLUS))
     }
 
+    /** What a connection may say: a stage of its start, a proxy's line in the speeds' place, and the [notices] that stand before it and through it. */
+    private class Says(val stage: StartStage? = null, val notices: List<HomeNotice> = emptyList(), val note: ProxyNote? = null)
+
     @Test
     fun aConnectionDoesNotMoveTheCAndTheCStaysOverTheRow() {
         show()
         // all a connection says: the speeds, and a count of streams that is news
-        TunnelManager.traffic.value = TrafficSnapshot(downBytesPerSecond = 1_258_000, upBytesPerSecond = 245_000, totalDown = 80_000_000, totalUp = 10_200_000, hasSpeed = true)
+        val speeds = TrafficSnapshot(downBytesPerSecond = 1_258_000, upBytesPerSecond = 245_000, totalDown = 80_000_000, totalUp = 10_200_000, hasSpeed = true)
         TunnelManager.targetWorkers.value = 10
         TunnelManager.activeWorkers.value = 3
-        for (one in ROOMS) for (violet in listOf(false, true)) {
+        val outcome = HomeNotice.Outcome("Подписка обновлена", bad = false, warn = false)
+        val said = listOf(Says(), Says(stage = StartStage.Server), Says(notices = listOf(HomeNotice.NotificationsOff)), Says(notices = listOf(HomeNotice.NotificationsOff, outcome)))
+        val proxySaid = said + Says(note = ProxyNote.Waits) + Says(note = ProxyNote.NewPort(65_535))
+        for (one in ROOMS) for (violet in listOf(false, true)) for ((case, says) in (if (violet) proxySaid else said).withIndex()) {
             page = one
             proxy = violet
             // a proxy run has nothing to share
             sharing = if (violet) Sharing.NotOffered else Sharing.Offered
+            notices = says.notices
+            stage = null
+            note = null
+            TunnelManager.traffic.value = null
             val c = if (violet) hasContentDescription("Включить прокси") or hasContentDescription("Отключить прокси") else C
             state = ConnectionState.Idle
             val rest = place(c)
             for (next in listOf(ConnectionState.Connecting, ConnectionState.Connected(3))) {
                 state = next
+                val up = next is ConnectionState.Connected
+                stage = says.stage.takeUnless { up }
+                note = says.note.takeIf { up }
+                TunnelManager.traffic.value = speeds.takeIf { up || says.stage == null }
                 compose.waitForIdle()
                 assertTrue("the count of streams is not said: the test proves less", compose.onAllNodes(hasText("Потоки", substring = true)).fetchSemanticsNodes().isNotEmpty())
                 val now = place(c).top
-                assertTrue("the C moved from ${rest.top} to $now at ${one.width}x${one.height}, ${one.font}, proxy $violet: $next", abs(now - rest.top) < 1f)
+                assertTrue("the C moved from ${rest.top} to $now at ${one.width}x${one.height}, ${one.font}, proxy $violet, case $case: $next", abs(now - rest.top) < 1f)
             }
             assertTrue("the C reaches into the row", rest.fromBottom >= 84)
         }
     }
 
-    /** In large letters what would take a second line is left out, the build's name and the total; in normal ones both stay. */
+    /** In large letters what would take a second line is left out, the build's name and the total; where they fit, and in normal ones, both stay. */
     @Test
     fun largeLettersLeaveOutTheBuildAndTheTotalWhereTheyDoNotFit() {
         TunnelManager.traffic.value = TrafficSnapshot(downBytesPerSecond = 1_258_000, upBytesPerSecond = 245_000, totalDown = 80_000_000, totalUp = 10_200_000, hasSpeed = true)
@@ -241,7 +258,7 @@ class HomeIconRowTest {
         header = true
         show()
         fun said(words: String) = there(hasText(words, substring = true))
-        for ((one, all) in listOf(Page(360, 640, 1f) to true, Page(320, 640, 1f) to true, Page(360, 640, 2f) to false)) {
+        for ((one, all) in listOf(Page(360, 640, 1f) to true, Page(320, 640, 1f) to true, Page(412, 700, 1.15f) to true, Page(360, 640, 2f) to false)) {
             page = one
             compose.waitForIdle()
             val on = "on ${one.width}x${one.height} at ${one.font}"

@@ -411,9 +411,13 @@ internal fun ScreenFrame(title: String, onBack: () -> Unit, modifier: Modifier =
     }
 }
 
-/** How far, or how fast in a second, a message is drawn aside until it goes; and the way over which it fades. */
+/**
+ * How far, or how fast in a second, a message is drawn aside until it goes; how fast a finger draws it back, and is no finger
+ * that only rolls as it is lifted; and the way over which a message fades.
+ */
 private val SwipeAway = 40.dp
 private val FlingAway = 400.dp
+private val DrawnBack = 100.dp
 private val SwipeFade = 200.dp
 
 /**
@@ -437,9 +441,9 @@ private fun Modifier.swipedAway(onAway: () -> Unit): Modifier {
             onDragCancel = { glideTo(Offset.Zero) },
             onDragEnd = {
                 val (x, y) = speed.calculateVelocity()
-                val onward = at.x * x + at.y * y >= 0
                 val far = at.getDistance()
-                if (far > 0 && onward && (far >= SwipeAway.toPx() || Offset(x, y).getDistance() >= FlingAway.toPx())) {
+                val onward = if (far > 0) (at.x * x + at.y * y) / far else 0f
+                if (far >= SwipeAway.toPx() && onward > -DrawnBack.toPx() || onward >= FlingAway.toPx()) {
                     glideTo(at * ((far + SwipeFade.toPx()) / far))
                     glide?.invokeOnCompletion { away() }
                 } else glideTo(Offset.Zero)
@@ -450,7 +454,8 @@ private fun Modifier.swipedAway(onAway: () -> Unit): Modifier {
             at += by
         }
     }
-        .semantics { dismiss { away(); true } }
+        // one with its text, as a screen reader stops at it; the button stays its own
+        .semantics(mergeDescendants = true) { dismiss { away(); true } }
         .graphicsLayer {
             translationX = at.x
             translationY = at.y
