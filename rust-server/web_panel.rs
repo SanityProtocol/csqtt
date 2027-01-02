@@ -6914,7 +6914,7 @@ var qrcode=function(){function i(t,r){function a(t,r){g=function(t){for(var r=ne
 
 /// The panel, the group admin page and the login page share one stylesheet (web_panel.css) and the brand's drawings.
 /// Each drawing is written once and put into its pages by concat!: every detector reads the version label out of the
-/// binary (`aria_label_once` in main.rs), and that label is the panel header's alone.
+/// binary (`the_version_label_is_the_panel_headers_alone`), and that label is the panel header's alone.
 macro_rules! icon_sprite {
     () => {
         concat!(
@@ -6937,12 +6937,10 @@ macro_rules! brand_logo {
 </svg>"##
     };
 }
+/// The version in the logo's hand, drawn from Cargo.toml's by build.rs (version_drawing.rs).
 macro_rules! brand_version {
     () => {
-        r##"<svg class="brand-version" viewBox="4 10 146 42" aria-hidden="true" fill="none" stroke="url(#brandVersionGradient)" stroke-width="6" stroke-linecap="round" stroke-linejoin="round">
-<defs><linearGradient id="brandVersionGradient" gradientUnits="userSpaceOnUse" x1="0" y1="0" x2="516" y2="64"><stop offset="0" stop-color="#45B7FF"></stop><stop offset="0.45" stop-color="#2087FF"></stop><stop offset="1" stop-color="#075BFF"></stop></linearGradient></defs>
-<path d="M8,24 L18,48 L28,24 M34,20 Q38,14 46,14 H50 Q58,14 58,22 Q58,28 52,33 L36,48 H58 M67,47 L67.8,47 M101,19 Q97,14 90,14 Q78,14 78,31 Q78,48 90,48 Q102,48 102,38 Q102,28 90,28 Q80,28 78,35 M110,47 L110.8,47 M134,14 Q122,14 122,31 Q122,48 134,48 Q146,48 146,31 Q146,14 134,14 Z"></path>
-</svg>"##
+        include_str!(concat!(env!("OUT_DIR"), "/brand_version.svg"))
     };
 }
 macro_rules! brand_by_art {
@@ -8815,7 +8813,9 @@ const PANEL_HTML: &str = concat!(
                     <svg id="themeIcon" class="ic" viewBox="0 0 24 24" aria-hidden="true"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"></path></svg>
                 </button>
                 <div class="version-badge">
-                    <svg class="version-logo" viewBox="152 0 362 64" role="img" aria-label="v2.6.1 by amurcanov" fill="none" stroke="url(#versionLogoGradient)" stroke-width="6" stroke-linecap="round" stroke-linejoin="round">
+                    <svg class="version-logo" viewBox="152 0 362 64" role="img" aria-label="v"##,
+    env!("CARGO_PKG_VERSION"),
+    r##" by amurcanov" fill="none" stroke="url(#versionLogoGradient)" stroke-width="6" stroke-linecap="round" stroke-linejoin="round">
                         "##,
     brand_by_art!(),
     r##"
@@ -17076,7 +17076,9 @@ pub(crate) mod tests {
     fn the_version_label_is_the_panel_headers_alone() {
         // The detectors read the header's aria-label (the version, then the author) out of the binary: the drawing is
         // shared by the group admin's page, the label is not, so the binary carries it once.
+        // It carries the crate's version: a bump cannot leave it stale (2.5.2 said 2.5.0).
         assert_eq!(PANEL_HTML.matches("by amurcanov\"").count(), 1);
+        assert_eq!(PANEL_HTML.matches(concat!("aria-label=\"v", env!("CARGO_PKG_VERSION"), " by amurcanov\"")).count(), 1);
         assert!(!GROUP_ADMIN_HTML.contains("by amurcanov\"") && !LOGIN_HTML.contains("by amurcanov\""));
         assert_eq!(GROUP_ADMIN_HTML.matches("id=\"versionLogoGradient\"").count(), 1);
         // the icons' licence goes wherever the icons go, and so into the binary
@@ -17087,6 +17089,26 @@ pub(crate) mod tests {
             assert_eq!(page.contains("<symbol id=\"i-"), page.contains(licence));
         }
         assert!(PANEL_HTML.contains(licence) && GROUP_ADMIN_HTML.contains(licence));
+    }
+
+    /// The header's drawn version is the crate's: 2.6.1's panel still showed v2.6.0, its drawing made by hand.
+    #[test]
+    fn the_version_drawn_in_the_header_is_the_servers() {
+        use crate::version_drawing::draw;
+        let (drawn, path) = (draw(env!("CARGO_PKG_VERSION")), |svg: &str| svg.split(" d=\"").nth(1).unwrap().split('"').next().unwrap().to_owned());
+        for page in [PANEL_HTML, GROUP_ADMIN_HTML] {
+            assert_eq!(page.matches("class=\"brand-version\"").count(), 1);
+            assert!(page.contains(&drawn), "not v{}", env!("CARGO_PKG_VERSION"));
+        }
+        assert!(!LOGIN_HTML.contains("brandVersionGradient"));
+        // v2.6.0 is as wide as the drawing made by hand was, and each sign of a version is in it, no two of them alike
+        assert!(draw("2.6.0").contains("style=\"--wide: 1.000\" viewBox=\"4 10 146 42\""));
+        for version in ["2.6.10", "0.123.456", "7.8.9"] {
+            assert_eq!(path(&draw(version)).matches('M').count(), 1 + version.len(), "{version}");
+        }
+        let signs: std::collections::HashSet<String> = "0123456789.".chars().map(|sign| path(&draw(&sign.to_string()))).collect();
+        assert_eq!(signs.len(), 11);
+        assert_eq!(draw("2.7.0-test"), draw("2.7.0"));
     }
 
     /// Card p3-link-titles (S11, D1–D5): every link the server makes carries its title last — the client's name by

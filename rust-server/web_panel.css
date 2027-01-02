@@ -52,7 +52,7 @@ header { position: sticky; top: 0; z-index: 40; background: var(--surface); bord
 .header-container { max-width: 1216px; width: 100%; margin: 0 auto; padding: 0 24px; height: 64px; display: flex; align-items: center; justify-content: space-between; gap: 12px; }
 .brand { display: flex; align-items: flex-end; gap: 10px; flex: 0 1 auto; min-width: 0; }
 .brand-logo { display: block; width: 165px; height: auto; flex: 0 1 auto; min-width: 0; }
-.brand-version { display: block; width: 86px; height: auto; margin-bottom: 3.3px; flex: 0 1 auto; min-width: 0; }
+.brand-version { display: block; width: calc(86px * var(--wide)); height: auto; margin-bottom: 3.3px; flex: 0 1 auto; min-width: 0; }
 .header-actions { display: flex; gap: 6px; align-items: center; flex: none; }
 .version-badge { display: flex; flex-direction: column; align-items: flex-end; gap: 3px; flex: 0 1 auto; min-width: 0; margin-left: 8px; }
 .version-logo { display: block; width: 168px; height: auto; flex: 0 1 auto; }
@@ -363,7 +363,7 @@ textarea.plain { font-family: inherit; font-size: 15px; line-height: 21px; min-h
     .notice-grid { grid-template-columns: minmax(0, 1fr); }
     .header-container { height: 56px; padding: 0 16px; }
     .brand-logo { width: 128px; }
-    .brand-version { width: 67px; margin-bottom: 2.5px; }
+    .brand-version { width: calc(67px * var(--wide)); margin-bottom: 2.5px; }
     .version-logo { width: 123px; }
     .tabs { padding: 6px; gap: 2px; }
     .tab-btn { flex: 1; flex-direction: column; justify-content: center; gap: 3px; height: 54px; padding: 0 2px; border-radius: 14px; font-size: 11.5px; line-height: 13px; min-width: 0; }
@@ -391,7 +391,7 @@ textarea.plain { font-family: inherit; font-size: 15px; line-height: 21px; min-h
     .header-container { padding: 0 10px; gap: 6px; }
     .brand { gap: 6px; }
     .brand-logo { width: 92px; }
-    .brand-version { width: 48px; margin-bottom: 1.9px; }
+    .brand-version { width: calc(48px * var(--wide)); margin-bottom: 1.9px; }
     .header-actions { gap: 0; }
     .header-actions .ib { width: 34px; }
     .version-badge { margin-left: 4px; }

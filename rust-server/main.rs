@@ -64,6 +64,8 @@ mod vk_server;
 mod vk_teams;
 #[path = "../shared/vk_web.rs"]
 mod vk_web;
+#[cfg(test)]
+mod version_drawing;
 mod watchdog;
 mod web_panel;
 #[path = "../shared/wire_protocol.rs"]
@@ -1524,7 +1526,7 @@ async fn async_main() -> Result<()> {
         });
     }
 
-    log_event(&app, "INFO", "SYSTEM", " CSQTT Server 2.6.1 (SanityProtocol build of amurcanov 2.5.0)");
+    log_event(&app, "INFO", "SYSTEM", concat!(" CSQTT Server ", env!("CARGO_PKG_VERSION"), " (SanityProtocol build of amurcanov 2.5.0)"));
     log_event(
         &app,
         "INFO",
@@ -2926,16 +2928,6 @@ mod version_tests {
         let v6 = Args::try_parse_from(["csqtt", "--web-bind", "::1"]).unwrap();
         assert_eq!(SocketAddr::new(v6.web_bind, v6.web_port), "[::1]:46002".parse::<SocketAddr>().unwrap());
         assert!(Args::try_parse_from(["csqtt", "--web-bind", "localhost"]).is_err());
-    }
-
-    #[test]
-    fn aria_label_once() {
-        // every detector (deploy.sh binary_version_label, swg-panel) reads this label out of the binary: it must carry
-        // the crate's version, so a bump cannot leave it stale (2.5.2 said 2.5.0), and appear exactly once
-        let label = format!("aria-label=\"v{} by amurcanov\"", env!("CARGO_PKG_VERSION"));
-        let source = include_str!("web_panel.rs");
-        assert_eq!(source.matches(&label).count(), 1, "{label}");
-        assert_eq!(source.matches("by amurcanov\"").count(), 1);
     }
 
     fn scratch(name: &str) -> std::path::PathBuf {
