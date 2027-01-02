@@ -128,12 +128,12 @@ class KeyboardSettlesTest {
 
     /** The page with no keyboard, lifted by one, and after [closing]: as it was. */
     @RequiresApi(Build.VERSION_CODES.R)
-    private fun comesDown(closing: (View) -> Unit) {
+    private fun comesDown(within: Long = 1_500, closing: (View) -> Unit) {
         onTunnel { scenario, whole ->
             scenario.onActivity { keyboard(composeView(it.window.decorView)!!, KEYBOARD) }
             assertTrue("the keyboard did not lift the page", bottom() < whole - 100)
             scenario.onActivity { closing(composeView(it.window.decorView)!!) }
-            pass(1_500)
+            pass(within)
             assertEquals("the page stayed cut", whole, bottom(), 0.5f)
         }
     }
@@ -146,6 +146,42 @@ class KeyboardSettlesTest {
             begin(view, ime)
             keyboard(view, 0)
             start(view, ime)
+        }
+    }
+
+    /** What a phone with Android 17 sends (the log of 2027-01-02): a closing of -1 ms, no frame, and an end. At once. */
+    @Test
+    fun aClosingWithoutFramesOnAndroid17() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return
+        comesDown(within = 300) { view ->
+            val ime = WindowInsetsAnimation(WindowInsets.Type.ime(), null, -1)
+            begin(view.rootView, ime)
+            keyboard(view, 0)
+            start(view.rootView, ime)
+            view.rootView.dispatchWindowInsetsAnimationEnd(ime)
+        }
+    }
+
+    /** A motion ended because another takes over: the other one's frames are still waited for. */
+    @Test
+    fun anEndThatGivesWayToAnotherMotionSettlesNothing() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return
+        onTunnel { scenario, whole ->
+            scenario.onActivity { keyboard(composeView(it.window.decorView)!!, KEYBOARD) }
+            val next = WindowInsetsAnimation(WindowInsets.Type.ime(), null, -1)
+            scenario.onActivity {
+                val view = composeView(it.window.decorView)!!
+                val first = WindowInsetsAnimation(WindowInsets.Type.ime(), null, 285)
+                begin(view.rootView, first)
+                view.rootView.dispatchWindowInsetsAnimationEnd(first)
+                begin(view.rootView, next)
+                keyboard(view, 0)
+                start(view.rootView, next)
+                view.rootView.dispatchWindowInsetsAnimationProgress(insets(view, KEYBOARD * 92 / 100), listOf(next))
+            }
+            pass(300)
+            assertEquals(0, settled)
+            assertTrue("the page is not over the keyboard", bottom() < whole - 100)
         }
     }
 
@@ -250,12 +286,13 @@ class KeyboardSettlesTest {
                 pass(500)
                 assertTrue("the keyboard did not lift the sheet", title().positionInRoot.y < down - 100)
                 scenario.onActivity {
-                    val ime = WindowInsetsAnimation(WindowInsets.Type.ime(), null, 285)
-                    begin(view, ime)
+                    val ime = WindowInsetsAnimation(WindowInsets.Type.ime(), null, -1)
+                    begin(view.rootView, ime)
                     keyboard(view, 0)
-                    start(view, ime)
+                    start(view.rootView, ime)
+                    view.rootView.dispatchWindowInsetsAnimationEnd(ime)
                 }
-                pass(1_500)
+                pass(300)
                 assertEquals("the sheet stayed up", down, title().positionInRoot.y, 0.5f)
             }
         } finally {
@@ -264,8 +301,8 @@ class KeyboardSettlesTest {
     }
 
     /**
-     * The system's own keyboard, put away by Back, by Back before it is up, by a refused «Переподключить» and by another
-     * tab: the page is whole again each time, and nothing had to be settled where the system says its motion's end.
+     * The system's own keyboard, put away by Back, by Back at once, by a refused «Переподключить» and by another tab: the
+     * page is whole again each time. Nothing had to be settled: the emulator tells its windows every frame.
      */
     @Test
     fun theSystemsOwnKeyboard() {
