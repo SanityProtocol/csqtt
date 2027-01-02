@@ -31,6 +31,7 @@ import net.schmizz.sshj.SSHClient
 import net.schmizz.sshj.common.KeyType
 import net.schmizz.sshj.connection.channel.direct.Session
 import net.schmizz.sshj.signature.SignatureRSA
+import net.schmizz.sshj.transport.DisconnectListener
 import net.schmizz.sshj.userauth.keyprovider.KeyProvider
 import net.schmizz.sshj.userauth.method.AuthKeyboardInteractive
 import net.schmizz.sshj.userauth.method.AuthPassword
@@ -281,6 +282,8 @@ class SshSession private constructor(private val client: SSHClient, private val 
                 val moved = AtomicLong(0)
                 val client = newClient(timeouts, moved)
                 client.addHostKeyVerifier(verifier)
+                val ended = AtomicReference<DisconnectReason?>()
+                client.transport.disconnectListener = DisconnectListener { reason, _ -> ended.compareAndSet(null, reason) }
                 try {
                     through(target.host, target.port)?.let { ready ->
                         client.socketFactory = object : SocketFactory() {
@@ -308,9 +311,10 @@ class SshSession private constructor(private val client: SSHClient, private val 
                     signIn(client, target, keys)
                     return SshSession(client, moved)
                 } catch (error: Exception) {
+                    // (read before our own goodbye below, which is an end with a reason too)
+                    val kind = if (passwordRefused(client, target, ended.get())) SshFailure.AUTH else SshFailures.classify(error)
                     runCatching { client.disconnect() }
                     runCatching { client.close() }
-                    val kind = if (passwordRefused(client, target)) SshFailure.AUTH else SshFailures.classify(error)
                     // a refused login is never retried; one cut short, which the server may have counted, is, once
                     val failure = SshError(kind, "sign in as ${target.user}: ${error.message}", error, signingIn = true)
                     lastError = failure
@@ -365,10 +369,12 @@ class SshSession private constructor(private val client: SSHClient, private val 
 
         /**
          * The server refused the password itself, whatever became of keyboard-interactive after it (fail2ban drops the packets
-         * from there on): it still lists the method it refused. One that takes no passwords at all does not list it.
+         * from there on): it still lists the method it refused. One that takes no passwords at all does not list it. Or it
+         * [ended] the connection with a reason of its own instead (MaxAuthTries 1), which sshj forgets over the second method.
          */
-        private fun passwordRefused(client: SSHClient, target: SshTarget): Boolean =
-            target.auth is SshAuth.Password && "password" in client.userAuth.allowedMethods
+        private fun passwordRefused(client: SSHClient, target: SshTarget, ended: DisconnectReason?): Boolean =
+            target.auth is SshAuth.Password &&
+                ("password" in client.userAuth.allowedMethods || ended != null && ended !in SshFailures.LINK_GONE)
 
         /** Parses the key (and its certificate) now, with no network: SshError(KEY_FORMAT or KEY_PASSPHRASE) otherwise. */
         fun loadKey(key: SshAuth.Key): KeyProvider {

@@ -74,8 +74,10 @@ class SignInTest {
     fun aServerThatHangsUpInTheSignInIsALostLinkAndIsTriedOnceMore() {
         val server = LoginServer { HANG_UP }
         val error = failure(server)
-        assertEquals(error.message, SshFailure.CLOSED, error.kind)
+        // (sshj may ask the second method before it has closed its socket, and then waits for the answer: TIMEOUT)
+        assertTrue(error.message, error.kind == SshFailure.CLOSED || error.kind == SshFailure.TIMEOUT)
         assertTrue(error.signingIn)
+        assertEquals(2, server.connections)
         assertEquals(listOf("password", "password"), server.asked)
         // with a key sshj has no second method to fail on, and calls it a refused login
         val pem = Base64.getMimeEncoder().encodeToString(KeyPairGenerator.getInstance("RSA").apply { initialize(2048) }.generateKeyPair().private.encoded)
@@ -107,6 +109,15 @@ class SignInTest {
         }
     }
 
+    /** MaxAuthTries 1: no refusal comes, the server ends the connection and says why. */
+    @Test
+    fun aServerThatEndsTheConnectionWithAReasonRefusedThePassword() {
+        val server = LoginServer { TOO_MANY }
+        val error = failure(server)
+        assertEquals(error.message, SshFailure.AUTH, error.kind)
+        assertEquals(1, server.connections)
+    }
+
     /** One that takes no password method at all said nothing of the password yet. */
     @Test
     fun aMethodTheServerDoesNotTakeIsNoRefusedPassword() {
@@ -118,12 +129,13 @@ class SignInTest {
 
     private companion object {
         const val HANG_UP = ""
+        const val TOO_MANY = "Too many authentication failures"
     }
 }
 
 /**
  * The server's half of SSH as far as a login, with one algorithm of each kind. [answer]: what a method asked for gets — the
- * methods a refusal lists, "" to hang up, null for silence.
+ * methods a refusal lists, "" to hang up, a sentence to end the connection with that reason, null for silence.
  */
 private class LoginServer(private val answer: (String) -> String?) : Closeable {
     private val socket = ServerSocket(0, 5, InetAddress.getByName("127.0.0.1"))
@@ -237,6 +249,10 @@ private class LoginServer(private val answer: (String) -> String?) : Closeable {
                     asked += method
                     val said = answer(method) ?: continue
                     if (said.isEmpty()) return client.close()
+                    if (' ' in said) {
+                        send(bytes { writeByte(1); writeInt(2); text(said.toByteArray()); text(ByteArray(0)) })
+                        return client.close()
+                    }
                     send(bytes { writeByte(51); text(said.toByteArray()); writeByte(0) })
                 }
             }

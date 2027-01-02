@@ -86,7 +86,7 @@ object SshFailures {
     }
 
     // (a server that hangs up after too many passwords gives a reason of its own)
-    private val LINK_GONE = setOf(DisconnectReason.UNKNOWN, DisconnectReason.CONNECTION_LOST)
+    internal val LINK_GONE = setOf(DisconnectReason.UNKNOWN, DisconnectReason.CONNECTION_LOST)
 
     private fun direct(error: Throwable): SshFailure? {
         val message = error.message.orEmpty().lowercase()
