@@ -55,16 +55,16 @@ import com.csqtt.client.ui.tunnel.HoldDraft
  * the server's list folded into one locked row, the user's own under it).
  */
 
-/** In place of «Правила сервера | Свои правила»: there is nothing to choose, and what can still be done. */
+/** In place of «Правила сервера | Свои правила»: nothing to choose, and what can still be done. «Только прокси» ([proxy]) has no apps. */
 @Composable
-internal fun ForcedNote() {
+internal fun ForcedNote(proxy: Boolean) {
     val colors = Csq.colors
     Card(gap = 4.dp) {
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
             Icon(Icons.lock, contentDescription = null, modifier = Modifier.size(20.dp), tint = colors.text)
             Text(stringResource(R.string.routes_forced_title), style = Type.bodyStrong, color = colors.text)
         }
-        Text(stringResource(R.string.routes_forced_text), style = Type.sub, color = colors.muted)
+        Text(stringResource(if (proxy) R.string.proxy_routes_forced else R.string.routes_forced_text), style = Type.sub, color = colors.muted)
     }
 }
 

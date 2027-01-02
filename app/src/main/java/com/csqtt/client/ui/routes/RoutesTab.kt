@@ -167,7 +167,7 @@ internal fun RoutesTab(auth: TunnelAuthSnapshot, epoch: Int, left: MutableMap<St
             }
             if (entry != null) ShownProfile(entry, connection, onTunnel = false)
             if (view.forced) {
-                ForcedNote()
+                ForcedNote(proxy)
             } else if (rule != null) {
                 Seg(
                     listOf(stringResource(R.string.routes_server_rules), stringResource(R.string.routes_own_rules)),

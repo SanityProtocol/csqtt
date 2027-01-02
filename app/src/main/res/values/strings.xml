@@ -1774,6 +1774,7 @@
     <string name="proxy_wifi_no_pause_sub">в остальных сетях прокси работает</string>
     <string name="proxy_info_wifi">Когда телефон подключается к Wi-Fi, прокси встаёт на паузу и сам возвращается, когда телефон уходит из этой сети.</string>
     <string name="proxy_share_off">работает, когда CSQTT — VPN телефона</string>
+    <string name="proxy_routes_forced">Домены и адреса нельзя отключить, но можно добавить свои.</string>
     <string name="proxy_routes_apps">выбирает другое приложение</string>
     <string name="proxy_captcha_cancel_stop">Отменить и выключить прокси</string>
     <string name="proxy_backup_vpn_on">Отключите прокси, чтобы восстановить копию.</string>
