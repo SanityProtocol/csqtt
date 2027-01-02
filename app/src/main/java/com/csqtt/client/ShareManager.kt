@@ -196,8 +196,9 @@ internal object ShareManager {
     internal fun goesPast(outOfOurs: Boolean, state: ShareState, vpn: Boolean, enabled: Boolean, paired: Boolean) =
         outOfOurs && vpn && enabled && paired && (state is ShareState.Off || state is ShareState.ByHand && state.strayed)
 
-    /** Switched off and on again the hotspot would be shared. */
-    suspend fun helpsAgain(): Boolean = supported && (helper.value?.alive?.value == true || network.value != null && phone.isTaken())
+    /** Switched off and on again the hotspot, or «USB-модем», would be shared; with no helper (after an update) one comes by itself in between. */
+    suspend fun helpsAgain(): Boolean = supported &&
+        (helper.value?.alive?.value == true || network.value != null && phone.isTaken() || mayStart(idle = true, sameWifi = wifi()?.let { isKnown(it) } == true))
 
     /** Devices stand behind the phone, by any of its ways to share: they would reach the debugging's port. */
     private val guests = combine(hotspotOn, others) { on, others -> on == true || others }
@@ -373,6 +374,9 @@ internal object ShareManager {
         return end
     }
 
+    /** The helper was started in it before. */
+    private suspend fun isKnown(wifi: Network) = markOf(wifi)?.let { store.isShareWifi(it) } == true
+
     private fun markOf(wifi: Network) = runCatching { app.getSystemService(ConnectivityManager::class.java)?.getLinkProperties(wifi)?.let(::wifiMark) }.getOrNull()
 
     /** A helper that was there may be gone for a reason only the phone knows: what tells them apart. */
@@ -441,20 +445,21 @@ internal object ShareManager {
     /** True: a helper came, or it was too soon for one. */
     private suspend fun startByItself(sameWifi: Boolean): Boolean {
         val since = sinceByItself()
-        val again = startsAgain(
-            idle = idle.first(),
-            granted = granted(Manifest.permission.WRITE_SECURE_SETTINGS),
-            // «not known» is no «on» (the operator, 2026-12-31): the user may have switched it off, and the helper's start would switch it on again
-            debugging = told(Settings.Global.DEVELOPMENT_SETTINGS_ENABLED) == Told.On && usbDebugging == Told.On,
-            sameWifi = sameWifi,
-            since = since,
-        )
-        if (!again) return since != null && since < AGAIN_EVERY_MS
+        if (!mayStart(idle.first(), sameWifi)) return since != null && since < AGAIN_EVERY_MS
         startedByItself = SystemClock.elapsedRealtime()
         val failed = wakeHelper(attended = false) ?: return true
         say("again", "Помощник сам не запустился: ${failed.log}")
         return false
     }
+
+    private fun mayStart(idle: Boolean, sameWifi: Boolean) = startsAgain(
+        idle = idle,
+        granted = granted(Manifest.permission.WRITE_SECURE_SETTINGS),
+        // «not known» is no «on» (the operator, 2026-12-31): the user may have switched it off, and the helper's start would switch it on again
+        debugging = told(Settings.Global.DEVELOPMENT_SETTINGS_ENABLED) == Told.On && usbDebugging == Told.On,
+        sameWifi = sameWifi,
+        since = sinceByItself(),
+    )
 
     private fun sinceByItself() = if (startedByItself == Long.MIN_VALUE) null else SystemClock.elapsedRealtime() - startedByItself
 
@@ -519,7 +524,7 @@ internal object ShareManager {
             bringHelperBack(
                 lacks = combine(phone.runAsked, idle, helper, phoneNetworks) { asked, idle, hands, _ -> if (asked && idle && hands == null) wifi() else null },
                 waits = { maxOf(AGAIN_AFTER_MS, AGAIN_EVERY_MS - (sinceByItself() ?: AGAIN_EVERY_MS)) },
-                known = { here -> markOf(here)?.let { store.isShareWifi(it) } == true },
+                known = ::isKnown,
                 start = { startByItself(sameWifi = true) },
             )
         }
