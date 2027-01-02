@@ -7,7 +7,9 @@ import com.csqtt.deploy.plan.Contest
 import com.csqtt.deploy.plan.Entry
 
 /** One server of «Какой сервер оставить?». [action]: what keeps it, null for one the app cannot start ([line] says why). */
-internal data class KeepRow(val key: String, val title: String, val clients: String?, val line: String, val action: Action?)
+internal data class KeepRow(val key: String, val title: String, val clients: String?, val line: String, val action: Action?,
+    /** It works, and nothing else starts on its port: kept as it is, with nothing to run. */
+    val settled: Boolean = false)
 
 /**
  * Two servers or more on one port (card p3-move-twice; engine: [Contest]). Which one works is asked once, with each one's
@@ -50,6 +52,7 @@ internal object KeepChoice {
                 view.note.takeIf { action == null },
             ).joinToString(" · "),
             action,
+            settled = install.state == InstallState.RUNNING && Contest.rivals(install, box.classification).isEmpty(),
         )
     }
 }

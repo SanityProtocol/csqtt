@@ -543,7 +543,8 @@ private fun KeepQuestion(vps: Int, key: String, close: () -> Unit) {
             Btn(
                 stringResource(R.string.server_keep),
                 {
-                    if (asked != null && chosen?.action?.let(KeepChoice::atOnce) == true) {
+                    if (chosen?.settled == true) close()
+                    else if (asked != null && chosen?.action?.let(KeepChoice::atOnce) == true) {
                         startRun(context, owners, vps, asked.request)
                         close()
                     } else further = true

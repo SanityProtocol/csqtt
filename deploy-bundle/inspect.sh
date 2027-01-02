@@ -579,9 +579,15 @@ EOF
 		if [ "$iu_ok" = 1 ] && { [ -n "$iu_flags" ] || case ${iu_path##*/} in *csqtt* | *mrtt*) true ;; *) false ;; esac; }; then
 			inv_bin "$iu_path"
 		fi
+		# one a move of ours holds back until it is finished: of the stock unit and ours only one can start
+		iu_moving=''
+		if [ -f "/etc/systemd/system/$iu.d/sanity-move.conf" ] ||
+			{ case $iu in sanity-csqtt-*) true ;; *) false ;; esac && grep -q '^ConditionPathExists=.*/moved$' "/etc/systemd/system/$iu" 2>/dev/null; }; then
+			iu_moving=1
+		fi
 		csqtt_emit INV unit "id=$iu" "load=$iu_load" "active=$iu_active" "sub=$iu_sub" "result=$iu_result" "status=$iu_status" \
 			"restarts=$iu_restarts" "pid=$iu_pid" "file_state=$iu_file" "fragment=$iu_frag" "exec=$iu_path" "exec_ok=$iu_ok" \
-			"flags=$iu_flags" "pre=$iu_pre" "pre_status=$iu_prest" "env=$iu_env"
+			"flags=$iu_flags" "pre=$iu_pre" "pre_status=$iu_prest" "env=$iu_env" "moving=$iu_moving"
 	done <<EOF
 $iu_names
 EOF

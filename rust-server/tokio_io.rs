@@ -485,14 +485,22 @@ const UDP_PORT_WAIT: Duration = Duration::from_secs(3);
 
 /// The server's UDP socket, bound alone (card p3-move-twice). With SO_REUSEADDR on both, Linux gives every packet to the
 /// newest socket: a second server on the port took the first one's clients before its panel's port stopped it, at each of its
-/// restarts. Without it on either of them the second bind fails, an older server's too. The option is set only beside a socket
-/// at a more exact address (systemd-resolved's 127.0.0.53:53), which takes none of ours.
+/// restarts. Without it on either of them the second bind fails, an older server's too. The option is set where the port is
+/// shared by address: beside a socket at a more exact one (systemd-resolved's 127.0.0.53:53), which takes none of ours, and
+/// for a server at one address of several or on port 53, where another program may come later to the other addresses.
+/// Under swgPanel nothing is waited for: its node waits for the old server itself, and looks early whether this one runs.
 async fn bind_server_udp(domain: Domain, listen: SocketAddr) -> Result<Socket> {
-    let deadline = tokio::time::Instant::now() + UDP_PORT_WAIT;
+    let wait = if crate::swgpanel::run_by_swg() { Duration::ZERO } else { UDP_PORT_WAIT };
+    let deadline = tokio::time::Instant::now() + wait;
     loop {
         let socket = Socket::new(domain, Type::DGRAM, Some(Protocol::UDP)).context("create UDP socket")?;
         match socket.bind(&listen.into()) {
-            Ok(()) => return Ok(socket),
+            Ok(()) => {
+                if !listen.ip().is_unspecified() || listen.port() == 53 {
+                    socket.set_reuse_address(true)?;
+                }
+                return Ok(socket);
+            }
             Err(error) if error.kind() == std::io::ErrorKind::AddrInUse => {
                 if !udp_port_held(listen) {
                     socket.set_reuse_address(true)?;
@@ -518,12 +526,12 @@ fn udp_port_held(listen: SocketAddr) -> bool {
     tables.is_empty() || tables.iter().any(|table| holds_udp(table, listen))
 }
 
-/// A row of /proc/net/udp[6] on [listen]'s port at a wildcard or at the same address; one at a more exact address keeps its own
-/// packets and takes none of ours.
+/// A row of /proc/net/udp[6] on [listen]'s port at the same address, or for a server on every address at any wildcard. One at
+/// a more exact address keeps its own packets and takes none of ours; one on every address loses none but ours.
 fn holds_udp(table: &str, listen: SocketAddr) -> bool {
     table.lines().skip(1).filter_map(|line| line.split_whitespace().nth(1)?.split_once(':')).any(|(address, port)| {
         u16::from_str_radix(port, 16).ok() == Some(listen.port())
-            && (address.bytes().all(|byte| byte == b'0') || Some(address.to_ascii_uppercase()) == proc_address(listen.ip()))
+            && ((listen.ip().is_unspecified() && address.bytes().all(|byte| byte == b'0')) || Some(address.to_ascii_uppercase()) == proc_address(listen.ip()))
     })
 }
 
@@ -2102,6 +2110,20 @@ mod tests {
         bind_server_udp(Domain::IPV4, SocketAddr::from(([0, 0, 0, 0], port))).await.unwrap();
         // at that same address it is the other's
         assert!(bind_server_udp(Domain::IPV4, SocketAddr::from(([127, 0, 0, 53], port))).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn a_server_at_one_address_shares_the_port_with_a_program_on_all() {
+        // a web server's QUIC on every address and this one at the second address, whichever starts first
+        let web = bind_reusing(SocketAddr::from(([0, 0, 0, 0], 0))).unwrap();
+        let port = port_of(&web);
+        let second = SocketAddr::from(([127, 0, 0, 2], port));
+        let ours = bind_server_udp(Domain::IPV4, second).await.unwrap();
+        drop(web);
+        bind_reusing(SocketAddr::from(([0, 0, 0, 0], port))).unwrap();
+        // another of ours at that address is refused
+        assert!(bind_server_udp(Domain::IPV4, second).await.is_err());
+        drop(ours);
     }
 
     #[tokio::test]

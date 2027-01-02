@@ -17,14 +17,24 @@ import com.csqtt.deploy.run.ForeignRemoval
  * swg-panel's servers are its own to start and stop: never in it.
  */
 object Contest {
-    /** A server the runs can switch off and on: ours by its id, or a stock install; installed, whatever it does now. */
-    private fun switchable(install: Installation, c: Classification): Boolean =
-        (install.units.isNotEmpty() || install.containers.isNotEmpty()) &&
-            (if (install.owner == Owner.OURS) InstanceId.of(install, c.installations) != null else ForeignRemoval.roleOf(install) != null)
+    /**
+     * A server the runs can switch off and on: ours by its id, or a stock install under its own names (one under another name,
+     * somebody's own, run.sh refuses); installed, whatever it does now. Not one a move that was cut off holds back:
+     * «Продолжить» settles that.
+     */
+    private fun switchable(install: Installation, c: Classification): Boolean {
+        if (install.units.isEmpty() && install.containers.isEmpty() || install.units.any { it.moving }) return false
+        if (install.owner == Owner.OURS) return InstanceId.of(install, c.installations) != null
+        val role = ForeignRemoval.roleOf(install) ?: return false
+        return install.units.all { it.id in role.units } && install.containers.all { it.name == role.container }
+    }
 
-    /** It runs, tries to, or will with the next start of the box. */
+    /**
+     * It runs, tries to, or will with the next start of the box. Docker starts a container somebody stopped by hand only under
+     * `always`.
+     */
     private fun starts(install: Installation): Boolean = install.state == InstallState.RUNNING || install.state == InstallState.CRASH_LOOPING ||
-        install.units.any { it.fileState == "enabled" } || install.containers.any { it.policy.isNotEmpty() && it.policy != "no" }
+        install.units.any { it.fileState == "enabled" } || install.containers.any { it.policy == "always" }
 
     private fun onOnePort(a: Installation, b: Installation): Boolean =
         (a.claims.udpPort != null && a.claims.udpPort == b.claims.udpPort) || (a.claims.webPort != null && a.claims.webPort == b.claims.webPort)

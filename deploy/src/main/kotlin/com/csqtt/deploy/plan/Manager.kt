@@ -167,21 +167,23 @@ object Manager {
      * (F1). A running installation holds its own (a clash with another is B9, named), and a leftover starts nothing, so
      * neither is held (B6 verify N2, N4). The holder is an installation's claim or a listener outside this installation (a swg
      * node's second server, a foreign process: N5). Ports only: a move never uses the old interface, and ending the stock
-     * unit that would delete a foreign csqtt1 (B17) is what the move does (R1).
+     * unit that would delete a foreign csqtt1 (B17) is what the move does (R1). [aside]: servers the start would switch off
+     * first ([Contest]), which hold nothing then.
      */
-    fun heldBy(install: Installation, classification: Classification, inv: Inventory): Held? {
+    fun heldBy(install: Installation, classification: Classification, inv: Inventory, aside: List<Installation> = emptyList()): Held? {
         if (install.state == InstallState.RUNNING || (install.units.isEmpty() && install.containers.isEmpty())) return null
         val udp = install.claims.udpPort
         val web = install.claims.webPort
         classification.installations.firstOrNull { other ->
-            other !== install && other.state in setOf(InstallState.RUNNING, InstallState.CRASH_LOOPING) &&
+            other !== install && other !in aside && other.state in setOf(InstallState.RUNNING, InstallState.CRASH_LOOPING) &&
                 ((udp != null && other.claims.udpPort == udp) || (web != null && other.claims.webPort == web))
         }?.let { other -> return Held(if (udp != null && other.claims.udpPort == udp) "UDP $udp" else "TCP $web", other.name) }
-        val own = install.procs.map { it.pid }.toSet()
+        val its = aside + install
+        val own = its.flatMap { it.procs }.map { it.pid }.toSet()
         // this installation's own respawn, bound before the process view saw it (the server binds UDP before its TUN), is
         // no holder: a pid the view does not know, with this installation's binary name (R's hypothetical)
         val known = inv.procs.map { it.pid }.toSet()
-        val ownNames = (install.procs.map { it.comm } + install.units.map { it.exec.substringAfterLast('/').take(15) })
+        val ownNames = its.flatMap { i -> i.procs.map { it.comm } + i.units.map { it.exec.substringAfterLast('/').take(15) } }
             .filter { it.isNotEmpty() }.toSet()
         inv.listens.firstOrNull { l ->
             l.pid != null && l.pid !in own && !(l.pid !in known && l.comm in ownNames) &&
@@ -227,8 +229,8 @@ object Manager {
         // held by another of ours or a stock one (Contest): this one can take its place, with the other set aside; by anything
         // else, nothing starts it
         val rivals = Contest.rivals(install, classification)
+        heldBy(install, classification, inv, rivals)?.let { return held(install, compatibility, it) }
         val held = heldBy(install, classification, inv)
-        if (held != null && rivals.none { it.name == held.by }) return held(install, compatibility, held)
         // the manifest lost: «Починить» rebuilds it from the live objects by the id, whatever the build; removal is bounded by
         // our names, as always (§1.3). One the app did not make (its id is no 6 hex) is tidied into the app's form by it (D3),
         // and offered nothing else until then: its removal keeps its unit's flags for «Восстановить», which reads them in the
@@ -292,8 +294,8 @@ object Manager {
     }
 
     private fun stock(install: Installation, compatibility: Compatibility, classification: Classification, inv: Inventory): Entry {
+        heldBy(install, classification, inv, Contest.rivals(install, classification))?.let { return held(install, compatibility, it) }
         val held = heldBy(install, classification, inv)
-        if (held != null && Contest.rivals(install, classification).none { it.name == held.by }) return held(install, compatibility, held)
         // the store a move of ours left behind (no unit of its own since): its leftovers are removed, never moved a second time
         // onto that instance's ports (B12 review F5); a stock server installed on it again (an old app run again) is an install
         if (install.units.isEmpty() && install.containers.isEmpty()) {

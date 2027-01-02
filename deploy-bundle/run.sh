@@ -354,13 +354,23 @@ aside_holds() {
 }
 aside_any() { [ -n "$(plan aside)$(plan aside_units)$(plan aside_containers)" ]; }
 # aside_keep unit|container <name>: the one that stays starts with the box from here on, before the others no longer do: a power
-# cut in between leaves one that serves. How it was is kept too: a run that fails leaves it as it found it
+# cut in between leaves one that serves (`always`: Docker starts such a container with the box even after a stop by hand). How it
+# was is kept too: a run that fails leaves it as it found it
 aside_keep() {
 	aside_any || return 0
 	aside_note "$1" "$2" || return 1
-	if [ "$1" = unit ]; then run_cmd systemctl enable "$2"; else run_cmd docker update --restart=unless-stopped "$2"; fi
+	if [ "$1" = unit ]; then run_cmd systemctl enable "$2"; else run_cmd docker update --restart=always "$2"; fi
+	return 0
 }
-aside_note() {  # aside_note unit|container <name>: how it is now, kept; 1: it is not here, 2: it cannot be kept
+# aside_serves unit|container <name>: it has its panel's port, which one of two on a port gets; the other is between two restarts
+aside_serves() {
+	if [ "$1" = unit ]; then an_pid=$(systemctl show -p MainPID "$2" 2>/dev/null | sed 's/^MainPID=//')
+	else an_pid=$(docker inspect -f '{{.State.Pid}}' "$2" 2>/dev/null); fi
+	[ "${an_pid:-0}" != 0 ] && ss -H -ltnp 2>/dev/null | grep -q "pid=$an_pid,"
+}
+# aside_note unit|container <name>: how it is now, kept: whether it starts by itself, and 0 off, 1 on, 2 serving. 1: it is not here,
+# 2: it cannot be kept. What the run this one continues kept of it stands
+aside_note() {
 	if [ "$1" = unit ]; then
 		systemctl cat "$2" >/dev/null 2>&1 || return 1
 		an_on=$(systemctl is-enabled "$2" 2>/dev/null)
@@ -369,7 +379,13 @@ aside_note() {  # aside_note unit|container <name>: how it is now, kept; 1: it i
 		an_on=$(docker inspect -f '{{.HostConfig.RestartPolicy.Name}}' "$2" 2>/dev/null) || return 1
 		case $(docker inspect -f '{{.State.Status}}' "$2" 2>/dev/null) in running | restarting) an_ran=1 ;; *) an_ran=0 ;; esac
 	fi
+	! grep -q "^$1 $2 " "$RUN_DIR/aside" 2>/dev/null || return 0
+	[ $an_ran = 0 ] || ! aside_serves "$1" "$2" || an_ran=2
 	printf '%s %s %s %s\n' "$1" "$2" "${an_on:-no}" "$an_ran" >>"$RUN_DIR/aside" && sync "$RUN_DIR/aside" || return 2
+}
+# aside_from <run>: what a move that was cut off had set aside is this run's to put back, should it fail too
+aside_from() {
+	[ -z "$1" ] || [ ! -s "$RUNS/$1/aside" ] || mv -f "$RUNS/$1/aside" "$RUN_DIR/aside"
 }
 aside_one() {  # aside_one unit|container <name>; 1: it runs on
 	aside_note "$1" "$2" || { [ $? = 1 ]; return; }
@@ -388,18 +404,29 @@ aside_take() {
 	for as_v in $(plan aside_units | tr , ' '); do aside_one unit "$as_v" || return 1; done
 	for as_v in $(plan aside_containers | tr , ' '); do aside_one container "$as_v" || return 1; done
 }
+aside_on() { if [ "$1" = unit ]; then run_cmd systemctl start --no-block "$2"; else run_cmd docker start "$2"; fi; }
+aside_off() { if [ "$1" = unit ]; then run_cmd systemctl stop "$2"; else run_cmd docker stop -t 15 "$2"; fi; }
+# the one that served gets the port first, with every other one stopped (the one chosen included): two that start together leave
+# it to chance whose clients have a VPN
 aside_back() {
 	[ -s "${RUN_DIR:-/nowhere}/aside" ] || return 0
 	# (the record goes first: a result of this run is said once)
 	mv -f "$RUN_DIR/aside" "$RUN_DIR/aside.was"
+	ab_first=$(awk '$4 == 2 {print $1, $2; exit}' "$RUN_DIR/aside.was")
+	if [ -n "$ab_first" ]; then
+		while read -r ab_kind ab_name ab_on ab_ran; do
+			[ "$ab_kind $ab_name" = "$ab_first" ] || aside_off "$ab_kind" "$ab_name"
+		done <"$RUN_DIR/aside.was"
+		aside_on "${ab_first% *}" "${ab_first#* }"
+		ab_try=0
+		until aside_serves "${ab_first% *}" "${ab_first#* }" || [ $ab_try -ge 15 ]; do sleep 1; ab_try=$((ab_try + 1)); done
+	fi
 	while read -r ab_kind ab_name ab_on ab_ran; do
 		if [ "$ab_kind" = unit ]; then
 			if [ "$ab_on" = enabled ]; then run_cmd systemctl enable "$ab_name"; else run_cmd systemctl disable "$ab_name"; fi
-			if [ "$ab_ran" = 1 ]; then run_cmd systemctl start --no-block "$ab_name"; else run_cmd systemctl stop "$ab_name"; fi
-		else
-			run_cmd docker update --restart="$ab_on" "$ab_name"
-			if [ "$ab_ran" = 1 ]; then run_cmd docker start "$ab_name"; else run_cmd docker stop -t 15 "$ab_name"; fi
-		fi
+		# (a move's own stock container has its restart policy back from MV_STOCK)
+		elif [ "$ab_name" != "${cr_mv_ctr:-}" ]; then run_cmd docker update --restart="$ab_on" "$ab_name"; fi
+		if [ "$ab_ran" = 0 ]; then aside_off "$ab_kind" "$ab_name"; else aside_on "$ab_kind" "$ab_name"; fi
 	done <"$RUN_DIR/aside.was"
 	return 0
 }
@@ -1265,6 +1292,7 @@ action_create() {
 		[ -z "$cr_mv_ctr" ] || fr_ok "$cr_mv_role" container "$cr_mv_ctr" ||
 			run_result failed-cleaned "$cr_mv_ctr is not the stock $cr_mv_role container" "update the app"
 		aside_check
+		aside_from "$(plan resume_of)"
 		[ ! -f "$cr_state/moved" ] || mv_settle
 		# a stock container gone since the inspection (another phone's move took it) is no move to make: a unit's is run_recheck's
 		# expect_unit (P2 B13b)
@@ -1502,7 +1530,12 @@ action_create() {
 			printf '%s\n%s\n' "$cr_mv_pol" "$cr_mv_cran" >"$MV_STOCK$cr_mv_ctr.new" && mv -f "$MV_STOCK$cr_mv_ctr.new" "$MV_STOCK$cr_mv_ctr" &&
 				sync || cr_fail "cannot write $MV_STOCK$cr_mv_ctr"
 		fi
-		# (the other servers of ours on its port first: one that restarts would take the port between the two)
+		# (the other servers on its port first: one that restarts would take the port between the two. The stock server starts with the
+		# box until the marker is there, also one an earlier choice switched off: a power cut in between leaves one that serves)
+		if aside_any; then
+			[ -z "$cr_mv_unit" ] || aside_keep unit "$cr_mv_unit" || cr_fail "cannot write $RUN_DIR/aside"
+			[ -z "$cr_mv_ctr" ] || aside_note container "$cr_mv_ctr" || cr_fail "cannot write $RUN_DIR/aside"
+		fi
 		aside_take || cr_fail "another server on this port would not stop" "stop it, then try again"
 		cr_mv_stopped=1
 		[ -z "$cr_mv_unit" ] || run_cmd systemctl stop "$cr_mv_unit"
@@ -1823,6 +1856,8 @@ action_update() {
 	[ -z "$up_why" ] || up_rollback "the new build does not serve: $up_why" "$up_with"
 	up_prune
 	rm -f "$UP_PENDING"
+	# (one an earlier choice switched off serves again: it starts with the box too, as after «Запустить»)
+	[ $up_docker = 1 ] || systemctl is-enabled --quiet "$up_unit" 2>/dev/null || run_cmd systemctl enable "$up_unit"
 	# (the hourly look at the owner's certificate files, as this version has it)
 	[ ! -f "$up_state/cert_from" ] || cert_on
 	run_phase "done" 100
@@ -2367,7 +2402,7 @@ action_restart() {
 		: >"$RUN_DIR/switching"
 		# (the main password its store keeps, an env's no longer set over it at the start: card p3-server-envpass)
 		inst_env_main_out "$in_state" "$in_root/current/csqtt-server" >/dev/null
-		aside_keep container "$rt_ctr"
+		aside_keep container "$rt_ctr" || rt_fail "cannot write $RUN_DIR/aside"
 		aside_take || rt_fail "another server on this port would not stop"
 		# on the build `current` names: a container of another image (an update cut between its flip and its container) is
 		# made again, never restarted on the build before (B13c review F6)
@@ -2392,7 +2427,7 @@ action_restart() {
 		run_phase switch 50
 		: >"$RUN_DIR/switching"
 		inst_env_main_out "$in_state" "$in_root/current/csqtt-server" >/dev/null
-		aside_keep unit "$in_unit"
+		aside_keep unit "$in_unit" || rt_fail "cannot write $RUN_DIR/aside"
 		aside_take || rt_fail "another server on this port would not stop"
 		run_cmd systemctl enable "$in_unit"
 		run_cmd systemctl restart "$in_unit" || rt_fail "$in_unit did not start: $(inst_start_lines "$in_unit")"
@@ -2404,7 +2439,11 @@ action_restart() {
 	[ -z "$rt_why" ] || rt_fail "$rt_why"
 	# (in Docker no unit's ExecStartPost drops an update's record: a verified restart on the build `current` names does,
 	# B13c review F2)
-	[ "${rt_ctr:-}" = "" ] || rm -f "$in_state/update.pending"
+	if [ -n "${rt_ctr:-}" ]; then
+		rm -f "$in_state/update.pending"
+		# (it starts with the box from here on, one an earlier choice had switched off too)
+		run_cmd docker update --restart=unless-stopped "$rt_ctr"
+	fi
 	aside_done
 	run_phase "done" 100
 	run_result ok "" ""

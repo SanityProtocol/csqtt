@@ -58,7 +58,9 @@ data class UnitView(val id: String, val load: String, val active: String, val su
     val restarts: Int?, val mainPid: Int?, val fileState: String, val fragment: String, val exec: String, val execPresent: Boolean?,
     val flags: ServerFlags, val pre: List<String>, val envFiles: List<String>,
     /** The status of an ExecStartPre that failed: 20–22 network-up's, 23–24 tun-recover's (21: forwarding off, slim). */
-    val preStatus: Int?)
+    val preStatus: Int?,
+    /** A move of ours that is not finished holds it back: of it and the one it changes places with only one can start. */
+    val moving: Boolean = false)
 
 data class Ctr(val id: String, val name: String, val image: String, val state: String, val pid: Int?, val restarts: Int?,
     val exitCode: Int?, val policy: String, val network: String, val labels: Map<String, String>, val flags: ServerFlags,
@@ -163,7 +165,7 @@ class Inventory(
                     "bin" -> if (f["path"].isNotEmpty() && f["sha"].isNotEmpty()) bins[f["path"]] = f["sha"]
                     "unit" -> units += UnitView(f["id"], f["load"], f["active"], f["sub"], f["result"], int("status"), int("restarts"),
                         int("pid"), f["file_state"], f["fragment"], f["exec"], f["exec_ok"].takeIf { it.isNotEmpty() }?.let { it == "1" },
-                        ServerFlags.parse(f["flags"]), list(f["pre"]), list(f["env"]), int("pre_status"))
+                        ServerFlags.parse(f["flags"]), list(f["pre"]), list(f["env"]), int("pre_status"), f["moving"] == "1")
                     "dockerdeps" -> {
                         requires = list(f["requires"])
                         wants = list(f["wants"])

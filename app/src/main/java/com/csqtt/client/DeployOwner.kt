@@ -1,6 +1,7 @@
 package com.csqtt.client
 
 import com.csqtt.deploy.run.SwgBox
+import com.csqtt.deploy.inspect.InstallState
 import com.csqtt.deploy.inspect.ServerTitle
 import com.csqtt.deploy.inspect.SwgHost
 import com.csqtt.deploy.run.SwgRelayed
@@ -1367,7 +1368,8 @@ internal class DeployOwner(
         // one it dials, or the one a check proved it out of date against (the drift's own proof); else whose panel it holds
         val on = views.filter { view -> view.stale?.index == profile || view.profiles.any { it.index == profile } }
             .ifEmpty { views.filter { it.panelHolder?.index == profile } }
-        return on.singleOrNull()?.entry?.installation?.name
+        // (of two on one port the phone is on the one that runs: Contest)
+        return (on.singleOrNull() ?: on.singleOrNull { it.entry.installation.state == InstallState.RUNNING })?.entry?.installation?.name
     }
 
     /** A failure in the app's words ([text]) and the engine's own behind them ([detail]; "" when the text is all there is). */

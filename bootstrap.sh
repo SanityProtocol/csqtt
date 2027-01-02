@@ -408,23 +408,37 @@ runs() {  # runs <id> <what>: it is up now
 	else systemctl is-active --quiet "sanity-csqtt-$1.service"; fi
 }
 
-# one_port <id>: the servers of ours with this one's UDP or panel port, itself among them: "<id> <1: it starts by itself>" a line.
+# one_port <id>: the other servers that start by themselves on this one's UDP or panel port, by name: ours, and one of the 2.5 app.
 # Two that start take the port from each other, and which of them works is chosen in the app
 one_port() {
-	op_its=$(ports_of "$1")
-	for op_d in "$STATE"/*; do
+	op_its=$(ports_of "$1" | sort)
+	for op_d in "$STATE"/* csqtt csqtt25; do
 		op_id=${op_d##*/}
-		[ -z "$(comm -12 <(sort <<<"$op_its") <(ports_of "$op_id" | sort))" ] || say "$op_id $(starts "$op_id")"
-	done
+		[ "$op_id" != "$1" ] && [ -n "$(comm -12 <(echo "$op_its") <(ports_of "$op_id" | sort))" ] && starts "$op_id" || continue
+		case $op_id in csqtt*) echo "сервер $op_id" ;; *) echo "sqc-$op_id" ;; esac
+	done | paste -sd, | sed 's/,/, /g'
 }
-ports_of() {
-	cat "/etc/systemd/system/sanity-csqtt-$1.service" "$STATE/$1/docker" 2>/dev/null | sed -n 's/^ExecStart=//p' | head -n 1 |
-		grep -oE -- '--(listen|web-port) [^ ]+' | sed 's/.*[: ]\([0-9]*\)$/\1/'
+docker_has() { systemctl is-active --quiet docker.service && docker inspect -f "$2" "$1" 2>/dev/null; }   # (asked while it runs: a question starts a stopped Docker)
+ports_of() {  # ports_of <id, or csqtt, csqtt25>: "udp 46000" and "tcp 46002"
+	case $1 in
+	csqtt*)
+		po_line=$(sed -n 's/^ExecStart=//p' "/etc/systemd/system/$1.service" 2>/dev/null | head -n 1)
+		[ -n "$po_line" ] || po_line=$(docker_has "$1" '{{join .Args " "}}')
+		[ -n "$po_line" ] || return 0
+		# (one that names none runs on the app's own)
+		if [ "$1" = csqtt ]; then po_udp=46000 po_web=46002; else po_udp=46100 po_web=46102; fi ;;
+	*) po_line=$(cat "/etc/systemd/system/sanity-csqtt-$1.service" "$STATE/$1/docker" 2>/dev/null | sed -n 's/^ExecStart=//p' | head -n 1) po_udp='' po_web='' ;;
+	esac
+	awk -v udp="$po_udp" -v web="$po_web" '{for (i = 1; i < NF; i++) {if ($i == "--listen") {udp = $(i + 1); sub(/.*:/, "", udp)}; if ($i == "--web-port") web = $(i + 1)}}
+		END {if (udp != "") print "udp " udp; if (web != "") print "tcp " web}' <<<"$po_line"
 }
-starts() {
-	if [ -f "$STATE/$1/docker" ]; then [ "$(docker inspect -f '{{.HostConfig.RestartPolicy.Name}}' "sanity-csqtt-$1" 2>/dev/null)" = no ] && echo 0 || echo 1
-	elif systemctl is-enabled --quiet "sanity-csqtt-$1.service" || systemctl is-active --quiet "sanity-csqtt-$1.service"; then echo 1
-	else echo 0; fi
+starts() {  # starts <id, or csqtt, csqtt25>: it runs, tries to, or will with the box (Docker starts one stopped by hand only under `always`)
+	case $1 in csqtt*) st_name=$1 ;; *) st_name=sanity-csqtt-$1 ;; esac
+	case "$(systemctl is-enabled "$st_name.service" 2>/dev/null) $(systemctl is-active "$st_name.service" 2>/dev/null)" in
+	"enabled "* | *" active" | *" activating") return 0 ;;
+	esac
+	case $(docker_has "$st_name" '{{.State.Status}} {{.HostConfig.RestartPolicy.Name}}') in running* | restarting* | *" always") return 0 ;; esac
+	return 1
 }
 
 cmd_update() {
@@ -434,10 +448,8 @@ cmd_update() {
 		case $up_what in
 		server | docker)
 			up_port=$(one_port "$up_id")
-			if [ "$(grep -c . <<<"$up_port")" -gt 1 ] && ! grep -qx "$up_id 1" <<<"$up_port"; then
-				say "sqc-$up_id: выключен, на его порту работает другой сервер. Не обновляется"
-			elif [ "$(grep -c ' 1$' <<<"$up_port")" -gt 1 ]; then
-				say "sqc-$up_id: на одном порту с$(grep ' 1$' <<<"$up_port" | grep -v "^$up_id " | sed 's/^/ sqc-/; s/ 1$//' | tr -d '\n'), они мешают друг другу. Выберите в приложении, какой оставить, потом обновите"
+			if [ -n "$up_port" ] && ! starts "$up_id"; then say "sqc-$up_id: выключен, на его порту работает другой сервер. Не обновляется"
+			elif [ -n "$up_port" ]; then say "sqc-$up_id: на одном порту с ним $up_port, они мешают друг другу. Выберите в приложении, какой оставить, потом обновите"
 			elif older "$VERSION" "$up_ver"; then say "sqc-$up_id: стоит более новая версия, $up_ver"
 			elif [ "$up_ver" = "$VERSION" ] && runs "$up_id" "$up_what"; then say "sqc-$up_id: уже $VERSION"
 			else say "sqc-$up_id: $up_ver → $VERSION"; up_todo="$up_todo $up_id"; fi ;;
@@ -491,6 +503,8 @@ cmd_convert() {
 	[ -n "$co_list" ] || { nothing_here; exit 1; }
 	pick "$co_list" "Какой перенести?"
 	[ "$PICK_VER" = "$VERSION" ] || die "На sqc-$PICK_ID версия $PICK_VER, а переносится $VERSION. Сначала обновите его: $(again update)"
+	co_port=$(one_port "$PICK_ID")
+	[ -z "$co_port" ] || die "На одном порту с sqc-$PICK_ID ещё $co_port. Сначала выберите в приложении, какой оставить. Ничего не изменено"
 	co_what="в Docker"
 	[ "$PICK_WHAT" != docker ] || co_what="без Docker, как обычная служба"
 	inspect

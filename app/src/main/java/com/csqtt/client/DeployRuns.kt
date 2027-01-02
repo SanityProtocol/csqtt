@@ -5,6 +5,7 @@ import com.csqtt.deploy.inspect.Installation
 import com.csqtt.deploy.inspect.Owner
 import com.csqtt.deploy.inspect.ServerTitle
 import com.csqtt.deploy.plan.Action
+import com.csqtt.deploy.plan.Contest
 import com.csqtt.deploy.plan.Proposal
 import com.csqtt.deploy.plan.ProposalRefused
 import com.csqtt.deploy.plan.Proposer
@@ -134,6 +135,8 @@ internal data class RunRequest(
     val swg: SwgSpec? = null,
     /** [Work.Certificate]: the files and the panel's address. */
     val cert: CertSpec? = null,
+    /** The servers on the same port the user was told of, which this run switches off: never another one (Contest). */
+    val aside: List<String> = emptyList(),
 )
 
 /** «Сертификат панели» as it was sent: the owner's files on the server and the address its panel opens at; [files] null: used no more. */
@@ -451,7 +454,17 @@ internal object DeployPlans {
         }
         val entry = box.entries.firstOrNull { it.installation.name == request.target } ?: refuse("$CHANGED: ${request.target} на нём больше нет")
         val install = entry.installation
-        val offer = entry.offers.firstOrNull { it.action == request.work.action }
+        // (a start is a start, and a stock server's move is one: which word the card has follows from whether it runs just now)
+        val same = when {
+            request.work == Work.Restart || request.work == Work.Start -> setOf(Action.RESTART, Action.START)
+            install.owner != Owner.OURS && (request.work == Work.Update || request.work == Work.Repair) -> setOf(Action.UPDATE, Action.REPAIR)
+            else -> setOf(request.work.action)
+        }
+        if (request.work == Work.Restore || Action.START in same || (install.owner != Owner.OURS && (Action.UPDATE in same || request.work == Work.UpdateFrom21)))
+            Contest.rivals(install, box.classification).firstOrNull { it.name !in request.aside }?.let {
+                refuse("$CHANGED: на том же порту теперь ${it.label}. Выберите, какой сервер оставить")
+            }
+        val offer = entry.offers.firstOrNull { it.action in same }
             ?: refuse("$CHANGED: для ${install.label} это действие больше не предлагается" + (entry.note?.let { " ($it)" } ?: ""))
         val ours = install.owner == Owner.OURS
         fun id(): String = runCatching { Maintenance.idOf(install) }.getOrNull() ?: refuse("${install.label} — не наш сервер")
@@ -736,7 +749,7 @@ internal data class RunRecord(
 
         private fun RunRequest.json() = JSONObject().put("work", work.name).put("target", target).put("seed", seed)
             .put("profile", profile ?: -1).put("drop", JSONArray(dropProfiles)).put("resume_of", resumeOf)
-            .put("tunnel", JSONArray(tunnelProfiles)).put("pause", pauseTunnel)
+            .put("tunnel", JSONArray(tunnelProfiles)).put("pause", pauseTunnel).put("aside", JSONArray(aside))
             .apply { create?.let { put("create", it.json()) } }
             .apply { swg?.let { put("swg", it.json()) } }
             .apply { cert?.let { put("cert", JSONObject().put("files", it.files?.json() ?: JSONObject.NULL).put("panel", it.panel)) } }
@@ -746,6 +759,7 @@ internal data class RunRecord(
             o.optJSONArray("drop").ints(), o.optString("resume_of"), o.optJSONObject("create")?.let(::spec),
             o.optJSONArray("tunnel").ints(), o.optBoolean("pause"), o.optJSONObject("swg")?.let(::swg),
             o.optJSONObject("cert")?.let { CertSpec(files(it.optJSONObject("files")), it.optString("panel")) },
+            o.optJSONArray("aside")?.let { a -> (0 until a.length()).map(a::getString) }.orEmpty(),
         )
 
         private fun CertFiles.json() = JSONObject().put("chain", chain).put("key", key)
@@ -1387,7 +1401,11 @@ internal object Confirmations {
         val move = plan.proposal != null
         val installed = install.build?.version?.takeIf { it.isNotBlank() }
         val shown = InstanceViews.shownAction(offer, box.carried)
-        val request = RunRequest(work, install.name, seed, profile = view.recordProfile?.index, tunnelProfiles = view.profiles.map { it.index })
+        // (a profile dials a port: of two servers on it, it is the one that runs the phone is on)
+        val mine = if (install.state != InstallState.RUNNING && box.entries.any { it.installation !== install && it.installation.state == InstallState.RUNNING &&
+                it.installation.claims.udpPort == install.claims.udpPort }) emptyList() else view.profiles
+        val request = RunRequest(work, install.name, seed, profile = view.recordProfile?.index, tunnelProfiles = mine.map { it.index },
+            aside = Contest.rivals(install, box.classification).map { it.name })
         val docker = dockerLines(box, work, install)
         val host = (if (move) plan.proposal?.let { CreateRun.hostChanges(box.preflight, it.copy(docker = docker.isNotEmpty())) }.orEmpty() else emptyList()) + docker
         if (!work.removes) {
@@ -1396,8 +1414,8 @@ internal object Confirmations {
             return Confirmation(
                 request, shown.text + (if (work == Work.IntoDocker || work == Work.OutOfDocker) ": " else " ") + install.label,
                 under(install, if (move || work == Work.Update) installed?.let { "$it → ${box.carried}" } else null),
-                plan.will + host + listOfNotNull(if (puts) DeployPlans.coreWill(box.carried) else null), unchanged(plan.unchanged), offer.warning, null, emptyList(), null, emptyList(), shown.text, danger = false,
-                onServer = view.profiles, warn = if (puts) ProtectionLines.of(install.build) else emptyList(),
+                plan.will + host + listOfNotNull(if (puts) DeployPlans.coreWill(box.carried) else null), if (plan.unchanged.isEmpty() && box.entries.size > 1) emptyList() else unchanged(plan.unchanged), offer.warning, null, emptyList(), null, emptyList(), shown.text, danger = false,
+                onServer = mine, warn = if (puts) ProtectionLines.of(install.build) else emptyList(),
             )
         }
         // a removal is one sentence and what may go too (the operator, 2027-01-01): beside them only what stays unasked — a base
@@ -1415,8 +1433,8 @@ internal object Confirmations {
         return Confirmation(
             // (called and told apart as its card is: two servers may have one name)
             request, "Удалить ${if (view.ownTitle.isEmpty()) view.title else "«${view.title}»"}?", view.sub.ifEmpty { null }, emptyList(), emptyList(),
-            offer.warning, lead, facts.map { true to it }, plan.confirm, view.profiles, button = "Удалить", danger = true,
-            onServer = view.profiles, withBase = withBase,
+            offer.warning, lead, facts.map { true to it }, plan.confirm, mine, button = "Удалить", danger = true,
+            onServer = mine, withBase = withBase,
         )
     }
 

@@ -1,6 +1,8 @@
 package com.csqtt.client
 
 import com.csqtt.deploy.plan.Action
+import com.csqtt.deploy.run.Core
+import com.csqtt.deploy.run.Credentials
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -10,6 +12,9 @@ import org.junit.Test
 /** «Какой сервер оставить?» (card p3-move-twice): when it is asked, what its rows say, what each answer runs. */
 class KeepChoiceTest {
     private val host = "203.0.113.5"
+    private val core = Core(ByteArray(16) { it.toByte() }, "2.6.0")
+    private val cores: (String) -> Core? = { arch -> core.takeIf { arch == "amd64" } }
+    private val credentials = { Credentials("MainPass16chars00", "admin", "WebPass20characters0", "abcdef123456") }
     private val a = "sanity-csqtt-aaaaaa.service"
     private val b = "sanity-csqtt-bbbbbb.service"
 
@@ -73,5 +78,35 @@ class KeepChoiceTest {
     fun `a run that could not keep the chosen one says what the others are`() {
         val end = RunEnd(RunRequest(Work.Start, a), a, "failed-rolled-back", action = "restart")
         assertEquals("Выбранный сервер не заработал. Остальные возвращены такими, какими были.", RunTexts.left(end))
+    }
+
+    @Test
+    fun `the one that works alone is kept with nothing to run`() {
+        val off = two("inactive", enabled = false)
+        assertEquals(listOf(false, true), KeepChoice.rows(off, views(off), a).map { it.settled })
+        assertTrue("two that fight: each answer runs", two("activating").let { KeepChoice.rows(it, views(it), a) }.none { it.settled })
+    }
+
+    @Test
+    fun `a run switches off only what the question named`() {
+        fun planned(box: ServerBox, request: RunRequest) = DeployPlans.of(request, box, host, cores, null, credentials)
+        val seen = two("activating")
+        val asked = Confirmations.of(seen, views(seen).single { it.key == a }, Action.START, 1, host)!!
+        assertEquals(listOf(b), asked.request.aside)
+        assertEquals("bbbbbb", planned(seen, asked.request).plan!!.values["aside"])
+        // they changed places since the list was read: the answer still holds
+        val turned = Reports.box(Reports.report(more = Reports.ours("aaaaaa", 1, clients = 14) +
+            Reports.ours("bbbbbb", 1, "activating", clients = 1).map { it.replace("--iface sqc1 --instance-slot 1", "--iface sqc2 --instance-slot 2") }))
+        assertEquals("bbbbbb", planned(turned, asked.request).plan!!.values["aside"])
+        // one nobody was told of is never switched off
+        val refused = runCatching { planned(seen, asked.request.copy(aside = emptyList())) }.exceptionOrNull()
+        assertTrue(refused.toString(), "Выберите, какой сервер оставить" in refused?.message.orEmpty())
+    }
+
+    @Test
+    fun `beside two servers the move's question does not say there is no other`() {
+        val box = two("activating")
+        val asked = Confirmations.of(box, views(box).single { it.key == a }, Action.START, 1, host)!!
+        assertTrue(asked.unchanged.joinToString(), asked.unchanged.none { "нет" in it })
     }
 }

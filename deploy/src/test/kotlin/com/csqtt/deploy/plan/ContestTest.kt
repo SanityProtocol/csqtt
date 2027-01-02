@@ -123,4 +123,44 @@ class ContestTest {
         assertEquals(emptyList<Any>(), Contest.groups(with))
         assertEquals(listOf(Action.REMOVE), entry(with, inv, "aaaaaa").offers.map { it.action })
     }
+
+    /** A container: [name] on [udp], under [policy], in [state]. */
+    private fun container(name: String, state: String, policy: String, udp: Int = 46000) = listOf(
+        "CSQTT_INV|ctr|id=${name.hashCode().toUInt().toString(16)}|name=$name|image=csqtt:2.5.3|state=$state|pid=|restarts=0|exit=0|policy=$policy|network=host|labels=|" +
+            "flags=--listen 0.0.0.0:$udp --web-port 46002 --config-dir /etc/csqtt|mounts=/etc/csqtt:/etc/csqtt|runtime=docker",
+        "CSQTT_INV|store|dir=/etc/csqtt|files=csqtt.db,csqtt.env|lock=none|schema=table:client_groups|env_keys=CSQTT_WEB_PASS|public_ip=|domain=",
+    )
+
+    @Test
+    fun aContainerStoppedByHandIsNoTrouble() {
+        for ((state, policy, fights) in listOf(Triple("exited", "unless-stopped", false), Triple("exited", "always", true), Triple("restarting", "unless-stopped", true))) {
+            val (c, _) = box(container("csqtt", state, policy), ours("aaaaaa", 1))
+            assertEquals("$state $policy", if (fights) 1 else 0, Contest.groups(c).size)
+        }
+    }
+
+    @Test
+    fun oneUnderAnotherNameIsNotOursToSwitchOff() {
+        val (c, inv) = box(container("csqtt-server", "restarting", "always"), ours("aaaaaa", 1))
+        assertEquals(emptyList<Any>(), Contest.groups(c))
+        assertTrue("the one that runs keeps its actions", Action.RESTART in entry(c, inv, "aaaaaa").offers.map { it.action })
+    }
+
+    @Test
+    fun aMoveThatWasCutOffIsNoFight() {
+        fun List<String>.moving() = map { if ("|unit|" in it) "$it|moving=1" else it }
+        val (c, _) = box(stock().moving(), ours("aaaaaa", 1, "inactive").moving())
+        assertEquals(emptyList<Any>(), Contest.groups(c))
+        assertEquals(emptyList<Any>(), Contest.rivals(c.named("csqtt.service"), c))
+    }
+
+    @Test
+    fun aPortAnotherProgramHasIsSaidBeforeAnythingStops() {
+        // the other server has the UDP port, a web server this one's panel port: it cannot start, so nobody is cut for a try
+        val web = listOf("CSQTT_INV|listen|proto=tcp|addr=0.0.0.0|port=46009|pid=77|comm=nginx")
+        val (c, inv) = box(ours("aaaaaa", 1, "inactive", enabled = false, web = 46009), ours("bbbbbb", 2), web)
+        val off = entry(c, inv, "aaaaaa")
+        assertEquals(listOf(Action.REMOVE), off.offers.map { it.action })
+        assertEquals("TCP 46009 занят: nginx", off.note)
+    }
 }
