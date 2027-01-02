@@ -14,12 +14,16 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.test.SemanticsMatcher
 import androidx.compose.ui.test.getUnclippedBoundsInRoot
 import androidx.compose.ui.test.hasContentDescription
+import androidx.compose.ui.test.hasScrollAction
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.v2.createAndroidComposeRule
 import androidx.compose.ui.test.onNodeWithTag
+import androidx.compose.ui.test.performScrollTo
+import androidx.compose.ui.test.performSemanticsAction
 import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
@@ -271,6 +275,60 @@ class HomeIconRowTest {
             val step = tops.zipWithNext { a, b -> abs(b - a) }.max()
             assertTrue("the C jumped by $step of ${abs(to - from)}: $tops", step < abs(to - from) * 0.6f)
             if (!there) assertEquals("the C is not back in its place", alone, to, 1f)
+        }
+    }
+
+    /**
+     * A wait for the calls is no part of a connection, as a captcha is none: no room is kept for its lines and its button, the card
+     * goes up as far as it must, its button stands over the row, and it comes back. Where there is room the C stays.
+     */
+    @Test
+    fun aWaitForTheCallsTakesTheCUpOnlyWhereItMustAndBack() {
+        show()
+        TunnelManager.targetWorkers.value = 10
+        val waits = listOf(
+            CallsWait(CallsWait.Whom.Vk, CallsWait.Way.SignIn) to "Войти в VK", CallsWait(CallsWait.Whom.Vk, CallsWait.Way.ToAuto) to "Включить «Авто»",
+            CallsWait(CallsWait.Whom.Dion, CallsWait.Way.ToVk) to "Выбрать VK", CallsWait(CallsWait.Whom.Server) to null,
+        )
+        val captcha = ConnectionState.CaptchaNeeded to listOf<HomeNotice>(HomeNotice.Captcha)
+        for (one in ROOMS + Page(412, 560, 1f)) {
+            page = one
+            state = ConnectionState.Idle
+            notices = emptyList()
+            val rest = place(C)
+            val on = "${one.width}x${one.height} at ${one.font}"
+            state = captcha.first
+            notices = captcha.second
+            // the C is named for what a tap on it does, and there it opens the captcha
+            val asked = place(hasContentDescription(context.getString(R.string.home_captcha_solve))).top
+            assertTrue("a captcha cuts the C at the top, $on: $asked", asked >= 0)
+            for ((wait, button) in waits) {
+                state = ConnectionState.WaitingForCalls(wait)
+                notices = listOf(HomeNotice.CallsWaits(wait, wait.way))
+                val now = place(C)
+                if (one.height == 700) assertEquals("the C moved though there is room, $on, $wait", rest.top, now.top, 1f)
+                assertTrue("the C is cut at the top, $on, $wait: ${now.top}", now.top >= 0)
+                // it stays through the tries: what a try does in the core moves nothing
+                for (at in TunnelStartupStage.entries + null) for (streams in listOf(0, 1)) {
+                    stage = startStage(state, at, tunconf = false)
+                    TunnelManager.activeWorkers.value = streams
+                    assertEquals("a try moved the C, $on, $wait, $at, $streams", now.top, place(C).top, 0.5f)
+                }
+                stage = null
+                TunnelManager.activeWorkers.value = 0
+                // on the lowest page the card scrolls, and its button comes up over the row
+                if (button != null) {
+                    compose.onNode(hasText(button)).performScrollTo()
+                    val at = place(hasText(button)).fromBottom
+                    assertTrue("the button reaches into the row, $on, $wait: $at", at >= 84)
+                    compose.onNode(hasScrollAction()).performSemanticsAction(SemanticsActions.ScrollBy) { it(0f, -10_000f) }
+                }
+                notices = emptyList()
+                state = ConnectionState.Idle
+                assertEquals("the C is not back at rest, $on, $wait", rest.top, place(C).top, 1f)
+                state = ConnectionState.Connected(3)
+                assertEquals("the C moved at the connection after it, $on, $wait", rest.top, place(C).top, 1f)
+            }
         }
     }
 
