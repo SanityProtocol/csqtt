@@ -2,10 +2,14 @@ package com.csqtt.client.ui.components
 
 import android.view.WindowManager
 import androidx.activity.compose.BackHandler
+import androidx.compose.animation.core.VectorConverter
+import androidx.compose.animation.core.animate
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -43,8 +47,10 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.staticCompositionLocalOf
@@ -54,10 +60,13 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.CompositingStrategy
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
 import androidx.compose.ui.input.nestedscroll.NestedScrollSource
 import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.input.pointer.util.VelocityTracker
 import androidx.compose.ui.platform.LocalAccessibilityManager
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalDensity
@@ -66,6 +75,7 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.dismiss
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
@@ -85,7 +95,9 @@ import com.csqtt.client.ui.design.Ink
 import com.csqtt.client.ui.design.KeyboardSettles
 import com.csqtt.client.ui.design.Shape
 import com.csqtt.client.ui.design.Type
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 
 /**
  * What the shell docks on the foot of every sheet: a sheet covers the tab bar, and what is docked on that — the apply
@@ -399,9 +411,58 @@ internal fun ScreenFrame(title: String, onBack: () -> Unit, modifier: Modifier =
     }
 }
 
+/** How far, or how fast in a second, a message is drawn aside until it goes; and the way over which it fades. */
+private val SwipeAway = 40.dp
+private val FlingAway = 400.dp
+private val SwipeFade = 200.dp
+
+/**
+ * Swiped left, right, up or down, a message goes (the operator, 2027-01-02): it follows the finger and fades on its way;
+ * let go too early, or drawn back, it returns to its place. [onAway]: it is gone. TalkBack has the same as an action.
+ */
+@Composable
+private fun Modifier.swipedAway(onAway: () -> Unit): Modifier {
+    val away by rememberUpdatedState(onAway)
+    val scope = rememberCoroutineScope()
+    var at by remember { mutableStateOf(Offset.Zero) }
+    // the finger is followed outside the offset: under a moving place its speed would be read wrong
+    return pointerInput(Unit) {
+        val speed = VelocityTracker()
+        var glide: Job? = null
+        fun glideTo(target: Offset) {
+            glide = scope.launch { animate(Offset.VectorConverter, at, target, animationSpec = tween(150)) { now, _ -> at = now } }
+        }
+        detectDragGestures(
+            onDragStart = { glide?.cancel(); speed.resetTracking() },
+            onDragCancel = { glideTo(Offset.Zero) },
+            onDragEnd = {
+                val (x, y) = speed.calculateVelocity()
+                val onward = at.x * x + at.y * y >= 0
+                val far = at.getDistance()
+                if (far > 0 && onward && (far >= SwipeAway.toPx() || Offset(x, y).getDistance() >= FlingAway.toPx())) {
+                    glideTo(at * ((far + SwipeFade.toPx()) / far))
+                    glide?.invokeOnCompletion { away() }
+                } else glideTo(Offset.Zero)
+            },
+        ) { change, by ->
+            speed.addPosition(change.uptimeMillis, change.position)
+            change.consume()
+            at += by
+        }
+    }
+        .semantics { dismiss { away(); true } }
+        .graphicsLayer {
+            translationX = at.x
+            translationY = at.y
+            alpha = (1 - at.getDistance() / SwipeFade.toPx()).coerceIn(0f, 1f)
+            // the shadow is drawn past the layer's edges, and a layer of its own picture would cut it
+            compositingStrategy = CompositingStrategy.ModulateAlpha
+        }
+}
+
 /**
  * The app's short messages, over the tab bar, where a system toast would cover it. The message is the owner's
- * ([Messages]), so it is the same one on every tab; TalkBack reads it when it appears.
+ * ([Messages]), so it is the same one on every tab; TalkBack reads it when it appears. It can be swiped away.
  */
 @Composable
 internal fun MessageHost(messages: Messages, modifier: Modifier = Modifier) {
@@ -417,11 +478,13 @@ internal fun MessageHost(messages: Messages, modifier: Modifier = Modifier) {
         messages.dismiss(shown.id)
     }
     if (left <= 0) return
-    Row(
+    // each message its own: one that takes the place of a message drawn aside stands in its place
+    key(shown.id) { Row(
         modifier = modifier
             .padding(horizontal = 12.dp)
             .widthIn(max = 560.dp)
             .fillMaxWidth()
+            .swipedAway { messages.dismiss(shown.id) }
             .shadow(6.dp, Shape.message)
             .background(Ink.messageBg, Shape.message)
             .padding(horizontal = 16.dp, vertical = 12.dp)
@@ -436,5 +499,5 @@ internal fun MessageHost(messages: Messages, modifier: Modifier = Modifier) {
                 modifier = Modifier.clickable(role = Role.Button) { messages.act(shown.id) },
             )
         }
-    }
+    } }
 }
