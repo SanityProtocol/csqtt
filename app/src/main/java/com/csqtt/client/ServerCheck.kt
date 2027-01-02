@@ -337,9 +337,17 @@ internal class ServerBox private constructor(
     /** A server on swgPanel's node is one of the panel card's rows, never an instance card of its own (the plan's §1.8). */
     fun swgOwned(entry: Entry): Boolean = entry.installation.owner == Owner.SWG_BARE || entry.installation.owner == Owner.SWG_DOCKER
 
-    /** A server whose clients «Обновить» takes along: ours or a stock one, never what is left of one. */
-    val hasServers: Boolean get() = entries.any {
-        it.installation.state != InstallState.LEFTOVER && it.installation.owner in setOf(Owner.OURS, Owner.APP_STANDARD, Owner.APP_SIDE, Owner.SIDE_TOOL)
+    /**
+     * What a person who came for a new server may want instead, as it keeps the clients of the one that is here: [Action.UPDATE] of
+     * an older one, [Action.REPAIR] of one that is broken. Null beside servers that need neither (the operator, 2027-01-02),
+     * and beside one whose port another server has: which of them works is the list's question (Contest), and one may be off by choice.
+     */
+    val insteadOfNew: Action? get() = entries.filter { !swgOwned(it) && Contest.rivals(it.installation, classification).isEmpty() }.flatMap { it.offers }.map { it.action }.let { offered ->
+        when {
+            Action.UPDATE in offered || Action.UPDATE_FROM_21 in offered -> Action.UPDATE
+            Action.REPAIR in offered -> Action.REPAIR
+            else -> null
+        }
     }
 
     /**

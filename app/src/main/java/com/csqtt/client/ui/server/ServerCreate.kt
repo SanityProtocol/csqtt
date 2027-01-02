@@ -74,6 +74,7 @@ import com.csqtt.client.ui.shell.Routes
 import com.csqtt.client.ui.shell.SecretDrafts
 import com.csqtt.deploy.inspect.ServerTitle
 import com.csqtt.deploy.inspect.SwgHost
+import com.csqtt.deploy.plan.Action
 import com.csqtt.deploy.plan.Proposal
 import com.csqtt.deploy.plan.Proposer
 import com.csqtt.deploy.run.Addresses
@@ -404,10 +405,11 @@ private fun AloneForm(vps: Int, entry: VpsEntry, box: ServerBox, draft: Proposal
     ) {
         where()
         // who uses the server that is here stays on it (card p3-move-twice); one made from a copy has the copy's clients
-        if (copy == null && box.hasServers) ValueBox {
+        val instead = box.insteadOfNew
+        if (copy == null && instead != null) ValueBox {
             Column(Modifier.padding(horizontal = 14.dp, vertical = 12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                 Text(stringResource(R.string.server_create_starts_empty), style = Type.bodyStrong, color = Csq.colors.text)
-                Text(stringResource(R.string.server_create_starts_empty_text), style = Type.sub, color = Csq.colors.text)
+                Text(stringResource(if (instead == Action.REPAIR) R.string.server_create_starts_empty_repair else R.string.server_create_starts_empty_text), style = Type.sub, color = Csq.colors.text)
             }
         }
         TitleField(title, onTitle)

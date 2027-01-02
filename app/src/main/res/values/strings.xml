@@ -1363,6 +1363,7 @@
     <string name="server_create_sub_empty">на этом VPS серверов CSQTT нет</string>
     <string name="server_create_starts_empty">Новый сервер начнёт с пустого списка</string>
     <string name="server_create_starts_empty_text">Клиенты того, что уже есть, останутся на нём. Чтобы перейти на новую версию вместе с ними, нажмите «Обновить» у того сервера.</string>
+    <string name="server_create_starts_empty_repair">Клиенты того, что уже есть, останутся на нём. Чтобы он снова заработал вместе с ними, нажмите «Починить» у того сервера.</string>
     <!-- two servers on one port (card p3-move-twice) -->
     <string name="server_keep_two">Два сервера на одном порту</string>
     <string name="server_keep_many">Несколько серверов на одном порту</string>

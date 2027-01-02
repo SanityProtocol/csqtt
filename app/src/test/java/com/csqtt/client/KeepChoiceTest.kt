@@ -133,4 +133,28 @@ class KeepChoiceTest {
         val asked = Confirmations.of(box, views(box).single { it.key == a }, Action.START, 1, host)!!
         assertTrue(asked.unchanged.joinToString(), asked.unchanged.none { "нет" in it })
     }
+
+    @Test
+    fun `a new server beside one that is old or broken is said to start empty, with the button that keeps the clients`() {
+        fun beside(vararg lines: List<String>) = Reports.box(Reports.report(more = lines.toList().flatten())).insteadOfNew
+        assertEquals(null, beside())
+        assertEquals("one that works, on the app's version", null, beside(Reports.ours("aaaaaa", 1)))
+        assertEquals("one that was stopped", null, beside(Reports.ours("aaaaaa", 1, "inactive")))
+        assertEquals("what is left of one", null, beside(Reports.leftover("aaaaaa")))
+        assertEquals(Action.UPDATE, beside(Reports.ours("aaaaaa", 1, version = "2.5.9")))
+        assertEquals(Action.REPAIR, beside(Reports.ours("aaaaaa", 1, "activating")))
+        assertEquals("an old one that works", Action.UPDATE, Reports.box(Reports.fixture("v253main-systemd-noble")).insteadOfNew)
+        // two on one port have their own notice and the choice: neither is updated or repaired before it
+        assertEquals(null, two("activating").insteadOfNew)
+        // the same with a stock server on the port, and once ours was chosen and the stock one switched off
+        fun stockAnd(ours: String, edit: (String) -> String?) = Reports.box(Reports.report("v253main-systemd-noble", more = Reports.ours("aaaaaa", 1, ours)
+            .map { it.replace("0.0.0.0:41111 --web-port 41222", "0.0.0.0:46000 --web-port 46002") }, edit = edit))
+        assertEquals("they fight", null, stockAnd("activating") { it }.insteadOfNew)
+        val off = stockAnd("active") { line ->
+            if ("|unit|id=csqtt.service|" in line) line.replace("active=active|sub=running", "active=inactive|sub=dead").replace("pid=825", "pid=0").replace("file_state=enabled", "file_state=disabled")
+            else line.takeIf { "|pid=825" !in it }
+        }
+        assertEquals("the stock one has its button all the same", listOf(Action.REPAIR), off.entries.flatMap { it.offers }.map { it.action }.filter { it == Action.REPAIR })
+        assertEquals("ours was chosen", null, off.insteadOfNew)
+    }
 }

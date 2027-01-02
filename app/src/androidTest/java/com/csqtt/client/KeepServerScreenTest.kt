@@ -61,10 +61,11 @@ class KeepServerScreenTest {
 
     private class Server : Opener {
         val started = java.util.concurrent.CopyOnWriteArrayList<RunPlan>()
+        @Volatile var here = ours(OLDER, 1, clients = 14, running = false) + ours(NEWER, 2, clients = 1, running = true)
 
         override fun open(access: VpsAccess, pins: HostKeyPins, stage: (CheckStage, RootWay?) -> Unit): Box = object : Box {
             override fun inspect(reach: List<String>): String =
-                DeployResultSurvivesTest.reportWith(ours(OLDER, 1, clients = 14, running = false) + ours(NEWER, 2, clients = 1, running = true))
+                DeployResultSurvivesTest.reportWith(here)
             override fun start(runId: String, plan: RunPlan): StartOutcome = StartOutcome.Started(runId).also { started += plan }
             override fun attach(runId: String, onEvent: (RunEvent) -> Unit): Attached =
                 RunResult("ok", "done", "", "").let { onEvent(RunEvent.Result(it)); Attached.Done(it) }
@@ -174,15 +175,37 @@ class KeepServerScreenTest {
         }
     }
 
-    /** «Создать новый» beside a server says that the new one starts with nobody. */
-    @Test
-    fun aNewServerSaysItStartsEmpty() {
+    /** Opens the form; whether it says that the new server starts empty, and with which [button]. */
+    private fun create(shot: String, button: String): Boolean {
         ActivityScenario.launch(MainActivity::class.java).use {
-            check("Два сервера на одном порту")
+            check("Создать новый")
             compose.onNodeWithText("Создать новый").performScrollTo().performClick()
-            compose.waitUntil(10_000) { shown("Новый сервер начнёт с пустого списка") }
-            compose.onNodeWithText("Новый сервер начнёт с пустого списка").performScrollTo()
-            shot("create")
+            compose.waitUntil(10_000) { shown("рядом с тем, что уже есть") && shown("Название сервера") }
+            shot(shot)
+            val said = shown("Новый сервер начнёт с пустого списка")
+            assertEquals("the sentence and its button go together", said, shown("нажмите «$button»", substring = true))
+            return said
         }
+    }
+
+    /** «Создать новый» beside an older server says that the new one starts with nobody, and what keeps the clients. */
+    @Test
+    fun besideAnOldServerTheNewOneIsSaidToStartEmpty() {
+        server.here = ours(OLDER, 1, clients = 14, running = true)
+        deploy.carried = { Version(2, 6, 1) }
+        assertTrue(create("create-old", "Обновить"))
+    }
+
+    @Test
+    fun besideABrokenServerTheRepairIsNamed() {
+        server.here = ours(OLDER, 1, clients = 14, running = false)
+        assertTrue(create("create-broken", "Починить"))
+    }
+
+    /** One that works and is up to date needs neither: nothing is said. */
+    @Test
+    fun besideAServerThatWorksNothingIsSaid() {
+        server.here = ours(OLDER, 1, clients = 14, running = true)
+        assertFalse(create("create-works", "Обновить"))
     }
 }
