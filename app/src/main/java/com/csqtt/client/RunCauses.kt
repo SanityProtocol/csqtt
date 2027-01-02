@@ -236,6 +236,11 @@ internal object RunCauses {
         row("""cannot keep sqc-(\S+)'s flags in (\S+)""", DISK) { "Не удалось сохранить настройки sqc-${it[1]} в ${it[2]}" },
         row("""sqc-(\S+) has no kept store to restore""", AGAIN) { "У sqc-${it[1]} нет сохранённой базы, из которой её можно восстановить" },
         row("""sqc-(\S+) is installed already""", AGAIN) { "Установка sqc-${it[1]} уже есть на сервере" },
+        // ── two servers on one port (card p3-move-twice) ──
+        row("""the new server has (\d+) of (\d+) clients""") { "На новом сервере оказалось ${it[1]} из ${it[2]} клиентов" },
+        row("""the clients of (\S+) cannot be read""", AGAIN) { "Не удалось прочитать клиентов прежнего сервера (${it[1]})" },
+        row("""another server on this port would not stop""", RETRY) { "Другой сервер на этом порту не остановился" },
+        row("""(\S+) is not a stock (unit|container)""", UPDATE) { "Приложение назвало незнакомый сервер ${it[1]}" },
         row("""port (\d+) is held now""", "Освободите его или удалите сохранённую базу") { "Порт ${it[1]} теперь занят" },
         row("""interface (\S+) exists now""", AGAIN) { "Интерфейс ${it[1]} на сервере теперь уже есть" },
         row("""bad role (\S+)""", UPDATE) { "Приложение назвало незнакомую серверу роль ${it[1]}" },

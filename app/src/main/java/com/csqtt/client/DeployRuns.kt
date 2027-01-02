@@ -477,7 +477,7 @@ internal object DeployPlans {
                     Planned(plan, proposal.id, certificate = true, fresh = true, name = install.label, version = using.version)
                 }
             }
-            Work.Restart, Work.Start -> Planned(Maintenance.restart(install), id(), certificate = false, fresh = false, name = install.label)
+            Work.Restart, Work.Start -> Planned(Maintenance.restart(install, box.classification), id(), certificate = false, fresh = false, name = install.label)
             Work.IntoDocker, Work.OutOfDocker -> {
                 coreStops()
                 val choice = if (request.work == Work.IntoDocker) rootfs(box.carried.toString()) else null
@@ -504,7 +504,7 @@ internal object DeployPlans {
                     DockerMode.refusal(box.preflight)?.let { refuse("Docker: $it") }
                     rootfs(using.version)
                 } else null
-                Planned(Maintenance.restore(install, using, choice), id(), certificate = true, fresh = true, name = install.label, version = using.version)
+                Planned(Maintenance.restore(install, box.classification, using, choice), id(), certificate = true, fresh = true, name = install.label, version = using.version)
             }
             // (answered above, before an installation is looked for)
             Work.Create, Work.FixBox, Work.Resume, Work.SwgInstall, Work.SwgUninstall, Work.SwgCreate, Work.SwgConnect,
@@ -1226,6 +1226,7 @@ internal object RunTexts {
         // install is back as it was, started again only if it ran when the move stopped it (a «Починить» move takes a stopped
         // one), and ours is kept as a store; an update's way back is to the build before, §0 item 26c's b4)
         end.kind == "failed-rolled-back" && end.action == "create" -> "Прежняя установка CSQTT возвращена такой, какой была до переноса; база нового сервера сохранена."
+        end.kind == "failed-rolled-back" && end.action == "restart" -> "Выбранный сервер не заработал. Остальные возвращены такими, какими были."
         end.kind == "failed-rolled-back" && end.action == "convert" -> "Сервер работает как прежде, его база не тронута."
         end.kind == "failed-rolled-back" -> "Сервер возвращён к прежней сборке, его база не тронута."
         end.kind == "failed-not-rolled-back" -> "Вернуть сервер к прежнему состоянию не удалось: посмотрите «Журнал» и проверьте сервер снова."

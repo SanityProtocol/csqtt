@@ -1,0 +1,77 @@
+package com.csqtt.client
+
+import com.csqtt.deploy.plan.Action
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+/** «Какой сервер оставить?» (card p3-move-twice): when it is asked, what its rows say, what each answer runs. */
+class KeepChoiceTest {
+    private val host = "203.0.113.5"
+    private val a = "sanity-csqtt-aaaaaa.service"
+    private val b = "sanity-csqtt-bbbbbb.service"
+
+    /** Two servers of ours on slot 1's ports: a's as [state], b's running. */
+    private fun two(state: String, enabled: Boolean = true) = Reports.box(Reports.report(
+        more = Reports.ours("aaaaaa", 1, state, clients = 14).map { if (enabled) it else it.replace("file_state=enabled", "file_state=disabled") } +
+            Reports.ours("bbbbbb", 1, clients = 1).map { it.replace("--iface sqc1 --instance-slot 1", "--iface sqc2 --instance-slot 2") },
+    ))
+
+    private fun views(box: ServerBox) = InstanceViews.of(box, 3, host, emptyList())
+
+    @Test
+    fun `two on one port are told of once, and each row has its clients`() {
+        val box = two("activating")
+        assertEquals(listOf(2), KeepChoice.notices(box).map { it.second })
+        val rows = KeepChoice.rows(box, views(box), KeepChoice.notices(box).single().first)
+        assertEquals(listOf(a to "14 клиентов", b to "1 клиент"), rows.map { it.key to it.clients })
+        assertEquals(listOf("сейчас не работает", "работает"), rows.map { it.line })
+        assertEquals(listOf<Action?>(Action.START, Action.RESTART), rows.map { it.action })
+        assertTrue(rows.all { KeepChoice.atOnce(it.action!!) })
+        // whichever is chosen, the run sets the other aside and says so
+        for (row in rows) {
+            val asked = Confirmations.of(box, views(box).single { it.key == row.key }, row.action!!, 1, host)!!
+            val other = rows.single { it !== row }.key
+            assertTrue(asked.will.joinToString(), asked.will.any { it.startsWith("Остановится $other") })
+            assertFalse(asked.unchanged.joinToString(), asked.unchanged.any { other in it })
+        }
+    }
+
+    @Test
+    fun `one set aside is no notice, and its start asks again`() {
+        val box = two("inactive", enabled = false)
+        assertEquals(emptyList<Any>(), KeepChoice.notices(box))
+        val (off, on) = views(box).let { v -> v.single { it.key == a } to v.single { it.key == b } }
+        assertTrue(KeepChoice.asks(box, off.entry, Action.START))
+        assertFalse("a removal starts nothing", KeepChoice.asks(box, off.entry, Action.REMOVE))
+        assertFalse(KeepChoice.asks(box, on.entry, Action.RESTART))
+        assertEquals(2, KeepChoice.rows(box, views(box), a).size)
+        assertEquals("nothing to choose from the one that works", 0, KeepChoice.rows(box, views(box), b).size)
+    }
+
+    @Test
+    fun `a 2_5 server's base is counted, or said not to be`() {
+        fun stock(count: String) = Reports.box(Reports.fixture("v253main-systemd-noble").lines()
+            .map { if (it.startsWith("CSQTT_INV|store|dir=/etc/csqtt|")) "$it|base_clients=$count" else it }.let { lines ->
+                val body = lines.filter { it.startsWith("CSQTT_") && !it.startsWith("CSQTT_END") } +
+                    Reports.ours("aaaaaa", 1, "activating", clients = 3).map { it.replace("0.0.0.0:41111 --web-port 41222", "0.0.0.0:46000 --web-port 46002") }
+                body.joinToString("\n") + "\nCSQTT_END|${body.size}\n"
+            })
+        val box = stock("14")
+        val row = KeepChoice.rows(box, views(box), a).single { it.key == "csqtt.service" }
+        assertEquals("14 клиентов", row.clients)
+        assertTrue(row.line, row.line.endsWith("обновится до ${Reports.CARRIED}"))
+        assertFalse("a move asks in its own words", KeepChoice.atOnce(row.action!!))
+        val unread = stock("").let { KeepChoice.rows(it, views(it), a).single { row -> row.key == "csqtt.service" } }
+        assertNull(unread.clients)
+        assertTrue(unread.line, unread.line.endsWith("число клиентов не прочиталось"))
+    }
+
+    @Test
+    fun `a run that could not keep the chosen one says what the others are`() {
+        val end = RunEnd(RunRequest(Work.Start, a), a, "failed-rolled-back", action = "restart")
+        assertEquals("Выбранный сервер не заработал. Остальные возвращены такими, какими были.", RunTexts.left(end))
+    }
+}

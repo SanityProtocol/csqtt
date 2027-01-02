@@ -1361,6 +1361,16 @@
     <string name="server_create">Создать новый</string>
     <!-- «Создать новый»'s form (F-CreateNewP3; P3 B4b-2) -->
     <string name="server_create_sub_empty">на этом VPS серверов CSQTT нет</string>
+    <string name="server_create_starts_empty">Новый сервер начнёт с пустого списка</string>
+    <string name="server_create_starts_empty_text">Клиенты того, что уже есть, останутся на нём. Чтобы перейти на новую версию вместе с ними, нажмите «Обновить» у того сервера.</string>
+    <!-- two servers on one port (card p3-move-twice) -->
+    <string name="server_keep_two">Два сервера на одном порту</string>
+    <string name="server_keep_many">Несколько серверов на одном порту</string>
+    <string name="server_keep_why">Они мешают друг другу: у людей пропадает интернет, а панель открывается то одна, то другая.</string>
+    <string name="server_keep_choose">Выбрать, какой оставить</string>
+    <string name="server_keep_title">Какой сервер оставить?</string>
+    <string name="server_keep_text">Работать будет один. Остальные остановятся, их клиенты останутся сохранены: выбор можно поменять.</string>
+    <string name="server_keep">Оставить</string>
     <string name="server_create_sub_beside">рядом с тем, что уже есть</string>
     <string name="server_create_sec_connection">Подключение</string>
     <string name="server_create_sec_panel">Панель</string>

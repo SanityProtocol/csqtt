@@ -39,6 +39,8 @@ class RunCausesTest {
             "iv_holders" to "4242 ", "fr_live" to " 4242", "2" to "https://example.com/rootfs.tar.gz",
             "rbm_cur" to "/opt/sanityprotocol/csqtt/vkcard/current", "rbm_to" to "/opt/sanityprotocol/csqtt/vkcard/releases/2.6.0-0a1b2c3d",
             "rbm_unit" to "/etc/systemd/system/sanity-csqtt-vkcard.service",
+            // card p3-move-twice
+            "as_v" to "csqtt.service", "cr_has" to "3", "cr_had" to "14",
             // card p3-create-swg
             "sf_ref" to "main", "si_role" to "master", "si_method" to "bare", "si_rc" to "1", "su_left" to " swg-panel-server.service swg-node",
             "su_rc" to "0",
@@ -99,7 +101,7 @@ class RunCausesTest {
         fun runShCauses(): List<String> {
             val text = script("run.sh")
             val verify = text.substringAfter("\ninst_verify() {").substringBefore("\n}\n")
-            return (literals(text, Regex("""(?:run_result failed-[a-z-]+|\bcr_fail|\bup_back|\bup_rollback|\ble_keep|csqtt_emit START (?:refused|failed))\s+"""")) +
+            return (literals(text, Regex("""(?:run_result failed-[a-z-]+|\bcr_fail|\brt_fail|\bup_back|\bup_rollback|\ble_keep|csqtt_emit START (?:refused|failed))\s+"""")) +
                 literals(text, Regex("""run_result ok\s+"""")).map { it.removePrefix("the panel keeps its own certificate: ") }.filter { it.isNotEmpty() } +
                 literals(verify, Regex("""\becho\s+"""")) + literals(text, Regex("\\b(?:le_why|rc_cause)=\""))).distinct()
         }

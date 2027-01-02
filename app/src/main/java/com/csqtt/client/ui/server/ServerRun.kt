@@ -20,6 +20,8 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -46,6 +48,8 @@ import com.csqtt.client.AppOwners
 import com.csqtt.client.Confirmation
 import com.csqtt.client.Confirmations
 import com.csqtt.client.InstanceViews
+import com.csqtt.client.KeepChoice
+import com.csqtt.client.KeepRow
 import com.csqtt.client.PanelAccess
 import com.csqtt.client.R
 import com.csqtt.client.RowState
@@ -478,6 +482,10 @@ internal fun RunConfirm(arg: String, close: () -> Unit) {
     }
     arg.split('|').let { parts ->
         val kind = parts.getOrNull(1)
+        if (kind == Routes.CONFIRM_KEEP) {
+            KeepQuestion(parts[0].toIntOrNull() ?: -1, parts.getOrNull(2).orEmpty(), close)
+            return
+        }
         if (kind == Routes.CONFIRM_SWG_RESTART || kind == Routes.CONFIRM_SWG_REMOVE) {
             SwgServerConfirm(parts[0].toIntOrNull() ?: -1, parts.getOrNull(2).orEmpty(), kind == Routes.CONFIRM_SWG_REMOVE, close)
             return
@@ -485,6 +493,84 @@ internal fun RunConfirm(arg: String, close: () -> Unit) {
     }
     val (entry, _, confirmation) = rememberConfirmation(arg, close) ?: return
     RunQuestion(entry.index, confirmation, close)
+}
+
+/**
+ * «Какой сервер оставить?» (card p3-move-twice; the operator, 2027-01-02: a row, then «Оставить»): the servers of VPS [vps] on
+ * the port of [key], none chosen for the user. One that starts by changing more than that goes on to its own question.
+ */
+@Composable
+private fun KeepQuestion(vps: Int, key: String, close: () -> Unit) {
+    val owners = LocalOwners.current
+    val store = LocalStore.current
+    val context = LocalContext.current.applicationContext
+    val ready by owners.deploy.ready.collectAsStateWithLifecycle()
+    val states by owners.deploy.states.collectAsStateWithLifecycle()
+    val entries by store.vpsEntries.collectAsStateWithLifecycle(initialValue = null)
+    val profiles by store.serverProfiles.collectAsStateWithLifecycle(initialValue = null)
+    var picked by rememberSaveable { mutableStateOf("") }
+    var further by rememberSaveable { mutableStateOf(false) }
+    val seed = rememberSaveable { kotlin.random.Random.nextLong() }
+    if (!ready) return
+    val entry = (entries ?: return).firstOrNull { it.index == vps }
+    val phone = profiles ?: return
+    val box = when (val state = states[vps]) {
+        is VpsState.Checked -> state.box
+        is VpsState.Ended -> state.box
+        else -> null
+    }
+    val views = remember(box, entry, phone) { if (box == null || entry == null) emptyList() else InstanceViews.of(box, vps, entry.host, phone) }
+    val rows = remember(box, views, key) { if (box == null) emptyList() else KeepChoice.rows(box, views, key) }
+    // the list it was opened from is gone, or has one server on the port now: so is the question
+    if (entry == null || box == null || rows.isEmpty()) {
+        LaunchedEffect(Unit) { close() }
+        return
+    }
+    val chosen = rows.firstOrNull { it.key == picked }
+    val view = views.firstOrNull { it.key == picked }
+    val asked = remember(box, view, chosen) { if (view == null) null else chosen?.action?.let { Confirmations.of(box, view, it, seed, entry.host) } }
+    if (further && asked != null) {
+        RunQuestion(vps, asked, close)
+        return
+    }
+    Sheet(onDismiss = close, title = stringResource(R.string.server_keep_title)) {
+        Text(stringResource(R.string.server_keep_text), style = Type.body, color = Csq.colors.muted)
+        Column(Modifier.selectableGroup(), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            for (row in rows) KeepServer(row, selected = row.key == picked) { picked = row.key }
+        }
+        EndRow {
+            TextBtn(stringResource(R.string.action_cancel), close)
+            Btn(
+                stringResource(R.string.server_keep),
+                {
+                    if (asked != null && chosen?.action?.let(KeepChoice::atOnce) == true) {
+                        startRun(context, owners, vps, asked.request)
+                        close()
+                    } else further = true
+                },
+                kind = BtnKind.Primary, enabled = asked != null, modifier = Modifier.widthIn(min = 140.dp),
+            )
+        }
+    }
+}
+
+/** A server of [KeepQuestion]: what it is and its clients, whether it works now. */
+@Composable
+private fun KeepServer(row: KeepRow, selected: Boolean, onPick: () -> Unit) {
+    val colors = Csq.colors
+    Column(
+        Modifier.fillMaxWidth().clip(Shape.card).background(if (selected) colors.accentSoft else colors.surface)
+            .border(1.dp, if (selected) colors.accent else colors.line, Shape.card)
+            .selectable(selected = selected, enabled = row.action != null, role = Role.RadioButton, onClick = onPick)
+            .padding(horizontal = 16.dp, vertical = 12.dp),
+        verticalArrangement = Arrangement.spacedBy(2.dp),
+    ) {
+        Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+            Text(row.title, style = Type.bodyStrong, color = if (selected) colors.accentText else if (row.action == null) colors.muted else colors.text, modifier = Modifier.weight(1f))
+            row.clients?.let { Text(it, style = Type.bodyStrong, color = colors.text) }
+        }
+        Text(row.line, style = Type.sub, color = colors.muted)
+    }
 }
 
 /**

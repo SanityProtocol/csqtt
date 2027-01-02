@@ -403,6 +403,13 @@ private fun AloneForm(vps: Int, entry: VpsEntry, box: ServerBox, draft: Proposal
         subtitle = if (box.entries.isEmpty()) stringResource(R.string.server_create_sub_empty) else stringResource(R.string.server_create_sub_beside),
     ) {
         where()
+        // who uses the server that is here stays on it (card p3-move-twice); one made from a copy has the copy's clients
+        if (copy == null && box.hasServers) ValueBox {
+            Column(Modifier.padding(horizontal = 14.dp, vertical = 12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                Text(stringResource(R.string.server_create_starts_empty), style = Type.bodyStrong, color = Csq.colors.text)
+                Text(stringResource(R.string.server_create_starts_empty_text), style = Type.sub, color = Csq.colors.text)
+            }
+        }
         TitleField(title, onTitle)
         HowChoice(how, choose, box.swg, aloneRefused = null)
         CopyRow(

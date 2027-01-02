@@ -187,7 +187,8 @@ internal object ServerTexts {
 
     /** A box problem in words: its title and what it means. The engine's code and detail stay for the ones without words. */
     fun issue(issue: BoxIssue): Pair<String, String> = when (issue.code) {
-        "B9" -> "Два сервера на одном UDP-порту" to "Работает только один (${issue.detail}). Какой убрать, выбирается действиями у самой установки."
+        // (two of the app's or stock ones are asked about instead: KeepChoice)
+        "B9" -> "Два сервера на одном порту" to "Работает только один из них. Уберите лишний там, где его создавали."
         "B10" -> "Порт сервера занят другой программой" to "Пока порт занят, сервер на нём не запустится."
         "B11" -> "Прежняя установка не дошла до конца" to "Она оборвалась на полпути; что от неё осталось, показано ниже."
         "B14", "B24" -> "Проблема сервера" to "Служба ${issue.subject} без своего помощника оставит Docker выключенным после перезагрузки."
@@ -334,6 +335,11 @@ internal class ServerBox private constructor(
 
     /** A server on swgPanel's node is one of the panel card's rows, never an instance card of its own (the plan's §1.8). */
     fun swgOwned(entry: Entry): Boolean = entry.installation.owner == Owner.SWG_BARE || entry.installation.owner == Owner.SWG_DOCKER
+
+    /** A server whose clients «Обновить» takes along: ours or a stock one, never what is left of one. */
+    val hasServers: Boolean get() = entries.any {
+        it.installation.state != InstallState.LEFTOVER && it.installation.owner in setOf(Owner.OURS, Owner.APP_STANDARD, Owner.APP_SIDE, Owner.SIDE_TOOL)
+    }
 
     /**
      * Whether «Создать новый» is offered: nothing stops a new install, and there is a way to make one — the engine's place

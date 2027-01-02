@@ -78,6 +78,7 @@ import androidx.lifecycle.compose.LifecycleResumeEffect
 import kotlin.random.Random
 import com.csqtt.client.InstanceView
 import com.csqtt.client.InstanceViews
+import com.csqtt.client.KeepChoice
 import com.csqtt.client.PanelRead
 import com.csqtt.client.R
 import com.csqtt.client.RowState
@@ -810,6 +811,12 @@ private fun Found(entry: VpsEntry, box: ServerBox, profiles: List<ServerProfile>
             actions = if (issue.repairable) ({ Btn(stringResource(R.string.server_issue_fix), { nav.open(Routes.runConfirm(entry.index, Routes.CONFIRM_FIX, issue.code)) }, small = true) }) else null,
         )
     }
+    for ((key, count) in KeepChoice.notices(box)) {
+        NoteCard(
+            Icons.warning, Csq.colors.warn, stringResource(if (count == 2) R.string.server_keep_two else R.string.server_keep_many),
+            stringResource(R.string.server_keep_why),
+        ) { Btn(stringResource(R.string.server_keep_choose), { nav.open(Routes.runConfirm(entry.index, Routes.CONFIRM_KEEP, key)) }, kind = BtnKind.Primary, small = true) }
+    }
     // swgPanel here (card p3-create-swg, F-ServerNode): one card that holds its node's servers, which are no cards of their own
     val swgHost = box.swg?.takeIf { it.role != null }
     var removingSwg by rememberSaveable(entry.index) { mutableStateOf(false) }
@@ -850,7 +857,11 @@ private fun Found(entry: VpsEntry, box: ServerBox, profiles: List<ServerProfile>
                         ConnectSlot.On, null -> {}
                     }
                     // the draw of a move's new instance rides in the route: the question names it, and the run makes that one
-                    else -> nav.open(Routes.runConfirm(entry.index, shown.action.name, view.key, Random.nextLong()))
+                    // (one that would start beside another on its port: which of them works is asked first)
+                    else -> nav.open(
+                        if (KeepChoice.asks(box, view.entry, shown.action)) Routes.runConfirm(entry.index, Routes.CONFIRM_KEEP, view.key)
+                        else Routes.runConfirm(entry.index, shown.action.name, view.key, Random.nextLong()),
+                    )
                 }
             },
             onRename = if (view.renames) ({ nav.open(Routes.serverRename(entry.index, view.key)) }) else null,

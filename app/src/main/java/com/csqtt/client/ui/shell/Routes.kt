@@ -156,6 +156,9 @@ internal object Routes {
     const val CONFIRM_CREATE = "create"
     const val CONFIRM_FIX = "fix"
 
+    /** «Какой сервер оставить?»: the target is one of the servers on the port (card p3-move-twice). */
+    const val CONFIRM_KEEP = "keep"
+
     /** A swgPanel server's, through its panel (card p3-swg-actions): the target is its interface. */
     const val CONFIRM_SWG_RESTART = "swg-restart"
     const val CONFIRM_SWG_REMOVE = "swg-remove"
