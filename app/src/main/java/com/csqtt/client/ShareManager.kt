@@ -641,22 +641,18 @@ internal object ShareManager {
         before?.quit()
         if (helper.value?.takeIf { it.own }?.alive?.value == true) return phone.held()
         // the engine makes the network anew for each helper: it is shown the one that stays
-        if (borrow(taken)) return
-        say(
-            "lent",
-            if (store.shareLoanRefused()) "Телефон не установил «CSQTT: раздача VPN»: раздачей занят помощник, и кабель её прерывает"
-            else "Телефон не передал CSQTT управление раздачей: им занят помощник",
-        )
+        val refusal = borrow(taken) ?: return
+        say("lent", "Телефон не передал CSQTT управление раздачей: им занят помощник, и кабель её прерывает ($refusal)")
         if (taken.alive.value) helper.value = taken
     }
 
-    private suspend fun borrow(from: HelperLink): Boolean {
-        // a phone that did not install the package is not asked again: it may show the user a window each time
-        val answer = from.lend(install = !store.shareLoanRefused())
-        if (answer == ShareHelper.LENT_REFUSED) store.refuseShareLoan()
-        if (answer != ShareHelper.LENT) return false
+    /** Null: csqtt shares by itself from here on; else what stood in the way, in the phone's words. */
+    private suspend fun borrow(from: HelperLink): String? {
+        from.lend()?.let { return it }
         lent = true
-        return startOwn().also { if (it) say("lent", "Телефон передал CSQTT управление раздачей: кабель её больше не прерывает") }
+        if (!startOwn()) return "own process did not start"
+        say("lent", "Телефон передал CSQTT управление раздачей: кабель её больше не прерывает")
+        return null
     }
 
     /** Sharing may be set up before the user ever allowed csqtt a VPN, and nothing is lent until then: asked again with each run, while nobody is behind the phone. */
@@ -703,7 +699,7 @@ internal object ShareManager {
             if (lent && startOwn()) return@launch
             val from = lender.value?.takeIf { it.alive.value } ?: return@launch
             // Android took the loan back: asked for once more
-            if (lived >= OWN_LIVES_MS && borrow(from)) return@launch
+            if (lived >= OWN_LIVES_MS && borrow(from) == null) return@launch
             helper.compareAndSet(null, from)
         }
     }
@@ -800,7 +796,8 @@ internal object ShareManager {
         suspend fun unshare() { ask { it.unshare() } }
         suspend fun hold(tun: ParcelFileDescriptor, name: String) { ask { it.hold(tun, name) } }
         private suspend fun expect(band24: Boolean) { ask { it.expect(band24) } }
-        suspend fun lend(install: Boolean): Int? = ask { it.lend(install) }
+        /** Null: lent. */
+        suspend fun lend(): String? = withContext(Dispatchers.IO) { runCatching { ipc.lend() }.exceptionOrNull()?.let { it.message.orEmpty().lineSequence().first().take(200) } }
         suspend fun settle(): Int? = ask { it.settle() }
         suspend fun wirelessOff() { ask { it.wirelessOff() } }
         suspend fun forget() = dismiss { it.forget() }

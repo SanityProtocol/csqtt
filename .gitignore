@@ -4,7 +4,6 @@
 **/target/
 local.properties
 *.apk
-!app/src/main/assets/net.sanityprotocol.csqtt.loan.apk
 *.aab
 *.jks
 *.keystore

@@ -59,6 +59,7 @@ class CsqttApplication : Application() {
         ShareManager.begin(this)
         AfterRestart.follow(this)
         ShareLoan.running = true
+        if (ShareLoan.begun) AfterRestart.endedByAnother(this)
 
         // B5h2 (verify N1): a captcha need lives in one process; a notice an earlier process left (an app update, a crash)
         // is no question any more, and its «Отменить и выключить» would stop a run the system restored

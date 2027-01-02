@@ -162,8 +162,6 @@ up on it. The phone needs Android 13 or newer; no root.
 - **If CSQTT closes while sharing,** the hotspot may stay on, and its devices then reach the internet without the VPN.
   CSQTT warns you once it is running again; it does not turn the hotspot off by itself. If you stopped CSQTT in the
   phone's settings (Force stop), there is no warning until you open it: turn the hotspot off yourself.
-- **«CSQTT: раздача VPN»** (CSQTT: sharing the VPN) in the phone's list of apps is a part of this feature, with no icon and no
-  permissions. It is removed when you turn «Раздать VPN» off. If it stays after you delete CSQTT, delete it too.
 
 The icon can be removed: «Настройки» (Settings) → «Раздать VPN» (Share VPN).
 

@@ -1,6 +1,5 @@
 package com.csqtt.client
 
-import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.mutablePreferencesOf
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.core.stringSetPreferencesKey
@@ -378,10 +377,10 @@ class ShareScreensTest {
 
     @Test
     fun theTypedNetworkIsInNoCopyOfTheSettings() {
-        val kept = mutablePreferencesOf(stringPreferencesKey("share_net") to "enc:MyPhone\nk7mw4qzt", stringSetPreferencesKey("share_wifis") to setOf("a1b2c3"), booleanPreferencesKey("share_loan_refused") to true, stringPreferencesKey("theme_mode") to "dark")
+        val kept = mutablePreferencesOf(stringPreferencesKey("share_net") to "enc:MyPhone\nk7mw4qzt", stringSetPreferencesKey("share_wifis") to setOf("a1b2c3"), stringPreferencesKey("theme_mode") to "dark")
         val json = StoreBackup.encode(kept, serverSecrets = true, decrypt = { it?.removePrefix("enc:") }, exportedAt = 1L)
         assertTrue("theme_mode" in json)
-        for (part in listOf("share_net", "k7mw4qzt", "MyPhone", "share_wifis", "a1b2c3", "share_loan_refused")) assertFalse(part, part in json)
+        for (part in listOf("share_net", "k7mw4qzt", "MyPhone", "share_wifis", "a1b2c3")) assertFalse(part, part in json)
     }
 
     @Test
