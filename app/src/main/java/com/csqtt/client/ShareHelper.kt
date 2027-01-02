@@ -28,7 +28,6 @@ import java.lang.reflect.InvocationTargetException
 import java.lang.reflect.Method
 import java.lang.reflect.Proxy
 import java.net.InetAddress
-import java.net.NetworkInterface
 import java.util.concurrent.ArrayBlockingQueue
 import java.util.concurrent.Executor
 import java.util.concurrent.Executors
@@ -477,9 +476,9 @@ object ShareHelper {
          */
         private fun makeCard(): ParcelFileDescriptor? {
             if (CARD == TETHERING_ETHERNET) {
-                // Android shares the card that was there first: the user's own adapter is not for taking
-                if (NetworkInterface.getNetworkInterfaces().asSequence().any { it.name.startsWith("eth") }) return null
                 val ethernet = system.getSystemService("ethernet") ?: return null
+                // Android shares the card that was there first: the user's own adapter is not for taking, with a network or without
+                if ((ethernet.hidden("getInterfaceList").invoke(ethernet) as List<*>).any { !"$it".startsWith("testtap") }) return null
                 ethernet.hidden("setIncludeTestInterfaces", Boolean::class.java).invoke(ethernet, true)
             }
             val made = tests.hidden("createTapInterface").invoke(tests)!!
