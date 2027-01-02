@@ -6,7 +6,6 @@ import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.ExperimentalFoundationApi
-import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Box
@@ -17,6 +16,7 @@ import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material3.Icon
+import androidx.compose.material3.Text
 import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -52,10 +52,10 @@ import com.csqtt.client.Tap
 import com.csqtt.client.TunnelManager
 import com.csqtt.client.connectionVisuals
 import com.csqtt.client.shareLook
-import com.csqtt.client.ui.components.CountPill
 import com.csqtt.client.ui.components.LOADER_TURN_MS
 import com.csqtt.client.ui.design.Csq
 import com.csqtt.client.ui.design.Icons
+import com.csqtt.client.ui.design.Type
 import com.csqtt.client.ui.design.pluralText
 import com.csqtt.client.ui.home.HomeStart
 import com.csqtt.client.ui.shell.LocalNav
@@ -144,26 +144,25 @@ private fun Beside(modifier: Modifier, cable: CableLook, onCable: () -> Unit, ho
 @Composable
 internal fun CableIcon(look: CableLook, onTap: () -> Unit, modifier: Modifier = Modifier) {
     val colors = Csq.colors
-    val (ground, ink) = when (look) {
-        CableLook.Off, CableLook.Plain -> Color.Transparent to colors.text
-        CableLook.Coming -> Color.Transparent to colors.accentText
-        CableLook.Past -> colors.warnSoft to colors.warn
-        CableLook.Vpn -> colors.accentSoft to colors.accentText
+    val ink = when (look) {
+        CableLook.Off, CableLook.Plain -> colors.text
+        CableLook.Coming, CableLook.Vpn -> colors.accentText
+        CableLook.Past -> colors.warn
     }
-    IconFace(Icons.computer, stringResource(R.string.share_cable_row), stringResource(cableSays(look)), ground, ink, look == CableLook.Coming, modifier) {
+    IconFace(Icons.computer, stringResource(R.string.share_cable_row), stringResource(cableSays(look)), ink, look == CableLook.Coming, modifier) {
         Modifier.clickable(role = Role.Button, onClickLabel = stringResource(R.string.share_details), onClick = onTap)
     }
 }
 
-/** What both icons are drawn with. */
+/** What both icons are drawn with: the colour is the icon's own, with no ground behind it (the operator, 2027-01-02). */
 @Composable
 private fun IconFace(
-    icon: ImageVector, title: String, says: String, ground: Color, ink: Color, turning: Boolean, modifier: Modifier = Modifier,
+    icon: ImageVector, title: String, says: String, ink: Color, turning: Boolean, modifier: Modifier = Modifier,
     badge: @Composable BoxScope.() -> Unit = {}, act: @Composable () -> Modifier,
 ) {
     Box(modifier.minimumInteractiveComponentSize()) {
         Box(
-            Modifier.size(44.dp).clip(CircleShape).background(ground).then(act())
+            Modifier.size(44.dp).clip(CircleShape).then(act())
                 .semantics {
                     contentDescription = title
                     stateDescription = says
@@ -188,20 +187,19 @@ internal fun ShareIcon(look: ShareLook, onTap: () -> Unit, onLong: () -> Unit, m
         ShareLook.Outside -> stringResource(R.string.share_outside)
         is ShareLook.On -> sharedLine(look.devices)
     }
-    val (ground, ink) = when (look) {
-        ShareLook.Off -> Color.Transparent to colors.text
-        ShareLook.Turning -> Color.Transparent to colors.accentText
-        ShareLook.Outside -> colors.warnSoft to colors.warn
-        is ShareLook.On -> colors.accentSoft to colors.accentText
+    val ink = when (look) {
+        ShareLook.Off -> colors.text
+        ShareLook.Turning, is ShareLook.On -> colors.accentText
+        ShareLook.Outside -> colors.warn
     }
     IconFace(
-        Icons.hotspot, title, says, ground, ink, look == ShareLook.Turning, modifier,
+        Icons.hotspot, title, says, ink, look == ShareLook.Turning, modifier,
         badge = {
-            // beside the clipped circle; the description has the number already
+            // at the icon's corner, and a longer one grows away from it; the description has the number already
             if (look is ShareLook.On && look.devices != null && look.devices > 0) {
-                CountPill(
-                    look.devices.toString(), ink = colors.accentText, ground = colors.surface, least = 20.dp, edge = colors.accent,
-                    modifier = Modifier.align(Alignment.TopEnd).offset(x = 4.dp, y = (-3).dp).clearAndSetSemantics {},
+                Text(
+                    look.devices.toString(), Modifier.align(Alignment.TopStart).offset(x = 36.dp, y = 2.dp).clearAndSetSemantics {},
+                    color = ink, style = Type.badge, softWrap = false,
                 )
             }
         },

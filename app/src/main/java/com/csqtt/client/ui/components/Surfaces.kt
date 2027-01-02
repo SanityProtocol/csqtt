@@ -146,11 +146,9 @@ internal fun Chip(text: String, modifier: Modifier = Modifier, kind: ChipKind = 
  * keeps its line at the top of it. [raise] lifts a mark that is drawn low in its line, in parts of the text's size.
  */
 @Composable
-internal fun CountPill(text: String, ink: Color, ground: Color, least: Dp, modifier: Modifier = Modifier, edge: Color? = null, raise: Float = 0f) {
+internal fun CountPill(text: String, ink: Color, ground: Color, least: Dp, modifier: Modifier = Modifier, raise: Float = 0f) {
     Box(
-        modifier.defaultMinSize(minWidth = least, minHeight = least).background(ground, Shape.pill)
-            .then(if (edge != null) Modifier.border(1.5.dp, edge, Shape.pill) else Modifier)
-            .padding(horizontal = 5.dp, vertical = if (edge != null) 1.dp else 0.dp),
+        modifier.defaultMinSize(minWidth = least, minHeight = least).background(ground, Shape.pill).padding(horizontal = 5.dp),
         contentAlignment = Alignment.Center,
     ) {
         Text(text, Modifier.offset { IntOffset(0, -(Type.badge.fontSize.toPx() * raise).roundToInt()) }, style = Type.badge, color = ink)

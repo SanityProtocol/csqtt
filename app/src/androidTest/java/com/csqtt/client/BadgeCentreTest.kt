@@ -5,6 +5,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
+import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -27,6 +28,7 @@ import com.csqtt.client.ui.components.TabBadge
 import com.csqtt.client.ui.design.CsqTheme
 import com.csqtt.client.ui.design.Icons
 import com.csqtt.client.ui.design.LightPalette
+import com.csqtt.client.ui.share.CableIcon
 import com.csqtt.client.ui.share.ShareIcon
 import kotlin.math.abs
 import kotlin.math.hypot
@@ -36,8 +38,8 @@ import org.junit.Test
 import org.junit.runner.RunWith
 
 /**
- * The number of connected devices on the sharing icon and a tab's badge (card p3-share-small; the operator, 2026-12-25: «the
- * connected count is not in the center of the circle»): the middle of what is drawn against the middle of its circle.
+ * A tab's badge (card p3-share-small; the operator, 2026-12-25: «the connected count is not in the center of the circle»): the
+ * middle of what is drawn against the middle of its circle. And the sharing icons, which have none.
  */
 @RunWith(AndroidJUnit4::class)
 class BadgeCentreTest {
@@ -53,17 +55,17 @@ class BadgeCentreTest {
 
     private fun far(a: Color, b: Color): Float = maxOf(abs(a.red - b.red), abs(a.green - b.green), abs(a.blue - b.blue))
 
-    /** How far the ink's middle is from the middle of the pill of [fill], in dp, across and down; [edge] is the pill's ring. */
-    private fun off(map: PixelMap, density: Float, fill: Color, edge: Color, ink: Color): Pair<Float, Float> {
+    /** How far the ink's middle is from the middle of the pill of [fill], in dp, across and down. */
+    private fun off(map: PixelMap, density: Float, fill: Color, ink: Color): Pair<Float, Float> {
         var left = map.width; var top = map.height; var right = -1; var bottom = -1
-        for (y in 0 until map.height) for (x in 0 until map.width) if (far(map[x, y], edge) < 0.01f) {
+        for (y in 0 until map.height) for (x in 0 until map.width) if (far(map[x, y], fill) < 0.01f) {
             left = minOf(left, x); right = maxOf(right, x); top = minOf(top, y); bottom = maxOf(bottom, y)
         }
         assertTrue("no pill is drawn", right > left && bottom > top)
         val middle = (left + right) / 2f to (top + bottom) / 2f
-        // inside the ring: at most this far from the line between the two round ends' middles
+        // at most this far from the line between the two round ends' middles
         val half = (bottom - top + 1) / 2f
-        val inside = half - (if (edge == fill) 1f else 2.5f) * density
+        val inside = half - density
         val reach = maxOf(0f, (right - left + 1) / 2f - half)
         var inkLeft = map.width; var inkTop = map.height; var inkRight = -1; var inkBottom = -1
         for (y in top..bottom) for (x in left..right) {
@@ -81,26 +83,30 @@ class BadgeCentreTest {
         if (abs(off.first) > ACROSS || abs(off.second) > DOWN) wrong += said
     }
 
+    /** The operator, 2027-01-02: «No more icons backgrounds there […] colour the icon, not the background. Blue or amber». */
     @Test
-    fun theCountOfDevicesIsInTheMiddleOfItsCircle() {
-        var devices by mutableStateOf(1)
-        var font by mutableStateOf(1f)
-        val density = compose.density.density
-        compose.setContent {
-            CsqTheme("light") {
-                CompositionLocalProvider(LocalDensity provides Density(density, font)) {
-                    Box(Modifier.testTag(STAGE).background(LightPalette.bg).padding(24.dp)) { ShareIcon(ShareLook.On(devices), {}, {}) }
-                }
-            }
-        }
-        val wrong = mutableListOf<String>()
-        for (f in FONTS) for (n in listOf(1, 9, 12)) {
-            font = f; devices = n
+    fun theSharingIconsAreColouredWithNoGround() {
+        val looks = listOf<Triple<String, Color, @Composable () -> Unit>>(
+            Triple("sharing", LightPalette.accentText) { ShareIcon(ShareLook.On(12), {}, {}) },
+            Triple("a hotspot past the VPN", LightPalette.warn) { ShareIcon(ShareLook.Outside, {}, {}) },
+            Triple("a computer in the VPN", LightPalette.accentText) { CableIcon(CableLook.Vpn, {}) },
+            Triple("a computer past the VPN", LightPalette.warn) { CableIcon(CableLook.Past, {}) },
+        )
+        var at by mutableStateOf(0)
+        compose.setContent { CsqTheme("light") { Box(Modifier.testTag(STAGE).background(LightPalette.bg).padding(24.dp)) { looks[at].third() } } }
+        for ((n, look) in looks.withIndex()) {
+            at = n
             compose.waitForIdle()
             val map = compose.onNodeWithTag(STAGE).captureToImage().toPixelMap()
-            check("$n at font $f", off(map, density, LightPalette.surface, LightPalette.accent, LightPalette.accentText), wrong)
+            var ink = 0; var bare = 0
+            for (y in 0 until map.height) for (x in 0 until map.width) {
+                if (far(map[x, y], look.second) < 0.01f) ink++
+                if (far(map[x, y], LightPalette.bg) < 0.01f) bare++
+            }
+            assertTrue("${look.first}: nothing in its colour", ink > 0)
+            // thin lines: a ground of 44 dp would take a fifth of this square
+            assertTrue("${look.first}: $bare of ${map.width * map.height} are bare", bare > map.width * map.height * 0.9)
         }
-        assertTrue(wrong.joinToString("\n"), wrong.isEmpty())
     }
 
     @Test
@@ -122,7 +128,7 @@ class BadgeCentreTest {
             font = f; text = t
             compose.waitForIdle()
             val map = compose.onNodeWithTag(STAGE).captureToImage().toPixelMap()
-            check("«$t» at font $f", off(map, density, LightPalette.warn, LightPalette.warn, LightPalette.onWarn), wrong)
+            check("«$t» at font $f", off(map, density, LightPalette.warn, LightPalette.onWarn), wrong)
         }
         assertTrue(wrong.joinToString("\n"), wrong.isEmpty())
     }
