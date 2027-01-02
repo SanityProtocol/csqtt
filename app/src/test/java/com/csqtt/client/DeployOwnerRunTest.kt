@@ -981,7 +981,8 @@ class DeployOwnerRunTest {
         assertTrue(view.cancellable && view.installing)
         assertEquals(Quiet(12, true), view.quiet)
         owner.cancelRun(3)
-        await("told") { server.cancels.size == 1 }
+        // (its line is written once the server has answered, a moment after the server was told)
+        await("told") { server.cancels.size == 1 && log.all.any { it.startsWith("Остановка: установщик swgPanel") } }
         assertTrue(log.all.toString(), log.all.any { it.startsWith("Остановка: установщик swgPanel") } && log.all.none { it.startsWith("Отмена:") })
         release.countDown()
         await("its end") { owner.states.value[3] is VpsState.Ended }
