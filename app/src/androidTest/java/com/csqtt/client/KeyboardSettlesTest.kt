@@ -215,6 +215,13 @@ class KeyboardSettlesTest {
             assertTrue("the page is not over the keyboard", held < whole - 100)
             pass(2_000)
             assertEquals("the page left the keyboard", held, bottom(), 0.5f)
+            // the finger turns back: the keyboard is all the way up again, and still on its way down for Android
+            scenario.onActivity {
+                composeView(it.window.decorView)!!.let { view -> view.dispatchWindowInsetsAnimationProgress(insets(view, KEYBOARD), listOf(ime)) }
+            }
+            val up = bottom()
+            pass(2_000)
+            assertEquals("the page left the keyboard, up again", up, bottom(), 0.5f)
             assertEquals(0, settled)
             scenario.onActivity {
                 val view = composeView(it.window.decorView)!!

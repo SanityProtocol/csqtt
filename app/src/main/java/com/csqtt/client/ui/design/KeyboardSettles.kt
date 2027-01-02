@@ -30,7 +30,8 @@ internal var keyboardProbe: (() -> Unit)? = null
  * way Compose takes the height from its frames and the final one from its end; where a system says no frame and no end, or
  * the end of a motion with no length, the old height stays and the page stays cut at it. Here a height that has not moved
  * at all since its target changed is settled. One that has moved is left alone: Back held half way keeps the keyboard
- * between the two for as long as the finger does. One per window in which something is typed.
+ * between the two for as long as the finger does, or up again if it turns back. One per window in which something is typed
+ * and which Compose lifts over the keyboard; a dialog is resized by the system.
  */
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
@@ -42,14 +43,14 @@ internal fun KeyboardSettles() {
     LaunchedEffect(view, density, height, target) {
         var seen = height.getBottom(density)
         var aim = target.getBottom(density)
-        var from = seen
+        var moved = false
         snapshotFlow { height.getBottom(density) to target.getBottom(density) }.collectLatest { (now, goes) ->
             if (goes != aim) {
                 aim = goes
-                from = seen
-            }
+                moved = now != seen
+            } else if (now != seen) moved = true
             seen = now
-            if (now == goes || now != from) return@collectLatest
+            if (now == goes || moved) return@collectLatest
             delay(WAITS_MS)
             settle(view)
         }
