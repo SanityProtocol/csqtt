@@ -50,8 +50,10 @@ internal fun CsqTheme(mode: String, content: @Composable () -> Unit) {
             colorScheme = remember(palette) { palette.material() },
             typography = MaterialType,
             shapes = MaterialShapes,
-            content = content,
-        )
+        ) {
+            KeyboardSettles()
+            content()
+        }
     }
 }
 

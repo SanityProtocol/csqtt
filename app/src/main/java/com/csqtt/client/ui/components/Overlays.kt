@@ -82,6 +82,7 @@ import com.csqtt.client.R
 import com.csqtt.client.ui.design.Csq
 import com.csqtt.client.ui.design.Icons
 import com.csqtt.client.ui.design.Ink
+import com.csqtt.client.ui.design.KeyboardSettles
 import com.csqtt.client.ui.design.Shape
 import com.csqtt.client.ui.design.Type
 import kotlinx.coroutines.delay
@@ -206,6 +207,7 @@ internal fun Sheet(
             }
         },
     ) {
+        KeyboardSettles()
         // Back, on top of the sheet's own in its window: M3's would scale the sheet down with the gesture as a close and
         // leave it so when its hide is refused (the review's F2)
         BackHandler(enabled = stepping) { steps.take() }
@@ -313,6 +315,7 @@ internal fun PageWindow(title: String, onDismiss: () -> Unit, content: @Composab
     Dialog(onDismissRequest = onDismiss, properties = DialogProperties(usePlatformDefaultWidth = false, decorFitsSystemWindows = false)) {
         val view = LocalView.current
         val window = (view.parent as? DialogWindowProvider)?.window
+        KeyboardSettles()
         // the window's own ground is under the system's bars: their icons are drawn for it
         SideEffect {
             if (window != null) WindowCompat.getInsetsController(window, view).apply {
