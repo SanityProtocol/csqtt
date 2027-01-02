@@ -160,8 +160,7 @@ class TeamsGuestsTest {
     @Test
     fun `a «Без входа» run the guest path cannot carry stops with what helps, «Авто» with a sign-in`() {
         assertEquals(CoreFatal.Stop(StopCause.GUEST_CLOSED), RunKeeps.onFatal("VK_GUEST_CLOSED", "VK закрыл вход гостям", VkIdentity.Guest))
-        assertEquals(CoreFatal.Stop(StopCause.GUEST_UNREACHABLE), RunKeeps.onFatal("VK_GUEST_UNREACHABLE", "x", VkIdentity.Guest))
-        assertTrue(StopCause.toAutoHelps(StopCause.GUEST_CLOSED) && StopCause.toAutoHelps(StopCause.GUEST_UNREACHABLE))
+        assertTrue(StopCause.toAutoHelps(StopCause.GUEST_CLOSED))
         assertFalse(StopCause.toAutoHelps(StopCause.VK_SIGN_IN))
         // «Авто» says the guest path's reason only when the phone gave no account: the sign-in is what helps
         val auto = RunKeeps.onFatal("VK_GUEST_CLOSED", "VK закрыл вход гостям", VkIdentity.Auto) as CoreFatal.Stop

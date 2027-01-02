@@ -44,6 +44,7 @@ import kotlinx.coroutines.flow.first
 import com.csqtt.client.VkAccounts
 import com.csqtt.client.VkRefusal
 import com.csqtt.client.ConnectionState
+import com.csqtt.client.reconnectRun
 import com.csqtt.client.ConnectionVisuals
 import com.csqtt.client.CsqttConstants
 import com.csqtt.client.DeployOwner
@@ -319,13 +320,14 @@ internal fun HomeTab(
             toVk = {
                 TunnelManager.scope.launch(Dispatchers.Main) {
                     connection.saveProvider(Provider.VK)
-                    TunnelManager.endGuestStop(context)
+                    // of a run that waits (card p3-small-262) the run takes it at once; of a stop, the next start
+                    if (state is ConnectionState.WaitingForCalls) reconnectRun(context) else TunnelManager.endGuestStop(context)
                 }
             },
             toAuto = {
                 TunnelManager.scope.launch(Dispatchers.Main) {
                     connection.saveVkIdentity(VkIdentity.Auto)
-                    TunnelManager.endGuestStop(context)
+                    if (state is ConnectionState.WaitingForCalls) reconnectRun(context) else TunnelManager.endGuestStop(context)
                     // «Авто» goes on with the account when VK refuses the guest: with none on the phone, the sign-in
                     if (vkAccounts.isEmpty()) openVkSignIn(nav, auth.profile)
                 }

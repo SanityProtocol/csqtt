@@ -612,6 +612,9 @@ object TunnelManager {
         // «С сервера» got no logins (D6): held until the core has exited, where RunKeeps.serverCallsExit decides
         @Volatile
         var serverCalls: CoreFatal.ServerCalls? = null
+        // card p3-small-262: the network let this start into no calls: the exit waits and starts again
+        @Volatile
+        var callsWait: CallsWait? = null
         @Volatile
         var silenceArmed = false
     }
@@ -704,6 +707,7 @@ object TunnelManager {
      */
     private fun installRun(read: RunRead?, params: TunnelParams?) {
         currentRead = read
+        clearCallsWait()
         startSwitched = false
         currentParams = params
         front.value = params?.let { RunFront(it.proxy) }
@@ -792,6 +796,57 @@ object TunnelManager {
      * is no fault — the core brings its streams back itself, with no new VK logins, so the app restarts nothing.
      */
     private val serverWaiting = MutableStateFlow(false)
+
+    /**
+     * Card p3-small-262: the network lets the run into no calls, and the run tries again by itself. From the first such exit
+     * to the first login, through the tries; gone with the run, and with an exit for another reason.
+     */
+    private val callsWait = MutableStateFlow<CallsWait?>(null)
+
+    /** The tries since the wait or the network began ([CallsWait.pauseMs]). */
+    @Volatile
+    private var callsTries = 0
+
+    private fun clearCallsWait() {
+        callsWait.value = null
+        callsTries = 0
+    }
+
+    /** «Свой звонок» that «С сервера» went on with has had a login: what stops the run later is not the server's doing. */
+    @Volatile
+    private var fallbackWorked = false
+
+    /** A login came: the wait is over, and the time shown is the connection's from here. */
+    private fun onLoginCame(identity: ProcessIdentity) {
+        if (!isCurrent(identity)) return
+        fallbackWorked = true
+        if (callsWait.value == null) return
+        clearCallsWait()
+        startUptimeTimer()
+        serverFallbackOn.value = currentParams?.serverFallback == true
+    }
+
+    /** [anew]: the network or the account is another one, so the pauses begin anew. The next try comes now, if none runs. */
+    private fun hurryCallsWait(anew: Boolean) {
+        if (callsWait.value == null) return
+        if (anew) callsTries = 0
+        if (!pausedForNoNetwork.isPaused()) restartNowIfWaiting()
+    }
+
+    /** A network came or went while another stays: the service's word. */
+    internal fun onNetworksMoved() = hurryCallsWait(anew = true)
+
+    /** The phone has a VK account selected now: a run that waits for a sign-in goes on with it. */
+    internal fun onVkAccountSelected() {
+        if (callsWait.value?.way == CallsWait.Way.SignIn) hurryCallsWait(anew = true)
+    }
+
+    /** For the instrumented tests: a run that waits, with no core behind it; null ends it. */
+    @androidx.annotation.VisibleForTesting
+    internal fun fakeCallsWait(wait: CallsWait?) {
+        callsWait.value = wait
+        running.value = wait != null
+    }
     /** P3 §1.9: what the core's STATS say of its rest; [dormant] is the part of it the connection state reads. */
     private val rest = TunnelRest()
     private val dormant = MutableStateFlow(false)
@@ -839,7 +894,7 @@ object TunnelManager {
         listOf<kotlinx.coroutines.flow.Flow<Any?>>(
             running, starting, stopping, autoPausedForWifi, networkPaused, awaitingNetwork,
             ManlCaptchaWebViewManager.needed, tunconfThisProcess, vpnReady, activeWorkers, everConnected, serverSilent,
-            failure, dormant, pausedForWork, serverWaiting,
+            failure, dormant, pausedForWork, serverWaiting, callsWait,
         ),
     ) { values: Array<Any?> ->
         deriveConnectionState(
@@ -859,6 +914,7 @@ object TunnelManager {
                 dormant = values[13] as Boolean,
                 pausedForWork = values[14] != null,
                 waitingForServer = values[15] as Boolean,
+                waitingForCalls = values[16] as CallsWait?,
             ),
         )
     }.stateIn(scope, SharingStarted.Eagerly, ConnectionState.Idle)
@@ -919,6 +975,7 @@ object TunnelManager {
             failure = failure.value,
             dormant = dormant.value,
             waitingForServer = serverWaiting.value,
+            waitingForCalls = callsWait.value,
         ),
     )
 
@@ -967,7 +1024,7 @@ object TunnelManager {
             val selected = runCatching { store.vkSelectedAccount.first() }.getOrDefault("")
             val accounts = runCatching { store.vkAccounts.first() }.getOrNull() ?: return@launch
             val ends = if (accounts.isEmpty()) {
-                cause != StopCause.VK_SIGN_IN
+                !StopCause.signInHelps(cause)
             } else {
                 selected.isNotBlank() && accounts.none { it.key == selected && it.refusedAt > 0L }
             }
@@ -1102,7 +1159,8 @@ object TunnelManager {
 
     fun restartAfterVkRecovery(context: Context) {
         // card p3-server-gone (review B's F1): a core that began to wait for its server while VK was probed restarts nothing
-        if (!running.value || activeWorkers.value != 0 || serverWaiting.value) return
+        // card p3-small-262: nor beside a wait that starts the core again itself
+        if (!running.value || activeWorkers.value != 0 || serverWaiting.value || callsWait.value != null) return
         requestTransportRestart(
             context.applicationContext,
             "workers_zero_vk_ready",
@@ -1114,14 +1172,16 @@ object TunnelManager {
         if (!running.value) return
         if (pausedForNoNetwork.resume()) {
             syncNetworkPaused()
-            val identity = processIdentity ?: run {
-                restartNowIfWaitingForNetwork()
-                return
-            }
-            activeScope.launch {
-                writeProcessCommand(identity, "RESUME", "network_resume_command_error")
+            val identity = processIdentity
+            if (identity == null) {
+                restartNowIfWaiting()
+            } else {
+                activeScope.launch {
+                    writeProcessCommand(identity, "RESUME", "network_resume_command_error")
+                }
             }
         }
+        onNetworksMoved()
     }
 
     /** P3 §1.9: the core's process is gone, or a new one starts: nothing of it is at rest. */
@@ -1142,6 +1202,7 @@ object TunnelManager {
      */
     internal fun screen(on: Boolean) {
         screenWord.reported = on
+        if (on && CallsWait.screenHurries(callsTries)) hurryCallsWait(anew = false)
         val identity = processIdentity ?: return
         activeScope.launch { tellScreen(identity) }
     }
@@ -1154,22 +1215,22 @@ object TunnelManager {
         }
     }
 
-    /** B5f2: a crash restart scheduled while offline, and the job that waits the longest delay for it. */
-    private class OfflineRestart(val job: Job, val context: Context, val params: TunnelParams, val epoch: Long)
+    /** B5f2: a restart that what it waits for can hurry: one scheduled while offline, or a [callsWait]'s next try. */
+    private class WaitingRestart(val job: Job, val context: Context, val params: TunnelParams, val epoch: Long)
 
     @Volatile
     @SuppressLint("StaticFieldLeak") // the application context only
-    private var offlineRestart: OfflineRestart? = null
+    private var waitingRestart: WaitingRestart? = null
 
     /**
      * B5f2 (B5e4's backlog): an exit while offline waits the longest delay, so a network that comes back sooner starts the
      * restart now — if that restart is still the one pending and no process runs.
      */
-    private fun restartNowIfWaitingForNetwork() {
+    private fun restartNowIfWaiting() {
         activeScope.launch {
             startStopMutex.withLock {
-                val pending = offlineRestart ?: return@withLock
-                offlineRestart = null
+                val pending = waitingRestart ?: return@withLock
+                waitingRestart = null
                 if (restartJob !== pending.job || !pending.job.isActive || process != null) return@withLock
                 scheduleRestartLocked(pending.context, pending.params, pending.epoch, 0L)
             }
@@ -1563,6 +1624,7 @@ object TunnelManager {
                     RunKeeps.onFatal(
                         event.code, event.message, VkIdentity.of(params?.vkIdentity), accountLinks,
                         identity.providerSwitched || params?.providerMoved == true,
+                        params?.beforeFallback?.takeUnless { fallbackWorked },
                     )
                 } else {
                     null
@@ -1570,6 +1632,10 @@ object TunnelManager {
                 when (fatal) {
                     is CoreFatal.Hold -> holdAccountRefusal(fatal.refusal, event.message, identity)
                     is CoreFatal.ServerCalls -> holdServerCalls(fatal, identity)
+                    is CoreFatal.Wait -> {
+                        identity.callsWait = fatal.wait
+                        endHeldCore(identity)
+                    }
                     is CoreFatal.Stop -> {
                         fatal.said?.let { updateProcessLog(identity, "event_error_${event.code}", it, 99, true) }
                         handleCriticalError(fatal.cause, identity)
@@ -1587,6 +1653,7 @@ object TunnelManager {
             }
             is TunnelEventParser.Event.Progress -> {
                 if (event.kind == "credentials") {
+                    onLoginCame(identity)
                     identity.startupProgress.credentialReceived()
                     if (isCurrent(identity)) startProgress.value = identity.startupProgress.stage()
                     // VK gave credentials: a captcha need with no ask live is over (B5h2)
@@ -2456,7 +2523,8 @@ object TunnelManager {
         startSwitched = false
         publishStartOnDion()
         running.value = true
-        startUptimeTimer()
+        // a try of the wait goes on with the wait's time
+        if (callsWait.value == null || processStartedAtMs == 0L) startUptimeTimer()
         wrapAuthTimeoutCount = 0
         activeWorkers.value = 0
         readyAhead.value = 0
@@ -2497,6 +2565,8 @@ object TunnelManager {
             if (!isCurrent(identity) || activeWorkers.value > 0) return@launch
             // paused because the other app's VPN is in the way: neither VK nor the server is the reason
             if (waitsFor.value != null) return@launch
+            // the card says what it waits for
+            if (callsWait.value != null) return@launch
             when (identity.startupProgress.stage()) {
                 TunnelStartupStage.WAITING_FOR_CREDENTIALS -> updateProcessLog(
                     identity,
@@ -2681,7 +2751,11 @@ object TunnelManager {
                         return@forEachLine
                     }
 
-                    val isError = lineTrim.contains("Ошибка", true) || lineTrim.contains("error", true) || lineTrim.contains("FAIL", true) || lineTrim.contains("timeout", true) || lineTrim.contains("refused", true) || lineTrim.contains("FATAL_", true)
+                    // card p3-small-262: the last lines of a try the network let into no calls — its one line is the wait's own
+                    if (identity.callsWait != null) return@forEachLine
+
+                    // ...nor is the same trouble a new error at each try after the first
+                    val isError = callsWait.value == null && (lineTrim.contains("Ошибка", true) || lineTrim.contains("error", true) || lineTrim.contains("FAIL", true) || lineTrim.contains("timeout", true) || lineTrim.contains("refused", true) || lineTrim.contains("FATAL_", true))
 
                     when {
                         lineTrim.contains("[КАПЧА] AUTO:") -> {
@@ -2881,13 +2955,18 @@ object TunnelManager {
                             val runIdentity = VkIdentity.of(runParams.vkIdentity)
                             when (val exit = RunKeeps.serverCallsExit(serverCalls, selected, runIdentity)) {
                                 is ServerCallsExit.OwnCall -> {
-                                    updateLog("server_fallback", exit.said, 99, true)
+                                    updateLog("server_fallback", exit.said, 99, callsWait.value == null)
                                     // «Свой звонок» under the connection's «Авторизация» (plan CALL-PROVIDERS §2.2.3):
                                     // the account's token only where it enters at once
                                     currentParams = serverFallbackParams(
                                         runParams, exit.account,
                                         if (runIdentity == VkIdentity.Account) storedAccountToken(restartContext, exit.account) else "",
+                                    ).copy(
+                                        beforeFallback = BeforeFallback(
+                                            runParams, serverCalls.code == ServerCallsWord.UNREACHABLE, RunKeeps.serverStop(serverCalls),
+                                        ),
                                     )
+                                    fallbackWorked = false
                                     serverFallbackOn.value = true
                                     serverFallbackCode.value = serverCalls.code
                                 }
@@ -2943,6 +3022,15 @@ object TunnelManager {
                         if (nextAccount != null && runParams != null) {
                             currentParams = runParams.copy(vkAccount = nextAccount, vkAccessToken = storedAccountToken(restartContext, nextAccount))
                         }
+                        // card p3-small-262: the wait goes on with this exit, or ends with one for another reason
+                        val wait = identity.callsWait?.takeIf { lifecycleWantsRestart && fatalCause == null && !dion }
+                        if (wait != null) {
+                            callsWait.value = wait
+                            currentParams = currentParams?.let(::backToServer)
+                            serverFallbackOn.value = false
+                        } else if (!goesOn || dion) {
+                            clearCallsWait()
+                        }
                         val restartParams = if (restartContext == null) {
                             null
                         } else {
@@ -2973,7 +3061,8 @@ object TunnelManager {
                             streak = crashRestartStreak,
                             offline = offline,
                             stableMs = CRASH_RESTART_STABLE_MS,
-                            accountChange = goesOn,
+                            // nor does a try the network let into no calls
+                            accountChange = goesOn || wait != null,
                         )
                         val nextStreak = plan.nextStreak
                         val crashLoop = plan.crashLoop
@@ -3001,9 +3090,12 @@ object TunnelManager {
                         } else if (shouldRestart && restartParams != null && restartContext != null) {
                             currentParams = restartParams
                             val reason = lastDiagnostic?.let { " Причина: $it" }.orEmpty()
+                            val waitMs = wait?.let { CallsWait.pauseMs(callsTries++) }
                             updateLog(
-                                "process_restart",
-                                if (movedToDion) {
+                                if (wait != null) "calls_wait" else "process_restart",
+                                if (wait != null) {
+                                    "${wait.whom.log} · снова через ${(waitMs ?: 0L) / 1_000L} с"
+                                } else if (movedToDion) {
                                     "[DION] Переподключение через Dion"
                                 } else if (goesOn) {
                                     RunKeeps.NEXT_LOG
@@ -3011,7 +3103,8 @@ object TunnelManager {
                                     "✗ Rust-клиент завершился (код ${exitCode ?: "?"}). Перезапуск...$reason"
                                 },
                                 50,
-                                true,
+                                wait == null,
+                                LogLevel.NET.takeIf { wait != null },
                             )
                             crashRestartStreak = nextStreak
                             val backoffShift = crashRestartStreak.coerceIn(1, 6) - 1
@@ -3021,11 +3114,12 @@ object TunnelManager {
                                 offline -> CRASH_RESTART_MAX_DELAY_MS
                                 // the other account takes over at once: no early exit is backed off from here
                                 goesOn -> 0L
+                                waitMs != null -> waitMs
                                 else -> (2_000L shl backoffShift).coerceAtMost(CRASH_RESTART_MAX_DELAY_MS)
                             }
                             scheduleRestartLocked(restartContext, restartParams, identity.ticket.epoch, restartDelayMs)
-                            offlineRestart = restartJob?.takeIf { offline }
-                                ?.let { OfflineRestart(it, restartContext.applicationContext, restartParams, identity.ticket.epoch) }
+                            waitingRestart = restartJob?.takeIf { offline || wait != null }
+                                ?.let { WaitingRestart(it, restartContext.applicationContext, restartParams, identity.ticket.epoch) }
                         } else if (!lifecycleState.isDesiredRunning()) {
                             running.value = false
                         } else {
@@ -3107,6 +3201,11 @@ object TunnelManager {
 
     private fun holdServerCalls(fatal: CoreFatal.ServerCalls, identity: ProcessIdentity) {
         identity.serverCalls = fatal
+        endHeldCore(identity)
+    }
+
+    /** A core whose exit decides ends by itself; one that has not within the moment is ended. */
+    private fun endHeldCore(identity: ProcessIdentity) {
         activeScope.launch {
             delay(ACCOUNT_REFUSAL_EXIT_MS)
             if (isCurrent(identity) && identity.process.isAlive) {
@@ -3122,6 +3221,7 @@ object TunnelManager {
      * restarts start as the account.
      */
     private fun noteVkIdentity(event: TunnelEventParser.Event.Identity, identity: ProcessIdentity) {
+        onLoginCame(identity)
         val params = currentParams ?: return
         if (event.identity != "account") {
             updateProcessLog(identity, "vk_identity", vkIdentityLine(event, "", dion = coreOnDion(params, identity.providerSwitched)), 30, false, LogLevel.LOG)
@@ -3138,12 +3238,7 @@ object TunnelManager {
 
     private fun holdAccountRefusal(refusal: VkRefusal, message: String, identity: ProcessIdentity) {
         identity.accountRefused = AccountRefused(refusal, message)
-        activeScope.launch {
-            delay(ACCOUNT_REFUSAL_EXIT_MS)
-            if (isCurrent(identity) && identity.process.isAlive) {
-                withContext(Dispatchers.IO) { terminateExactProcess(identity.process, identity.shutdownGraceMs) }
-            }
-        }
+        endHeldCore(identity)
     }
 
     /**
@@ -3990,6 +4085,8 @@ data class TunnelParams(
     // D6: this run is «Свой звонок» on the phone's account because «С сервера» got no logins (the server unreachable from
     // this network, or it answered without them); the stored way stays «С сервера»
     val serverFallback: Boolean = false,
+    // card p3-small-262: what that run was as «С сервера», and why the server gave it nothing
+    val beforeFallback: BeforeFallback? = null,
     // D2 (card p3-dtls-password-binding): this server and password had a session with keys bound to the password before
     // (BoundServers): the core never sends the password under a handshake's own keys (`-require-bind`)
     val serverBinds: Boolean = false,

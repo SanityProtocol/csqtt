@@ -61,6 +61,8 @@ internal fun connectionVisuals(
         // doing
         ConnectionState.WaitingForServer ->
             ConnectionVisuals(state.label, Disc.Dim, StatusTone.Warn, R.string.home_hint_server_waiting, Tap.Stop)
+        // its line stands with the notices, over its button
+        is ConnectionState.WaitingForCalls -> ConnectionVisuals(state.label, Disc.Dim, StatusTone.Warn, null, Tap.Stop)
         // a tap resumes whatever paused the run (the operator, 2026-12-03); the C stays where it is
         ConnectionState.PausedOnWifi, ConnectionState.PausedForWork ->
             ConnectionVisuals(state.label, Disc.Paused, StatusTone.Warn, R.string.home_hint_resume, Tap.Resume)

@@ -5,6 +5,7 @@ import android.content.Context
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 class CsqttApplication : Application() {
@@ -72,6 +73,10 @@ class CsqttApplication : Application() {
         // B5h1: the cause of a stop an earlier process recorded is the state again, unless a run began meanwhile
         CoroutineScope(SupervisorJob() + Dispatchers.Main).launch {
             TunnelManager.restoreStoppedCause(runCatching { settingsStore.lastStopCause.first() }.getOrNull())
+        }
+        // a run that waits for a way into the calls goes on with the account the moment one is selected (card p3-small-262)
+        CoroutineScope(SupervisorJob() + Dispatchers.Main).launch {
+            settingsStore.vkSelectedAccount.distinctUntilChanged().collect { if (it.isNotBlank()) TunnelManager.onVkAccountSelected() }
         }
         // a stop a VK account ends (no account, none selected, VK refusing the run's) ends when one is selected — a sign-in,
         // a paste, a pick in the list, a settings file — or, for those that ask to choose, when none is left: whichever

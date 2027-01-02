@@ -49,13 +49,10 @@ internal object StopCause {
     /** «Без входа» (D15): VK refused the guest — VK Teams lets no guest in. «Главная» offers «Включить «Авто»». */
     const val GUEST_CLOSED = "VK закрыл вход гостям"
 
-    /** «Без входа» (D16): the Teams API did not answer from this network. «Главная» offers «Включить «Авто»». */
-    const val GUEST_UNREACHABLE = "Из этой сети нет входа гостем"
-
     /**
-     * Card p3-teams-links (the review's F1, D27): «По ссылкам» under «Авто» whose guest got nothing — VK closed guests, the
-     * network blocks VK Teams, or every Teams link died — while the connection holds no VK link the account could join.
-     * «Главная» offers «Ссылки на звонки» and «Включить «Свой звонок»»; which of the three it was, «Логи» say.
+     * Card p3-teams-links (the review's F1, D27): «По ссылкам» under «Авто» whose guest got nothing — VK closed guests, or
+     * every Teams link died — while the connection holds no VK link the account could join.
+     * «Главная» offers «Ссылки на звонки» and «Включить «Свой звонок»»; which of the two it was, «Логи» say.
      */
     const val NO_VK_LINKS = "Нет ссылок VK для аккаунта"
 
@@ -64,9 +61,6 @@ internal object StopCause {
      * «Включить «С сервера»»: the server hands its own logins out, and a server that gives none sends the run to its own call.
      */
     const val PROVIDERS_BOTH = "VK и Dion не пускают"
-
-    /** Card p3-dion (D35): Dion first, its API not answering from this network — the reserve is not taken (rule 2): «Выбрать VK». */
-    const val DION_UNREACHABLE = "Из этой сети Dion не отвечает"
 
     /** Card p3-dion (D35): no room of the run works and no VK link to go on with: «Выбрать VK» while the server replaces it. */
     const val DION_ROOMS_DEAD = "Комната Dion не работает"
@@ -77,14 +71,14 @@ internal object StopCause {
     /** The causes «Главная» answers with «Включить «С сервера»» (D34) — where the server hands out calls (D42). */
     fun toServerHelps(cause: String): Boolean = cause == PROVIDERS_BOTH
 
-    /** «По ссылкам»'s provider stops (card p3-dion): both refused, and Dion's three. */
+    /** «По ссылкам»'s provider stops (card p3-dion): both refused, and Dion's two. */
     fun providerStop(cause: String): Boolean = toServerHelps(cause) || toVkHelps(cause)
 
     /** The causes «Главная» answers with «Выбрать VK» (D35). */
-    fun toVkHelps(cause: String): Boolean = cause == DION_UNREACHABLE || cause == DION_ROOMS_DEAD || cause == DION_CLOSED
+    fun toVkHelps(cause: String): Boolean = cause == DION_ROOMS_DEAD || cause == DION_CLOSED
 
-    /** The causes «Главная» answers with «Включить «Авто»» (D15, D16, D24). */
-    fun toAutoHelps(cause: String): Boolean = cause == GUEST_CLOSED || cause == GUEST_UNREACHABLE || cause == TEAMS_LINKS_DEAD
+    /** The causes «Главная» answers with «Включить «Авто»» (D15, D24). */
+    fun toAutoHelps(cause: String): Boolean = cause == GUEST_CLOSED || cause == TEAMS_LINKS_DEAD
 
     /** The cause «Главная» answers with «Включить «Свой звонок»» (D27). */
     fun toOwnCallHelps(cause: String): Boolean = cause == NO_VK_LINKS
@@ -255,7 +249,7 @@ internal object StopCause {
      * (TunnelManager.endStopAnAccountResolves; the operator, 2026-12-03: «I logged in, it said "Аккаунт подключён", but I
      * still see the login to vk message», and of the refused account's card «End the stop»).
      */
-    fun accountResolves(cause: String): Boolean = cause == VK_SIGN_IN || cause == VK_CHOOSE_ACCOUNT || cause == VK_ACCOUNT_REFUSED
+    fun accountResolves(cause: String): Boolean = signInHelps(cause) || cause == VK_CHOOSE_ACCOUNT || cause == VK_ACCOUNT_REFUSED
 
     /** A notification of its own only while the app is not in front; in front, «Подключение» shows the cause. */
     fun announces(appInFront: Boolean): Boolean = !appInFront
@@ -280,6 +274,9 @@ internal sealed class CoreFatal {
      * where [RunKeeps.serverCallsExit] decides (D6).
      */
     data class ServerCalls(val code: String, val message: String) : CoreFatal()
+
+    /** The network let the start into no calls ([CallsWait]): no stop — the exit starts the core again after a pause. */
+    data class Wait(val wait: CallsWait) : CoreFatal()
 
     /** The run ends with [cause]. [said]: the core's own word, for the log, when the cause is another sentence. */
     data class Stop(val cause: String, val said: String? = null) : CoreFatal()
@@ -338,6 +335,7 @@ internal object RunKeeps {
         identity: VkIdentity = VkIdentity.Account,
         accountLinks: Boolean = true,
         providerSwitched: Boolean = false,
+        fallback: BeforeFallback? = null,
     ): CoreFatal {
         // card p3-dion (§17.5): both providers refused (a PROVIDER switch came first), else Dion's own reason. After a switch
         // the reserve's own stop — no answer from it either — is both giving nothing (the review's F5, F6)
@@ -349,14 +347,27 @@ internal object RunKeeps {
                     else -> StopCause.DION_CLOSED
                 },
             )
-            DION_UNREACHABLE_EVENT -> return CoreFatal.Stop(if (providerSwitched) StopCause.PROVIDERS_BOTH else StopCause.DION_UNREACHABLE)
-            GUEST_CLOSED_EVENT, GUEST_UNREACHABLE_EVENT, TEAMS_LINKS_DEAD_EVENT ->
+            DION_UNREACHABLE_EVENT, GUEST_CLOSED_EVENT, GUEST_UNREACHABLE_EVENT, TEAMS_LINKS_DEAD_EVENT ->
                 if (providerSwitched) return CoreFatal.Stop(StopCause.PROVIDERS_BOTH)
+        }
+        // card p3-small-262: no answer is the network's, and a network changes: the run waits and tries again
+        if (code == GUEST_UNREACHABLE_EVENT || code == DION_UNREACHABLE_EVENT) {
+            val dion = code == DION_UNREACHABLE_EVENT
+            return CoreFatal.Wait(
+                CallsWait(
+                    if (fallback?.away == true) CallsWait.Whom.Server else if (dion) CallsWait.Whom.Dion else CallsWait.Whom.Vk,
+                    when {
+                        dion -> CallsWait.Way.ToVk
+                        identity != VkIdentity.Auto -> CallsWait.Way.ToAuto
+                        accountLinks -> CallsWait.Way.SignIn
+                        else -> CallsWait.Way.None
+                    },
+                ),
+            )
         }
         val refusal = VkRefusal.ofEvent(code)
         val guest = when (code) {
             GUEST_CLOSED_EVENT -> StopCause.GUEST_CLOSED
-            GUEST_UNREACHABLE_EVENT -> StopCause.GUEST_UNREACHABLE
             else -> null
         }
         val guestPath = guest != null || code == TEAMS_LINKS_DEAD_EVENT
@@ -368,7 +379,10 @@ internal object RunKeeps {
             code == TEAMS_LINKS_DEAD_EVENT && identity == VkIdentity.Auto ->
                 CoreFatal.Stop(StopCause.VK_SIGN_IN, said = "[VK] $message · аккаунта VK на телефоне нет")
             code == TEAMS_LINKS_DEAD_EVENT -> CoreFatal.Stop(StopCause.TEAMS_LINKS_DEAD)
-            // the guest path could not go on (card p3-teams-guests): «Без входа» stops with it (D15, D16); «Авто» says it
+            // card p3-small-262: «С сервера» that went on as «Свой звонок» — the server gave nothing first, and that is the cause
+            guest != null && identity == VkIdentity.Auto && fallback != null ->
+                CoreFatal.Stop(fallback.stop, said = "[VK] $guest · аккаунта VK на телефоне нет")
+            // the guest path could not go on (card p3-teams-guests): «Без входа» stops with it (D15); «Авто» says it
             // only when the phone gave no account to go on with — what helps then is a sign-in (the core's words in «Логи»)
             guest != null && identity == VkIdentity.Auto -> CoreFatal.Stop(StopCause.VK_SIGN_IN, said = "[VK] $guest · аккаунта VK на телефоне нет")
             guest != null -> CoreFatal.Stop(guest)
@@ -442,10 +456,13 @@ internal object RunKeeps {
             identity == VkIdentity.Guest -> ServerCallsExit.OwnCall("", said)
             identity == VkIdentity.Auto -> ServerCallsExit.OwnCall(selected, said)
             selected.isNotBlank() -> ServerCallsExit.OwnCall(selected, said)
-            word.code == ServerCallsWord.UNREACHABLE -> ServerCallsExit.Stop(StopCause.SERVER_UNREACHABLE)
-            else -> ServerCallsExit.Stop(StopCause.serverRefused(word.message))
+            else -> ServerCallsExit.Stop(serverStop(word))
         }
     }
+
+    /** What a run stops with when the server gave no logins and nothing else is left to enter with. */
+    fun serverStop(word: CoreFatal.ServerCalls): String =
+        if (word.code == ServerCallsWord.UNREACHABLE) StopCause.SERVER_UNREACHABLE else StopCause.serverRefused(word.message)
 }
 
 /** What the exit of a core «С сервера» gave no logins comes to ([RunKeeps.serverCallsExit]). */

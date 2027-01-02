@@ -70,6 +70,7 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.util.lerp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.csqtt.client.CallsWait
 import com.csqtt.client.StopCause
 import com.csqtt.client.providerStopText
 import com.csqtt.client.ConnectionState
@@ -336,14 +337,13 @@ internal fun ColumnScope.CardInside(view: HomeView, layout: HomeLayout) {
                                     if (notice.newPassword) TextBtn(stringResource(R.string.proxy_create_password), view.actions.newProxyPassword)
                                 }
                             }
-                            // «Без входа» the guest path could not carry (card p3-teams-guests, D15, D16)
+                            // «Без входа» the guest path could not carry (card p3-teams-guests, D15)
                             if (notice.toAuto) {
                                 NoteLine(
                                     stringResource(
                                         when (notice.cause) {
                                             StopCause.GUEST_CLOSED -> R.string.home_guest_closed_text
-                                            StopCause.TEAMS_LINKS_DEAD -> R.string.home_teams_dead_text
-                                            else -> R.string.home_guest_unreachable_text
+                                            else -> R.string.home_teams_dead_text
                                         },
                                     ),
                                     colors.muted,
@@ -373,6 +373,15 @@ internal fun ColumnScope.CardInside(view: HomeView, layout: HomeLayout) {
                                     // the cause asks for a setting, so it carries the way there
                                     if (notice.appSettings) TextBtn(stringResource(R.string.home_app_settings), view.actions.appSettings)
                                 }
+                            }
+                        }
+                        is HomeNotice.CallsWaits -> {
+                            NoteLine(notice.wait.line, colors.muted)
+                            when (notice.way) {
+                                CallsWait.Way.SignIn -> TextBtn(stringResource(R.string.home_stopped_vk), view.actions.vkSignIn)
+                                CallsWait.Way.ToAuto -> TextBtn(stringResource(R.string.home_to_auto), view.actions.toAuto)
+                                CallsWait.Way.ToVk -> TextBtn(stringResource(R.string.home_choose_vk), view.actions.toVk)
+                                CallsWait.Way.None -> Unit
                             }
                         }
                         is HomeNotice.ProxyWaits -> {
@@ -484,7 +493,7 @@ internal fun ColumnScope.CardInside(view: HomeView, layout: HomeLayout) {
                 }
                 is HomeNotice.PausedOn, is HomeNotice.PausedFor, HomeNotice.WifiNameUnknown, is HomeNotice.WifiOffer,
                 is HomeNotice.Stopped, HomeNotice.Captcha, HomeNotice.NeedLink, HomeNotice.NeedAccount, HomeNotice.NeedLinkAndAccount,
-                is HomeNotice.ServerQuestion, is HomeNotice.ServerMessage, is HomeNotice.ProxyWaits -> Unit
+                is HomeNotice.ServerQuestion, is HomeNotice.ServerMessage, is HomeNotice.ProxyWaits, is HomeNotice.CallsWaits -> Unit
             }
         }
     }

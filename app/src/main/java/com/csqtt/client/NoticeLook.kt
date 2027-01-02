@@ -136,6 +136,7 @@ private fun vpnNoticeFor(
         ConnectionState.PausedForWork -> TunnelNotice(work?.first ?: state.label, work?.second.orEmpty(), tone, false, true)
         ConnectionState.CaptchaNeeded -> TunnelNotice(state.label, CAPTCHA_LINE, tone, true, false)
         ConnectionState.WaitingForServer -> TunnelNotice(state.label, SERVER_WAIT_LINE, tone, false, false)
+        is ConnectionState.WaitingForCalls -> TunnelNotice(state.label, state.wait.line, tone, false, false)
         else -> TunnelNotice(state.label, line, tone, false, false)
     }
 }

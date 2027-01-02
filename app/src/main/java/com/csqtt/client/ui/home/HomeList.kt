@@ -60,6 +60,7 @@ import com.csqtt.client.ProfileKind
 import com.csqtt.client.ProfileOrder
 import com.csqtt.client.ProfileSort
 import com.csqtt.client.R
+import com.csqtt.client.CallsWait
 import com.csqtt.client.StopCause
 import com.csqtt.client.providerStopText
 import com.csqtt.client.TunnelManager
@@ -273,9 +274,8 @@ private fun ListNotice(notice: HomeNotice, view: HomeView) {
             },
             // no VK account on the phone (the canvas's no-account card): why, and that nothing was started
             if (notice.cause == StopCause.SERVER_UNREACHABLE) stringResource(R.string.home_server_unreachable_text)
-            // «Без входа» the guest path could not carry (card p3-teams-guests, D15, D16): what helps, under the cause
+            // «Без входа» the guest path could not carry (card p3-teams-guests, D15): what helps, under the cause
             else if (notice.cause == StopCause.GUEST_CLOSED) stringResource(R.string.home_guest_closed_text)
-            else if (notice.cause == StopCause.GUEST_UNREACHABLE) stringResource(R.string.home_guest_unreachable_text)
             else if (notice.cause == StopCause.TEAMS_LINKS_DEAD) stringResource(R.string.home_teams_dead_text)
             else if (notice.cause == StopCause.NO_VK_LINKS) stringResource(R.string.home_no_vk_links_text)
             // card p3-dion (D34, D35, D42): what helps, under the cause, for the button it has
@@ -314,6 +314,14 @@ private fun ListNotice(notice: HomeNotice, view: HomeView) {
             if (notice.vkSignIn) Btn(stringResource(R.string.home_stopped_vk), actions.vkSignIn, kind = BtnKind.Primary, small = true)
             if (notice.vkChoose) Btn(stringResource(R.string.home_stopped_choose), actions.vkChoose, kind = BtnKind.Primary, small = true)
             if (notice.appSettings) Btn(stringResource(R.string.home_app_settings), actions.appSettings, kind = BtnKind.Primary, small = true)
+        }
+        is HomeNotice.CallsWaits -> NoticeCard(Icons.alert, colors.warn, notice.wait.whom.title, notice.wait.text, edge = colors.warn) {
+            when (notice.way) {
+                CallsWait.Way.SignIn -> Btn(stringResource(R.string.home_stopped_vk), actions.vkSignIn, kind = BtnKind.Primary, small = true)
+                CallsWait.Way.ToAuto -> Btn(stringResource(R.string.home_to_auto), actions.toAuto, kind = BtnKind.Primary, small = true)
+                CallsWait.Way.ToVk -> Btn(stringResource(R.string.home_choose_vk), actions.toVk, kind = BtnKind.Primary, small = true)
+                CallsWait.Way.None -> Unit
+            }
         }
         is HomeNotice.WifiOffer -> NoticeCard(Icons.wifi, colors.accentText, WifiCopy.offer(notice.network), WifiCopy.OFFER_QUESTION, ground = colors.accentSoft) {
             TextBtn(stringResource(R.string.home_wifi_later), { actions.wifiAnswer(notice.network, null) })

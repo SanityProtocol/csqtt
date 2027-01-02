@@ -25,6 +25,9 @@ sealed class ConnectionState {
      * streams' allocations and tries the server now and then, only while the tunnel is wanted; it comes back by itself.
      */
     data object WaitingForServer : ConnectionState()
+
+    /** Card p3-small-262: the network lets the start into no calls; the run stays on and tries again by itself. */
+    internal data class WaitingForCalls(val wait: CallsWait) : ConnectionState()
     data class Failed(val reason: String) : ConnectionState()
 
     /** The power button, the tile and the widget are «on»: a tap stops. */
@@ -60,6 +63,7 @@ sealed class ConnectionState {
             CaptchaNeeded -> "Нужна капча"
             ServerNotResponding -> "Сервер не отвечает"
             WaitingForServer -> "Ожидание сервера"
+            is WaitingForCalls -> wait.whom.label
             // a run that failed is off: its cause is said beside the state, never in its place
             is Failed -> "Отключено"
         }
@@ -97,6 +101,8 @@ internal data class ConnectionInputs(
     val dormant: Boolean = false,
     /** Card p3-server-gone: the core waits for its server (STATS `waiting`). */
     val waitingForServer: Boolean = false,
+    /** Card p3-small-262: the wait between, and through, the tries of a start the network lets into no calls. */
+    val waitingForCalls: CallsWait? = null,
     /** The first fatal cause of the last run, until the next start. */
     val failure: String? = null,
 )
@@ -110,6 +116,8 @@ internal fun deriveConnectionState(input: ConnectionInputs): ConnectionState = w
         // the server is gone as of the core's last look: said over a resting tunnel too, and before a stream count the
         // STATS that said it may have left behind
         running && waitingForServer -> ConnectionState.WaitingForServer
+        // through its tries too; a captcha of the account's is the person's to solve, and said
+        running && waitingForCalls != null && !captchaNeeded -> ConnectionState.WaitingForCalls(waitingForCalls)
         running && tunconf && vpnReady && activeWorkers > 0 -> ConnectionState.Connected(activeWorkers)
         // a tunnel at rest repairs itself when it is needed: it is a working tunnel, whatever its stream count (§1.9)
         running && tunconf && vpnReady && dormant && everConnected -> ConnectionState.Connected(activeWorkers)

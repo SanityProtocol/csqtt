@@ -25,7 +25,7 @@ internal sealed interface HomeNotice {
         val refused: VkAccounts.Entry? = null,
         /** The server refused the connection password: what the app can do about it (P3 B4b-2), null for nothing. */
         val fix: PasswordFix? = null,
-        /** A «Без входа» run the guest path could not carry (D15, D16): «Включить «Авто»». */
+        /** A «Без входа» run the guest path could not carry (D15): «Включить «Авто»». */
         val toAuto: Boolean = false,
         /** Card p3-teams-links (D24): no VK Teams link works — «Ссылки на звонки» beside «Включить «Авто»», no «Логи». */
         val links: Boolean = false,
@@ -46,6 +46,9 @@ internal sealed interface HomeNotice {
 
     /** «Только прокси» waits for a network of its own: csqtt goes through the other VPN, or Android blocks it. */
     data class ProxyWaits(val wait: ProxyWait) : HomeNotice
+
+    /** Card p3-small-262: the network lets the run into no calls; what it tries by itself, and the [way] there is meanwhile. */
+    data class CallsWaits(val wait: CallsWait, val way: CallsWait.Way) : HomeNotice
 
     /** VK asks for a check before the run can go on. */
     data object Captcha : HomeNotice
@@ -172,6 +175,9 @@ internal fun homeNotices(
         )
     }
     if (proxy) ProxyWait.of(state, proxyWaits)?.let { add(HomeNotice.ProxyWaits(it)) }
+    if (state is ConnectionState.WaitingForCalls) {
+        add(HomeNotice.CallsWaits(state.wait, state.wait.way.takeIf { it != CallsWait.Way.ToVk || vkHas } ?: CallsWait.Way.None))
+    }
     if (state is ConnectionState.PausedForWork && pausedFor != null) add(HomeNotice.PausedFor(pausedFor))
     if (state is ConnectionState.CaptchaNeeded) add(HomeNotice.Captcha)
     if (wifi != null) {
@@ -304,11 +310,6 @@ internal fun providerStopText(notice: HomeNotice.Stopped): Int? {
     if (notice.own) {
         return when (notice.cause) {
             StopCause.PROVIDERS_BOTH -> if (server) R.string.home_own_providers_both_text_server else R.string.home_own_providers_both_text
-            StopCause.DION_UNREACHABLE -> when {
-                vk -> R.string.home_dion_unreachable_text
-                server -> R.string.home_own_dion_unreachable_text_server
-                else -> R.string.home_own_dion_unreachable_text
-            }
             StopCause.DION_ROOMS_DEAD, StopCause.DION_CLOSED -> when {
                 vk -> R.string.home_own_dion_room_text
                 server -> R.string.home_own_dion_room_text_server
@@ -319,11 +320,6 @@ internal fun providerStopText(notice: HomeNotice.Stopped): Int? {
     }
     return when (notice.cause) {
         StopCause.PROVIDERS_BOTH -> if (server) R.string.home_providers_both_text else R.string.home_providers_both_text_own
-        StopCause.DION_UNREACHABLE -> when {
-            vk -> R.string.home_dion_unreachable_text
-            server -> R.string.home_dion_unreachable_text_server
-            else -> R.string.home_dion_unreachable_text_own
-        }
         StopCause.DION_ROOMS_DEAD -> when {
             vk -> R.string.home_dion_rooms_text
             server -> R.string.home_dion_rooms_text_server

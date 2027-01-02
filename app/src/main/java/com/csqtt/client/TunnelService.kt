@@ -1161,7 +1161,7 @@ class TunnelService : Service() {
                 networkSwapJob?.cancel()
                 schedulePhysicalNetworkLossCheck()
             }
-            PhysicalNetworkTransition.CHANGED -> Unit
+            PhysicalNetworkTransition.CHANGED -> TunnelManager.onNetworksMoved()
             PhysicalNetworkTransition.NONE -> Unit
         }
     }

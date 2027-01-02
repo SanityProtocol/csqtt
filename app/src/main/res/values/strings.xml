@@ -616,8 +616,6 @@
     <!-- card p3-dion-account: the phone's own Dion account, «Свой звонок» on Dion (plan CALL-PROVIDERS §20, D43–D48) -->
     <string name="home_own_providers_both_text">Ни VK, ни Dion не дали создать свой звонок.</string>
     <string name="home_own_providers_both_text_server">Ни VK, ни Dion не дали создать свой звонок. Звонки может раздать сервер.</string>
-    <string name="home_own_dion_unreachable_text">Сеть не пускает к Dion, а аккаунта VK на телефоне нет.</string>
-    <string name="home_own_dion_unreachable_text_server">Сеть не пускает к Dion, а аккаунта VK на телефоне нет. Звонки может раздать сервер.</string>
     <string name="home_own_dion_room_text">Новую комнату Dion создать не удалось. Выберите провайдера VK.</string>
     <string name="home_own_dion_room_text_server">Новую комнату Dion создать не удалось. Звонки может раздать сервер.</string>
     <string name="home_own_dion_room_text_none">Новую комнату Dion создать не удалось.</string>
@@ -689,7 +687,6 @@
     <string name="info_identity_risk">Вход через аккаунт неофициальный: VK или Dion могут ограничить аккаунт, поэтому лучше создать отдельный аккаунт для этих целей.</string>
     <!-- «Главная»'s «Без входа» stops (D15, D16) -->
     <string name="home_guest_closed_text">Подключение «Без входа» не может войти в звонки. «Авто» войдёт через аккаунт VK.</string>
-    <string name="home_guest_unreachable_text">Выберите «Авто» и войдите в VK или используйте звонки «С сервера».</string>
     <string name="home_to_auto">Включить «Авто»</string>
     <!-- card p3-dion: the stops of «По ссылкам» on two providers (the operator's D34, D35) -->
     <string name="home_to_server">Включить «С сервера»</string>
@@ -734,17 +731,14 @@
     <string name="dion_sign_in_not_sent">Не отправлено — войдите снова</string>
     <string name="home_choose_vk">Выбрать VK</string>
     <string name="home_providers_both_text">Ни VK, ни Dion не дали войти в звонки по ссылкам. «С сервера» звонки раздаёт сервер; если и он не даст — подключение войдёт своим звонком.</string>
-    <string name="home_dion_unreachable_text">Сеть не пускает к Dion — запасной сам не включается. Выберите провайдера VK.</string>
     <string name="home_dion_rooms_text">Сервер заменит её сам — новая придёт при подключении. Пока выберите провайдера VK.</string>
     <string name="home_dion_closed_text">Dion не пускает гостей в комнату сервера. Выберите провайдера VK.</string>
     <!-- card p3-dion, D42: the provider stops with no VK link to choose — the server's calls where it hands them out, else
          «Свой звонок» -->
     <string name="home_dion_rooms_text_server">Сервер заменит её сам — новая придёт при подключении. Или включите «С сервера»: звонки раздаст сервер.</string>
     <string name="home_dion_closed_text_server">Dion не пускает гостей в комнату сервера. Звонки может раздать сервер.</string>
-    <string name="home_dion_unreachable_text_server">Сеть не пускает к Dion, а ссылок VK у подключения нет. Звонки может раздать сервер.</string>
     <string name="home_dion_rooms_text_own">Сервер заменит её сам — новая придёт при подключении. Или включите «Свой звонок»: он войдёт в VK гостем или аккаунтом.</string>
     <string name="home_dion_closed_text_own">Dion не пускает гостей в комнату сервера. «Свой звонок» войдёт в VK гостем или аккаунтом.</string>
-    <string name="home_dion_unreachable_text_own">Сеть не пускает к Dion, а ссылок VK у подключения нет. «Свой звонок» войдёт в VK гостем или аккаунтом.</string>
     <string name="home_providers_both_text_own">Ни VK, ни Dion не дали войти в звонки по ссылкам. «Свой звонок» войдёт в VK гостем или аккаунтом.</string>
     <string name="access_server_off_link">Ссылка этого сервера не раздаёт звонки</string>
     <string name="access_server_off_own">Сервер не раздаёт звонки</string>

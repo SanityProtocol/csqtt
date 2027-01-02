@@ -196,7 +196,6 @@ class DionTest {
         assertEquals(CoreFatal.Stop(StopCause.PROVIDERS_BOTH), RunKeeps.onFatal("PROVIDERS_REFUSED", "closed", providerSwitched = true))
         assertEquals(CoreFatal.Stop(StopCause.DION_ROOMS_DEAD), RunKeeps.onFatal("PROVIDERS_REFUSED", "rooms"))
         assertEquals(CoreFatal.Stop(StopCause.DION_CLOSED), RunKeeps.onFatal("PROVIDERS_REFUSED", "closed"))
-        assertEquals(CoreFatal.Stop(StopCause.DION_UNREACHABLE), RunKeeps.onFatal("DION_UNREACHABLE", "Из этой сети Dion не отвечает"))
         // the review's F5, F6: after a switch the reserve's own stop — its no answer too — is both giving nothing
         assertEquals(CoreFatal.Stop(StopCause.PROVIDERS_BOTH), RunKeeps.onFatal("DION_UNREACHABLE", "x", providerSwitched = true))
         assertEquals(CoreFatal.Stop(StopCause.PROVIDERS_BOTH), RunKeeps.onFatal(RunKeeps.GUEST_CLOSED_EVENT, "x", VkIdentity.Guest, providerSwitched = true))
@@ -231,7 +230,7 @@ class DionTest {
         // no other stop gets a provider line
         assertNull(providerStopText(homeNotices(ConnectionState.Failed(StopCause.NO_VK_LINKS), true, null, false, null).filterIsInstance<HomeNotice.Stopped>().single()))
         assertTrue(StopCause.toServerHelps(StopCause.PROVIDERS_BOTH) && !StopCause.toVkHelps(StopCause.PROVIDERS_BOTH))
-        for (cause in listOf(StopCause.DION_UNREACHABLE, StopCause.DION_ROOMS_DEAD, StopCause.DION_CLOSED)) assertTrue(cause, StopCause.toVkHelps(cause))
+        for (cause in listOf(StopCause.DION_ROOMS_DEAD, StopCause.DION_CLOSED)) assertTrue(cause, StopCause.toVkHelps(cause))
         assertEquals(
             TunnelEventParser.Event.Provider("dion", "VK закрыл вход гостям"),
             TunnelEventParser.parse(CsqttConstants.General.CSQTT_EVENT_PREFIX + """PROVIDER|{"provider":"dion","reason":"VK закрыл вход гостям"}"""),

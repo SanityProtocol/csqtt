@@ -151,7 +151,7 @@ class TeamsLinksTest {
 
     @Test
     fun `«Авто» with no VK link for the account stops with «Включить «Свой звонок»», never the sign-in (review F1, D27)`() {
-        for (code in listOf(RunKeeps.GUEST_CLOSED_EVENT, RunKeeps.GUEST_UNREACHABLE_EVENT, RunKeeps.TEAMS_LINKS_DEAD_EVENT)) {
+        for (code in listOf(RunKeeps.GUEST_CLOSED_EVENT, RunKeeps.TEAMS_LINKS_DEAD_EVENT)) {
             val stop = RunKeeps.onFatal(code, "Нет рабочих ссылок VK Teams", VkIdentity.Auto, accountLinks = false) as CoreFatal.Stop
             assertEquals(code, StopCause.NO_VK_LINKS, stop.cause)
             assertEquals("[VK] Нет рабочих ссылок VK Teams", stop.said)
