@@ -201,7 +201,7 @@ object MoveRun {
             "own_ports" to listOfNotNull(install.claims.udpPort, install.claims.webPort).joinToString(","),
         ) + (if (unit != null) mapOf("expect_unit" to unit.id) else emptyMap()) +
             (if (unit != null && sha != null) mapOf("expect_bin" to unit.exec, "expect_sha" to sha) else emptyMap())
-        return RunPlan(create.action, create.values + move, create.secrets, create.core, create.rootfs)
+        return RunPlan(create.action, create.values + move + com.csqtt.deploy.plan.Contest.keys(install, classification), create.secrets, create.core, create.rootfs)
     }
 
     /**
@@ -299,16 +299,19 @@ object Maintenance {
     fun remove(install: com.csqtt.deploy.inspect.Installation, purge: Boolean): RunPlan =
         RunPlan("remove", linkedMapOf("id" to idOf(install), "purge" to if (purge) "1" else "0"))
 
-    fun restore(install: com.csqtt.deploy.inspect.Installation, core: Core, rootfs: RootfsChoice? = null): RunPlan {
-        val values = linkedMapOf("id" to idOf(install), "version" to core.version, "core_sha" to core.sha256)
+    fun restore(install: com.csqtt.deploy.inspect.Installation, classification: com.csqtt.deploy.inspect.Classification, core: Core,
+        rootfs: RootfsChoice? = null): RunPlan {
+        val values = linkedMapOf("id" to idOf(install), "version" to core.version, "core_sha" to core.sha256) +
+            com.csqtt.deploy.plan.Contest.keys(install, classification)
         // a store an instance in Docker kept comes back in Docker (P2 B13c)
         if (!install.stores.any { it.keptDocker }) return RunPlan("restore", values, core = core.bytes)
         val choice = checkNotNull(rootfs) { "a restore in Docker needs its root filesystem" }
         return RunPlan("restore", values + CreateRun.dockerKeys(choice), core = core.bytes, rootfs = CreateRun.upload(choice))
     }
 
-    /** «Перезапустить», and «Запустить» for a stopped one: the unit (re)started, verified. */
-    fun restart(install: com.csqtt.deploy.inspect.Installation): RunPlan = RunPlan("restart", linkedMapOf("id" to idOf(install)))
+    /** «Перезапустить», and «Запустить» for a stopped one: the unit (re)started, verified; the others on its port set aside (Contest). */
+    fun restart(install: com.csqtt.deploy.inspect.Installation, classification: com.csqtt.deploy.inspect.Classification): RunPlan =
+        RunPlan("restart", linkedMapOf("id" to idOf(install)) + com.csqtt.deploy.plan.Contest.keys(install, classification))
 
     /** «Журнал»: the unit's last [lines], read as root (nothing changes on the box). */
     fun journal(root: RootRunner, id: String, lines: Int = 200): List<String> {

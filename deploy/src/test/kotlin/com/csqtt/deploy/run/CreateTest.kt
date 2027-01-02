@@ -299,8 +299,8 @@ class CreateTest {
             .map { it.groupValues[1] }.toSet()
         for ((action, plan) in listOf(
             "action_remove" to Maintenance.remove(leftover, purge = true),
-            "action_restore" to Maintenance.restore(leftover, Core(ByteArray(2), "2.6.0")),
-            "action_restart" to Maintenance.restart(leftover),
+            "action_restore" to Maintenance.restore(leftover, com.csqtt.deploy.inspect.Classification(listOf(leftover), emptyList()), Core(ByteArray(2), "2.6.0")),
+            "action_restart" to Maintenance.restart(leftover, com.csqtt.deploy.inspect.Classification(listOf(leftover), emptyList())),
         )) {
             val text = plan.planText()
             // (the root filesystem's keys only for a store an instance in Docker kept, B13c: DockerTest)

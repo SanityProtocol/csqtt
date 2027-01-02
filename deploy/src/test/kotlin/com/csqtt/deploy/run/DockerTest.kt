@@ -3,6 +3,7 @@
 package com.csqtt.deploy.run
 
 import com.csqtt.deploy.bundle.Bundle
+import com.csqtt.deploy.inspect.Classification
 import com.csqtt.deploy.inspect.Classifier
 import com.csqtt.deploy.inspect.Inventory
 import com.csqtt.deploy.inspect.Owner
@@ -180,7 +181,7 @@ class DockerTest {
         val keptInstall = Classifier.classify(kept).installations.single()
         assertTrue(Manager.entries(Classifier.classify(kept), Version(2, 6, 0), kept).single().offers.map { it.action }.contains(Action.RESTORE))
         val bytes = ByteArray(3)
-        val restore = Maintenance.restore(keptInstall, Core(ByteArray(1), "2.6.0"), RootfsChoice(pin, DockerMode.Source.Upload(bytes)))
+        val restore = Maintenance.restore(keptInstall, Classification(listOf(keptInstall), emptyList()), Core(ByteArray(1), "2.6.0"), RootfsChoice(pin, DockerMode.Source.Upload(bytes)))
         assertTrue(restore.rootfs === bytes && "\nrootfs_url=\n" in "\n${restore.planText()}")
         // and the run reads them where the plans carry them
         val script = Bundle.bytes("run.sh").toString(Charsets.UTF_8)

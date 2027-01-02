@@ -227,6 +227,7 @@ run_cmd() {
 
 run_result() {  # run_result <kind> <cause> <next action>
 	run_beat_stop
+	case $1 in failed-cleaned | failed-rolled-back) aside_back ;; esac
 	run_emit RESULT "$1" "$RUN_STEP" "$(printf '%s\n' "$2" | run_redact)" "$(printf '%s\n' "$3" | run_redact)"
 	# the kind alone (no secret) where every login reads it: the log is its starting login's own (B7 verify N2)
 	printf '%s\n' "$1" >"$RUN_DIR/result" && chmod 644 "$RUN_DIR/result"
@@ -258,6 +259,8 @@ run_recheck() {
 		rr_holder=$(printf '%s\n' "$rr_line" | sed -n 's/.*users:(("\([^"]*\)".*/\1/p')
 		# a re-run after an interruption finds its own server on the port: ours, so it goes on
 		[ "$(plan resume)" = 1 ] && [ "$rr_holder" = csqtt-server ] && continue
+		# another server on the same port, caught between two of its restarts: this run sets it aside
+		aside_holds "$rr_holder" && continue
 		# a move takes over the stock install's ports: its stock server holds them until the switch (P2 B12)
 		case ",$(plan own_ports)," in *",$rr_port,"*) [ "$rr_holder" = csqtt ] || [ "$rr_holder" = csqtt25 ] && continue ;; esac
 		run_result failed-cleaned "port $rr_port is now held by ${rr_holder:-the kernel (a VPN interface)}" "check again: the app proposes another port"
@@ -323,6 +326,85 @@ action_selftest() {
 	run_phase "done" 100
 	run_result ok "" ""
 }
+
+# ── servers set aside (card p3-move-twice): two that start on one port take it from each other, so a move, a restart and a
+# restore name the others in the plan (`aside`: ids of ours; `aside_units`, `aside_containers`: a stock install's). Each is
+# switched off and stopped, nothing of it deleted: it comes back by the same choice made the other way. How each was is kept in
+# the run's directory, and a run that fails puts it back ──────────────────────────────────────────────────────────────────
+aside_check() {  # before anything changes
+	for as_v in $(plan aside | tr , ' '); do
+		inst_id_ok "$as_v" && [ "$as_v" != "$(plan id)" ] || run_result failed-cleaned "bad instance id $as_v" "update the app"
+		[ ! -f "/var/lib/sanityprotocol/csqtt/$as_v/docker" ] || dk_answers || run_result failed-cleaned "Docker does not answer" "start Docker, then try again"
+	done
+	for as_v in $(plan aside_units | tr , ' '); do
+		fr_ok main unit "$as_v" || fr_ok side unit "$as_v" || run_result failed-cleaned "$as_v is not a stock unit" "update the app"
+	done
+	for as_v in $(plan aside_containers | tr , ' '); do
+		fr_ok main container "$as_v" || fr_ok side container "$as_v" || run_result failed-cleaned "$as_v is not a stock container" "update the app"
+		dk_answers || run_result failed-cleaned "Docker does not answer" "start Docker, then try again"
+	done
+}
+# aside_holds <process>: a port it has is one this run frees by setting its server aside
+aside_holds() {
+	case $1 in
+	csqtt-server) [ -n "$(plan aside)" ] ;;
+	csqtt | csqtt25) [ -n "$(plan aside_units)$(plan aside_containers)" ] ;;
+	*) return 1 ;;
+	esac
+}
+aside_any() { [ -n "$(plan aside)$(plan aside_units)$(plan aside_containers)" ]; }
+# aside_keep unit|container <name>: the one that stays starts with the box from here on, before the others no longer do: a power
+# cut in between leaves one that serves. How it was is kept too: a run that fails leaves it as it found it
+aside_keep() {
+	aside_any || return 0
+	aside_note "$1" "$2" || return 1
+	if [ "$1" = unit ]; then run_cmd systemctl enable "$2"; else run_cmd docker update --restart=unless-stopped "$2"; fi
+}
+aside_note() {  # aside_note unit|container <name>: how it is now, kept; 1: it is not here, 2: it cannot be kept
+	if [ "$1" = unit ]; then
+		systemctl cat "$2" >/dev/null 2>&1 || return 1
+		an_on=$(systemctl is-enabled "$2" 2>/dev/null)
+		case $(systemctl is-active "$2" 2>/dev/null) in active | activating | reloading) an_ran=1 ;; *) an_ran=0 ;; esac
+	else
+		an_on=$(docker inspect -f '{{.HostConfig.RestartPolicy.Name}}' "$2" 2>/dev/null) || return 1
+		case $(docker inspect -f '{{.State.Status}}' "$2" 2>/dev/null) in running | restarting) an_ran=1 ;; *) an_ran=0 ;; esac
+	fi
+	printf '%s %s %s %s\n' "$1" "$2" "${an_on:-no}" "$an_ran" >>"$RUN_DIR/aside" && sync "$RUN_DIR/aside" || return 2
+}
+aside_one() {  # aside_one unit|container <name>; 1: it runs on
+	aside_note "$1" "$2" || { [ $? = 1 ]; return; }
+	if [ "$1" = unit ]; then
+		run_cmd systemctl disable --now "$2"
+		case $(systemctl is-active "$2" 2>/dev/null) in active | activating | reloading | deactivating) return 1 ;; esac
+	else
+		run_cmd docker update --restart=no "$2" && run_cmd docker stop -t 15 "$2"
+	fi
+}
+aside_take() {
+	for as_v in $(plan aside | tr , ' '); do
+		if [ -f "/var/lib/sanityprotocol/csqtt/$as_v/docker" ]; then aside_one container "sanity-csqtt-$as_v"
+		else aside_one unit "sanity-csqtt-$as_v.service"; fi || return 1
+	done
+	for as_v in $(plan aside_units | tr , ' '); do aside_one unit "$as_v" || return 1; done
+	for as_v in $(plan aside_containers | tr , ' '); do aside_one container "$as_v" || return 1; done
+}
+aside_back() {
+	[ -s "${RUN_DIR:-/nowhere}/aside" ] || return 0
+	# (the record goes first: a result of this run is said once)
+	mv -f "$RUN_DIR/aside" "$RUN_DIR/aside.was"
+	while read -r ab_kind ab_name ab_on ab_ran; do
+		if [ "$ab_kind" = unit ]; then
+			if [ "$ab_on" = enabled ]; then run_cmd systemctl enable "$ab_name"; else run_cmd systemctl disable "$ab_name"; fi
+			if [ "$ab_ran" = 1 ]; then run_cmd systemctl start --no-block "$ab_name"; else run_cmd systemctl stop "$ab_name"; fi
+		else
+			run_cmd docker update --restart="$ab_on" "$ab_name"
+			if [ "$ab_ran" = 1 ]; then run_cmd docker start "$ab_name"; else run_cmd docker stop -t 15 "$ab_name"; fi
+		fi
+	done <"$RUN_DIR/aside.was"
+	return 0
+}
+# the others stay aside from here on: the one that took their place serves
+aside_done() { rm -f "$RUN_DIR/aside"; }
 
 # ── create: a new instance of ours (P2-PLAN §1.5; P2 B8) ─────────────────────────────────────────────────────────────
 # manifest.json is written first and names each object as it is made, so a failure or a cancel removes exactly those. Its
@@ -1182,6 +1264,7 @@ action_create() {
 			run_result failed-cleaned "$cr_mv_unit is not the stock $cr_mv_role unit" "update the app"
 		[ -z "$cr_mv_ctr" ] || fr_ok "$cr_mv_role" container "$cr_mv_ctr" ||
 			run_result failed-cleaned "$cr_mv_ctr is not the stock $cr_mv_role container" "update the app"
+		aside_check
 		[ ! -f "$cr_state/moved" ] || mv_settle
 		# a stock container gone since the inspection (another phone's move took it) is no move to make: a unit's is run_recheck's
 		# expect_unit (P2 B13b)
@@ -1419,6 +1502,8 @@ action_create() {
 			printf '%s\n%s\n' "$cr_mv_pol" "$cr_mv_cran" >"$MV_STOCK$cr_mv_ctr.new" && mv -f "$MV_STOCK$cr_mv_ctr.new" "$MV_STOCK$cr_mv_ctr" &&
 				sync || cr_fail "cannot write $MV_STOCK$cr_mv_ctr"
 		fi
+		# (the other servers of ours on its port first: one that restarts would take the port between the two)
+		aside_take || cr_fail "another server on this port would not stop" "stop it, then try again"
 		cr_mv_stopped=1
 		[ -z "$cr_mv_unit" ] || run_cmd systemctl stop "$cr_mv_unit"
 		fr_stop_containers move_ || cr_fail "the stock container $cr_mv_ctr would not stop" "stop it, then try again"
@@ -1428,6 +1513,9 @@ action_create() {
 		for cr_f in $MV_STORE; do
 			[ ! -f "$cr_mv_store/$cr_f" ] || cp -p "$cr_mv_store/$cr_f" "$cr_state/$cr_f" || cr_fail "cannot copy the stock $cr_f"
 		done
+		# how many clients it has: the new server must have as many (read by the core that will serve them)
+		cr_had=$(inst_store_read "$cr_mv_store" "$RUN_DIR/core" | awk -F'|' '$1 == "CSQTT_RB" && $2 == "clients" {print $3}')
+		[ -n "$cr_had" ] || cr_fail "the clients of $cr_mv_store cannot be read" "check again"
 		sync
 		# the switch: one rename moves the box from theirs to ours
 		: >"$cr_state/moved.new" && mv -f "$cr_state/moved.new" "$cr_state/moved" && sync || cr_fail "cannot switch"
@@ -1452,7 +1540,13 @@ action_create() {
 	else
 		cr_why=$(inst_verify "$cr_unit" "$cr_udp" "$cr_web" "$cr_iface" "$cr_secret")
 	fi
+	# (its server writes the count beside its store as it starts)
+	if [ -z "$cr_why" ] && [ $cr_move = 1 ]; then
+		cr_has=$(head -n 1 "$cr_state/clients.count" 2>/dev/null | tr -cd '0-9')
+		[ "${cr_has:-0}" -ge "$cr_had" ] || cr_why="the new server has ${cr_has:-0} of $cr_had clients"
+	fi
 	[ -z "$cr_why" ] || cr_fail "$cr_why"
+	aside_done
 	# a move ends in the plan's order: its unit without the condition, the stock install's objects, the marker last
 	[ $cr_move = 0 ] || mv_finish
 	# (the server itself is on the disk before the result is said)
@@ -1875,6 +1969,44 @@ inst_ctr_gone() {
 	dk_rootfs_sweep
 }
 
+# inst_hand_over <id>: an opening of MF_HOST whose port another instance of ours has too is that one's from here on, not closed
+# with this one (card p3-move-twice): a create passes over a port it finds open, so the other may have no opening of its own
+inst_hand_over() {
+	for ho_d in /var/lib/sanityprotocol/csqtt/*/; do
+		ho_d=${ho_d%/} ho_id=$(basename "$ho_d")
+		[ "$ho_id" != "$1" ] && [ -f "$ho_d/manifest.json" ] && [ ! -f "$ho_d/unit.saved" ] || continue
+		ho_flags=$(cat "/etc/systemd/system/sanity-csqtt-$ho_id.service" "$ho_d/docker" 2>/dev/null | sed -n 's|^ExecStart=[^ ]*csqtt-server ||p' | head -n 1)
+		ho_ports=" $(printf '%s\n' "$ho_flags" | sed -n 's/.*--listen [^ ]*:\([0-9][0-9]*\).*/\1/p')/udp "
+		printf '%s\n' "$ho_flags" | grep -qE -- '--web-bind 127\.0\.0\.1( |$)' ||
+			ho_ports="$ho_ports$(printf '%s\n' "$ho_flags" | sed -n 's/.*--web-port \([0-9][0-9]*\).*/\1/p')/tcp "
+		ho_take='' ho_rest=''
+		while read -r ho_kind ho_line; do
+			ho_port=''
+			case "$ho_kind $ho_line" in
+			"ufw rule="*) ho_port=${ho_line#rule=} ;;
+			"firewalld-port zone=sqc$1 "*) ;;
+			"firewalld-port "*) ho_port=${ho_line##*port=} ;;
+			esac
+			case "$ho_ports" in *" ${ho_port:-none} "*) ho_take="$ho_take
+$ho_kind $ho_line" ;; *) ho_rest="$ho_rest
+$ho_kind $ho_line" ;; esac
+		done <<EOF
+$MF_HOST
+EOF
+		[ -n "$ho_take" ] || continue
+		MF_HOST=$ho_rest
+		# (ufw keeps one rule a port: the same rule again only renames it)
+		printf '%s\n' "$ho_take" | sed -n 's/^ufw rule=//p' | while read -r ho_r; do run_cmd ufw allow "$ho_r" comment "sqc-$ho_id"; done
+		# (its manifest keeps the run that made it)
+		(
+			RUN_ID=$(sed -n 's/.*"run":"\([^"]*\)".*/\1/p' "$ho_d/manifest.json")
+			MF=$ho_d/manifest.json MF_ID=$ho_id MF_OBJECTS=$(mf_objects_of "$ho_d/manifest.json") MF_HOST="$(mf_host_of "$ho_d/manifest.json")$ho_take"
+			mf_write
+		)
+	done
+	return 0
+}
+
 # inst_take_down <id> (after inst_paths): an instance of ours stopped and taken off the box by its id alone: its unit, its
 # tagged rules, its openings (ufw's and firewalld's through their tool; the iptables ones go with its unit's stop), the drop-in
 # with the last instance, its release. The state dir stays as it is
@@ -1884,6 +2016,7 @@ inst_take_down() {
 	# (Docker enabled or started by its create stays so: other containers may rely on it by now, P2 B13a)
 	if [ -f "$MF" ]; then MF_HOST=$(mf_host_of "$MF" 2>/dev/null | grep -v '^sysctl ' | grep -v '^service-' | inst_ours_only "$1")
 	else MF_HOST=$(inst_found_host "$1"); fi
+	inst_hand_over "$1"
 	if [ -f "/etc/systemd/system/$in_unit" ]; then
 		run_cmd systemctl disable --now "$in_unit"
 		rm -f "/etc/systemd/system/$in_unit"
@@ -1979,8 +2112,11 @@ action_restore() {
 	rs_bind=$(printf '%s\n' "$rs_flags" | sed -n 's/.*--web-bind \([^ ]*\).*/\1/p')
 	rs_secret=$(inst_env "$in_state" CSQTT_WEB_SECRET_PATH)
 	# its own ports, interface and slot must be free again: its clients come back on them
+	aside_check
 	for rs_p in $rs_udp $rs_web; do
-		[ -z "$(ss -H -ltun "( sport = :$rs_p )" 2>/dev/null)" ] || run_result failed-cleaned "port $rs_p is held now" "free it, or remove the kept store"
+		rs_line=$(ss -H -ltunp "( sport = :$rs_p )" 2>/dev/null | head -n 1)
+		[ -z "$rs_line" ] || aside_holds "$(printf '%s\n' "$rs_line" | sed -n 's/.*users:(("\([^"]*\)".*/\1/p')" ||
+			run_result failed-cleaned "port $rs_p is held now" "free it, or remove the kept store"
 	done
 	! ip link show "$rs_iface" >/dev/null 2>&1 || run_result failed-cleaned "interface $rs_iface exists now" "check again"
 	for rs_u in /etc/systemd/system/sanity-csqtt-*.service /var/lib/sanityprotocol/csqtt/*/docker; do
@@ -2058,6 +2194,9 @@ action_restore() {
 	: >"$RUN_DIR/switching"
 	# (the main password its store keeps, an env's no longer set over it at the start: card p3-server-envpass)
 	inst_env_main_out "$in_state" "$RUN_DIR/core" >/dev/null
+	# (a unit's own start at boot first, the others' off after it: a power cut in between leaves one that serves)
+	[ $rs_docker = 1 ] || run_cmd systemctl enable "$in_unit" || cr_fail "$in_unit could not be enabled"
+	aside_take || cr_fail "another server on this port would not stop" "stop it, then try again"
 	if [ $rs_docker = 1 ]; then
 		mf_add container "$rs_ctr"
 		# shellcheck disable=SC2086 # the flags it ran with
@@ -2066,13 +2205,13 @@ action_restore() {
 		rs_why=$(inst_verify "docker:$rs_ctr" "$rs_udp" "$rs_web" "$rs_iface" "$rs_secret")
 		[ -z "$rs_why" ] || rs_why="$rs_why: $(dk_lines "$rs_ctr")"
 	else
-		# enabled, then started on its own: systemd 255's `enable --now` exits 0 for a start that failed (the zoo, Ubuntu 24.04)
-		run_cmd systemctl enable "$in_unit" || cr_fail "$in_unit could not be enabled"
+		# started on its own: systemd 255's `enable --now` exits 0 for a start that failed (the zoo, Ubuntu 24.04)
 		run_cmd systemctl start "$in_unit" || cr_fail "$in_unit did not start: $(inst_start_lines "$in_unit")"
 		run_phase verify 80
 		rs_why=$(inst_verify "$in_unit" "$rs_udp" "$rs_web" "$rs_iface" "$rs_secret")
 	fi
 	[ -z "$rs_why" ] || cr_fail "$rs_why"
+	aside_done
 	# the manifest names the state dir again, first, as a create's does
 	MF_OBJECTS="dir $in_state$(printf '\n%s' "$MF_OBJECTS")"
 	mf_write
@@ -2213,6 +2352,12 @@ action_cert() {
 action_restart() {
 	rt_id=$(plan id)
 	inst_paths "$rt_id"
+	aside_check
+	# (one chosen over the others on its port and not serving leaves the box as it was: run_result puts them back)
+	rt_fail() {
+		[ -s "$RUN_DIR/aside" ] && run_result failed-rolled-back "$1" "read its journal («Журнал»)"
+		run_result failed-not-rolled-back "$1" "read its journal («Журнал»)"
+	}
 	if [ -f "$in_state/docker" ] && [ ! -f "$in_state/unit.saved" ]; then
 		# a Docker instance's container (P2 B13a): restarted, or started when stopped
 		rt_ctr=$(sed -n 's/^# docker //p' "$in_state/docker") rt_check=docker:$(sed -n 's/^# docker //p' "$in_state/docker")
@@ -2222,6 +2367,8 @@ action_restart() {
 		: >"$RUN_DIR/switching"
 		# (the main password its store keeps, an env's no longer set over it at the start: card p3-server-envpass)
 		inst_env_main_out "$in_state" "$in_root/current/csqtt-server" >/dev/null
+		aside_keep container "$rt_ctr"
+		aside_take || rt_fail "another server on this port would not stop"
 		# on the build `current` names: a container of another image (an update cut between its flip and its container) is
 		# made again, never restarted on the build before (B13c review F6)
 		rt_img=sanity-csqtt:$(basename "$(readlink "$in_root/current")")
@@ -2233,10 +2380,10 @@ action_restart() {
 			[ ! -f "$in_state/open.sh" ] || rt_fw=iptables
 			# shellcheck disable=SC2086 # the instance's own flags
 			run_cmd dk_run "$rt_ctr" "$rt_img" "$in_state" "$rt_fw" $rt_flags ||
-				run_result failed-not-rolled-back "$rt_ctr did not start: $(dk_lines "$rt_ctr")" "read its journal («Журнал»)"
+				rt_fail "$rt_ctr did not start: $(dk_lines "$rt_ctr")"
 		else
 			run_cmd docker restart -t 15 "$rt_ctr" ||
-				run_result failed-not-rolled-back "$rt_ctr did not start: $(dk_lines "$rt_ctr")" "read its journal («Журнал»)"
+				rt_fail "$rt_ctr did not start: $(dk_lines "$rt_ctr")"
 		fi
 	else
 		[ -f "/etc/systemd/system/$in_unit" ] || run_result failed-cleaned "sqc-$rt_id is not installed here" "check again"
@@ -2245,18 +2392,20 @@ action_restart() {
 		run_phase switch 50
 		: >"$RUN_DIR/switching"
 		inst_env_main_out "$in_state" "$in_root/current/csqtt-server" >/dev/null
+		aside_keep unit "$in_unit"
+		aside_take || rt_fail "another server on this port would not stop"
 		run_cmd systemctl enable "$in_unit"
-		run_cmd systemctl restart "$in_unit" ||
-			run_result failed-not-rolled-back "$in_unit did not start: $(inst_start_lines "$in_unit")" "read its journal («Журнал»)"
+		run_cmd systemctl restart "$in_unit" || rt_fail "$in_unit did not start: $(inst_start_lines "$in_unit")"
 	fi
 	run_phase verify 80
 	rt_why=$(inst_verify "$rt_check" "$(printf '%s\n' "$rt_flags" | sed -n 's/.*--listen [^ ]*:\([0-9]*\).*/\1/p')" \
 		"$(printf '%s\n' "$rt_flags" | sed -n 's/.*--web-port \([0-9]*\).*/\1/p')" "$(printf '%s\n' "$rt_flags" | sed -n 's/.*--iface \([^ ]*\).*/\1/p')" \
 		"$(inst_env "/var/lib/sanityprotocol/csqtt/$rt_id" CSQTT_WEB_SECRET_PATH)")
-	[ -z "$rt_why" ] || run_result failed-not-rolled-back "$rt_why" "read its journal («Журнал»)"
+	[ -z "$rt_why" ] || rt_fail "$rt_why"
 	# (in Docker no unit's ExecStartPost drops an update's record: a verified restart on the build `current` names does,
 	# B13c review F2)
 	[ "${rt_ctr:-}" = "" ] || rm -f "$in_state/update.pending"
+	aside_done
 	run_phase "done" 100
 	run_result ok "" ""
 }

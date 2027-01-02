@@ -79,7 +79,7 @@ data class Image(val ref: String, val id: String, val runtime: String)
 data class Store(val dir: String, val files: Set<String>, val lock: String, val schema: Set<String>, val envKeys: Set<String>,
     val publicIp: String, val domain: String, val keptFlags: ServerFlags? = null, val keptRelease: String = "",
     val linkTarget: String = "", val movedTo: String = "", val keptDocker: Boolean = false, val dockerFlags: ServerFlags? = null,
-    val clients: Int? = null, val title: String = "") {
+    val clients: Int? = null, val title: String = "", val baseClients: Int? = null) {
     /** A live server holds this store's lock, whatever runs it. */
     val locked: Boolean get() = lock == "held"
 }
@@ -177,7 +177,7 @@ class Inventory(
                         list(f["env_keys"]).toSet(), f["public_ip"], f["domain"],
                         f["kept_flags"].takeIf { it.isNotEmpty() }?.let { ServerFlags.parse(it) }, f["kept_release"], f["link"], f["moved"], f["kept_docker"] == "1",
                         f["docker_flags"].takeIf { it.isNotEmpty() }?.let { ServerFlags.parse(it) }, int("clients")?.takeIf { it >= 0 },
-                        ServerTitle.decode(f["title"]))
+                        ServerTitle.decode(f["title"]), int("base_clients")?.takeIf { it >= 0 })
                     "tun" -> tuns += Tun(f["name"], f["state"], f["persist"] == "on")
                     "addr" -> addrs += Addr(f["dev"], f["cidr"])
                     "route" -> routes += Route(f["dst"], f["dev"], f["table"])

@@ -10,7 +10,8 @@
 #   CSQTT_INV|<view>|<key>=<value>|…    the installations (B4): proc, exe, unit, dockerdeps, ctr, image, store, tun,
 #                                        addr, route, iprule, listen, fw, nft, file
 #   CSQTT_END|<count>
-# The only writes are two probes, each made and removed at once: a scratch TUN and a scratch NAT chain (B3). Nothing big
+# The only writes are two probes, each made and removed at once: a scratch TUN and a scratch NAT chain (B3); and a copy of a
+# stock server's base, counted and removed at once (base_clients). Nothing big
 # goes through csqtt_emit (marker.sh's escaping cost grows with the distance between special characters): file contents
 # never, digests and named facts only.
 # Arguments: the hosts the planned run needs to reach (github.com for a rootfs, the ACME server for a certificate); none
@@ -648,6 +649,26 @@ EOF
 	done
 }
 
+# base_clients <dir>: how many clients a stock server's base holds (its server writes the number nowhere), counted in a copy:
+# opening the base itself would write beside it. Nothing where python3 is missing or the base does not read.
+base_clients() {
+	have python3 || return 0
+	bc_copy=$(mktemp -d 2>/dev/null) || return 0
+	for bc_f in csqtt.db csqtt.db-wal passwords.json; do
+		[ ! -f "$1/$bc_f" ] || cp "$1/$bc_f" "$bc_copy/" 2>/dev/null
+	done
+	tmo python3 -I -c '
+import json, os, sys
+d = sys.argv[1]
+if os.path.exists(d + "/csqtt.db"):
+    import sqlite3
+    print(sqlite3.connect(d + "/csqtt.db").execute("SELECT COUNT(*) FROM passwords").fetchone()[0])
+else:
+    print(len(json.load(open(d + "/passwords.json"))["passwords"]))
+' "$bc_copy" 2>/dev/null </dev/null
+	rm -rf "$bc_copy"
+}
+
 # View 4, stores: every directory holding a csqtt or mrtt store, config or lock, in the family's places and wherever a
 # process, unit or container pointed.
 inv_stores() {
@@ -704,6 +725,8 @@ inv_stores() {
 		# CLIENT_COUNT_FILE; no other does, and the database is not read here: card p3-inspect-facts)
 		is_clients=''
 		[ ! -f "$is_d/clients.count" ] || is_clients=$(head -n 1 "$is_d/clients.count" 2>/dev/null | tr -cd '0-9' | cut -c1-9)
+		is_base=''
+		case $is_d in /etc/csqtt | /etc/csqtt25) is_base=$(base_clients "$is_d" | tr -cd '0-9' | cut -c1-9) ;; esac
 		# the name its owner gave a server of ours, encoded (run.sh title_put)
 		is_title=''
 		case $is_d in /var/lib/sanityprotocol/csqtt/*)
@@ -717,7 +740,7 @@ inv_stores() {
 		is_moved=''
 		[ ! -f "$is_d/.sanity-moved" ] || is_moved=$(head -n 1 "$is_d/.sanity-moved" | tr -cd 'a-z0-9-')
 		csqtt_emit INV store "dir=$is_d" "files=$is_files" "lock=$is_lock" "schema=${is_schema%,}" "env_keys=${is_keys%,}" \
-			"public_ip=$is_ip" "domain=$is_domain" "kept_flags=$is_kflags" "kept_release=$is_krel" "link=$is_link" "moved=$is_moved" "kept_docker=$is_kdock" "docker_flags=$is_dflags" "clients=$is_clients" "title=$is_title"
+			"public_ip=$is_ip" "domain=$is_domain" "kept_flags=$is_kflags" "kept_release=$is_krel" "link=$is_link" "moved=$is_moved" "kept_docker=$is_kdock" "docker_flags=$is_dflags" "clients=$is_clients" "title=$is_title" "base_clients=$is_base"
 	done
 }
 

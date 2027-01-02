@@ -808,13 +808,14 @@ private fun maintain(session: SshSession, p: Properties, target: File, id: Strin
     val report = LineCodec.parse(result.stdoutText) as? Report.Complete ?: return 4.also { println("inspection: report broken") }
     val inventory = Inventory.from(report.lines)
     // (by the id the app's list names it by: a kept store a server of another name runs from is none, the fix redesign R3)
-    val installations = Classifier.classify(inventory).installations
+    val classification = Classifier.classify(inventory)
+    val installations = classification.installations
     val install = installations.firstOrNull { com.csqtt.deploy.inspect.InstanceId.of(it, installations) == id }
         ?: return 2.also { println("no instance of ours sqc-$id on this box") }
     val plan = when (verb) {
         "remove" -> com.csqtt.deploy.run.Maintenance.remove(install, purge = false)
         "purge" -> com.csqtt.deploy.run.Maintenance.remove(install, purge = true)
-        "restart" -> com.csqtt.deploy.run.Maintenance.restart(install)
+        "restart" -> com.csqtt.deploy.run.Maintenance.restart(install, classification)
         "rebuild-manifest" -> com.csqtt.deploy.run.Maintenance.rebuildManifest(install, inventory)
         "convert systemd" -> com.csqtt.deploy.run.UpdateRun.convert(install, inventory, null)
         "convert docker" -> {
@@ -837,10 +838,11 @@ private fun maintain(session: SshSession, p: Properties, target: File, id: Strin
                         .forEach { println("will: $it") }
                 } ?: return 2
             } else null
-            com.csqtt.deploy.run.Maintenance.restore(install, core, rootfs)
+            com.csqtt.deploy.run.Maintenance.restore(install, classification, core, rootfs)
         }
     }
     println("will: ${plan.action} ${install.name}")
+    if (verb == "restart" || verb == "restore") com.csqtt.deploy.plan.Contest.will(install, classification).forEach { println("will: $it") }
     val runner = Runner(remote, root)
     val coordinator = coordinator(target)
     val runId = Runner.newRunId()

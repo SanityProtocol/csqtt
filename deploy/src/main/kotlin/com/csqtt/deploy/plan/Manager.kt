@@ -131,8 +131,12 @@ object Manager {
      * Every box problem, named (B6 review F10): B14, B24, B15 and our own S1 get «Исправить»; the rest are said, never dropped,
      * so the user learns why an offer is missing (B10's foreign holder of a claimed port, B11's interrupted install…).
      */
-    fun boxIssues(classification: Classification): List<BoxIssue> = classification.problems.map { problem ->
-        BoxIssue(problem.code, problem.detail, repairable = problem.code in REPAIRABLE && problem.subject.isNotEmpty(), subject = problem.subject)
+    fun boxIssues(classification: Classification): List<BoxIssue> {
+        // (two of these servers on one port are the app's own question: Contest)
+        val asked = Contest.groups(classification).flatten().mapNotNull { it.claims.udpPort }.toSet()
+        return classification.problems.filterNot { p -> p.code == "B9" && asked.any { p.detail.startsWith("UDP $it:") } }.map { problem ->
+            BoxIssue(problem.code, problem.detail, repairable = problem.code in REPAIRABLE && problem.subject.isNotEmpty(), subject = problem.subject)
+        }
     }
 
     /** The box problems «Исправить» has a run for (BoxRepair). */
@@ -210,7 +214,9 @@ object Manager {
     private fun held(install: Installation, compatibility: Compatibility, held: Held) = Entry(install, compatibility,
         listOf(Offer(Action.REMOVE, folded = true,
             warning = "${held.what} занят ${held.by}: удаление его не тронет")),
-        "${held.what.replaceFirstChar { it.uppercase() }} занят: ${held.by}")
+        heldNote(held))
+
+    private fun heldNote(held: Held) = "${held.what.replaceFirstChar { it.uppercase() }} занят: ${held.by}"
 
     private fun ours(install: Installation, compatibility: Compatibility, classification: Classification, carried: Version,
         inv: Inventory, docker: Boolean): Entry {
@@ -218,7 +224,11 @@ object Manager {
         // nothing offered (P3 plan §0 item 26b, D2; the operator, 2026-12-10: «Say why, offer nothing risky»)
         val id = InstanceId.of(install, classification.installations)
             ?: return Entry(install, compatibility, emptyList(), "Сервер в папках приложения, приложение с ним не работает: он сделан не так, как делает приложение, или его папками пользуется другой сервер")
-        heldBy(install, classification, inv)?.let { return held(install, compatibility, it) }
+        // held by another of ours or a stock one (Contest): this one can take its place, with the other set aside; by anything
+        // else, nothing starts it
+        val rivals = Contest.rivals(install, classification)
+        val held = heldBy(install, classification, inv)
+        if (held != null && rivals.none { it.name == held.by }) return held(install, compatibility, held)
         // the manifest lost: «Починить» rebuilds it from the live objects by the id, whatever the build; removal is bounded by
         // our names, as always (§1.3). One the app did not make (its id is no 6 hex) is tidied into the app's form by it (D3),
         // and offered nothing else until then: its removal keeps its unit's flags for «Восстановить», which reads them in the
@@ -234,6 +244,13 @@ object Manager {
         val installed = Version.parse(install.build?.version.orEmpty())
         val update = !newer && installed != null && carried > installed
         val purge = Offer(Action.REMOVE_WITH_STORE, folded = true, confirm = TYPED)
+        // two on one port: which of them works is chosen first (a start, a restart), and only then is one of them rebuilt
+        if (rivals.isNotEmpty() && install.state != InstallState.LEFTOVER) return Entry(install, compatibility, listOfNotNull(
+            Offer(Action.CONNECT, recommended = true).takeIf { install.state == InstallState.RUNNING },
+            Offer(if (install.state == InstallState.RUNNING) Action.RESTART else Action.START),
+            Offer(Action.JOURNAL).takeIf { install.state == InstallState.CRASH_LOOPING || install.state == InstallState.FAILED },
+            Offer(Action.REMOVE), purge,
+        ), held?.let { heldNote(it) })
         // a newer instance (another phone's app) is run, connected to and removed, never rebuilt from our older core (F4).
         // No «Переустановить начисто» (the operator, 2026-12-02): «Удалить» with the base and «Создать новый» do the same
         val offers = when (install.state) {
@@ -275,7 +292,8 @@ object Manager {
     }
 
     private fun stock(install: Installation, compatibility: Compatibility, classification: Classification, inv: Inventory): Entry {
-        heldBy(install, classification, inv)?.let { return held(install, compatibility, it) }
+        val held = heldBy(install, classification, inv)
+        if (held != null && Contest.rivals(install, classification).none { it.name == held.by }) return held(install, compatibility, held)
         // the store a move of ours left behind (no unit of its own since): its leftovers are removed, never moved a second time
         // onto that instance's ports (B12 review F5); a stock server installed on it again (an old app run again) is an install
         if (install.units.isEmpty() && install.containers.isEmpty()) {
@@ -330,7 +348,7 @@ object Manager {
                     broken -> Offer(Action.REPAIR, recommended = true)
                     else -> Offer(Action.UPDATE, recommended = true)
                 }
-                Entry(install, compatibility, listOfNotNull(move, remove, purge), noMove)
+                Entry(install, compatibility, listOfNotNull(move, remove, purge), noMove ?: held?.let { heldNote(it) })
             }
         }
     }

@@ -68,11 +68,16 @@ data class Installation(
     val uptimeSeconds: Long? get() = if (state == InstallState.RUNNING) procs.mapNotNull { it.up }.maxOrNull() else null
 
     /**
-     * The clients its store holds — of a server of ours alone ([Owner.OURS]; the operator, 2026-12-01: «Число только у
-     * наших серверов»): its core writes the count beside its store ([Store.clients]). A count's file left in another
-     * install's store — by a core of ours that served it once — is not that install's to show.
+     * The clients its store holds: of a server of ours as its core writes the count beside its store ([Store.clients]), of a
+     * stock one as the check counted them in a copy of its base ([Store.baseClients]; the operator, 2027-01-02, for the choice
+     * between two on one port). A count's file left in another install's store — by a core of ours that served it once — is not
+     * that install's to show. Null: not known.
      */
-    val clients: Int? get() = if (owner == Owner.OURS) stores.firstNotNullOfOrNull { it.clients } else null
+    val clients: Int? get() = when (owner) {
+        Owner.OURS -> stores.firstNotNullOfOrNull { it.clients }
+        Owner.APP_STANDARD, Owner.APP_SIDE, Owner.SIDE_TOOL -> stores.firstNotNullOfOrNull { it.baseClients }
+        else -> null
+    }
 
     /** The name its owner gave it ([ServerTitle]), a server of ours alone; "" for none. */
     val title: String get() = if (owner == Owner.OURS) stores.firstOrNull { it.title.isNotEmpty() }?.title.orEmpty() else ""

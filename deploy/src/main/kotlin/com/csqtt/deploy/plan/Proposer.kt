@@ -164,10 +164,12 @@ object Proposer {
     fun offerPlan(entry: Entry, offer: Offer, classification: Classification, inv: Inventory, carried: Version,
         random: Random = Random.Default): Plan {
         val install = entry.installation
-        val others = classification.installations.filter { it !== install }.map { "${it.listed} — без изменений" }
+        val move = install.owner != Owner.OURS && offer.action in setOf(Action.UPDATE, Action.REPAIR, Action.UPDATE_FROM_21)
+        // (the servers this one's start sets aside: Contest)
+        val aside = if (move || offer.action in setOf(Action.START, Action.RESTART, Action.RESTORE)) Contest.rivals(install, classification) else emptyList()
+        val others = classification.installations.filter { it !== install && it !in aside }.map { "${it.listed} — без изменений" }
         val unit = install.units.firstOrNull()
         val binary = unit?.exec?.takeIf { it.isNotEmpty() }?.let { path -> inv.exeAt(path)?.let { path to it.sha } }
-        val move = install.owner != Owner.OURS && offer.action in setOf(Action.UPDATE, Action.REPAIR, Action.UPDATE_FROM_21)
         val proposal = if (move) proposeMove(install, classification, inv, random) else null
         val stockPorts = setOfNotNull(install.claims.udpPort, install.claims.webPort)
         val installed = Version.parse(install.build?.version.orEmpty())
@@ -225,7 +227,7 @@ object Proposer {
         return Plan(offer.action, install.name, proposal,
             Expect(emptySet(), proposal?.iface, proposal?.subnet, unit?.id, binary?.second,
                 binary?.first, install.containers.firstOrNull()?.id, if (move) stockPorts else emptySet()),
-            will + listOfNotNull(proposal?.let { subnetNote(it.subnet, classification, inv) }, envPassword), if (offer.action in setOf(Action.CONNECT, Action.JOURNAL)) emptyList() else others, offer.confirm)
+            will + (if (aside.isEmpty()) emptyList() else Contest.will(install, classification)) + listOfNotNull(proposal?.let { subnetNote(it.subnet, classification, inv) }, envPassword), if (offer.action in setOf(Action.CONNECT, Action.JOURNAL)) emptyList() else others, offer.confirm)
     }
 
     /** The instance a move becomes: our resources, the stock install's client-facing ports (its clients keep dialling them). */
